@@ -1120,9 +1120,13 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 				r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(errRaw))), time.Since(startedAt).Milliseconds(), msg)
 			return
 		}
-		// 零缓冲流式透传（视频、图片、JSON API、IDM 206 Range、大文件、SSE）
+		// 零缓冲流式透传（视频/HTTP-FLV 直播流、chunked 响应、图片、JSON API、IDM 206 Range、大文件、SSE）
 		w.WriteHeader(resp.StatusCode)
-		nBytes := s.streamBody(w, resp.Body, strings.Contains(ctype, "text/event-stream"))
+		flushStream := strings.Contains(ctype, "text/event-stream") ||
+			resp.ContentLength < 0 ||
+			strings.Contains(ctype, "video/x-flv") ||
+			strings.Contains(ctype, "octet-stream")
+		nBytes := s.streamBody(w, resp.Body, flushStream)
 		s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
 			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(nBytes), time.Since(startedAt).Milliseconds())
 		return
@@ -1160,7 +1164,12 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 	lowerDec := bytes.ToLower(decoded)
 	needsTouch := bytes.Contains(decoded, []byte("/sf-webproxy/")) ||
 		bytes.Contains(lowerDec, baseBytes) ||
-		(isJS && (bytes.Contains(decoded, []byte("proxyLoc")) || bytes.Contains(decoded, []byte("proxyTargetWindow")) || bytes.Contains(decoded, []byte("proxyDomain"))))
+		(isJS && (bytes.Contains(decoded, []byte("proxyLoc")) ||
+			bytes.Contains(decoded, []byte("proxyLocation")) ||
+			bytes.Contains(decoded, []byte("proxyTargetWindow")) ||
+			bytes.Contains(decoded, []byte("proxyDomain")) ||
+			bytes.Contains(decoded, []byte("proxyUrl")) ||
+			bytes.Contains(decoded, []byte("<!DOCTYPE html><html>"))))
 
 	if !needsTouch {
 		// 无需修改正文，原样返回压缩字节，省去二次压缩开销

@@ -34,7 +34,12 @@ var (
 
 	// 深信服正则误吞语句关键字列表（例如把 if(cond)(expr).postMessage 错写成 proxyTargetWindow(if(cond)(expr)).postMessage）
 	brokenStmtFuncs = []string{"proxyTargetWindow(", "proxyLoc(", "proxyDomain(", "proxyIframe("}
-	jsStmtKeywords  = []string{
+	stringWrapFuncs = []string{
+		"proxyLoc(", "proxyLocation(", "proxyTargetWindow(",
+		"proxyDomain(", "proxyIframe(", "proxyUrl(",
+		"proxyContent(", "proxyHTMLContent(",
+	}
+	jsStmtKeywords = []string{
 		"if", "else", "return", "throw", "while", "for", "do",
 		"switch", "try", "catch", "finally", "var", "let", "const", "case",
 	}
@@ -44,6 +49,7 @@ var (
 const SFNoopShimJS = `(function(g){if(g.__stuWebvpnShim)return;g.__stuWebvpnShim=1;` +
 	`g.proxyLoc=function(x){return x;};` +
 	`g.proxyLocation=function(t){if(t&&typeof t==="object"){` +
+	`if("href"in t&&("assign"in t||"reload"in t||"replace"in t))return t;` +
 	`try{if(t.location&&typeof t.location==="object"&&"href"in t.location)return t.location;}catch(e){}` +
 	`return{get href(){return t.location;},set href(v){t.location=v;}};}return t;};` +
 	`g.proxyTargetWindow=function(w){return w;};` +
@@ -358,18 +364,302 @@ func CleanHTMLResponse(htmlText, baseDomain string, webvpnPort int) string {
 	return cleaned
 }
 
-// CleanJSResponse 完整清理 JS（含 Web Worker）：修复语法 + 还原链接 + 按需注入兼容垫片。
+// CleanJSResponse 完整清理 JS（含 Web Worker）：修复字符串与语法破坏 + 还原链接 + 按需注入兼容垫片。
 func CleanJSResponse(jsText, baseDomain string, webvpnPort int) string {
-	cleaned := jsText
+	cleaned := StripSFInjectedScripts(jsText, false)
 	if strings.Contains(cleaned, "/sf-webproxy/") {
 		cleaned = sfImportScriptsRe.ReplaceAllString(cleaned, "")
 	}
+	cleaned = RepairSangforJSStringCorruptions(cleaned)
 	cleaned = RepairSangforJSSyntax(cleaned)
 	cleaned = DecodeURLsInText(cleaned, baseDomain, webvpnPort)
 	if sfJSWrapperRe.MatchString(cleaned) && !strings.Contains(cleaned, "__stuWebvpnShim") {
 		cleaned = SFNoopShimJS + "\n" + cleaned
 	}
 	return cleaned
+}
+
+func canPrecedingTokenStartRegex(lastNonSpace byte, lastIdent string) bool {
+	if lastIdent != "" {
+		switch lastIdent {
+		case "return", "throw", "case", "delete", "void", "typeof", "in", "instanceof", "new", "else", "do", "yield", "await", "of":
+			return true
+		default:
+			return false
+		}
+	}
+	switch lastNonSpace {
+	case 0, '(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>':
+		return true
+	default:
+		return false
+	}
+}
+
+func findSimpleMatchingParen(s string, openIdx int) int {
+	depth := 0
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// cleanJSStringLiteralSpan 清理深信服误插入 JS 字符串常量/二进制字典内的 <!DOCTYPE html><html> 与 proxyLoc(...) 包装。
+func cleanJSStringLiteralSpan(seg string) string {
+	if !strings.Contains(seg, "<!DOCTYPE html><html>") && !strings.Contains(seg, "proxy") {
+		return seg
+	}
+	out := seg
+	if strings.Contains(out, "<!DOCTYPE html><html>") {
+		const marker = "<!DOCTYPE html><html>"
+		var sb strings.Builder
+		sb.Grow(len(out))
+		pos := 0
+		changed := false
+		for pos < len(out) {
+			idx := strings.Index(out[pos:], marker)
+			if idx < 0 {
+				sb.WriteString(out[pos:])
+				break
+			}
+			abs := pos + idx
+			// 若前面存在非空白文本，说明是深信服在字符串中途（如 Brotli 静态字典里的 <html>）误插的 DOCTYPE；
+			// 字符串开头的 "<!DOCTYPE html><html>..." HTML 模板则保留原样。
+			hasNonWSBefore := false
+			for k := 0; k < abs; k++ {
+				c := out[k]
+				if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+					hasNonWSBefore = true
+					break
+				}
+			}
+			sb.WriteString(out[pos:abs])
+			if hasNonWSBefore {
+				sb.WriteString("<html>")
+				changed = true
+			} else {
+				sb.WriteString(marker)
+			}
+			pos = abs + len(marker)
+		}
+		if changed {
+			out = sb.String()
+		}
+	}
+
+	if strings.Contains(out, "proxy") {
+		for pass := 0; pass < 3; pass++ {
+			var sb strings.Builder
+			sb.Grow(len(out))
+			changed := false
+			i := 0
+			for i < len(out) {
+				matchedLen := 0
+				if out[i] == 'p' && (i == 0 || !isIdentChar(out[i-1])) {
+					for _, fn := range stringWrapFuncs {
+						if strings.HasPrefix(out[i:], fn) {
+							matchedLen = len(fn)
+							break
+						}
+					}
+				}
+				if matchedLen > 0 {
+					openIdx := i + matchedLen - 1
+					closeIdx := findSimpleMatchingParen(out, openIdx)
+					if closeIdx > openIdx {
+						sb.WriteString(out[openIdx+1 : closeIdx])
+						i = closeIdx + 1
+						changed = true
+						continue
+					}
+				}
+				sb.WriteByte(out[i])
+				i++
+			}
+			if !changed {
+				break
+			}
+			out = sb.String()
+		}
+	}
+	return out
+}
+
+// RepairSangforJSStringCorruptions 修复深信服无视 JS 词法边界直接篡改字符串常量的缺陷（如 Bilibili 直播 Brotli 字典损坏）。
+func RepairSangforJSStringCorruptions(text string) string {
+	if !strings.Contains(text, "<!DOCTYPE html><html>") && !strings.Contains(text, "proxy") {
+		return text
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+
+	n := len(text)
+	i := 0
+	var lastNonSpace byte
+	var identBuf strings.Builder
+	lastIdent := ""
+	tmplBraceStack := []int{}
+
+	scanStringSpan := func(quote byte, startContent int) (endContent int, resume int, isInterp bool) {
+		j := startContent
+		for j < n {
+			ch := text[j]
+			if ch == '\\' {
+				if j+1 < n {
+					j += 2
+				} else {
+					j++
+				}
+				continue
+			}
+			if quote == '`' && ch == '$' && j+1 < n && text[j+1] == '{' {
+				return j, j + 2, true
+			}
+			if ch == quote {
+				return j, j + 1, false
+			}
+			j++
+		}
+		return n, n, false
+	}
+
+	for i < n {
+		ch := text[i]
+		// 跳过注释
+		if ch == '/' && i+1 < n {
+			if identBuf.Len() > 0 {
+				lastIdent = identBuf.String()
+				identBuf.Reset()
+			}
+			if text[i+1] == '/' {
+				end := strings.IndexByte(text[i+2:], '\n')
+				if end < 0 {
+					sb.WriteString(text[i:])
+					return sb.String()
+				}
+				sb.WriteString(text[i : i+2+end+1])
+				i = i + 2 + end + 1
+				identBuf.Reset()
+				lastIdent = ""
+				continue
+			}
+			if text[i+1] == '*' {
+				end := strings.Index(text[i+2:], "*/")
+				if end < 0 {
+					sb.WriteString(text[i:])
+					return sb.String()
+				}
+				sb.WriteString(text[i : i+2+end+2])
+				i = i + 2 + end + 2
+				continue
+			}
+			if canPrecedingTokenStartRegex(lastNonSpace, lastIdent) {
+				j := i + 1
+				inClass := false
+				for j < n {
+					c := text[j]
+					if c == '\\' {
+						if j+1 < n {
+							j += 2
+						} else {
+							j++
+						}
+						continue
+					}
+					if c == '[' {
+						inClass = true
+					} else if c == ']' && inClass {
+						inClass = false
+					} else if c == '/' && !inClass {
+						j++
+						for j < n && ((text[j] >= 'a' && text[j] <= 'z') || (text[j] >= 'A' && text[j] <= 'Z')) {
+							j++
+						}
+						break
+					} else if c == '\n' {
+						break
+					}
+					j++
+				}
+				sb.WriteString(text[i:j])
+				i = j
+				lastNonSpace = '/'
+				identBuf.Reset()
+				lastIdent = ""
+				continue
+			}
+		}
+
+		if len(tmplBraceStack) > 0 {
+			if ch == '{' {
+				tmplBraceStack[len(tmplBraceStack)-1]++
+			} else if ch == '}' {
+				tmplBraceStack[len(tmplBraceStack)-1]--
+				if tmplBraceStack[len(tmplBraceStack)-1] == 0 {
+					tmplBraceStack = tmplBraceStack[:len(tmplBraceStack)-1]
+					sb.WriteByte('}')
+					endC, res, isInterp := scanStringSpan('`', i+1)
+					sb.WriteString(cleanJSStringLiteralSpan(text[i+1 : endC]))
+					if isInterp {
+						sb.WriteString("${")
+						tmplBraceStack = append(tmplBraceStack, 1)
+						lastNonSpace = '{'
+					} else if endC < res {
+						sb.WriteByte('`')
+						lastNonSpace = '`'
+					}
+					i = res
+					identBuf.Reset()
+					lastIdent = ""
+					continue
+				}
+			}
+		}
+
+		if ch == '\'' || ch == '"' || ch == '`' {
+			sb.WriteByte(ch)
+			endC, res, isInterp := scanStringSpan(ch, i+1)
+			sb.WriteString(cleanJSStringLiteralSpan(text[i+1 : endC]))
+			if isInterp {
+				sb.WriteString("${")
+				tmplBraceStack = append(tmplBraceStack, 1)
+				lastNonSpace = '{'
+			} else if endC < res {
+				sb.WriteByte(ch)
+				lastNonSpace = ch
+			}
+			i = res
+			identBuf.Reset()
+			lastIdent = ""
+			continue
+		}
+
+		sb.WriteByte(ch)
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' {
+			identBuf.WriteByte(ch)
+			lastIdent = ""
+			lastNonSpace = ch
+		} else if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			if identBuf.Len() > 0 {
+				lastIdent = identBuf.String()
+				identBuf.Reset()
+			}
+		} else {
+			identBuf.Reset()
+			lastIdent = ""
+			lastNonSpace = ch
+		}
+		i++
+	}
+	return sb.String()
 }
 
 // InjectTWFIDCookie 合并多条 Cookie 请求头（以 "; " 分隔，兼容 HTTP/2 拆分）并注入 TWFID。

@@ -101,6 +101,20 @@ func TestCleanHTMLAndJS(t *testing.T) {
 	if CleanJSResponse(plain, DefaultBaseDomain, DefaultWebVPNPort) != plain {
 		t.Fatalf("plain JS should stay untouched")
 	}
+
+	// Bilibili 直播 Brotli 字典字符串被深信服注入 <!DOCTYPE html><html> 与 proxyLoc(...) 破坏的修复
+	biliBroken := `var d="prefix\n<!DOCTYPE html><html>conform assumes<!DOCTYPE html><html>\nlanguage=\"proxyLoc(javascriptwindow.location).href";`
+	biliWant := `var d="prefix\n<html>conform assumes<html>\nlanguage=\"javascriptwindow.location.href";`
+	if gotBili := CleanJSResponse(biliBroken, DefaultBaseDomain, DefaultWebVPNPort); gotBili != biliWant {
+		t.Fatalf("failed to repair Brotli dictionary string corruption:\ngot:  %s\nwant: %s", gotBili, biliWant)
+	}
+
+	// 字符串开头正当的 HTML 模板与正则内引号、模板插值调用不得误伤
+	tmplSafe := "var r=/[\"']/; var h='<!DOCTYPE html><html><body></body></html>'; var u=`prefix_${proxyLoc(location).href}`;"
+	fixedTmpl := CleanJSResponse(tmplSafe, DefaultBaseDomain, DefaultWebVPNPort)
+	if !strings.Contains(fixedTmpl, "var h='<!DOCTYPE html><html><body></body></html>'") || !strings.Contains(fixedTmpl, "proxyLoc(location).href") {
+		t.Fatalf("CleanJSResponse unexpectedly altered safe template/regex: %s", fixedTmpl)
+	}
 }
 
 func TestCookiesAndLoginRedirect(t *testing.T) {

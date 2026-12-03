@@ -1,3 +1,4 @@
+import logging
 import os
 import threading
 import pyotp
@@ -45,13 +46,14 @@ class Worker(QObject):
 from PySide6.QtCore import QThread
 
 
-def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None):
+def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None, log_level=logging.INFO):
     """创建并启动后台线程执行 callable_func，自动管理线程/Worker 生命周期。
 
     Args:
         callable_func: 在线程中执行的函数
         name_prefix: 线程命名前缀（用于调试）
         on_finished: 可选回调，接收 callable_func 的返回值，在 cleanup 前执行
+        log_level: 任务完成时的日志等级（如 logging.INFO / logging.DEBUG）；传 None 则不输出完成日志
 
     Returns:
         (thread, worker): 可供调用方按需连接更多信号
@@ -65,7 +67,8 @@ def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None):
     if on_finished:
         worker.finished.connect(on_finished)
 
-    worker.finished.connect(lambda x: logger.info(f"{name_prefix}: {x}"))
+    if log_level is not None:
+        worker.finished.connect(lambda x, lvl=log_level: logger.log(lvl, f"{name_prefix}: {x}"))
     worker.finished.connect(worker.deleteLater)
     worker.finished.connect(thread.quit)
     thread.finished.connect(thread.deleteLater)

@@ -1,8 +1,8 @@
 // Clash Verge 全局扩展脚本：
-// - 新增顶部总开关代理组「STU-WebVPN-Switch」，可在 Clash Verge 界面一键切换：
-//     1) STU-WebVPN      -> 强制走本地 STU WebVPN 代理 (127.0.0.1:18118)
-//     2) DIRECT          -> 强制直连（即使关闭 run_proxy.py 也能正常上网）
-//     3) STU-WebVPN-Auto -> 自动容灾（本地代理开着走 WebVPN，关闭后自动回落为 DIRECT）
+// - 新增顶部总开关代理组「STU-WebVPN-Switch」（默认选中 STU-WebVPN-Auto 自动容灾）：
+//     1) STU-WebVPN-Auto -> 自动容灾（本地代理/回环接力开启时走 WebVPN，未开软件或关闭代理+TUN 时自动回落为 DIRECT）
+//     2) DIRECT          -> 强制直连
+//     3) STU-WebVPN      -> 强制走本地 STU WebVPN 代理 (127.0.0.1:18118)
 // - 国内网站 / 校内域名与内网 IP / HuggingFace 大文件 CDN (*.hf.co) -> 统一指向 STU-WebVPN-Switch
 // - Clash 原订阅中的境外网站规则（YouTube、Google、HuggingFace 主站等）-> 保持走 Clash 远端节点
 // - webvpn.stu.edu.cn -> 走 WebVPN-Relay（默认 DIRECT，也可手动选远端节点中转）
@@ -65,16 +65,16 @@ function main(config) {
     }
   }
 
-  // 4. 按展示顺序往最顶部插入：STU-WebVPN-Switch（总开关）、WebVPN-Relay（中转）、STU-WebVPN-Auto（自动回落）
+  // 4. 按展示顺序往最顶部插入：STU-WebVPN-Switch（总开关，默认 STU-WebVPN-Auto）、WebVPN-Relay（中转）、STU-WebVPN-Auto（自动回落）
   if (!config["proxy-groups"].some((g) => g.name === AUTO_GROUP)) {
     config["proxy-groups"].unshift({
       name: AUTO_GROUP,
       type: "fallback",
       proxies: [WEBVPN_NODE, "DIRECT"],
       url: "http://connect.rom.miui.com/generate_204",
-      interval: 30,
-      timeout: 2000,
-      lazy: true,
+      interval: 10,
+      timeout: 1500,
+      lazy: false,
     });
   }
 
@@ -97,7 +97,7 @@ function main(config) {
     config["proxy-groups"].unshift({
       name: SWITCH_GROUP,
       type: "select",
-      proxies: [WEBVPN_NODE, "DIRECT", AUTO_GROUP],
+      proxies: [AUTO_GROUP, "DIRECT", WEBVPN_NODE],
     });
   }
 
@@ -163,6 +163,7 @@ function main(config) {
   // 6. 在规则最顶部插入防死循环、认证门户/验证组件直连、校内及 HuggingFace CDN 规则
   const topRules = [
     `DOMAIN-SUFFIX,webvpn.stu.edu.cn,${RELAY_GROUP}`,
+    "PROCESS-NAME,webvpn_proxy.exe,DIRECT",
     "PROCESS-NAME,STU-webvpn4all.exe,DIRECT",
     "DOMAIN,a.stu.edu.cn,DIRECT",
     "IP-CIDR,1.1.1.2/32,DIRECT,no-resolve",

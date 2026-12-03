@@ -2,6 +2,7 @@
 # 剔除重复的校园网登录/流量查询、浏览器弹窗登录与独立托盘，复用 Touda WiFi 自动登录与设置体系
 
 import json
+import logging
 import os
 import secrets
 import subprocess
@@ -49,6 +50,7 @@ _DEFAULT_CFG = {
         'control_port': 18119,
         'auto_sync_twfid': True,
         'sync_interval_sec': 5,
+        'enable_poll_log': True,
     }
 }
 
@@ -158,13 +160,13 @@ def _keep_bg_ref(*objs):
     first.finished.connect(lambda _=None, r=key: _BG_REFS.discard(r))
 
 
-def _run_bg(fn, name: str, callback=None):
+def _run_bg(fn, name: str, callback=None, log_level=logging.INFO):
     if callback is not None:
         job = _Job(callback)
-        th, wk = start_worker_in_thread(fn, name, job.on_done)
+        th, wk = start_worker_in_thread(fn, name, job.on_done, log_level=log_level)
         _keep_bg_ref(th, wk, job)
     else:
-        th, wk = start_worker_in_thread(fn, name)
+        th, wk = start_worker_in_thread(fn, name, log_level=log_level)
         _keep_bg_ref(th, wk)
 
 
@@ -388,6 +390,12 @@ class WebVPNProxyDialog(FramelessDialog):
         btn_row.addStretch(1)
         lay.addLayout(btn_row)
 
+        self.swPollLog = self._make_switch_row(
+            lay, card, '输出状态轮询日志 (DEBUG)',
+            '轮询日志已降为 DEBUG 级别；关闭后将完全禁止插件轮询状态写入日志',
+            sec_color, self._on_toggle_poll_log,
+        )
+
     def _build_routing_card(self, text_color: str, sec_color: str):
         card, lay = self._make_card('分流规则与工作模式', text_color)
 
@@ -478,7 +486,8 @@ class WebVPNProxyDialog(FramelessDialog):
             except RuntimeError:
                 pass
 
-        _run_bg(self.plugin.fetch_status, 'WebVPN代理状态刷新', done)
+        lvl = logging.DEBUG if self.plugin.enable_poll_log else None
+        _run_bg(self.plugin.fetch_status, 'WebVPN代理状态刷新', done, log_level=lvl)
 
     def _set_switch(self, sw: SwitchButton, val: bool):
         sw.blockSignals(True)
@@ -488,6 +497,7 @@ class WebVPNProxyDialog(FramelessDialog):
     def _render_from_status(self, st: Optional[dict]):
         self._syncing_ui = True
         try:
+            self._set_switch(self.swPollLog, self.plugin.enable_poll_log)
             if not st:
                 exe_ok = PROXY_EXE.exists()
                 self.lblServiceState.setText(
@@ -627,6 +637,15 @@ class WebVPNProxyDialog(FramelessDialog):
                 self._set_switch(self.swTun, False)
                 return
         self._run_action('更新设置', lambda p=payload: self.plugin.update_settings(p))
+
+    def _on_toggle_poll_log(self, enabled: bool):
+        if self._syncing_ui:
+            return
+        self._run_action(
+            '更新轮询日志设置',
+            lambda v=enabled: self.plugin.set_poll_log_enabled(v),
+            refresh_after=False,
+        )
 
     def _save_upstream(self):
         addr = self.txtUpstream.text().strip()
@@ -816,6 +835,20 @@ class Plugin:
         self.control_port = int(sec.get('control_port', 18119) or 18119)
         self.auto_sync_twfid = bool(sec.get('auto_sync_twfid', True))
         self.sync_interval_sec = int(sec.get('sync_interval_sec', 5) or 5)
+        self.enable_poll_log = bool(sec.get('enable_poll_log', True))
+
+    def set_poll_log_enabled(self, enabled: bool) -> tuple[bool, str]:
+        data = _ensure_config()
+        if 'proxy' not in data or not isinstance(data['proxy'], dict):
+            data['proxy'] = {}
+        data['proxy']['enable_poll_log'] = bool(enabled)
+        try:
+            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
+                tomlkit.dump(data, f)
+        except Exception as e:
+            return False, f'保存配置失败: {e}'
+        self.enable_poll_log = bool(enabled)
+        return True, '已开启轮询调试日志 (DEBUG)' if enabled else '已禁用状态轮询日志'
 
     def _cleanup(self):
         if self._poll_timer is not None:
@@ -983,7 +1016,8 @@ class Plugin:
         def done(_):
             self._poll_busy = False
 
-        _run_bg(task, 'WebVPN代理轮询', done)
+        lvl = logging.DEBUG if self.enable_poll_log else None
+        _run_bg(task, 'WebVPN代理轮询', done, log_level=lvl)
 
     def push_twfid(self, twfid: str) -> tuple[bool, str]:
         val = (twfid or '').strip()

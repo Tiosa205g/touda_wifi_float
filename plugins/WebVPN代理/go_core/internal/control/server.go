@@ -740,9 +740,15 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClashScript(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.Get()
+	script := string(webvpnassets.ClashVergeOverrideJS)
+	if cfg.ProxyPort > 0 && cfg.ProxyPort != config.DefaultProxyPort {
+		script = strings.ReplaceAll(script, fmt.Sprintf("port: %d", config.DefaultProxyPort), fmt.Sprintf("port: %d", cfg.ProxyPort))
+		script = strings.ReplaceAll(script, fmt.Sprintf("127.0.0.1:%d", config.DefaultProxyPort), fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort))
+	}
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	if r.URL.Query().Get("download") == "1" {
 		w.Header().Set("Content-Disposition", `attachment; filename="clash_verge_override.js"`)
 	}
-	_, _ = w.Write(webvpnassets.ClashVergeOverrideJS)
+	_, _ = w.Write([]byte(script))
 }

@@ -58,16 +58,26 @@ func TestControlPanelEndpoints(t *testing.T) {
 		t.Fatalf("invalid CA PEM")
 	}
 
-	// 3. GET /clash-script.js
+	// 3. GET /clash-script.js（验证默认选中 STU-WebVPN-Auto、放行 webvpn_proxy.exe 且动态替换 ProxyPort）
+	_ = store.Update(func(c *config.Config) {
+		c.ProxyPort = 28118
+	})
 	resp, err = http.Get(base + "/clash-script.js")
 	if err != nil {
 		t.Fatalf("GET /clash-script.js: %v", err)
 	}
 	jsBytes, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(jsBytes), "STU-WebVPN") {
-		t.Fatalf("unexpected clash script")
+	jsStr := string(jsBytes)
+	if !strings.Contains(jsStr, "STU-WebVPN") ||
+		!strings.Contains(jsStr, "proxies: [AUTO_GROUP, \"DIRECT\", WEBVPN_NODE]") ||
+		!strings.Contains(jsStr, "PROCESS-NAME,webvpn_proxy.exe,DIRECT") ||
+		!strings.Contains(jsStr, "port: 28118") {
+		t.Fatalf("unexpected clash script:\n%s", jsStr)
 	}
+	_ = store.Update(func(c *config.Config) {
+		c.ProxyPort = 18118
+	})
 
 	// 4. POST /mode -> all, then GET /proxy.pac
 	resp, err = http.Post(base+"/mode", "application/json", bytes.NewBufferString(`{"mode":"all"}`))
