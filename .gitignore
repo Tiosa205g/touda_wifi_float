@@ -3,7 +3,7 @@
 *.pyd
 __pycache__/
 output/
-config/
+/config/
 config.toml
 *.log
 *.exe
