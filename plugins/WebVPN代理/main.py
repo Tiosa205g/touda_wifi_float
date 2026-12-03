@@ -1,0 +1,1162 @@
+# WebVPN 全局代理插件 - 集成 STU-WebVPN4All 透明代理与 TUN 引擎
+# 剔除重复的校园网登录/流量查询、浏览器弹窗登录与独立托盘，复用 Touda WiFi 自动登录与设置体系
+
+import json
+import os
+import secrets
+import subprocess
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+import pluggy
+import requests
+import tomlkit
+
+from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QScrollArea, QVBoxLayout, QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel, CaptionLabel, CardWidget, ComboBox,
+    FluentIcon as FIF, InfoBar, LineEdit, PrimaryPushButton,
+    PushButton, StrongBodyLabel, SwitchButton,
+)
+
+from plugin_sdk import PluginMenu, PluginSDK
+from src.touda import start_worker_in_thread
+from ui.components.frameless_dialog import (
+    FramelessDialog, _position_dialog, _theme_colors,
+)
+
+PLUGIN_NAME = 'WebVPN全局代理'
+PLUGIN_VERSION = '1.0.0'
+PLUGIN_AUTHOR = 'tiosa'
+PLUGIN_PATH = Path(__file__).parent
+PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
+PROXY_EXE = PLUGIN_PATH / 'bin' / 'webvpn_proxy.exe'
+
+hook = pluggy.HookimplMarker("toudawifi")
+
+_DEFAULT_CFG = {
+    'proxy': {
+        'auto_start': True,
+        'proxy_port': 18118,
+        'control_port': 18119,
+        'auto_sync_twfid': True,
+        'sync_interval_sec': 5,
+    }
+}
+
+_MODE_OPTIONS = [
+    ('campus', '仅校内 + 学术（推荐）'),
+    ('all', '全局模式（除绕过名单外全部走 WebVPN）'),
+    ('direct', '直连模式（暂不走 WebVPN）'),
+]
+
+_MODE_LABELS = {
+    'campus': '校内+学术',
+    'all': '全局模式',
+    'direct': '直连模式',
+}
+
+
+def _ensure_config() -> dict:
+    """读取或初始化插件 config.toml"""
+    data = {}
+    if PLUGIN_CFG.exists():
+        try:
+            with open(PLUGIN_CFG, 'r', encoding='utf-8') as f:
+                data = tomlkit.load(f)
+        except Exception:
+            data = {}
+
+    changed = False
+    for sec, kvs in _DEFAULT_CFG.items():
+        if sec not in data or not isinstance(data[sec], dict):
+            data[sec] = {}
+            changed = True
+        for k, v in kvs.items():
+            if k not in data[sec]:
+                data[sec][k] = v
+                changed = True
+
+    if changed or not PLUGIN_CFG.exists():
+        try:
+            PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
+            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
+                tomlkit.dump(data, f)
+        except Exception:
+            pass
+    return data
+
+
+def _toast_parent():
+    """选择安全宿主窗口（避开 100x100 悬浮球）"""
+    try:
+        w = QApplication.activeWindow()
+        if w and w.objectName() != 'FloatBall':
+            return w
+        for top in QApplication.topLevelWidgets():
+            if (top.isVisible() and top.isWindow()
+                    and not top.isMinimized()
+                    and top.objectName() != 'FloatBall'):
+                return top
+    except Exception:
+        pass
+    return None
+
+
+def _toast(kind: str, title: str, content: str, duration: int = 3000, parent=None, logger=None):
+    host = parent if isinstance(parent, QWidget) else _toast_parent()
+    if host is None:
+        try:
+            from ui.components.frameless_dialog import _remove_native_border
+            view = InfoBar.desktopView()
+            _remove_native_border(view)
+            host = view
+        except Exception:
+            host = None
+    if host is None:
+        if logger:
+            logger.info(f'[{PLUGIN_NAME}] {title}: {content}')
+        return
+    try:
+        getattr(InfoBar, kind)(title=title, content=content, duration=duration, parent=host)
+    except Exception:
+        if logger:
+            logger.info(f'[{PLUGIN_NAME}] {title}: {content}')
+
+
+class _Job(QObject):
+    """将后台线程结果排队回主线程执行回调"""
+
+    def __init__(self, cb):
+        super().__init__()
+        self._cb = cb
+
+    def on_done(self, result):
+        cb, self._cb = self._cb, None
+        try:
+            if cb is not None:
+                cb(result)
+        finally:
+            self.deleteLater()
+
+
+_BG_REFS = set()
+
+
+def _keep_bg_ref(*objs):
+    key = tuple(objs)
+    _BG_REFS.add(key)
+    first = objs[0]
+    first.finished.connect(lambda _=None, r=key: _BG_REFS.discard(r))
+
+
+def _run_bg(fn, name: str, callback=None):
+    if callback is not None:
+        job = _Job(callback)
+        th, wk = start_worker_in_thread(fn, name, job.on_done)
+        _keep_bg_ref(th, wk, job)
+    else:
+        th, wk = start_worker_in_thread(fn, name)
+        _keep_bg_ref(th, wk)
+
+
+class _TwfidReceiver(QObject):
+    """主线程 QObject 接收器，用于安全接收 api.webvpn.twfid_update 信号"""
+
+    def __init__(self, cb):
+        super().__init__()
+        self._cb = cb
+
+    def on_twfid(self, twfid: str):
+        if callable(self._cb):
+            self._cb(twfid)
+
+
+class _ReloginCallbackServer:
+    """本地轻量回调服务：供 Go 引擎在 TWFID 失效时触发主程序自动重登"""
+
+    def __init__(self, token: str, on_relogin):
+        self.token = token
+        self.on_relogin = on_relogin
+        self._server: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.url = ''
+
+    def start(self):
+        token = self.token
+        on_relogin = self.on_relogin
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != '/relogin':
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if token and self.headers.get('X-Control-Token', '') != token:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length') or '0')
+                except ValueError:
+                    length = 0
+                raw = self.rfile.read(min(length, 4096)) if length > 0 else b'{}'
+                try:
+                    req = json.loads(raw.decode('utf-8') or '{}')
+                except Exception:
+                    req = {}
+                manual = bool(req.get('manual', False))
+                ok, twfid, err = on_relogin(manual)
+                body = json.dumps({'ok': ok, 'twfid': twfid, 'error': err}).encode('utf-8')
+                self.send_response(200 if ok else 500)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self._server.daemon_threads = True
+        port = self._server.server_address[1]
+        self.url = f'http://127.0.0.1:{port}/relogin'
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            name='WebVPNProxyReloginCallback',
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self):
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+        self._thread = None
+
+
+class WebVPNProxyDialog(FramelessDialog):
+    """原生 Fluent 风格 WebVPN 全局代理控制面板"""
+
+    def __init__(self, plugin: 'Plugin', parent=None):
+        super().__init__(parent)
+        self.plugin = plugin
+        self._syncing_ui = False
+        self._busy = False
+
+        self.setWindowTitle(f'{PLUGIN_NAME} - 控制台')
+        self.setFixedSize(720, 680)
+        self._title_label.setText(f'{PLUGIN_NAME} 控制台')
+        _position_dialog(self, parent)
+
+        _, text, sec, border = _theme_colors()
+
+        scroll = QScrollArea(self._outer)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+        try:
+            scroll.viewport().setStyleSheet('background: transparent;')
+        except Exception:
+            pass
+
+        body = QWidget(self._outer)
+        body.setStyleSheet('background: transparent;')
+        self._vbox = QVBoxLayout(body)
+        self._vbox.setContentsMargins(2, 2, 6, 2)
+        self._vbox.setSpacing(12)
+
+        self._build_status_card(text, sec)
+        self._build_routing_card(text, sec)
+        self._build_clash_card(text, sec)
+        self._vbox.addStretch(1)
+
+        scroll.setWidget(body)
+        self.add_content(scroll, 1)
+
+        btn_web = PushButton(FIF.GLOBE, '打开网页控制台', self._outer)
+        btn_web.clicked.connect(self._open_web_panel)
+        btn_cfg = PushButton(FIF.SETTING, '启动参数配置', self._outer)
+        btn_cfg.clicked.connect(self._open_toml_config)
+        btn_close = PrimaryPushButton(FIF.CLOSE, '关闭', self._outer)
+        btn_close.setFixedWidth(96)
+        btn_close.clicked.connect(self.accept)
+        self.add_buttons(btn_web, btn_cfg, btn_close)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self._refresh_async)
+        self._timer.start()
+
+        self._render_from_status(self.plugin.get_cached_status())
+        self._refresh_async()
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        super().closeEvent(event)
+
+    def reject(self):
+        self._timer.stop()
+        super().reject()
+
+    def accept(self):
+        self._timer.stop()
+        super().accept()
+
+    # ── UI 构建 ──
+
+    def _make_card(self, title: str, text_color: str) -> tuple[CardWidget, QVBoxLayout]:
+        card = CardWidget(self._outer)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        hdr = StrongBodyLabel(title, card)
+        hdr.setStyleSheet(f'color: {text_color}; font-size: 14px; background: transparent;')
+        lay.addWidget(hdr)
+        self._vbox.addWidget(card)
+        return card, lay
+
+    def _make_switch_row(self, parent_lay: QVBoxLayout, card: QWidget,
+                         title: str, desc: str, sec_color: str,
+                         on_toggle) -> SwitchButton:
+        row = QWidget(card)
+        row.setStyleSheet('background: transparent;')
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(0, 2, 0, 2)
+        hl.setSpacing(12)
+
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        lbl = BodyLabel(title, row)
+        sub = CaptionLabel(desc, row)
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f'color: {sec_color}; background: transparent;')
+        left.addWidget(lbl)
+        left.addWidget(sub)
+        hl.addLayout(left, 1)
+
+        sw = SwitchButton(row)
+        sw.setOnText('开')
+        sw.setOffText('关')
+        sw.checkedChanged.connect(on_toggle)
+        hl.addWidget(sw)
+        parent_lay.addWidget(row)
+        return sw
+
+    def _build_status_card(self, text_color: str, sec_color: str):
+        card, lay = self._make_card('运行状态与认证联动', text_color)
+
+        self.lblServiceState = BodyLabel('正在查询代理引擎状态…', card)
+        self.lblTrafficState = CaptionLabel('代理流量: -', card)
+        self.lblTrafficState.setStyleSheet(f'color: {sec_color}; background: transparent;')
+        self.lblAuthState = CaptionLabel('WebVPN TWFID: -', card)
+        self.lblAuthState.setStyleSheet(f'color: {sec_color}; background: transparent;')
+        self.lblCaState = CaptionLabel('本地 HTTPS 根证书: -', card)
+        self.lblCaState.setStyleSheet(f'color: {sec_color}; background: transparent;')
+
+        lay.addWidget(self.lblServiceState)
+        lay.addWidget(self.lblTrafficState)
+        lay.addWidget(self.lblAuthState)
+        lay.addWidget(self.lblCaState)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btnDaemon = PushButton(FIF.POWER_BUTTON, '启动内核', card)
+        self.btnDaemon.clicked.connect(self._toggle_daemon)
+        self.btnRelogin = PrimaryPushButton(FIF.SYNC, '刷新 WebVPN 登录', card)
+        self.btnRelogin.clicked.connect(self._trigger_relogin)
+        self.btnInstallCA = PushButton(FIF.CERTIFICATE, '安装根证书', card)
+        self.btnInstallCA.clicked.connect(lambda: self._cert_action('install'))
+        self.btnUninstallCA = PushButton(FIF.DELETE, '卸载证书', card)
+        self.btnUninstallCA.clicked.connect(lambda: self._cert_action('uninstall'))
+        btn_row.addWidget(self.btnDaemon)
+        btn_row.addWidget(self.btnRelogin)
+        btn_row.addWidget(self.btnInstallCA)
+        btn_row.addWidget(self.btnUninstallCA)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
+
+    def _build_routing_card(self, text_color: str, sec_color: str):
+        card, lay = self._make_card('分流规则与工作模式', text_color)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(12)
+        mode_lbl = BodyLabel('分流规则', card)
+        self.cmbMode = ComboBox(card)
+        for key, label in _MODE_OPTIONS:
+            self.cmbMode.addItem(label, userData=key)
+        self.cmbMode.currentIndexChanged.connect(self._on_mode_changed)
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.cmbMode, 1)
+        lay.addLayout(mode_row)
+
+        self.swProxy = self._make_switch_row(
+            lay, card, '本地 HTTP/HTTPS 代理',
+            '开启后监听本地代理端口，供系统代理、局域网共享及 Clash 节点使用',
+            sec_color, lambda v: self._post_setting({'proxy_enabled': v}),
+        )
+        self.swSysProxy = self._make_switch_row(
+            lay, card, '设为 Windows 系统代理',
+            '自动设置系统代理并在退出/禁用时还原（与 Clash 互斥，被外部占用会自动退让）',
+            sec_color, lambda v: self._post_setting({'system_proxy': v}),
+        )
+        self.swTun = self._make_switch_row(
+            lay, card, 'TUN 虚拟网卡全系统接管',
+            '使用 Wintun 接管系统 TCP/UDP/DNS；若当前非管理员权限，开启时会弹 UAC 提权内核',
+            sec_color, lambda v: self._post_setting({'tun_enabled': v}),
+        )
+        self.swDirectPass = self._make_switch_row(
+            lay, card, '直连规则允许直连透传',
+            '关闭时将阻断非 WebVPN 流量与协议（UDP/SSH），防止意外消耗校园网付费流量',
+            sec_color, lambda v: self._post_setting({'direct_passthrough': v}),
+        )
+        self.swAcademic = self._make_switch_row(
+            lay, card, '校内模式包含学术资源',
+            '在「仅校内 + 学术」模式下自动通过 WebVPN 访问知网、IEEE、Springer 等学术库',
+            sec_color, lambda v: self._post_setting({'include_academic': v}),
+        )
+        self.swLan = self._make_switch_row(
+            lay, card, '允许局域网共享连接',
+            '监听 0.0.0.0，同一 Wi-Fi 下的手机/平板可配置代理并从网页控制台下载根证书',
+            sec_color, lambda v: self._post_setting({'allow_lan': v}),
+        )
+
+    def _build_clash_card(self, text_color: str, sec_color: str):
+        card, lay = self._make_card('Clash 联动与扩展工具', text_color)
+
+        self.swUpstream = self._make_switch_row(
+            lay, card, '通过上游 Clash 代理访问 WebVPN 网关',
+            '开启后连接 webvpn.stu.edu.cn 将经下方 HTTP 代理中转；关闭则直接物理网卡直连',
+            sec_color, lambda v: self._post_setting({'use_upstream_proxy': v}),
+        )
+
+        up_row = QHBoxLayout()
+        up_row.setSpacing(8)
+        self.txtUpstream = LineEdit(card)
+        self.txtUpstream.setPlaceholderText('上游代理地址，如 http://127.0.0.1:7890')
+        btn_save_up = PushButton(FIF.SAVE, '保存地址', card)
+        btn_save_up.clicked.connect(self._save_upstream)
+        up_row.addWidget(self.txtUpstream, 1)
+        up_row.addWidget(btn_save_up)
+        lay.addLayout(up_row)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        btn_clash = PushButton(FIF.DOWNLOAD, '导出 Clash 扩展脚本', card)
+        btn_clash.clicked.connect(self._export_clash_script)
+        btn_pac = PushButton(FIF.COPY, '复制 PAC 地址', card)
+        btn_pac.clicked.connect(self._copy_pac_url)
+        act_row.addWidget(btn_clash)
+        act_row.addWidget(btn_pac)
+        act_row.addStretch(1)
+        lay.addLayout(act_row)
+
+    # ── 状态刷新 ──
+
+    def _refresh_async(self):
+        if self._busy:
+            return
+
+        def done(st):
+            if isinstance(st, Exception):
+                return
+            try:
+                if self.isVisible():
+                    self._render_from_status(st)
+            except RuntimeError:
+                pass
+
+        _run_bg(self.plugin.fetch_status, 'WebVPN代理状态刷新', done)
+
+    def _set_switch(self, sw: SwitchButton, val: bool):
+        sw.blockSignals(True)
+        sw.setChecked(bool(val))
+        sw.blockSignals(False)
+
+    def _render_from_status(self, st: Optional[dict]):
+        self._syncing_ui = True
+        try:
+            if not st:
+                exe_ok = PROXY_EXE.exists()
+                self.lblServiceState.setText(
+                    '代理内核未运行（点击「启动内核」开启服务）'
+                    if exe_ok else f'未找到内核程序：{PROXY_EXE}'
+                )
+                self.btnDaemon.setText('启动内核')
+                self.btnDaemon.setEnabled(exe_ok)
+                self.lblTrafficState.setText('代理流量: -')
+                self.lblAuthState.setText(
+                    f'主程序 WebVPN TWFID: {"已就绪" if self.plugin.api.webvpn.twfid else "未登录"}'
+                )
+                self.lblCaState.setText('本地 HTTPS 根证书: 内核未运行')
+                for w in (self.cmbMode, self.swProxy, self.swSysProxy, self.swTun,
+                          self.swDirectPass, self.swAcademic, self.swLan, self.swUpstream,
+                          self.btnInstallCA, self.btnUninstallCA):
+                    w.setEnabled(False)
+                return
+
+            for w in (self.cmbMode, self.swProxy, self.swSysProxy, self.swTun,
+                      self.swDirectPass, self.swAcademic, self.swLan, self.swUpstream,
+                      self.btnInstallCA, self.btnUninstallCA):
+                w.setEnabled(True)
+
+            self.btnDaemon.setText('停止内核')
+            self.btnDaemon.setEnabled(True)
+
+            cfg = st.get('config') or {}
+            auth = st.get('auth') or {}
+            ca = st.get('ca') or {}
+            stats = st.get('stats') or {}
+            traffic = st.get('traffic') or {}
+            tun = st.get('tun_status') or {}
+
+            proxy_addr = st.get('proxy_addr') or (
+                f"127.0.0.1:{cfg.get('proxy_port', 18118)}" if st.get('proxy_running') else '未监听'
+            )
+            tun_txt = 'TUN 运行中' if tun.get('running') else (
+                'Clash TUN 避让(回环接力)' if tun.get('standby_for_clash') else 'TUN 未开启'
+            )
+            sys_txt = '系统代理已接管' if st.get('system_proxy_active') else (
+                f"被外部占用({st.get('system_proxy_external')})" if st.get('system_proxy_occupied') else '系统代理关'
+            )
+            self.lblServiceState.setText(f'运行中 · 代理 {proxy_addr} · {tun_txt} · {sys_txt}')
+
+            self.lblTrafficState.setText(
+                f"代理流量 ↑ {traffic.get('up_text', '0 B')} / ↓ {traffic.get('down_text', '0 B')} · "
+                f"WebVPN {stats.get('proxied', 0)} · 直连 {stats.get('direct', 0)} · "
+                f"阻断 {stats.get('blocked', 0)} · WS {stats.get('websocket', 0)}"
+            )
+
+            auth_state = '登录刷新中' if auth.get('login_in_progress') else (
+                '已过期' if (not auth.get('has_twfid') or auth.get('session_expired')) else '有效'
+            )
+            self.lblAuthState.setText(
+                f"TWFID: {auth.get('masked_twfid', '-')} ({auth_state}) · "
+                f"保活: {auth.get('last_time', '-')} {auth.get('last_result', '')}"
+            )
+
+            ca_installed = bool(ca.get('installed'))
+            self.lblCaState.setText(
+                f"本地根证书: {'系统已信任' if ca_installed else '未安装（HTTPS 需安装后无警告）'} · "
+                f"指纹 {ca.get('thumbprint', '-')[:16]}…"
+            )
+
+            mode = cfg.get('mode', 'campus')
+            for i in range(self.cmbMode.count()):
+                if self.cmbMode.itemData(i) == mode:
+                    self.cmbMode.blockSignals(True)
+                    self.cmbMode.setCurrentIndex(i)
+                    self.cmbMode.blockSignals(False)
+                    break
+
+            self._set_switch(self.swProxy, bool(st.get('proxy_running')))
+            self._set_switch(self.swSysProxy, bool(st.get('system_proxy_active')))
+            self._set_switch(self.swTun, bool(cfg.get('tun_enabled') or tun.get('running') or tun.get('desired_enabled')))
+            self._set_switch(self.swDirectPass, bool(cfg.get('direct_passthrough', True)))
+            self._set_switch(self.swAcademic, bool(cfg.get('include_academic', True)))
+            self._set_switch(self.swLan, bool(cfg.get('allow_lan')))
+            self._set_switch(self.swUpstream, bool(cfg.get('use_upstream_proxy')))
+            if not self.txtUpstream.hasFocus():
+                self.txtUpstream.setText(cfg.get('upstream_proxy', ''))
+        finally:
+            self._syncing_ui = False
+
+    # ── 交互操作 ──
+
+    def _run_action(self, label: str, fn, refresh_after: bool = True):
+        if self._busy:
+            return
+        self._busy = True
+
+        def done(res):
+            self._busy = False
+            if isinstance(res, Exception):
+                _toast('error', f'{label}失败', str(res), parent=self, logger=self.plugin.api.logger)
+            elif isinstance(res, tuple) and len(res) >= 2 and not res[0]:
+                _toast('warning', f'{label}未成功', str(res[1]), parent=self, logger=self.plugin.api.logger)
+            else:
+                msg = res[1] if isinstance(res, tuple) and len(res) >= 2 and res[1] else f'{label}完成'
+                _toast('success', label, msg, duration=2000, parent=self, logger=self.plugin.api.logger)
+            if refresh_after:
+                self._refresh_async()
+
+        _run_bg(fn, label, done)
+
+    def _toggle_daemon(self):
+        running = self.plugin.get_cached_status() is not None
+        if running:
+            self._run_action('停止代理内核', self.plugin.stop_daemon)
+        else:
+            self._run_action('启动代理内核', self.plugin.start_daemon)
+
+    def _trigger_relogin(self):
+        self._run_action('刷新 WebVPN 登录', lambda: self.plugin.sync_webvpn_login(force=True))
+
+    def _cert_action(self, act: str):
+        label = '安装根证书' if act == 'install' else '卸载根证书'
+        self._run_action(label, lambda: self.plugin.cert_action(act))
+
+    def _on_mode_changed(self, idx: int):
+        if self._syncing_ui:
+            return
+        mode = self.cmbMode.itemData(idx)
+        if mode:
+            self._run_action('切换分流规则', lambda m=mode: self.plugin.set_mode(m))
+
+    def _post_setting(self, payload: dict):
+        if self._syncing_ui:
+            return
+        if payload.get('tun_enabled'):
+            if not self.plugin.is_admin() and not FramelessDialog.show_confirm(
+                '开启 TUN 虚拟网卡模式',
+                '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
+                self,
+            ):
+                self._set_switch(self.swTun, False)
+                return
+        self._run_action('更新设置', lambda p=payload: self.plugin.update_settings(p))
+
+    def _save_upstream(self):
+        addr = self.txtUpstream.text().strip()
+        self._run_action('保存上游代理', lambda: self.plugin.update_settings({'upstream_proxy': addr}))
+
+    def _open_web_panel(self):
+        self.plugin.open_web_panel()
+
+    def _export_clash_script(self):
+        ok, content, err = self.plugin.download_clash_script()
+        if not ok:
+            _toast('error', '获取失败', err, parent=self, logger=self.plugin.api.logger)
+            return
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, '保存 Clash Verge 全局扩展脚本',
+            'clash_verge_override.js', 'JavaScript (*.js)',
+        )
+        if not save_path:
+            return
+        try:
+            Path(save_path).write_text(content, encoding='utf-8')
+            _toast('success', '导出成功', f'已保存到 {save_path}', parent=self, logger=self.plugin.api.logger)
+        except Exception as e:
+            _toast('error', '写入失败', str(e), parent=self, logger=self.plugin.api.logger)
+
+    def _copy_pac_url(self):
+        url = f'http://127.0.0.1:{self.plugin.control_port}/proxy.pac'
+        if self.plugin.api.app:
+            self.plugin.api.app.clipboard().setText(url)
+        _toast('success', '已复制 PAC 地址', url, parent=self, logger=self.plugin.api.logger)
+
+    def _open_toml_config(self):
+        from ui.components.plugin_config_dialog import PluginConfigDialog
+        dlg = PluginConfigDialog(
+            PLUGIN_NAME, str(PLUGIN_CFG),
+            on_saved=self.plugin.apply_settings,
+            parent=self,
+        )
+        dlg.exec()
+
+
+class Plugin:
+    @hook
+    def start(self, api) -> bool:
+        self.api = api
+        self.sdk = PluginSDK(api, PLUGIN_NAME)
+        self._proc: Optional[subprocess.Popen] = None
+        self._daemon_lock = threading.Lock()
+        self._control_token = secrets.token_hex(16)
+        self._relogin_lock = threading.Lock()
+        self._http = requests.Session()
+        self._http.trust_env = False  # 防止系统代理拦截对 127.0.0.1 控制接口的请求
+
+        self._status_lock = threading.Lock()
+        self._cached_status: Optional[dict] = None
+        self._dialog: Optional[WebVPNProxyDialog] = None
+        self._poll_timer: Optional[QTimer] = None
+        self._twfid_connected = False
+        self._poll_busy = False
+
+        self._reload_cfg()
+        self._data_dir = os.path.join(api.CFG_DIR, 'webvpn_proxy')
+        os.makedirs(self._data_dir, exist_ok=True)
+
+        self._callback_srv = _ReloginCallbackServer(
+            self._control_token,
+            self._handle_go_relogin_callback,
+        )
+        self._callback_srv.start()
+
+        self._twfid_receiver = _TwfidReceiver(self._on_twfid_updated)
+        try:
+            self.api.webvpn.twfid_update.connect(
+                self._twfid_receiver.on_twfid, Qt.QueuedConnection
+            )
+            self._twfid_connected = True
+        except Exception as e:
+            self.sdk.logger_error(f'连接 twfid_update 信号失败: {e}')
+
+        self._poll_timer = QTimer()
+        self._poll_timer.setInterval(max(self.sync_interval_sec, 2) * 1000)
+        self._poll_timer.timeout.connect(self._background_poll)
+        self._poll_timer.start()
+
+        if self.auto_start:
+            _run_bg(self.start_daemon, '启动WebVPN代理内核')
+
+        self.sdk.logger_info('插件已加载')
+        return True
+
+    @hook
+    def get_name(self) -> str:
+        return PLUGIN_NAME
+
+    @hook
+    def get_description(self) -> str:
+        try:
+            return (PLUGIN_PATH / 'readme.md').read_text(encoding='utf-8')
+        except Exception:
+            return 'STU WebVPN 本地透明代理与 TUN 虚拟网卡插件（已集成 Touda WiFi 自动登录）'
+
+    @hook
+    def get_menu(self) -> list[dict]:
+        """构建右键快捷菜单（仅读取缓存状态，不阻塞 UI 线程）"""
+        menu = PluginMenu()
+        st = self.get_cached_status()
+
+        menu.add_func('打开代理控制面板', self.on_setting)
+        menu.add_func('打开网页控制台 (实时日志)', self.open_web_panel)
+
+        if st is None:
+            menu.add_func('启动代理内核', self._menu_start_daemon)
+        else:
+            cfg = st.get('config') or {}
+            proxy_on = bool(st.get('proxy_running'))
+            sys_on = bool(st.get('system_proxy_active'))
+            tun_info = st.get('tun_status') or {}
+            tun_on = bool(cfg.get('tun_enabled') or tun_info.get('running') or tun_info.get('desired_enabled'))
+            mode = cfg.get('mode', 'campus')
+            mode_label = _MODE_LABELS.get(mode, mode)
+
+            menu.add_func(
+                f"本地代理：{'已开启（点击关闭）' if proxy_on else '已关闭（点击开启）'}",
+                lambda *_, v=not proxy_on: self._menu_setting({'proxy_enabled': v}, '本地代理'),
+            )
+            menu.add_func(
+                f"系统代理：{'已开启（点击关闭）' if sys_on else '已关闭（点击开启）'}",
+                lambda *_, v=not sys_on: self._menu_setting({'system_proxy': v}, 'Windows 系统代理'),
+            )
+            menu.add_func(
+                f"TUN 网卡：{'已开启（点击关闭）' if tun_on else '已关闭（点击开启）'}",
+                lambda *_, v=not tun_on: self._menu_toggle_tun(v),
+            )
+            next_mode = {'campus': 'all', 'all': 'direct', 'direct': 'campus'}.get(mode, 'campus')
+            menu.add_func(
+                f'分流规则：{mode_label}（点击切换）',
+                lambda *_, m=next_mode: self._menu_set_mode(m),
+            )
+
+        menu.add_func('同步 WebVPN 登录态', self._menu_sync_login)
+        return menu.get_all()
+
+    @hook
+    def on_setting(self, *_):
+        if self._dialog is not None:
+            try:
+                if self._dialog.isVisible():
+                    self._dialog.raise_()
+                    self._dialog.activateWindow()
+                    return
+            except RuntimeError:
+                self._dialog = None
+
+        dlg = WebVPNProxyDialog(self, parent=None)
+        self._dialog = dlg
+        dlg.exec()
+        self._dialog = None
+
+    @hook
+    def on_disable(self):
+        self._cleanup()
+        self.sdk.logger_info('插件已禁用并清理代理服务')
+
+    @hook
+    def on_exit(self):
+        self._cleanup()
+
+    def apply_settings(self):
+        """通用 config.toml 编辑器保存后的热应用回调"""
+        old_ports = (self.proxy_port, self.control_port)
+        self._reload_cfg()
+        if self._poll_timer is not None:
+            self._poll_timer.setInterval(max(self.sync_interval_sec, 2) * 1000)
+        if (self.proxy_port, self.control_port) != old_ports and self.get_cached_status() is not None:
+            def restart():
+                self.stop_daemon()
+                return self.start_daemon()
+            _run_bg(restart, '重启WebVPN代理内核')
+
+    # ── 内部配置与清理 ──
+
+    def _reload_cfg(self):
+        data = _ensure_config()
+        sec = data.get('proxy') or {}
+        self.auto_start = bool(sec.get('auto_start', True))
+        self.proxy_port = int(sec.get('proxy_port', 18118) or 18118)
+        self.control_port = int(sec.get('control_port', 18119) or 18119)
+        self.auto_sync_twfid = bool(sec.get('auto_sync_twfid', True))
+        self.sync_interval_sec = int(sec.get('sync_interval_sec', 5) or 5)
+
+    def _cleanup(self):
+        if self._poll_timer is not None:
+            try:
+                self._poll_timer.stop()
+            except Exception:
+                pass
+            self._poll_timer = None
+
+        if self._twfid_connected:
+            try:
+                self.api.webvpn.twfid_update.disconnect(self._twfid_receiver.on_twfid)
+            except Exception:
+                pass
+            self._twfid_connected = False
+        if self._twfid_receiver is not None:
+            try:
+                self._twfid_receiver.deleteLater()
+            except Exception:
+                pass
+            self._twfid_receiver = None
+
+        if self._dialog is not None:
+            try:
+                self._dialog.close()
+            except Exception:
+                pass
+            self._dialog = None
+
+        self.stop_daemon()
+        if self._callback_srv is not None:
+            self._callback_srv.stop()
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def is_admin() -> bool:
+        try:
+            import ctypes
+            return ctypes.windll.shell32.IsUserAnAdmin() != 0
+        except Exception:
+            return False
+
+    def _ctrl_url(self, path: str) -> str:
+        return f'http://127.0.0.1:{self.control_port}{path}'
+
+    def get_cached_status(self) -> Optional[dict]:
+        with self._status_lock:
+            return self._cached_status
+
+    def _set_cached_status(self, st: Optional[dict]):
+        with self._status_lock:
+            self._cached_status = st
+
+    # ── 守护进程启停 ──
+
+    def start_daemon(self) -> tuple[bool, str]:
+        with self._daemon_lock:
+            if self.fetch_status() is not None:
+                return True, '代理内核已在运行'
+            if not PROXY_EXE.exists():
+                return False, f'缺少内核程序 {PROXY_EXE}'
+
+            cmd = [
+                str(PROXY_EXE),
+                '--data-dir', self._data_dir,
+                '--port', str(self.proxy_port),
+                '--control-port', str(self.control_port),
+                '--parent-pid', str(os.getpid()),
+                '--control-token', self._control_token,
+                '--auth-callback-url', self._callback_srv.url,
+            ]
+            twfid = getattr(self.api.webvpn, 'twfid', '') or ''
+            if twfid:
+                cmd.extend(['--twfid', twfid])
+
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(PLUGIN_PATH),
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                self.sdk.logger_error(f'启动 webvpn_proxy.exe 失败: {e}')
+                return False, f'启动失败: {e}'
+
+            for _ in range(25):
+                time.sleep(0.15)
+                st = self.fetch_status()
+                if st is not None:
+                    self.sdk.logger_info(f'代理内核已启动 (控制面板 http://127.0.0.1:{self.control_port}/)')
+                    return True, f'已启动 (控制面板端口 {self.control_port})'
+                if self._proc.poll() is not None:
+                    break
+
+            return False, '代理内核启动超时或端口被占用，请检查 config/webvpn_proxy/proxy.log'
+
+    def stop_daemon(self) -> tuple[bool, str]:
+        with self._daemon_lock:
+            try:
+                self._http.post(
+                    self._ctrl_url('/shutdown'),
+                    headers={
+                        'X-Control-Token': self._control_token,
+                        'Connection': 'close',
+                    },
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
+
+            if self._proc is not None:
+                try:
+                    self._proc.wait(timeout=2.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._proc.terminate()
+                        self._proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                self._proc = None
+            else:
+                for _ in range(20):
+                    if self.fetch_status() is None:
+                        break
+                    time.sleep(0.15)
+
+            self._set_cached_status(None)
+            return True, '代理内核已停止'
+
+    # ── HTTP 控制与状态轮询 ──
+
+    def fetch_status(self) -> Optional[dict]:
+        try:
+            r = self._http.get(self._ctrl_url('/status'), timeout=1.2)
+            if r.status_code == 200:
+                st = r.json()
+                self._set_cached_status(st)
+                return st
+        except Exception:
+            pass
+        self._set_cached_status(None)
+        return None
+
+    def _background_poll(self):
+        if self._poll_busy:
+            return
+        self._poll_busy = True
+
+        def task():
+            st = self.fetch_status()
+            if st is not None and self.auto_sync_twfid:
+                auth = st.get('auth') or {}
+                cur_twfid = getattr(self.api.webvpn, 'twfid', '') or ''
+                if cur_twfid and not auth.get('has_twfid'):
+                    self.push_twfid(cur_twfid)
+            return st
+
+        def done(_):
+            self._poll_busy = False
+
+        _run_bg(task, 'WebVPN代理轮询', done)
+
+    def push_twfid(self, twfid: str) -> tuple[bool, str]:
+        val = (twfid or '').strip()
+        if not val:
+            return False, 'TWFID 为空'
+        try:
+            r = self._http.post(
+                self._ctrl_url('/twfid'),
+                json={'twfid': val},
+                timeout=2.0,
+            )
+            if r.status_code == 200:
+                return True, '已同步 TWFID 到代理内核'
+            return False, r.text
+        except Exception as e:
+            return False, f'同步 TWFID 失败: {e}'
+
+    def _on_twfid_updated(self, twfid: str):
+        if not self.auto_sync_twfid or not twfid:
+            return
+        _run_bg(lambda t=twfid: self.push_twfid(t), '同步TWFID到代理')
+
+    def _handle_go_relogin_callback(self, manual: bool) -> tuple[bool, str, str]:
+        """响应 Go 内核的重登回调：调用主程序 api.webvpn.login()"""
+        with self._relogin_lock:
+            wv = self.api.webvpn
+            if not (getattr(wv, 'name', '') and getattr(wv, 'password', '') and getattr(wv, 'key', '')):
+                return False, '', '主程序未配置 WebVPN 账号、密码或 TOTP 密钥'
+            try:
+                if not manual and wv.getState() and wv.twfid:
+                    return True, wv.twfid, ''
+                res = wv.login()
+                if wv.twfid:
+                    return True, wv.twfid, ''
+                return False, '', str(res or '登录未返回 TWFID')
+            except Exception as e:
+                return False, '', str(e)
+
+    def sync_webvpn_login(self, force: bool = False) -> tuple[bool, str]:
+        wv = self.api.webvpn
+        if not (getattr(wv, 'name', '') and getattr(wv, 'password', '') and getattr(wv, 'key', '')):
+            return False, '请先在主程序「设置 → WebVPN」配置账号、密码和动态口令密钥'
+        try:
+            if force:
+                res = wv.login()
+            else:
+                wv.autoLogin()
+                res = wv.twfid
+            twfid = getattr(wv, 'twfid', '') or ''
+            if not twfid:
+                return False, str(res or '登录失败，未获取 TWFID')
+            if self.fetch_status() is not None:
+                ok, msg = self.push_twfid(twfid)
+                if not ok:
+                    return False, msg
+            return True, 'WebVPN 登录态已同步到代理内核'
+        except Exception as e:
+            return False, str(e)
+
+    def set_mode(self, mode: str) -> tuple[bool, str]:
+        try:
+            r = self._http.post(self._ctrl_url('/mode'), json={'mode': mode}, timeout=3.0)
+            data = r.json()
+            if r.status_code == 200 and data.get('ok'):
+                self.fetch_status()
+                return True, f"已切换为 {_MODE_LABELS.get(mode, mode)}"
+            return False, data.get('error', r.text)
+        except Exception as e:
+            return False, str(e)
+
+    def update_settings(self, payload: dict) -> tuple[bool, str]:
+        try:
+            timeout = 12.0 if 'tun_enabled' in payload or 'winhttp_proxy' in payload else 4.0
+            r = self._http.post(self._ctrl_url('/settings'), json=payload, timeout=timeout)
+            data = r.json()
+            if r.status_code != 200 or not data.get('ok'):
+                return False, data.get('error', r.text)
+            if data.get('elevating'):
+                # 等待提权后的新实例重新上线
+                for _ in range(30):
+                    time.sleep(0.3)
+                    if self.fetch_status() is not None:
+                        return True, 'TUN 内核已提权并上线'
+                return False, '等待提权内核启动超时（可能取消了 UAC 授权）'
+            self.fetch_status()
+            return True, '设置已更新'
+        except Exception as e:
+            return False, str(e)
+
+    def cert_action(self, act: str) -> tuple[bool, str]:
+        try:
+            r = self._http.post(self._ctrl_url(f'/cert/{act}'), json={}, timeout=15.0)
+            data = r.json()
+            if r.status_code == 200 and data.get('ok'):
+                self.fetch_status()
+                return True, '根证书已安装到系统' if act == 'install' else '根证书已卸载'
+            return False, data.get('error', r.text)
+        except Exception as e:
+            return False, str(e)
+
+    def download_clash_script(self) -> tuple[bool, str, str]:
+        try:
+            r = self._http.get(self._ctrl_url('/clash-script.js'), timeout=3.0)
+            if r.status_code == 200:
+                return True, r.text, ''
+            return False, '', f'HTTP {r.status_code}'
+        except Exception as e:
+            return False, '', str(e)
+
+    # ── 托盘/悬浮球右键菜单动作 ──
+
+    def open_web_panel(self, *_):
+        def ensure_and_open():
+            if self.fetch_status() is None:
+                ok, err = self.start_daemon()
+                if not ok:
+                    return False, err
+            return True, f'http://127.0.0.1:{self.control_port}/'
+
+        def done(res):
+            if isinstance(res, tuple) and res[0]:
+                webbrowser.open(res[1])
+            else:
+                msg = res[1] if isinstance(res, tuple) else str(res)
+                _toast('error', '打开网页控制台失败', msg, logger=self.api.logger)
+
+        _run_bg(ensure_and_open, '打开WebVPN网页控制台', done)
+
+    def _menu_start_daemon(self, *_):
+        def done(res):
+            if isinstance(res, tuple) and res[0]:
+                _toast('success', PLUGIN_NAME, res[1], logger=self.api.logger)
+            else:
+                msg = res[1] if isinstance(res, tuple) else str(res)
+                _toast('error', '启动失败', msg, logger=self.api.logger)
+
+        _run_bg(self.start_daemon, '启动代理内核', done)
+
+    def _menu_setting(self, payload: dict, label: str):
+        def done(res):
+            if isinstance(res, tuple) and res[0]:
+                _toast('success', label, res[1], duration=2000, logger=self.api.logger)
+            else:
+                msg = res[1] if isinstance(res, tuple) else str(res)
+                _toast('error', f'{label}失败', msg, logger=self.api.logger)
+
+        _run_bg(lambda: self.update_settings(payload), label, done)
+
+    def _menu_toggle_tun(self, enable: bool):
+        if enable and not self.is_admin():
+            if not FramelessDialog.show_confirm(
+                '开启 TUN 虚拟网卡模式',
+                '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
+            ):
+                return
+        self._menu_setting({'tun_enabled': enable}, 'TUN 模式')
+
+    def _menu_set_mode(self, mode: str):
+        def done(res):
+            if isinstance(res, tuple) and res[0]:
+                _toast('success', '分流规则', res[1], duration=2000, logger=self.api.logger)
+            else:
+                msg = res[1] if isinstance(res, tuple) else str(res)
+                _toast('error', '切换规则失败', msg, logger=self.api.logger)
+
+        _run_bg(lambda: self.set_mode(mode), '切换分流规则', done)
+
+    def _menu_sync_login(self, *_):
+        def done(res):
+            if isinstance(res, tuple) and res[0]:
+                _toast('success', 'WebVPN 同步', res[1], duration=2000, logger=self.api.logger)
+            else:
+                msg = res[1] if isinstance(res, tuple) else str(res)
+                _toast('warning', 'WebVPN 同步', msg, logger=self.api.logger)
+
+        _run_bg(lambda: self.sync_webvpn_login(force=False), '同步WebVPN登录', done)

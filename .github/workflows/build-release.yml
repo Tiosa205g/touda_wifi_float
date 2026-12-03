@@ -117,6 +117,22 @@ jobs:
             --copyright="Copyright (c) 2025-2026 Tiosa. All rights reserved." `
             main.py
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'plugins/WebVPN代理/go_core/go.mod'
+
+      - name: Build WebVPN proxy core
+        shell: pwsh
+        run: |
+          Push-Location "plugins/WebVPN代理/go_core"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          New-Item -ItemType Directory -Force -Path "../bin" | Out-Null
+          go build -buildvcs=false -ldflags="-H windowsgui" -o "../bin/webvpn_proxy.exe" ./cmd/stu-webvpn
+          Pop-Location
+
       - name: Prepare release artifacts
         shell: pwsh
         run: |
@@ -128,6 +144,8 @@ jobs:
             $dest = "dist/plugins/$($_.Name)"
             Copy-Item $_.FullName $dest -Recurse -Force
           }
+          Remove-Item "dist/plugins/WebVPN代理/go_core" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "dist/plugins/WebVPN代理/build.ps1", "dist/plugins/WebVPN代理/build.bat" -Force -ErrorAction SilentlyContinue
           Get-ChildItem dist -Directory -Recurse -Filter __pycache__ | Remove-Item -Recurse -Force
 
       - name: Upload manual build artifact

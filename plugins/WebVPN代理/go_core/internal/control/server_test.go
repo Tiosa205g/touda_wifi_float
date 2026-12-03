@@ -1,0 +1,110 @@
+package control
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"stu-webvpn4all/internal/auth"
+	"stu-webvpn4all/internal/ca"
+	"stu-webvpn4all/internal/config"
+	"stu-webvpn4all/internal/traffic"
+)
+
+func TestControlPanelEndpoints(t *testing.T) {
+	tmpDir := t.TempDir()
+	store := config.NewStore(tmpDir)
+	_ = store.Update(func(c *config.Config) {
+		c.ControlPort = 0
+		c.ProxyPort = 18118
+		c.Mode = config.ModeCampus
+	})
+	caMgr, err := ca.NewManager(tmpDir)
+	if err != nil {
+		t.Fatalf("ca.NewManager: %v", err)
+	}
+	tracker := traffic.NewTracker()
+	authMgr := auth.NewManager(store, nil)
+	srv := NewServer(store, caMgr, authMgr, nil, tracker, Hooks{})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("control.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	base := "http://" + srv.ListenAddr()
+
+	// 1. GET /
+	resp, err := http.Get(base + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "STU WebVPN 代理控制面板") {
+		t.Fatalf("unexpected index: status=%d", resp.StatusCode)
+	}
+
+	// 2. GET /ca.crt
+	resp, err = http.Get(base + "/ca.crt")
+	if err != nil {
+		t.Fatalf("GET /ca.crt: %v", err)
+	}
+	caBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(caBytes), "BEGIN CERTIFICATE") {
+		t.Fatalf("invalid CA PEM")
+	}
+
+	// 3. GET /clash-script.js
+	resp, err = http.Get(base + "/clash-script.js")
+	if err != nil {
+		t.Fatalf("GET /clash-script.js: %v", err)
+	}
+	jsBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(jsBytes), "STU-WebVPN") {
+		t.Fatalf("unexpected clash script")
+	}
+
+	// 4. POST /mode -> all, then GET /proxy.pac
+	resp, err = http.Post(base+"/mode", "application/json", bytes.NewBufferString(`{"mode":"all"}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /mode failed: %v", err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Get(base + "/proxy.pac")
+	if err != nil {
+		t.Fatalf("GET /proxy.pac: %v", err)
+	}
+	pacBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(pacBytes), "mode=all") || !strings.Contains(string(pacBytes), "PROXY 127.0.0.1:18118") {
+		t.Fatalf("unexpected PAC: %s", string(pacBytes))
+	}
+
+	// 5. GET /status JSON & POST /settings (direct_passthrough / proxy_enabled)
+	resp, err = http.Post(base+"/settings", "application/json", bytes.NewBufferString(`{"direct_passthrough":false,"use_upstream_proxy":true}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /settings failed: %v", err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Get(base + "/status")
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	var st map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if st["is_local_client"] != true {
+		t.Fatalf("expected is_local_client=true, got %v", st["is_local_client"])
+	}
+	cfgMap, _ := st["config"].(map[string]any)
+	if cfgMap["direct_passthrough"] != false || cfgMap["use_upstream_proxy"] != true {
+		t.Fatalf("unexpected config fields in /status: %+v", cfgMap)
+	}
+}
