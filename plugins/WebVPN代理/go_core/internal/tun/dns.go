@@ -22,7 +22,7 @@ const (
 	tunAdapterDNS4 = "198.19.254.2"
 	tunAdapterIPv6 = "fd19:8118::1"
 	fakeIPBaseUint = uint32(198<<24 | 19<<16 | 0<<8 | 10)
-	fakeIPLimit    = uint32(60000) // 198.19.0.10 .. 198.19.234.x，留出 .254.x 给网卡和 DNS
+	fakeIPLimit    = uint32(16384) // 198.19.0.10 .. 198.19.64.x，环形复用，控制内存占用
 	fakeIPTTL      = 5
 )
 
@@ -233,8 +233,19 @@ func (h *DNSHandler) recordResolvedAResponse(qname string, rawResp []byte) {
 		}
 	}
 	if len(ips) > 0 {
+		now := time.Now()
 		h.cacheMu.Lock()
-		h.cache[qname] = dnsCacheEntry{ips: ips, expiresAt: time.Now().Add(60 * time.Second)}
+		if len(h.cache) >= 512 {
+			for k, v := range h.cache {
+				if now.After(v.expiresAt) {
+					delete(h.cache, k)
+				}
+			}
+			if len(h.cache) >= 512 {
+				h.cache = make(map[string]dnsCacheEntry, 128)
+			}
+		}
+		h.cache[qname] = dnsCacheEntry{ips: ips, expiresAt: now.Add(60 * time.Second)}
 		h.cacheMu.Unlock()
 	}
 }

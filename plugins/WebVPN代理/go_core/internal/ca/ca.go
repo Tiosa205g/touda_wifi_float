@@ -226,9 +226,9 @@ func (m *Manager) GetCertificateForHosts(hosts ...string) (*tls.Certificate, err
 	}
 
 	m.mu.Lock()
-	// 简单上限保护，避免长期运行缓存无限增长
-	if len(m.cache) > 1024 {
-		m.cache = make(map[string]*tls.Certificate)
+	// 上限保护，避免长期运行叶子证书与私钥缓存无限增长
+	if len(m.cache) >= 256 {
+		m.cache = make(map[string]*tls.Certificate, 64)
 	}
 	m.cache[cacheKey] = leaf
 	m.mu.Unlock()

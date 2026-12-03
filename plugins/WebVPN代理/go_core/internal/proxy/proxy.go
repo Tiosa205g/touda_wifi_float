@@ -66,17 +66,22 @@ type Server struct {
 	mu           sync.Mutex
 	ln           net.Listener
 	httpSrv      *http.Server
+	stopCh       chan struct{}
 	boundAddr    string
 	bridgeActive bool
+
+	lastBlockLogMu sync.Mutex
+	lastBlockLogAt map[string]time.Time
 
 	dialMu     sync.RWMutex
 	directDial DirectDialFunc
 
-	directTransport *http.Transport
-	webvpnDirectTr  *http.Transport
-	viaMu           sync.Mutex
-	viaUpstreamKey  string
-	webvpnViaTr     *http.Transport
+	directTransport  *http.Transport
+	webvpnDirectTr   *http.Transport
+	webvpnFallbackTr *http.Transport
+	viaMu            sync.Mutex
+	viaUpstreamKey   string
+	webvpnViaTr      *http.Transport
 
 	proxiedCount atomic.Int64
 	directCount  atomic.Int64
@@ -97,6 +102,7 @@ type Server struct {
 type autoBypassEntry struct {
 	Host      string    `json:"host"`
 	Reason    string    `json:"reason"`
+	TLSOnly   bool      `json:"-"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
@@ -133,6 +139,7 @@ func NewServer(store *config.Store, caMgr *ca.Manager, authMgr *auth.Manager, tr
 		autoBypassHosts: make(map[string]autoBypassEntry),
 		tlsFailedHosts:  make(map[string]tlsFailedEntry),
 		forceTLS12Hosts: make(map[string]time.Time),
+		lastBlockLogAt:  make(map[string]time.Time),
 	}
 	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		s.dialMu.RLock()
@@ -149,14 +156,17 @@ func NewServer(store *config.Store, caMgr *ca.Manager, authMgr *auth.Manager, tr
 			DialContext:           dialFn,
 			ForceAttemptHTTP2:     false,
 			DisableCompression:    true,
-			MaxIdleConns:          128,
-			MaxIdleConnsPerHost:   32,
-			IdleConnTimeout:       60 * time.Second,
+			MaxIdleConns:          48,
+			MaxIdleConnsPerHost:   12,
+			IdleConnTimeout:       30 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 		}
 	}
 	s.directTransport = baseTr()
 	s.webvpnDirectTr = baseTr()
+	fallbackTr := baseTr()
+	fallbackTr.ResponseHeaderTimeout = 4 * time.Second
+	s.webvpnFallbackTr = fallbackTr
 	return s
 }
 
@@ -185,6 +195,25 @@ func (s *Server) IsRunning() bool {
 
 func (s *Server) AddBlocked() {
 	s.blockedCount.Add(1)
+}
+
+func (s *Server) emitBlockRateLimited(key, format string, args ...any) {
+	now := time.Now()
+	s.lastBlockLogMu.Lock()
+	if s.lastBlockLogAt == nil {
+		s.lastBlockLogAt = make(map[string]time.Time)
+	}
+	prev := s.lastBlockLogAt[key]
+	if now.Sub(prev) < 5*time.Second {
+		s.lastBlockLogMu.Unlock()
+		return
+	}
+	if len(s.lastBlockLogAt) > 512 {
+		s.lastBlockLogAt = make(map[string]time.Time)
+	}
+	s.lastBlockLogAt[key] = now
+	s.lastBlockLogMu.Unlock()
+	s.emitLog("BLOCK", "warn", format, args...)
 }
 
 func (s *Server) EmitLog(tag, level, format string, args ...any) {
@@ -223,19 +252,69 @@ func (s *Server) isAutoBypassed(host string) (string, bool) {
 }
 
 func (s *Server) markAutoBypass(host, reason string) bool {
+	return s.markAutoBypassWithMode(host, reason, true)
+}
+
+func (s *Server) markGatewayBypass(host, reason string) bool {
+	return s.markAutoBypassWithMode(host, reason, false)
+}
+
+func (s *Server) markAutoBypassWithMode(host, reason string, tlsOnly bool) bool {
 	key := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
 	if key == "" {
 		return false
 	}
+	now := time.Now()
 	s.autoBypassMu.Lock()
+	if len(s.autoBypassHosts) >= 256 {
+		for k, v := range s.autoBypassHosts {
+			if now.After(v.ExpiresAt) {
+				delete(s.autoBypassHosts, k)
+			}
+		}
+		if len(s.autoBypassHosts) >= 256 {
+			s.autoBypassHosts = make(map[string]autoBypassEntry, 64)
+		}
+	}
 	_, existed := s.autoBypassHosts[key]
 	s.autoBypassHosts[key] = autoBypassEntry{
 		Host:      key,
 		Reason:    reason,
-		ExpiresAt: time.Now().Add(autoBypassTTL),
+		TLSOnly:   tlsOnly,
+		ExpiresAt: now.Add(autoBypassTTL),
 	}
 	s.autoBypassMu.Unlock()
 	return !existed
+}
+
+func (s *Server) shouldAutoBypass(host string, cfg config.Config) (string, bool) {
+	key := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if key == "" {
+		return "", false
+	}
+	now := time.Now()
+	s.autoBypassMu.RLock()
+	e, ok := s.autoBypassHosts[key]
+	s.autoBypassMu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if now.After(e.ExpiresAt) {
+		s.autoBypassMu.Lock()
+		delete(s.autoBypassHosts, key)
+		s.autoBypassMu.Unlock()
+		return "", false
+	}
+	if e.TLSOnly {
+		if !cfg.AutoBypassTLSError {
+			return "", false
+		}
+		return e.Reason, true
+	}
+	if !cfg.DirectPassthrough {
+		return "", false
+	}
+	return e.Reason, true
 }
 
 // ListAutoBypassHosts 返回当前处于自动直连透传状态的主机列表。
@@ -267,6 +346,16 @@ func (s *Server) recordTLSFailure(host, reason string) int {
 	}
 	now := time.Now()
 	s.tlsFailedMu.Lock()
+	if len(s.tlsFailedHosts) >= 256 {
+		for k, v := range s.tlsFailedHosts {
+			if now.After(v.ExpiresAt) {
+				delete(s.tlsFailedHosts, k)
+			}
+		}
+		if len(s.tlsFailedHosts) >= 256 {
+			s.tlsFailedHosts = make(map[string]tlsFailedEntry, 64)
+		}
+	}
 	e, ok := s.tlsFailedHosts[key]
 	if !ok || now.After(e.ExpiresAt) {
 		e = tlsFailedEntry{Host: key}
@@ -325,9 +414,20 @@ func (s *Server) markForceTLS12(host string) bool {
 	if key == "" {
 		return false
 	}
+	now := time.Now()
 	s.tls12Mu.Lock()
+	if len(s.forceTLS12Hosts) >= 256 {
+		for k, exp := range s.forceTLS12Hosts {
+			if now.After(exp) {
+				delete(s.forceTLS12Hosts, k)
+			}
+		}
+		if len(s.forceTLS12Hosts) >= 256 {
+			s.forceTLS12Hosts = make(map[string]time.Time, 64)
+		}
+	}
 	_, existed := s.forceTLS12Hosts[key]
-	s.forceTLS12Hosts[key] = time.Now().Add(60 * time.Minute)
+	s.forceTLS12Hosts[key] = now.Add(60 * time.Minute)
 	s.tls12Mu.Unlock()
 	return !existed
 }
@@ -441,12 +541,17 @@ func (s *Server) restartOnAddr(addr string, asBridge bool) error {
 	s.mu.Lock()
 	oldSrv := s.httpSrv
 	oldLn := s.ln
+	oldStopCh := s.stopCh
 	s.httpSrv = nil
 	s.ln = nil
+	s.stopCh = nil
 	s.boundAddr = ""
 	s.bridgeActive = false
 	s.mu.Unlock()
 
+	if oldStopCh != nil {
+		close(oldStopCh)
+	}
 	if oldSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = oldSrv.Shutdown(ctx)
@@ -456,24 +561,29 @@ func (s *Server) restartOnAddr(addr string, asBridge bool) error {
 		_ = oldLn.Close()
 	}
 
-	ln, err := net.Listen("tcp", addr)
+	rawLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	stopCh := make(chan struct{})
+	mixedLn := newMixedListener(rawLn, func(c net.Conn) {
+		s.handleSOCKS5Conn(c, stopCh)
+	})
 	srv := &http.Server{
 		Handler:           http.HandlerFunc(s.handleProxyRequest),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
 	s.mu.Lock()
-	s.ln = ln
+	s.ln = mixedLn
 	s.httpSrv = srv
-	s.boundAddr = ln.Addr().String()
+	s.stopCh = stopCh
+	s.boundAddr = rawLn.Addr().String()
 	s.bridgeActive = asBridge
 	s.mu.Unlock()
 
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		if err := srv.Serve(mixedLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			log.Printf("[代理服务] Serve 结束: %v", err)
 		}
 	}()
@@ -484,12 +594,17 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	srv := s.httpSrv
 	ln := s.ln
+	stopCh := s.stopCh
 	s.httpSrv = nil
 	s.ln = nil
+	s.stopCh = nil
 	s.boundAddr = ""
 	s.bridgeActive = false
 	s.mu.Unlock()
 
+	if stopCh != nil {
+		close(stopCh)
+	}
 	if srv != nil {
 		srv.SetKeepAlivesEnabled(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -502,6 +617,7 @@ func (s *Server) Stop() {
 	}
 	s.directTransport.CloseIdleConnections()
 	s.webvpnDirectTr.CloseIdleConnections()
+	s.webvpnFallbackTr.CloseIdleConnections()
 }
 
 // ---- 顶层 HTTP Proxy 入口 ----
@@ -529,6 +645,11 @@ func (s *Server) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 		s.forwardDirectHTTP(w, r, host, port)
 		return
 	default:
+		if _, bypassed := s.shouldAutoBypass(host, cfg); bypassed {
+			s.directCount.Add(1)
+			s.forwardDirectHTTP(w, r, host, port)
+			return
+		}
 		s.forwardViaWebVPN(w, r, cfg, "http", host, port)
 	}
 }
@@ -568,40 +689,54 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// 若 bufio.Reader 里已有客户端预读字节，封装出来避免丢首包
 	wrappedClient := wrapBufferedConn(clientConn, bufRW.Reader)
+	s.routeTunnelConn(wrappedClient, origHost, origPort, cfg, decision, "CONNECT")
+}
 
+// routeTunnelConn 统一处理来自 HTTP CONNECT 与 SOCKS5 CONNECT 的 TCP 隧道分流与协议嗅探。
+func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort int, cfg config.Config, decision router.RouteDecision, protoLabel string) {
 	// 1. 非 WebVPN 流量或（仅在用户显式开启自动回退时）已自动识别为不兼容 MITM 的主机：按直连规则处理
 	if decision == router.RouteBypass || decision == router.RouteDirect {
-		s.passthroughRawTCP(wrappedClient, origHost, origPort, "直连透传")
+		s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
 		return
 	}
-	if cfg.AutoBypassTLSError {
-		if reason, bypassed := s.isAutoBypassed(origHost); bypassed {
-			if cfg.DirectPassthrough {
-				s.passthroughRawTCP(wrappedClient, origHost, origPort, "自动直连:"+reason)
-			} else {
-				s.blockedCount.Add(1)
-				s.emitLog("BLOCK", "warn", "CONNECT %s:%d (%s) -> 直连透传已关闭，已阻断", origHost, origPort, reason)
-				wrappedClient.Close()
-			}
-			return
+	if reason, bypassed := s.shouldAutoBypass(origHost, cfg); bypassed {
+		if cfg.DirectPassthrough {
+			s.passthroughRawTCP(clientConn, origHost, origPort, "自动直连:"+reason)
+		} else {
+			s.blockedCount.Add(1)
+			s.emitLog("BLOCK", "warn", "%s %s:%d (%s) -> 直连透传已关闭，已阻断", protoLabel, origHost, origPort, reason)
+			clientConn.Close()
 		}
+		return
 	}
 
 	// 2. 首包协议嗅探：
 	//    - 0x16: 标准 TLS ClientHello -> 进入 HTTPS MITM
 	//    - 明文 HTTP 方法 (GET/HEAD/POST/PUT/DELETE/OPTIONS/PATCH):
-	//      Clash (mihomo) 对 type: http 节点统一使用 CONNECT host:80 并在隧道内发送明文 HTTP，
-	//      因此必须用纯 HTTP Server 解包并转发给学校 WebVPN，这样 Clash Ping 测速与所有 HTTP 80 站点才能全通！
-	//    - 非 TLS / 非 HTTP 协议：按直连规则处理（开启透传则直连，关闭则阻断防跑校园网流量）
-	peekReader := bufio.NewReader(wrappedClient)
-	_ = clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	//      Clash (mihomo) 通过 CONNECT / SOCKS5 访问 HTTP 80 端口时会在隧道内发送明文 HTTP，
+	//      因此用纯 HTTP Server 解包并转发给学校 WebVPN，确保 Clash Ping 测速与所有 HTTP 80 站点正常通行
+	//    - 非 TLS / 非 HTTP 协议或客户端不先发首包（服务端先发欢迎帧）：按直连规则处理（开启透传则直连，关闭则阻断）
+	peekReader := bufio.NewReader(clientConn)
+	_ = clientConn.SetReadDeadline(time.Now().Add(1000 * time.Millisecond))
 	firstBytes, peekErr := peekReader.Peek(1)
 	_ = clientConn.SetReadDeadline(time.Time{})
 	if peekErr != nil {
-		wrappedClient.Close()
+		var ne net.Error
+		if errors.As(peekErr, &ne) && ne.Timeout() {
+			sniffedClient := wrapBufferedConn(clientConn, peekReader)
+			if cfg.DirectPassthrough {
+				s.passthroughRawTCP(sniffedClient, origHost, origPort, "无HTTP/TLS首包直连透传")
+				return
+			}
+			s.blockedCount.Add(1)
+			s.emitLog("BLOCK", "warn", "%s %s:%d (无HTTP/TLS首包，非WebVPN协议) -> 已阻断（直连透传已关闭）", protoLabel, origHost, origPort)
+			sniffedClient.Close()
+			return
+		}
+		clientConn.Close()
 		return
 	}
-	sniffedClient := wrapBufferedConn(wrappedClient, peekReader)
+	sniffedClient := wrapBufferedConn(clientConn, peekReader)
 	if firstBytes[0] != 0x16 {
 		if isPlainHTTPPrefix(peekReader, firstBytes[0]) {
 			s.servePlainHTTPConn(sniffedClient, origHost, origPort)
@@ -612,7 +747,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.blockedCount.Add(1)
-		s.emitLog("BLOCK", "warn", "CONNECT %s:%d 收到非 TLS/HTTP 协议首字节 (0x%02x)，直连透传已关闭已阻断（防消耗校园网流量）", origHost, origPort, firstBytes[0])
+		s.emitLog("BLOCK", "warn", "%s %s:%d 收到非 TLS/HTTP 协议首字节 (0x%02x)，直连透传已关闭已阻断（防消耗校园网流量）", protoLabel, origHost, origPort, firstBytes[0])
 		sniffedClient.Close()
 		return
 	}
@@ -650,10 +785,16 @@ func (s *Server) servePlainHTTPConn(clientConn net.Conn, origHost string, origPo
 				s.directCount.Add(1)
 				s.forwardDirectHTTP(mw, mr, reqHost, reqPort)
 			default:
+				if _, bypassed := s.shouldAutoBypass(reqHost, curCfg); bypassed {
+					s.directCount.Add(1)
+					s.forwardDirectHTTP(mw, mr, reqHost, reqPort)
+					return
+				}
 				s.forwardViaWebVPN(mw, mr, curCfg, "http", reqHost, reqPort)
 			}
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 	_ = plainSrv.Serve(newSingleConnListener(clientConn))
 }
@@ -750,6 +891,25 @@ func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int
 				if sni != "" && !strings.EqualFold(sni, origHost) {
 					target = fmt.Sprintf("%s (SNI:%s)", target, sni)
 				}
+				curCfg := s.store.Get()
+				campusCfg := curCfg
+				campusCfg.Mode = config.ModeCampus
+				campusRt := router.New(campusCfg)
+				count := s.recordTLSFailure(origHost, "TLS后未发HTTP即断开")
+				if sni != "" && !strings.EqualFold(sni, origHost) {
+					s.recordTLSFailure(sni, "TLS后未发HTTP即断开")
+				}
+				if curCfg.AutoBypassTLSError && count >= 2 && !campusRt.ShouldProxy(origHost) && s.caMgr.IsInstalledInWindows() {
+					reason := "非HTTP/TLS拒连"
+					added := s.markAutoBypass(origHost, reason)
+					if sni != "" && !strings.EqualFold(sni, origHost) {
+						s.markAutoBypass(sni, reason)
+					}
+					if added {
+						s.emitLog("DIRECT", "warn", "TLS %s (%s) 多次未完成 HTTP 请求即断开，已自动切入直连透传", target, detail)
+						return
+					}
+				}
 				s.emitLog("SYS", "warn", "TLS %s (%s) 未完成 HTTP 请求即断开（可能是非 HTTP 协议或客户端不信任本地证书）", target, detail)
 			}
 		},
@@ -767,10 +927,16 @@ func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int
 				s.directCount.Add(1)
 				s.forwardDirectHTTPS(mw, mr, reqHost, reqPort)
 			default:
+				if _, bypassed := s.shouldAutoBypass(reqHost, curCfg); bypassed {
+					s.directCount.Add(1)
+					s.forwardDirectHTTPS(mw, mr, reqHost, reqPort)
+					return
+				}
 				s.forwardViaWebVPN(mw, mr, curCfg, "https", reqHost, reqPort)
 			}
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
 	ln := newSingleConnListener(clientConn)
@@ -1008,6 +1174,36 @@ func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHo
 	return outReq, nil
 }
 
+const maxReplayBodyBytes = 256 * 1024
+
+func prepareReplayableBody(r *http.Request) ([]byte, bool) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, true
+	}
+	if r.ContentLength > maxReplayBodyBytes {
+		return nil, false
+	}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, maxReplayBodyBytes+1))
+	if err != nil {
+		return nil, false
+	}
+	if len(buf) > maxReplayBodyBytes {
+		origBody := r.Body
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{
+			Reader: io.MultiReader(bytes.NewReader(buf), origBody),
+			Closer: origBody,
+		}
+		return nil, false
+	}
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(buf))
+	r.ContentLength = int64(len(buf))
+	return buf, true
+}
+
 func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg config.Config, origScheme, origHost string, origPort int) {
 	startedAt := time.Now()
 	dispURL := shortDisplayURL(origScheme, origHost, origPort, r.URL)
@@ -1034,6 +1230,17 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		return
 	}
 
+	campusCfg := cfg
+	campusCfg.Mode = config.ModeCampus
+	campusRt := router.New(campusCfg)
+	canFallbackDirect := cfg.DirectPassthrough && !campusRt.ShouldProxy(origHost)
+
+	var replayBody []byte
+	canReplay := false
+	if canFallbackDirect {
+		replayBody, canReplay = prepareReplayableBody(r)
+	}
+
 	webvpnHost := rewriter.EncodeHost(origHost, origScheme, origPort, cfg.BaseDomain)
 	webvpnHostPort := fmt.Sprintf("%s:%d", webvpnHost, cfg.WebVPNPort)
 
@@ -1043,8 +1250,35 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		return
 	}
 
-	tr := s.selectWebVPNTransport(cfg)
+	tr := s.selectWebVPNTransport(cfg, canFallbackDirect)
 	resp, err := tr.RoundTrip(outReq)
+	failReason := ""
+	if err != nil && r.Context().Err() == nil {
+		failReason = err.Error()
+	} else if err == nil && resp.StatusCode >= 502 && strings.Contains(strings.ToLower(resp.Header.Get("Server")), "sangine") {
+		failReason = fmt.Sprintf("HTTP %d (Sangine)", resp.StatusCode)
+	}
+	if failReason != "" && canFallbackDirect {
+		added := s.markGatewayBypass(origHost, "WebVPN网关超时/不可达")
+		if canReplay {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			replayReq := r.Clone(r.Context())
+			if replayBody != nil {
+				replayReq.Body = io.NopCloser(bytes.NewReader(replayBody))
+				replayReq.ContentLength = int64(len(replayBody))
+			}
+			suffix := ""
+			if added {
+				suffix = " [后续直连30m]"
+			}
+			s.emitLog("DIRECT", "warn", "%s %s -> WebVPN 网关失败 (%s)，自动切入直连并重放%s", r.Method, dispURL, failReason, suffix)
+			s.directCount.Add(1)
+			s.forwardDirect(w, replayReq, origScheme, origHost, origPort)
+			return
+		}
+	}
 	if err != nil {
 		s.emitLog("WEBVPN", "err", "%s %s -> 网关失败: %v", r.Method, dispURL, err)
 		http.Error(w, "STU WebVPN upstream error: "+err.Error(), http.StatusBadGateway)
@@ -1361,12 +1595,18 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 
 // ---- 上游拨号器（仅 Clash 模式配置了 upstream_proxy 时通过 HTTP CONNECT 走 Clash） ----
 
-func (s *Server) selectWebVPNTransport(cfg config.Config) *http.Transport {
+func (s *Server) selectWebVPNTransport(cfg config.Config, fastFallback bool) *http.Transport {
 	if !cfg.UseUpstreamProxy || strings.TrimSpace(cfg.UpstreamProxy) == "" {
+		if fastFallback && s.webvpnFallbackTr != nil {
+			return s.webvpnFallbackTr
+		}
 		return s.webvpnDirectTr
 	}
 	upAddr, err := normalizeProxyAddr(cfg.UpstreamProxy)
 	if err != nil {
+		if fastFallback && s.webvpnFallbackTr != nil {
+			return s.webvpnFallbackTr
+		}
 		return s.webvpnDirectTr
 	}
 
@@ -1383,9 +1623,9 @@ func (s *Server) selectWebVPNTransport(cfg config.Config) *http.Transport {
 		},
 		ForceAttemptHTTP2:     false,
 		DisableCompression:    true,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          48,
+		MaxIdleConnsPerHost:   12,
+		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	return s.webvpnViaTr
@@ -1449,9 +1689,26 @@ func dialViaHTTPConnect(ctx context.Context, proxyAddr, targetAddr string) (net.
 
 // ---- 工具函数 ----
 
+var (
+	proxyStreamBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
+	proxyCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 16*1024)
+			return &b
+		},
+	}
+)
+
 func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChunk bool) int64 {
 	flusher, canFlush := w.(http.Flusher)
-	buf := make([]byte, 32*1024)
+	bp := proxyStreamBufPool.Get().(*[]byte)
+	defer proxyStreamBufPool.Put(bp)
+	buf := *bp
 	var total int64
 	for {
 		n, err := body.Read(buf)
@@ -1472,19 +1729,26 @@ func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChu
 }
 
 func (s *Server) pipeBidirectional(client, upstream net.Conn) {
+	const halfCloseGrace = 15 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(upstream, client)
+		bp := proxyCopyBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(upstream, client, *bp)
+		proxyCopyBufPool.Put(bp)
 		s.tracker.AddUp(n)
 		closeWrite(upstream)
+		_ = upstream.SetReadDeadline(time.Now().Add(halfCloseGrace))
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(client, upstream)
+		bp := proxyCopyBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(client, upstream, *bp)
+		proxyCopyBufPool.Put(bp)
 		s.tracker.AddDown(n)
 		closeWrite(client)
+		_ = client.SetReadDeadline(time.Now().Add(halfCloseGrace))
 	}()
 	wg.Wait()
 	_ = client.Close()

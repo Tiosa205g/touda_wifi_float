@@ -5,8 +5,7 @@
 //     3) STU-WebVPN      -> 强制走本地 STU WebVPN 代理 (127.0.0.1:18118)
 // - 国内网站 / 校内域名与内网 IP / HuggingFace 大文件 CDN (*.hf.co) -> 统一指向 STU-WebVPN-Switch
 // - Clash 原订阅中的境外网站规则（YouTube、Google、HuggingFace 主站等）-> 保持走 Clash 远端节点
-// - webvpn.stu.edu.cn -> 走 WebVPN-Relay（默认 DIRECT，也可手动选远端节点中转）
-// - 校园网认证门户 (a.stu.edu.cn, 1.1.1.2) 与本机回环 -> 强制 DIRECT
+// - 校园网认证门户 (a.stu.edu.cn, 1.1.1.2)、WebVPN 门户 (webvpn.stu.edu.cn) 与公共 DNS -> 强制 DIRECT
 //
 // 使用方法：Clash Verge -> 订阅 -> 编辑全局扩展脚本 -> 粘贴本文件内容并保存
 
@@ -14,7 +13,6 @@ function main(config) {
   const WEBVPN_NODE = "STU-WebVPN";
   const SWITCH_GROUP = "STU-WebVPN-Switch";
   const AUTO_GROUP = "STU-WebVPN-Auto";
-  const RELAY_GROUP = "WebVPN-Relay";
 
   // 0. 强制将校园网认证域名 a.stu.edu.cn 静态映射为 1.1.1.2：
   //    学校把 1.1.1.2 (公网归属 Cloudflare / 非 CN GeoIP) 用作校内认证网关，
@@ -26,31 +24,40 @@ function main(config) {
   if (!Array.isArray(config.dns["fake-ip-filter"])) {
     config.dns["fake-ip-filter"] = [];
   }
-  for (const domain of ["a.stu.edu.cn", "webvpn.stu.edu.cn", "*.webvpn.stu.edu.cn"]) {
+  for (const domain of [
+    "a.stu.edu.cn",
+    "webvpn.stu.edu.cn",
+    "*.webvpn.stu.edu.cn",
+    "+.stun.*.*",
+    "+.stun.*.*.*",
+    "+.stun.*.*.*.*",
+    "localhost.ptlogin2.qq.com",
+    "localhost.sec.qq.com",
+  ]) {
     if (!config.dns["fake-ip-filter"].includes(domain)) {
       config.dns["fake-ip-filter"].push(domain);
     }
   }
 
-  // 1. 注册本地 STU WebVPN 前置代理节点
+  // 1. 注册本地 STU WebVPN 前置代理节点（SOCKS5 混合端口 + 开启 UDP，游戏/语音/STUN UDP 直接交由本地插件直连透传，不再被 HTTP 节点吞包）
   config.proxies = config.proxies || [];
-  if (!config.proxies.some((p) => p.name === WEBVPN_NODE)) {
-    config.proxies.push({
-      name: WEBVPN_NODE,
-      type: "http",
-      server: "127.0.0.1",
-      port: 18118,
-    });
+  const weNodeIdx = config.proxies.findIndex((p) => p && p.name === WEBVPN_NODE);
+  const weNodeCfg = {
+    name: WEBVPN_NODE,
+    type: "socks5",
+    server: "127.0.0.1",
+    port: 18118,
+    udp: true,
+  };
+  if (weNodeIdx >= 0) {
+    config.proxies[weNodeIdx] = weNodeCfg;
+  } else {
+    config.proxies.push(weNodeCfg);
   }
 
   config["proxy-groups"] = config["proxy-groups"] || [];
 
-  // 2. 收集所有真实物理远端节点（排除 STU-WebVPN 与手动 select 组，杜绝回环）
-  const realNodeNames = config.proxies
-    .map((p) => p.name)
-    .filter((name) => name && name !== WEBVPN_NODE);
-
-  const reservedGroups = new Set([SWITCH_GROUP, AUTO_GROUP, RELAY_GROUP]);
+  const reservedGroups = new Set([SWITCH_GROUP, AUTO_GROUP]);
 
   // 3. 将总开关 STU-WebVPN-Switch 加入所有手动选择 (select) 代理组（第 2 位）
   //    这样只要在顶部的 STU-WebVPN-Switch 切到 DIRECT，所有选了它的分组也会一键恢复直连
@@ -65,7 +72,7 @@ function main(config) {
     }
   }
 
-  // 4. 按展示顺序往最顶部插入：STU-WebVPN-Switch（总开关，默认 STU-WebVPN-Auto）、WebVPN-Relay（中转）、STU-WebVPN-Auto（自动回落）
+  // 4. 按展示顺序往最顶部插入：STU-WebVPN-Switch（总开关，默认 STU-WebVPN-Auto）、STU-WebVPN-Auto（自动回落）
   if (!config["proxy-groups"].some((g) => g.name === AUTO_GROUP)) {
     config["proxy-groups"].unshift({
       name: AUTO_GROUP,
@@ -78,21 +85,6 @@ function main(config) {
     });
   }
 
-  if (!config["proxy-groups"].some((g) => g.name === RELAY_GROUP)) {
-    const relayGroup = {
-      name: RELAY_GROUP,
-      type: "select",
-      proxies: ["DIRECT", ...realNodeNames],
-    };
-    if (realNodeNames.length === 0 && config["proxy-providers"]) {
-      const providerNames = Object.keys(config["proxy-providers"]);
-      if (providerNames.length > 0) {
-        relayGroup.use = providerNames;
-      }
-    }
-    config["proxy-groups"].unshift(relayGroup);
-  }
-
   if (!config["proxy-groups"].some((g) => g.name === SWITCH_GROUP)) {
     config["proxy-groups"].unshift({
       name: SWITCH_GROUP,
@@ -102,6 +94,9 @@ function main(config) {
   }
 
   // 5. 改写原订阅中的国内 DIRECT 规则为 STU-WebVPN-Switch（保留所有境外规则与本机/LAN 规则）
+  //    由于 STU-WebVPN 现已改为 SOCKS5 (udp: true)，所有命中国内/校园规则的 TCP 与 UDP 都可统一交由本地插件分流：
+  //    - 浏览器 HTTP/HTTPS -> 走 WebVPN（QUIC UDP 443 由插件主动抑制以回落 TCP 443）
+  //    - 非 HTTP TCP 与游戏/STUN UDP -> 由插件直接绑定物理网卡直连透传，不再堵塞
   const origRules = config.rules || [];
   let hasGeoipCn = false;
 
@@ -131,6 +126,8 @@ function main(config) {
       (ruleType === "GEOSITE" && upperVal === "PRIVATE") ||
       upperVal.startsWith("127.") ||
       upperVal.startsWith("169.254.") ||
+      upperVal.startsWith("224.") ||
+      upperVal.startsWith("255.") ||
       upperVal.startsWith("::1") ||
       upperVal.startsWith("FE80:") ||
       upperVal.includes("WEBVPN.STU.EDU.CN") ||
@@ -160,11 +157,21 @@ function main(config) {
     }
   }
 
-  // 6. 在规则最顶部插入防死循环、认证门户/验证组件直连、校内及 HuggingFace CDN 规则
+  // 6. 在规则最顶部插入防死循环、公共 DNS、认证门户/验证组件/游戏反作弊直连、校内及 HuggingFace CDN 规则
   const topRules = [
-    `DOMAIN-SUFFIX,webvpn.stu.edu.cn,${RELAY_GROUP}`,
+    "DOMAIN-SUFFIX,webvpn.stu.edu.cn,DIRECT",
     "PROCESS-NAME,webvpn_proxy.exe,DIRECT",
     "PROCESS-NAME,STU-webvpn4all.exe,DIRECT",
+    // 游戏反作弊组件（如腾讯 ACE/TenProtect）始终直连
+    "PROCESS-NAME,SGuard64.exe,DIRECT",
+    "PROCESS-NAME,SGuardSvc64.exe,DIRECT",
+    "PROCESS-NAME,ACE-Tray.exe,DIRECT",
+    // 国内公共 DNS 直连，避免 Clash respect-rules 时自身 DNS 经 SOCKS5 UDP 绕路
+    "IP-CIDR,223.5.5.5/32,DIRECT,no-resolve",
+    "IP-CIDR,223.6.6.6/32,DIRECT,no-resolve",
+    "IP-CIDR,119.29.29.29/32,DIRECT,no-resolve",
+    "IP-CIDR,114.114.114.114/32,DIRECT,no-resolve",
+    "IP-CIDR,180.76.76.76/32,DIRECT,no-resolve",
     "DOMAIN,a.stu.edu.cn,DIRECT",
     "IP-CIDR,1.1.1.2/32,DIRECT,no-resolve",
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",

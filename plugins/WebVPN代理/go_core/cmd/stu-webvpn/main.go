@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -398,6 +399,10 @@ func watchParentProcess(pid int, onExit func()) {
 }
 
 func main() {
+	// 收紧运行时 GC 与软内存上限，避免 TUN/大文件改写峰值后长期占用 200-300MB 堆内存
+	debug.SetGCPercent(40)
+	debug.SetMemoryLimit(64 << 20)
+
 	modeFlag := flag.String("mode", "", "覆盖分流规则: direct|campus|all")
 	tunFlag := flag.Bool("tun", false, "本次运行开启 TUN 虚拟网卡模式")
 	noProxyFlag := flag.Bool("no-proxy", false, "本次运行关闭本地 HTTP 代理模式")

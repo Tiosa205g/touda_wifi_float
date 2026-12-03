@@ -412,8 +412,8 @@ class WebVPNProxyDialog(FramelessDialog):
         lay.addLayout(mode_row)
 
         self.swProxy = self._make_switch_row(
-            lay, card, '本地 HTTP/HTTPS 代理',
-            '开启后监听本地代理端口，供系统代理、局域网共享及 Clash 节点使用',
+            lay, card, '本地 HTTP / SOCKS5 混合代理',
+            '开启后在同一端口监听 HTTP/HTTPS 与 SOCKS5 (TCP+UDP)，供系统代理、局域网共享及 Clash 节点使用',
             sec_color, lambda v: self._post_setting({'proxy_enabled': v}),
         )
         self.swSysProxy = self._make_switch_row(
@@ -423,12 +423,12 @@ class WebVPNProxyDialog(FramelessDialog):
         )
         self.swTun = self._make_switch_row(
             lay, card, 'TUN 虚拟网卡全系统接管',
-            '使用 Wintun 接管系统 TCP/UDP/DNS；若当前非管理员权限，开启时会弹 UAC 提权内核',
+            '使用 Wintun 接管系统 TCP/UDP/DNS；检测到 Clash TUN 时自动避让并开启混合端口接力',
             sec_color, lambda v: self._post_setting({'tun_enabled': v}),
         )
         self.swDirectPass = self._make_switch_row(
             lay, card, '直连规则允许直连透传',
-            '关闭时将阻断非 WebVPN 流量与协议（UDP/SSH），防止意外消耗校园网付费流量',
+            '开启时游戏 UDP、非 Web 协议及非校内网关超时请求经物理网卡直连透传；关闭时统一阻断防消耗流量',
             sec_color, lambda v: self._post_setting({'direct_passthrough': v}),
         )
         self.swAcademic = self._make_switch_row(
@@ -537,7 +537,7 @@ class WebVPNProxyDialog(FramelessDialog):
                 f"127.0.0.1:{cfg.get('proxy_port', 18118)}" if st.get('proxy_running') else '未监听'
             )
             tun_txt = 'TUN 运行中' if tun.get('running') else (
-                'Clash TUN 避让(回环接力)' if tun.get('standby_for_clash') else 'TUN 未开启'
+                'Clash TUN 避让(SOCKS5/HTTP混合接力)' if tun.get('standby_for_clash') else 'TUN 未开启'
             )
             sys_txt = '系统代理已接管' if st.get('system_proxy_active') else (
                 f"被外部占用({st.get('system_proxy_external')})" if st.get('system_proxy_occupied') else '系统代理关'

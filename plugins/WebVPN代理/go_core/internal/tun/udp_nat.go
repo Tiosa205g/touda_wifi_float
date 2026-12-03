@@ -40,11 +40,12 @@ func (m *Manager) handleDirectUDPSession(clientConn net.Conn, targetHost string,
 	}
 	defer upConn.Close()
 
-	const udpIdleTimeout = 60 * time.Second
+	const udpIdleTimeout = 45 * time.Second
+	const udpBufSize = 16 * 1024 // Wintun MTU=1500，16KB 足够容纳常见 UDP/DNS/分片包并大幅降低空载常驻内存
 	done := make(chan struct{}, 2)
 
 	go func() {
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, udpBufSize)
 		for {
 			_ = clientConn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
 			n, err := clientConn.Read(buf)
@@ -62,7 +63,7 @@ func (m *Manager) handleDirectUDPSession(clientConn net.Conn, targetHost string,
 	}()
 
 	go func() {
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, udpBufSize)
 		for {
 			_ = upConn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
 			n, err := upConn.Read(buf)

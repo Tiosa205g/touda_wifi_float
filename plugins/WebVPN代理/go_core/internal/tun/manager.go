@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -336,7 +337,7 @@ func (m *Manager) startAdapter() error {
 		m.setLastErr(err.Error())
 		return err
 	}
-	sess, err := wt.StartSession(0x800000) // 8 MiB ring
+	sess, err := wt.StartSession(0x400000) // 4 MiB ring（兼顾千兆突发与低内存占用）
 	if err != nil {
 		_ = wt.Close()
 		err = fmt.Errorf("启动 Wintun 会话失败: %w", err)
@@ -356,7 +357,7 @@ func (m *Manager) startAdapter() error {
 		return err
 	}
 
-	ep := channel.New(1024, uint32(mtu), "")
+	ep := channel.New(256, uint32(mtu), "")
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
 			ipv4.NewProtocol,
@@ -369,6 +370,16 @@ func (m *Manager) startAdapter() error {
 			icmp.NewProtocol6,
 		},
 	})
+
+	// 收紧 gVisor 默认 TCP 收发缓冲区（默认 1MB / 最高 4MB 会导致多连接时内存飙升至数百 MB）
+	rcvOpt := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 64 << 10, Max: 512 << 10}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvOpt)
+	sndOpt := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 64 << 10, Max: 512 << 10}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndOpt)
+	sackOpt := tcpip.TCPSACKEnabled(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)
+	modOpt := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)
 
 	if tcperr := s.CreateNIC(tunStackNICID, ep); tcperr != nil {
 		s.Close()
@@ -386,7 +397,7 @@ func (m *Manager) startAdapter() error {
 		{Destination: header.IPv6EmptySubnet, NIC: tunStackNICID},
 	})
 
-	tcpFwd := tcp.NewForwarder(s, 0, 1024, m.handleTCP)
+	tcpFwd := tcp.NewForwarder(s, 0, 512, m.handleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	udpFwd := udp.NewForwarder(s, m.handleUDP)
@@ -472,6 +483,7 @@ func (m *Manager) stopAdapter(logStandby bool) {
 		_ = wt.Close()
 	}
 	m.fakePool.Clear()
+	debug.FreeOSMemory()
 	m.emitLog("TUN", "info", "TUN 虚拟网卡已关闭并清理路由与 DNS 缓存")
 	log.Printf("[TUN] 已关闭并清理")
 	m.notifyChange()
@@ -576,15 +588,27 @@ func (m *Manager) writeToWintunLoop(stopCh <-chan struct{}, sess wintun.Session,
 		if pkt == nil {
 			return
 		}
-		v := pkt.ToView()
-		raw := v.AsSlice()
-		if len(raw) > 0 {
-			if out, err := sess.AllocateSendPacket(len(raw)); err == nil {
-				copy(out, raw)
+		totalLen := pkt.Size()
+		if totalLen > 0 {
+			if out, err := sess.AllocateSendPacket(totalLen); err == nil {
+				vl, offset := pkt.AsViewList()
+				dst := out
+				for v := vl.Front(); v != nil && len(dst) > 0; v = v.Next() {
+					chunk := v.AsSlice()
+					if offset > 0 {
+						if offset >= len(chunk) {
+							offset -= len(chunk)
+							continue
+						}
+						chunk = chunk[offset:]
+						offset = 0
+					}
+					n := copy(dst, chunk)
+					dst = dst[n:]
+				}
 				sess.SendPacket(out)
 			}
 		}
-		v.Release()
 		pkt.DecRef()
 	}
 }
@@ -671,6 +695,13 @@ func (m *Manager) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	r.Complete(false)
+	// 开启短周期 Keepalive，避免异常退出的应用/僵死连接在 gVisor 栈内长期占留缓冲区
+	ep.SocketOptions().SetKeepAlive(true)
+	kaIdle := tcpip.KeepaliveIdleOption(45 * time.Second)
+	_ = ep.SetSockOpt(&kaIdle)
+	kaIntvl := tcpip.KeepaliveIntervalOption(15 * time.Second)
+	_ = ep.SetSockOpt(&kaIntvl)
+	_ = ep.SetSockOptInt(tcpip.KeepaliveCountOption, 3)
 	clientConn := gonet.NewTCPConn(&wq, ep)
 
 	go m.processTCPConn(clientConn, dstIP, dstPort)
@@ -912,28 +943,42 @@ func isTimeoutErr(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+var tunCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 16*1024)
+		return &buf
+	},
+}
+
 func pipeBidirectional(client, upstream net.Conn, tracker *traffic.Tracker) {
+	const halfCloseGrace = 15 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(upstream, client)
+		bp := tunCopyBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(upstream, client, *bp)
+		tunCopyBufPool.Put(bp)
 		if tracker != nil {
 			tracker.AddUp(n)
 		}
 		if tc, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = upstream.SetReadDeadline(time.Now().Add(halfCloseGrace))
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(client, upstream)
+		bp := tunCopyBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(client, upstream, *bp)
+		tunCopyBufPool.Put(bp)
 		if tracker != nil {
 			tracker.AddDown(n)
 		}
 		if tc, ok := client.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = client.SetReadDeadline(time.Now().Add(halfCloseGrace))
 	}()
 	wg.Wait()
 	_ = client.Close()

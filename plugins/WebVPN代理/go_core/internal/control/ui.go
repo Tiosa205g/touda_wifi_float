@@ -313,7 +313,7 @@ const dashboardHTML = `<!doctype html>
       <div class="proxy-hero-left">
         <span class="proxy-hero-label" data-i18n="lblProxyAddr">本地代理地址</span>
         <span id="heroProxyAddr" class="proxy-hero-addr">127.0.0.1:18118</span>
-        <span id="heroProxySub" class="proxy-hero-sub">HTTP / HTTPS</span>
+        <span id="heroProxySub" class="proxy-hero-sub">HTTP / HTTPS / SOCKS5 (TCP + UDP)</span>
       </div>
       <button class="btn sec" style="padding:6px 12px;font-size:12.5px" onclick="copyProxyAddr()" data-i18n="btnCopyAddr">复制地址</button>
     </div>
@@ -335,7 +335,7 @@ const dashboardHTML = `<!doctype html>
       <div class="switch-row">
         <div>
           <div class="label" data-i18n="lblDirectPass">直连规则：允许直连流量透传</div>
-          <div class="sub" data-i18n="subDirectPass">开启时非 WebVPN 站点或协议（UDP/SSH 等）直接透传；关闭时统一阻断直连，防止意外消耗校园网流量</div>
+          <div class="sub" data-i18n="subDirectPass">开启时非 WebVPN 站点、游戏 UDP、SSH 或非校内网关超时请求经物理网卡直接透传；关闭时统一阻断，防止意外消耗校园网流量</div>
         </div>
         <label class="toggle">
           <input type="checkbox" id="chkDirectPass" onchange="saveSetting({direct_passthrough: this.checked})">
@@ -351,8 +351,8 @@ const dashboardHTML = `<!doctype html>
     <div class="switch-list">
       <div class="switch-row">
         <div>
-          <div class="label" data-i18n="lblProxyMode">代理模式（HTTP / HTTPS 本地代理）</div>
-          <div class="sub" id="proxyModeHint" data-i18n="subProxyMode">开启后在本地监听 HTTP/HTTPS 代理端口，供系统代理、局域网共享及 Clash 分流节点使用</div>
+          <div class="label" data-i18n="lblProxyMode">代理模式（HTTP / SOCKS5 本地混合代理）</div>
+          <div class="sub" id="proxyModeHint" data-i18n="subProxyMode">开启后在同一端口同时监听 HTTP/HTTPS 与 SOCKS5 (TCP+UDP)，供系统代理、局域网共享及 Clash 分流节点使用</div>
         </div>
         <label class="toggle">
           <input type="checkbox" id="chkProxyMode" onchange="toggleProxyMode(this.checked)">
@@ -481,7 +481,7 @@ const dashboardHTML = `<!doctype html>
     <section class="card" id="clashCard">
       <h2 data-i18n="secClash">Clash 代理 / TUN 兼容与上游中转</h2>
       <p class="muted-note" data-i18n="clashNote">
-        配合 Clash Verge 代理或 TUN 模式使用时，请保持「代理模式」开启；如需经 Clash 节点中转访问 WebVPN 网关，可开启下方开关并填写上游代理地址。
+        配合 Clash Verge 代理或 TUN 模式使用时，导出的扩展脚本将国内规则指向本地 SOCKS5 节点 STU-WebVPN（TCP/UDP 统一分流）；如需经 Clash 节点中转访问 WebVPN 网关，可开启下方开关并填写上游代理地址。
       </p>
       <div class="switch-list" style="margin-bottom:10px">
         <div class="switch-row">
@@ -524,7 +524,7 @@ const dashboardHTML = `<!doctype html>
         <div class="switch-row">
           <div>
             <div class="label" data-i18n="lblAutoBypassTLS">TLS 不兼容时自动回退直连（默认关闭）</div>
-            <div class="sub" data-i18n="subAutoBypassTLS">仅当需要放行非标 TLS / 证书锁定客户端时手动开启；关闭状态下不会静默走直连，避免意外消耗校园网流量</div>
+            <div class="sub" data-i18n="subAutoBypassTLS">仅当需要放行非标 TLS / 证书锁定客户端时手动开启（注：非校内域名的 WebVPN 网关超时/502 在开启直连透传时会自动回退重放）</div>
           </div>
           <label class="toggle">
             <input type="checkbox" id="chkAutoBypassTLS" onchange="saveSetting({auto_bypass_tls_error: this.checked})">
@@ -619,16 +619,16 @@ const I18N = {
     modeAll: '全局规则',
     modeAllDesc: '除网关与认证外所有 Web 站点走 WebVPN，非 Web 协议按直连规则',
     lblDirectPass: '直连规则：允许直连流量透传',
-    subDirectPass: '开启时非 WebVPN 站点或协议（UDP/SSH 等）直接透传；关闭时统一阻断直连，防止意外消耗校园网流量',
+    subDirectPass: '开启时非 WebVPN 站点、游戏 UDP、SSH 或非校内网关超时请求经物理网卡直接透传；关闭时统一阻断，防止意外消耗校园网流量',
     secAccess: '工作模式与系统接入',
-    lblProxyMode: '代理模式（HTTP / HTTPS 本地代理）',
-    subProxyMode: '开启后在本地监听 HTTP/HTTPS 代理端口，供系统代理、局域网共享及 Clash 分流节点使用',
+    lblProxyMode: '代理模式（HTTP / SOCKS5 本地混合代理）',
+    subProxyMode: '开启后在同一端口同时监听 HTTP/HTTPS 与 SOCKS5 (TCP+UDP)，供系统代理、局域网共享及 Clash 分流节点使用',
     lblTunMode: 'TUN 模式（虚拟网卡全系统接管）',
     subTunMode: '使用 Wintun 虚拟网卡接管系统 TCP/UDP/DNS；支持 WebVPN 的协议走网关，其余按直连规则处理，并自动兼容 Clash TUN 及其他虚拟网卡',
     tunAdminOk: '管理员权限就绪',
     tunAdminNeed: '需提权（开启时自动弹窗授权）',
     tunMetaActive: '虚拟网卡运行中：{name} ({ip} / DNS {dns}) · 物理出口：{phys} · WebVPN TCP {tw} / 直连 TCP {td} / UDP {ud}',
-    tunMetaStandby: '检测到 Clash TUN ({clash}) 运行中：本程序 TUN 已自动让路并保持回环接力 (127.0.0.1:{port}) 供 Clash 分流；关闭 Clash TUN 后自动恢复 TUN 网卡',
+    tunMetaStandby: '检测到 Clash TUN ({clash}) 运行中：本程序 TUN 已自动让路并保持 HTTP/SOCKS5 混合回环接力 (127.0.0.1:{port}) 供 Clash 分流；关闭 Clash TUN 后自动恢复 TUN 网卡',
     tunMetaClashDetected: '检测到 Clash TUN ({clash}) 运行中：当前未开启本程序代理或接力，建议开启「代理模式」或「TUN 模式」以配合 Clash 分流',
     tunMetaClashWarn: ' | 检测到 Clash TUN ({clash})：已自动开启兼容避让',
     tunMetaVirtWarn: ' | 识别到其他虚拟网卡（独立网段保留直连）：{virts}',
@@ -673,7 +673,7 @@ const I18N = {
     btnUninstallCA: '卸载证书',
     btnDownloadCA: '下载 ca.crt（手机用）',
     secClash: 'Clash 代理 / TUN 兼容与上游中转',
-    clashNote: '配合 Clash Verge 代理或 TUN 模式使用时，请保持「代理模式」开启；如需经 Clash 节点中转访问 WebVPN 网关，可开启下方开关并填写上游代理地址。',
+    clashNote: '配合 Clash Verge 代理或 TUN 模式使用时，导出的扩展脚本将国内规则指向本地 SOCKS5 节点 STU-WebVPN（TCP/UDP 统一分流）；如需经 Clash 节点中转访问 WebVPN 网关，可开启下方开关并填写上游代理地址。',
     lblUseUpstream: '通过上游 Clash 代理访问 WebVPN 网关',
     subUseUpstream: '开启后，连接 webvpn.stu.edu.cn 将通过下方 HTTP 代理中转；关闭则由本机物理网卡直连网关',
     phUpstream: '如 http://127.0.0.1:7890（开启上方开关后生效）',
@@ -683,7 +683,7 @@ const I18N = {
     lblAutoPopup: 'TWFID 失效时自动联动主程序重登',
     subAutoPopup: '检测到登录态过期时，自动调用 Touda WiFi 使用已保存账号与 TOTP 重新获取 TWFID',
     lblAutoBypassTLS: 'TLS 不兼容时自动回退直连（默认关闭）',
-    subAutoBypassTLS: '仅当需要放行非标 TLS / 证书锁定客户端时手动开启；关闭状态下不会静默走直连，避免意外消耗校园网流量',
+    subAutoBypassTLS: '仅当需要放行非标 TLS / 证书锁定客户端时手动开启（注：非校内域名的 WebVPN 网关超时/502 在开启直连透传时会自动回退重放）',
     lblKeepaliveSec: '后台保活心跳间隔（秒，0 为关闭）',
     subKeepaliveSec: '建议保持 180 秒（3 分钟），防止会话闲置过期',
     kDataDir: '数据与证书目录',
@@ -775,16 +775,16 @@ const I18N = {
     modeAll: 'Global Rule',
     modeAllDesc: 'All web sites via WebVPN (except portals & auth); non-Web protocols follow direct rule',
     lblDirectPass: 'Direct Rule: Allow Direct Passthrough',
-    subDirectPass: 'When ON, non-WebVPN domains/protocols (UDP/SSH) pass through directly; when OFF, block them to prevent spending campus quota',
+    subDirectPass: 'When ON, non-WebVPN domains, game UDP, SSH, and timed-out non-campus gateway APIs pass through via physical NIC; when OFF, block them to save campus quota',
     secAccess: 'Work Modes & System Access',
-    lblProxyMode: 'Proxy Mode (Local HTTP / HTTPS Proxy)',
-    subProxyMode: 'Listens on local HTTP/HTTPS proxy port for browsers, system proxy, LAN sharing, and Clash upstream node',
+    lblProxyMode: 'Proxy Mode (Local HTTP / SOCKS5 Mixed Proxy)',
+    subProxyMode: 'Listens on the local mixed HTTP/HTTPS + SOCKS5 (TCP & UDP) port for browsers, system proxy, LAN sharing, and Clash upstream node',
     lblTunMode: 'TUN Mode (Virtual NIC System-Wide Capture)',
     subTunMode: 'Captures TCP/UDP/DNS via Wintun; WebVPN-capable protocols go through WebVPN, others follow direct rule; compatible with Clash TUN & other virtual NICs',
     tunAdminOk: 'Admin Ready',
     tunAdminNeed: 'UAC Needed on Enable',
     tunMetaActive: 'TUN Active: {name} ({ip} / DNS {dns}) · Physical NIC: {phys} · WebVPN TCP {tw} / Direct TCP {td} / UDP {ud}',
-    tunMetaStandby: 'Clash TUN ({clash}) detected: TUN yielded and auto-enabled loopback bridge (127.0.0.1:{port}) for Clash routing; auto-resumes when Clash TUN stops',
+    tunMetaStandby: 'Clash TUN ({clash}) detected: TUN yielded and auto-enabled mixed HTTP/SOCKS5 loopback bridge (127.0.0.1:{port}) for Clash routing; auto-resumes when Clash TUN stops',
     tunMetaClashDetected: 'Clash TUN ({clash}) detected: enable Proxy Mode or TUN Mode so Clash can route WebVPN traffic via 127.0.0.1:{port}',
     tunMetaClashWarn: ' | Clash TUN detected ({clash}): compatibility standby active',
     tunMetaVirtWarn: ' | Other virtual NICs preserved: {virts}',
@@ -829,7 +829,7 @@ const I18N = {
     btnUninstallCA: 'Uninstall CA',
     btnDownloadCA: 'Download ca.crt (Mobile)',
     secClash: 'Clash Proxy / TUN Compatibility & Upstream',
-    clashNote: 'Keep Proxy Mode ON when using Clash Verge (Proxy or TUN). Optionally enable upstream proxy below to relay WebVPN gateway connections via Clash.',
+    clashNote: 'When using Clash Verge (Proxy or TUN), the exported override routes domestic rules via the local SOCKS5 STU-WebVPN node (handling both TCP & UDP). Optionally enable upstream proxy below to relay WebVPN gateway connections via Clash.',
     lblUseUpstream: 'Relay WebVPN Gateway via Upstream Clash Proxy',
     subUseUpstream: 'When ON, dials webvpn.stu.edu.cn through the HTTP proxy below; when OFF, dials directly via physical NIC',
     phUpstream: 'e.g. http://127.0.0.1:7890 (active when toggle above is ON)',
@@ -839,7 +839,7 @@ const I18N = {
     lblAutoPopup: 'Auto-Relogin via Touda WiFi on TWFID Expiry',
     subAutoPopup: 'Automatically asks Touda WiFi to re-login with saved credentials & TOTP when session expires',
     lblAutoBypassTLS: 'Auto-Fallback to Direct on TLS Error (Default Off)',
-    subAutoBypassTLS: 'Enable only to allow non-standard TLS / SSL-pinned apps; disabled by default to avoid spending campus quota silently',
+    subAutoBypassTLS: 'Enable to allow non-standard TLS / SSL-pinned apps (non-campus WebVPN gateway timeouts/502 auto-fallback directly when Direct Passthrough is ON)',
     lblKeepaliveSec: 'Keepalive Heartbeat Interval (sec, 0 = off)',
     subKeepaliveSec: '180 seconds (3 min) recommended to prevent idle session expiry',
     kDataDir: 'Data & CA Directory',

@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"stu-webvpn4all/internal/auth"
 	"stu-webvpn4all/internal/ca"
@@ -578,5 +581,353 @@ func TestProxyClashPlainHTTPInConnect(t *testing.T) {
 	respLine, err := br.ReadString('\n')
 	if err != nil || !strings.Contains(respLine, "204") {
 		t.Fatalf("expected 204 No Content for Clash ping, got %q (err=%v)", respLine, err)
+	}
+}
+
+func TestProxyConnectPeekTimeoutPassthrough(t *testing.T) {
+	// 模拟服务端先发欢迎帧的 TCP 游戏/自定义协议服务（客户端连接后不先发首包）
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	srvGot := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("SERVER_BANNER\n"))
+		br := bufio.NewReader(c)
+		line, _ := br.ReadString('\n')
+		srvGot <- strings.TrimSpace(line)
+	}()
+
+	tmpDir := t.TempDir()
+	store := config.NewStore(tmpDir)
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeAll
+		c.DirectPassthrough = true
+		c.ProxyPort = 0
+		c.KeepaliveInterval = 0
+		c.AutoLoginPopup = false
+	})
+	caMgr, _ := ca.NewManager(tmpDir)
+	srv := NewServer(store, caMgr, auth.NewManager(store, nil), traffic.NewTracker())
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	conn, err := net.Dial("tcp", srv.ListenAddr())
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+
+	targetAddr := ln.Addr().String()
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
+	br := bufio.NewReader(conn)
+	st, _ := br.ReadString('\n')
+	if !strings.Contains(st, "200") {
+		t.Fatalf("CONNECT failed: %q", st)
+	}
+	for {
+		l, _ := br.ReadString('\n')
+		if l == "\r\n" || l == "\n" {
+			break
+		}
+	}
+
+	// 不发送任何客户端数据，等待代理在短嗅探超时后回落直连并透传服务端欢迎帧
+	banner, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(banner) != "SERVER_BANNER" {
+		t.Fatalf("expected SERVER_BANNER via passthrough, got %q (err=%v)", banner, err)
+	}
+	_, _ = conn.Write([]byte("CLIENT_ACK\n"))
+	if got := <-srvGot; got != "CLIENT_ACK" {
+		t.Fatalf("expected CLIENT_ACK at upstream, got %q", got)
+	}
+}
+
+func TestProxyTLSStateClosedRecordsFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	store := config.NewStore(tmpDir)
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeAll
+		c.AutoBypassTLSError = false
+		c.ProxyPort = 0
+		c.KeepaliveInterval = 0
+		c.AutoLoginPopup = false
+	})
+	caMgr, _ := ca.NewManager(tmpDir)
+	srv := NewServer(store, caMgr, auth.NewManager(store, nil), traffic.NewTracker())
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caMgr.RootPEM())
+
+	for i := 0; i < 2; i++ {
+		c, err := net.Dial("tcp", srv.ListenAddr())
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		_, _ = c.Write([]byte("CONNECT game-sdk.example.com:443 HTTP/1.1\r\nHost: game-sdk.example.com:443\r\n\r\n"))
+		br := bufio.NewReader(c)
+		for {
+			l, err := br.ReadString('\n')
+			if err != nil || l == "\r\n" || l == "\n" {
+				break
+			}
+		}
+		tc := tls.Client(c, &tls.Config{
+			ServerName: "game-sdk.example.com",
+			RootCAs:    pool,
+		})
+		if err := tc.Handshake(); err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+		// TLS 握手成功后立即关闭，模拟客户端仅 TLS 不发 HTTP 或应用层拒连
+		_ = tc.Close()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		failed := srv.ListTLSFailedHosts()
+		if len(failed) == 1 && failed[0].Host == "game-sdk.example.com" && failed[0].Count >= 2 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected game-sdk.example.com recorded >= 2 times in ListTLSFailedHosts, got %+v", srv.ListTLSFailedHosts())
+}
+
+func TestProxySOCKS5TCPAndUDPAssociate(t *testing.T) {
+	// 1. 模拟学校 WebVPN :8118 处理 SOCKS5 TCP CONNECT 内发来的明文 HTTP (Clash 测速)
+	mockWebVPN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.HasPrefix(r.Host, "cp-cloudflare-com.") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, "unexpected request: "+r.Host, http.StatusBadRequest)
+	}))
+	defer mockWebVPN.Close()
+	mockURL, _ := url.Parse(mockWebVPN.URL)
+	var mockPort int
+	_, _ = fmt.Sscanf(mockURL.Port(), "%d", &mockPort)
+
+	tmpDir := t.TempDir()
+	store := config.NewStore(tmpDir)
+	_, _ = store.SetTWFID("test_twfid_socks5")
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeAll
+		c.BaseDomain = "127.0.0.1"
+		c.WebVPNPort = mockPort
+		c.ProxyPort = 0
+		c.DirectPassthrough = true
+		c.KeepaliveInterval = 0
+		c.AutoLoginPopup = false
+	})
+	caMgr, _ := ca.NewManager(tmpDir)
+	srv := NewServer(store, caMgr, auth.NewManager(store, nil), traffic.NewTracker())
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	// 2. 测试同一端口上的 SOCKS5 CONNECT (TCP 80 -> WebVPN)
+	tcpConn, err := net.Dial("tcp", srv.ListenAddr())
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer tcpConn.Close()
+	_ = tcpConn.SetDeadline(time.Now().Add(4 * time.Second))
+
+	// SOCKS5 greeting + NoAuth reply
+	_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00})
+	var greetResp [2]byte
+	if _, err := io.ReadFull(tcpConn, greetResp[:]); err != nil || greetResp != [2]byte{0x05, 0x00} {
+		t.Fatalf("bad socks5 greeting resp: %v %x", err, greetResp)
+	}
+	dom := "cp.cloudflare.com"
+	req := append([]byte{0x05, 0x01, 0x00, 0x03, byte(len(dom))}, []byte(dom)...)
+	req = append(req, 0x00, 80)
+	_, _ = tcpConn.Write(req)
+	var connRep [10]byte
+	if _, err := io.ReadFull(tcpConn, connRep[:]); err != nil || connRep[1] != 0x00 {
+		t.Fatalf("socks5 connect failed: %v %x", err, connRep)
+	}
+	_, _ = tcpConn.Write([]byte("HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n"))
+	line, err := bufio.NewReader(tcpConn).ReadString('\n')
+	if err != nil || !strings.Contains(line, "204") {
+		t.Fatalf("expected 204 over SOCKS5 TCP, got %q (err=%v)", line, err)
+	}
+
+	// 3. 测试同一端口上的 SOCKS5 UDP ASSOCIATE (游戏 UDP 直连透传)
+	echoConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen echo udp: %v", err)
+	}
+	defer echoConn.Close()
+	echoAddr := echoConn.LocalAddr().(*net.UDPAddr)
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, from, rerr := echoConn.ReadFromUDP(b)
+			if rerr != nil {
+				return
+			}
+			_, _ = echoConn.WriteToUDP([]byte("ECHO:"+string(b[:n])), from)
+		}
+	}()
+
+	ctrlConn, err := net.Dial("tcp", srv.ListenAddr())
+	if err != nil {
+		t.Fatalf("dial proxy for udp assoc: %v", err)
+	}
+	defer ctrlConn.Close()
+	_ = ctrlConn.SetDeadline(time.Now().Add(4 * time.Second))
+	_, _ = ctrlConn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(ctrlConn, greetResp[:]); err != nil || greetResp != [2]byte{0x05, 0x00} {
+		t.Fatalf("udp assoc greeting failed: %v", err)
+	}
+	_, _ = ctrlConn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	var assocRep [10]byte
+	if _, err := io.ReadFull(ctrlConn, assocRep[:]); err != nil || assocRep[1] != 0x00 {
+		t.Fatalf("udp associate failed: %v %x", err, assocRep)
+	}
+	bndIP := net.IPv4(assocRep[4], assocRep[5], assocRep[6], assocRep[7])
+	bndPort := int(binary.BigEndian.Uint16(assocRep[8:10]))
+
+	clientUDP, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: bndIP, Port: bndPort})
+	if err != nil {
+		t.Fatalf("dial relay udp: %v", err)
+	}
+	defer clientUDP.Close()
+	_ = clientUDP.SetDeadline(time.Now().Add(4 * time.Second))
+
+	var pkt []byte
+	pkt = append(pkt, 0x00, 0x00, 0x00, 0x01)
+	pkt = append(pkt, echoAddr.IP.To4()...)
+	var pbuf [2]byte
+	binary.BigEndian.PutUint16(pbuf[:], uint16(echoAddr.Port))
+	pkt = append(pkt, pbuf[:]...)
+	pkt = append(pkt, []byte("GAME_UDP_PING")...)
+	if _, err := clientUDP.Write(pkt); err != nil {
+		t.Fatalf("write udp via socks5: %v", err)
+	}
+
+	rbuf := make([]byte, 2048)
+	rn, err := clientUDP.Read(rbuf)
+	if err != nil {
+		t.Fatalf("read udp reply: %v", err)
+	}
+	host, port, hdrLen, ok := parseSOCKS5UDPPacket(rbuf[:rn])
+	if !ok || host != "127.0.0.1" || port != echoAddr.Port {
+		t.Fatalf("unexpected socks5 udp reply header: ok=%v host=%s port=%d", ok, host, port)
+	}
+	if got := string(rbuf[hdrLen:rn]); got != "ECHO:GAME_UDP_PING" {
+		t.Fatalf("unexpected udp reply payload: %q", got)
+	}
+}
+
+func TestProxyWebVPNGatewayFallbackReplay(t *testing.T) {
+	// 1. 模拟学校 WebVPN 网关：超时挂起或返回 Sangine 502
+	var webvpnHits atomic.Int32
+	mockWebVPN := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webvpnHits.Add(1)
+		if strings.Contains(r.Host, "hang-game-example-com") {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Server", "Sangine")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "502 Sangine")
+	}))
+	defer mockWebVPN.Close()
+	mockURL, _ := url.Parse(mockWebVPN.URL)
+	var mockPort int
+	_, _ = fmt.Sscanf(mockURL.Port(), "%d", &mockPort)
+
+	// 2. 模拟真实直连目标站（如游戏配置接口 POST JSON）
+	directOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "DIRECT_OK:%s:%s", r.Method, string(body))
+	}))
+	defer directOrigin.Close()
+	directAddr := strings.TrimPrefix(directOrigin.URL, "http://")
+
+	tmpDir := t.TempDir()
+	store := config.NewStore(tmpDir)
+	_, _ = store.SetTWFID("test_twfid_fallback")
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeAll
+		c.BaseDomain = "127.0.0.1"
+		c.WebVPNPort = mockPort
+		c.DirectPassthrough = true
+		c.AutoBypassTLSError = false // 验证非TLS的网关失败回退不依赖此开关
+		c.ProxyPort = 0
+		c.KeepaliveInterval = 0
+		c.AutoLoginPopup = false
+	})
+	caMgr, _ := ca.NewManager(tmpDir)
+	srv := NewServer(store, caMgr, auth.NewManager(store, nil), traffic.NewTracker())
+	srv.webvpnFallbackTr.ResponseHeaderTimeout = 150 * time.Millisecond
+	srv.SetDirectDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.HasPrefix(addr, "hang.game.example.com:") || strings.HasPrefix(addr, "bad502.game.example.com:") {
+			return net.Dial(network, directAddr)
+		}
+		return net.Dial(network, addr)
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Stop()
+
+	proxyURL, _ := url.Parse("http://" + srv.ListenAddr())
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	// 用例 A：WebVPN 网关返回头超时 -> 首包即自动直连重放且带完整 POST JSON Body
+	resp1, err := client.Post("http://hang.game.example.com/cbt/query", "application/json", strings.NewReader(`{"game":"yrzx2"}`))
+	if err != nil {
+		t.Fatalf("POST hang fallback failed: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != 200 || string(b1) != `DIRECT_OK:POST:{"game":"yrzx2"}` {
+		t.Fatalf("unexpected fallback response 1: status=%d body=%q", resp1.StatusCode, string(b1))
+	}
+
+	// 同域名第二次请求应直接命中网关直连缓存，不再触发 WebVPN 超时等待
+	hitsBefore := webvpnHits.Load()
+	resp2, err := client.Post("http://hang.game.example.com/cbt/query", "application/json", strings.NewReader(`{"game":"yrzx2_2"}`))
+	if err != nil {
+		t.Fatalf("POST cached bypass failed: %v", err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if string(b2) != `DIRECT_OK:POST:{"game":"yrzx2_2"}` || webvpnHits.Load() != hitsBefore {
+		t.Fatalf("expected cached bypass without hitting webvpn: body=%q hits=%d->%d", string(b2), hitsBefore, webvpnHits.Load())
+	}
+
+	// 用例 B：WebVPN 网关返回 Sangine 502 -> 同样自动切入直连并重放
+	resp3, err := client.Post("http://bad502.game.example.com/kv", "application/json", strings.NewReader(`{"k":1}`))
+	if err != nil {
+		t.Fatalf("POST 502 fallback failed: %v", err)
+	}
+	b3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != 200 || string(b3) != `DIRECT_OK:POST:{"k":1}` {
+		t.Fatalf("unexpected 502 fallback response: status=%d body=%q", resp3.StatusCode, string(b3))
 	}
 }
