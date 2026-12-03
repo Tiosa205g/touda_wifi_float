@@ -1,5 +1,20 @@
 # 更新日志
 
+## [v1.4.7.6] - 2026-12-03
+
+### 🆕 新功能
+- **WebVPN 全局代理插件**：集成 STU WebVPN HTTP/HTTPS 本地透明代理与 Wintun + gVisor 虚拟网卡（TUN）引擎，直接复用主程序 WebVPN 自动登录、TOTP 与 `TWFID` 同步，支持 `仅校内 + 学术` / `全局模式` / `直连模式`、独立根证书安装/卸载、局域网共享与 Clash Verge 联动
+- **轮询日志控制**：支持将代理插件后台状态轮询日志降级为 `DEBUG` 级别，并可在插件控制台及 `config.toml` 中开关禁用轮询日志
+- **Worker 日志等级支持**：`start_worker_in_thread()` 新增 `log_level` 参数支持按级别输出或抑制完成日志
+
+### 🎨 优化
+- **Clash 扩展脚本默认容灾**：`/clash-script.js` 将 `STU-WebVPN-Switch` 默认选项调整为 `STU-WebVPN-Auto`（`lazy: false`、`interval: 10`），主程序未启动或同时关闭代理与 TUN 时自动回落至 `DIRECT` 不影响正常上网；补充 `webvpn_proxy.exe` 进程直连防环，并动态同步配置的 `ProxyPort`
+- **直播流与 WebVPN JS 净化**：优化 chunked/HTTP-FLV 实时流式刷新，修复深信服误篡改 JS 字符串常量（如 B 站直播弹幕 Brotli 静态字典报错）及 `proxyLocation` 兼容问题
+
+### 🐛 修复
+- 修复 OA 查看插件已读标记问题
+- 升级 `certifi` 依赖至 `2026.10.18`
+
 ## [v1.4.7.5] - 2026-11-08
 
 ### 🆕 新功能
