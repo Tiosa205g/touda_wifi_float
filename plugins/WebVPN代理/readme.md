@@ -1,5 +1,7 @@
 # WebVPN 全局代理插件
 
+> 本插件来自于 GitHub 用户 [@easyhard007](https://github.com/easyhard007) 的贡献（基于 **STU-WebVPN4All**）。
+
 将 **STU-WebVPN4All** 本地透明代理与 TUN 虚拟网卡引擎无缝集成到 **Touda WiFi** 中：
 
 - **统一自动认证**：直接复用 Touda WiFi 已配置的 WebVPN 账号与 TOTP 动态口令自动登录并实时同步 `TWFID`；不再弹窗登录、不再重复查询校园网或开启多余托盘图标。

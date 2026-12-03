@@ -307,6 +307,7 @@ class Plugin:  # 类名必须为 Plugin，不可修改
 | `bilibili` | B站直播间链接解析播放 |
 | `汕大服务号` | 集成汕大服务号相关功能 |
 | `切换ip` | 静态地址切换，支持配置多组网络地址 |
+| `WebVPN代理` | WebVPN 全局代理插件（基于 STU-WebVPN4All 透明代理与 TUN 引擎，由 [@easyhard007](https://github.com/easyhard007) 贡献） |
 
 ## 开发
 
@@ -336,7 +337,8 @@ touda_wifi_float/
 │   ├── example/            # 示例插件
 │   ├── bilibili/           # B站直播解析插件
 │   ├── 汕大服务号/          # 汕大服务号插件
-│   └── 切换ip/             # 静态地址切换插件
+│   ├── 切换ip/             # 静态地址切换插件
+│   └── WebVPN代理/         # WebVPN 全局代理插件（由 @easyhard007 贡献）
 ├── res/                    # 资源文件
 │   └── ico/                # 图标资源
 └── .github/workflows/      # CI/CD 工作流（Nuitka 自动构建）
@@ -435,6 +437,7 @@ A:
 
 ## 💖 致谢
 
+- [@easyhard007](https://github.com/easyhard007) — 贡献 WebVPN 全局代理插件（STU-WebVPN4All）
 - [PySide6](https://www.qt.io/qt-for-python)
 - [PyQt-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets)
 - [uv](https://docs.astral.sh/uv/)

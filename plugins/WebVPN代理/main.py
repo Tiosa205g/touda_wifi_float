@@ -1,4 +1,5 @@
 # WebVPN 全局代理插件 - 集成 STU-WebVPN4All 透明代理与 TUN 引擎
+# 本插件来自于 GitHub 用户 easyhard007 (https://github.com/easyhard007) 的贡献
 # 剔除重复的校园网登录/流量查询、浏览器弹窗登录与独立托盘，复用 Touda WiFi 自动登录与设置体系
 
 import json
@@ -36,7 +37,7 @@ from ui.components.frameless_dialog import (
 
 PLUGIN_NAME = 'WebVPN全局代理'
 PLUGIN_VERSION = '1.0.0'
-PLUGIN_AUTHOR = 'tiosa'
+PLUGIN_AUTHOR = 'easyhard007 (https://github.com/easyhard007)'
 PLUGIN_PATH = Path(__file__).parent
 PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
 PROXY_EXE = PLUGIN_PATH / 'bin' / 'webvpn_proxy.exe'
@@ -745,7 +746,7 @@ class Plugin:
         try:
             return (PLUGIN_PATH / 'readme.md').read_text(encoding='utf-8')
         except Exception:
-            return 'STU WebVPN 本地透明代理与 TUN 虚拟网卡插件（已集成 Touda WiFi 自动登录）'
+            return 'STU WebVPN 本地透明代理与 TUN 虚拟网卡插件（由 https://github.com/easyhard007 贡献）'
 
     @hook
     def get_menu(self) -> list[dict]:

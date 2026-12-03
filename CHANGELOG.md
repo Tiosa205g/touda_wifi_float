@@ -3,7 +3,7 @@
 ## [v1.4.7.6] - 2026-12-03
 
 ### 🆕 新功能
-- **WebVPN 全局代理插件**：集成 STU WebVPN HTTP/HTTPS 本地透明代理与 Wintun + gVisor 虚拟网卡（TUN）引擎，直接复用主程序 WebVPN 自动登录、TOTP 与 `TWFID` 同步，支持 `仅校内 + 学术` / `全局模式` / `直连模式`、独立根证书安装/卸载、局域网共享与 Clash Verge 联动
+- **WebVPN 全局代理插件**：集成 STU WebVPN HTTP/HTTPS 本地透明代理与 Wintun + gVisor 虚拟网卡（TUN）引擎，直接复用主程序 WebVPN 自动登录、TOTP 与 `TWFID` 同步，支持 `仅校内 + 学术` / `全局模式` / `直连模式`、独立根证书安装/卸载、局域网共享与 Clash Verge 联动（来自于 [@easyhard007](https://github.com/easyhard007) 的贡献）
 - **轮询日志控制**：支持将代理插件后台状态轮询日志降级为 `DEBUG` 级别，并可在插件控制台及 `config.toml` 中开关禁用轮询日志
 - **Worker 日志等级支持**：`start_worker_in_thread()` 新增 `log_level` 参数支持按级别输出或抑制完成日志
 
