@@ -5,6 +5,7 @@ import requests
 from pathlib import Path
 
 from plugin_sdk import PluginSDK, PluginMenu
+from src.touda import run_bg
 
 PLUGIN_NAME = 'B站直播解析'
 PLUGIN_VERSION = '1.0.1'
@@ -30,6 +31,7 @@ class Plugin:
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
+        self._parsing = False
         return True
 
     @hook
@@ -86,6 +88,10 @@ class Plugin:
         return urls
 
     def parse_bilibili(self):
+        if self._parsing:
+            self.sdk.logger_info("正在解析B站直播，请勿重复点击")
+            return
+
         if not self.api.webvpn.twfid:
             self.sdk.logger_error("未登录WebVPN，无法使用B站直播解析")
             self.sdk.show_message("B站直播解析", "未登录WebVPN，无法使用B站直播解析")
@@ -104,37 +110,44 @@ class Plugin:
             return
 
         self.sdk.logger_info(f"正在解析: {link}")
+        self._parsing = True
 
-        # 确保WebVPN已登录
-        try:
+        def job():
+            # 确保WebVPN已登录（在后台线程执行，避免阻塞 UI）
             self.api.webvpn.autoLogin()
-        except Exception as e:
-            self.sdk.logger_error(f"WebVPN自动登录失败: {e}")
-            self.sdk.show_message("B站直播解析", f"WebVPN自动登录失败: {e}")
-            return
+            return self._get_live_urls(link)
 
-        urls = self._get_live_urls(link)
-        if not urls:
-            self.sdk.logger_error("未获取到直播流地址")
-            self.sdk.show_message("B站直播解析", "未获取到直播流地址，请确认链接是有效的B站直播间")
-            return
+        def on_done(result):
+            self._parsing = False
+            if isinstance(result, Exception):
+                self.sdk.logger_error(f"WebVPN自动登录或解析失败: {result}")
+                self.sdk.show_message("B站直播解析", f"解析失败: {result}")
+                return
 
-        # 构建简短选择列表
-        short_urls = []
-        hash_map = {}
-        for i, x in enumerate(urls):
-            label = x[:30] + f"...{i}"
-            short_urls.append(label)
-            hash_map[label] = x
+            urls = result or []
+            if not urls:
+                self.sdk.logger_error("未获取到直播流地址")
+                self.sdk.show_message("B站直播解析", "未获取到直播流地址，请确认链接是有效的B站直播间")
+                return
 
-        item = self.sdk.show_input_list("选择视频地址", "请选择直播源", short_urls)
-        if item:
-            raw_url = hash_map[item]
-            final_url = (
-                "http://hlsplayer-net-s.webvpn.stu.edu.cn:8118/embed?type=m3u8&src="
-                + raw_url
-            )
-            import webbrowser
-            webbrowser.open(final_url)
-            self.sdk.logger_info(f"已打开直播: {item}")
+            # 构建简短选择列表
+            short_urls = []
+            hash_map = {}
+            for i, x in enumerate(urls):
+                label = x[:30] + f"...{i}"
+                short_urls.append(label)
+                hash_map[label] = x
+
+            item = self.sdk.show_input_list("选择视频地址", "请选择直播源", short_urls)
+            if item:
+                raw_url = hash_map[item]
+                final_url = (
+                    "http://hlsplayer-net-s.webvpn.stu.edu.cn:8118/embed?type=m3u8&src="
+                    + raw_url
+                )
+                import webbrowser
+                webbrowser.open(final_url)
+                self.sdk.logger_info(f"已打开直播: {item}")
+
+        run_bg(job, "B站直播解析", on_done)
 

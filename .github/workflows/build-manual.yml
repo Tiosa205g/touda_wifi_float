@@ -1,0 +1,127 @@
+name: Manual Build (No Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (tag/branch) to build'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup UV
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        env:
+          UV_INDEX_URL: https://pypi.org/simple
+        shell: pwsh
+        run: uv sync --extra dev
+
+      - name: Python syntax check
+        run: uv run python -m compileall . -q -x '\.venv|__pycache__|output'
+
+      - name: Setup MSVC compiler environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Auto-detect plugin dependencies
+        shell: pwsh
+        run: |
+          uv run python scripts/gen_nuitka_plugin_deps.py > nuitka_plugin_deps.txt
+          Get-Content nuitka_plugin_deps.txt
+
+      - name: Extract version from ref or main.py
+        shell: pwsh
+        id: get_version
+        run: |
+          $inputRef = "${{ github.event.inputs.ref }}"
+          if ($inputRef -match '^v?(\d+(?:\.\d+)+)$') {
+            $ver = $Matches[1]
+          } else {
+            $line = Select-String -Path main.py -Pattern '^VERSION\s*=\s*"(.*)"'
+            $ver = $line.Matches.Groups[1].Value -replace '^v', ''
+          }
+          # 确保是 a.b.c.d 格式（Nuitka 要求）
+          $parts = $ver.Split('.')
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $fileVer = $parts[0..3] -join '.'
+          "NUITKA_VERSION=$fileVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Version: $fileVer"
+
+      - name: Compile with Nuitka
+        shell: pwsh
+        run: |
+          $extras = @()
+          Get-Content nuitka_plugin_deps.txt | ForEach-Object { $extras += $_ }
+          uv run nuitka @extras `
+            --onefile --standalone `
+            --jobs=3 --lto=no `
+            --assume-yes-for-downloads `
+            --output-dir=output `
+            --windows-disable-console `
+            --windows-icon-from-ico=res/ico/favicon.ico `
+            --enable-plugin=pyside6 --include-qt-plugins=sensible,styles `
+            --include-data-dir=res/ico=res/ico `
+            --follow-imports `
+            --remove-output `
+            --show-memory `
+            --company-name="Tiosa" `
+            --product-name="Touda WiFi Float" `
+            --file-description="汕大校园网工具 - 悬浮球版" `
+            --file-version="$env:NUITKA_VERSION" `
+            --product-version="$env:NUITKA_VERSION" `
+            --copyright="Copyright (c) 2025-2026 Tiosa. All rights reserved." `
+            main.py
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'plugins/WebVPN代理/go_core/go.mod'
+
+      - name: Build WebVPN proxy core
+        shell: pwsh
+        run: |
+          Push-Location "plugins/WebVPN代理/go_core"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          New-Item -ItemType Directory -Force -Path "../bin" | Out-Null
+          go build -buildvcs=false -ldflags="-H windowsgui" -o "../bin/webvpn_proxy.exe" ./cmd/stu-webvpn
+          Pop-Location
+
+      - name: Prepare build artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/plugins -Force
+          Copy-Item output/main.exe dist/
+          Copy-Item res dist/ -Recurse -Force
+          Copy-Item plugins/plugin_sdk.py dist/plugins/
+          Get-ChildItem plugins -Directory | Where-Object { $_.Name -ne 'example' } | ForEach-Object {
+            $dest = "dist/plugins/$($_.Name)"
+            Copy-Item $_.FullName $dest -Recurse -Force
+          }
+          Remove-Item "dist/plugins/WebVPN代理/go_core" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "dist/plugins/WebVPN代理/build.ps1", "dist/plugins/WebVPN代理/build.bat" -Force -ErrorAction SilentlyContinue
+          Get-ChildItem dist -Directory -Recurse -Filter __pycache__ | Remove-Item -Recurse -Force
+
+      - name: Upload manual build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: touda-wifi-float-manual-build
+          path: dist/

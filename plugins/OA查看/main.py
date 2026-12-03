@@ -850,11 +850,11 @@ class NoticeDetailDialog(FramelessDialog):
         self.add_content(self.status_label, 0)
 
         # ── 按钮 ──
-        btn_open = PushButton(FIF.GLOBE, '打开原页面', self._outer)
-        btn_open.clicked.connect(self.open_original)
+        self.btn_open = PushButton(FIF.GLOBE, '打开原页面', self._outer)
+        self.btn_open.clicked.connect(self.open_original)
         btn_close = PushButton('关闭', self._outer)
         btn_close.clicked.connect(self.reject)
-        self.add_buttons(btn_close, btn_open)
+        self.add_buttons(btn_close, self.btn_open)
 
         self._load()
 
@@ -991,13 +991,33 @@ class NoticeDetailDialog(FramelessDialog):
             self,
         )
         url = OA_DETAIL_FMT.format(self.docid)
-        if use_vpn:
+        if not use_vpn:
+            webbrowser.open(url)
+            return
+
+        self.btn_open.setEnabled(False)
+        self._set_status('正在登录 WebVPN…')
+        plugin = self.plugin
+
+        def job():
+            plugin.api.webvpn.autoLogin()
+            return plugin.api.webvpn.create_url(url)
+
+        def done(result):
+            if self._closed:
+                return
             try:
-                self.plugin.api.webvpn.autoLogin()
-                url = self.plugin.api.webvpn.create_url(url)
-            except Exception as e:
-                self.plugin.sdk.logger_error(f'WebVPN 打开失败，改用直连: {e}')
-        webbrowser.open(url)
+                self.btn_open.setEnabled(True)
+            except RuntimeError:
+                pass
+            self._set_status('')
+            if isinstance(result, Exception):
+                plugin.sdk.logger_error(f'WebVPN 打开失败，改用直连: {result}')
+                webbrowser.open(url)
+            else:
+                webbrowser.open(result)
+
+        plugin._run_bg(job, 'oa_open_webvpn', done)
 
 
 # =========================================================================

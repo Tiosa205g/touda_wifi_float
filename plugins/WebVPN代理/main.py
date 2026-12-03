@@ -656,21 +656,37 @@ class WebVPNProxyDialog(FramelessDialog):
         self.plugin.open_web_panel()
 
     def _export_clash_script(self):
-        ok, content, err = self.plugin.download_clash_script()
-        if not ok:
-            _toast('error', '获取失败', err, parent=self, logger=self.plugin.api.logger)
+        if self._busy:
             return
-        save_path, _ = QFileDialog.getSaveFileName(
-            self, '保存 Clash Verge 全局扩展脚本',
-            'clash_verge_override.js', 'JavaScript (*.js)',
-        )
-        if not save_path:
-            return
-        try:
-            Path(save_path).write_text(content, encoding='utf-8')
-            _toast('success', '导出成功', f'已保存到 {save_path}', parent=self, logger=self.plugin.api.logger)
-        except Exception as e:
-            _toast('error', '写入失败', str(e), parent=self, logger=self.plugin.api.logger)
+        self._busy = True
+
+        def done(res):
+            self._busy = False
+            if isinstance(res, Exception):
+                _toast('error', '获取失败', str(res), parent=self, logger=self.plugin.api.logger)
+                return
+            ok, content, err = res
+            if not ok:
+                _toast('error', '获取失败', err, parent=self, logger=self.plugin.api.logger)
+                return
+            try:
+                if not self.isVisible():
+                    return
+            except RuntimeError:
+                return
+            save_path, _ = QFileDialog.getSaveFileName(
+                self, '保存 Clash Verge 全局扩展脚本',
+                'clash_verge_override.js', 'JavaScript (*.js)',
+            )
+            if not save_path:
+                return
+            try:
+                Path(save_path).write_text(content, encoding='utf-8')
+                _toast('success', '导出成功', f'已保存到 {save_path}', parent=self, logger=self.plugin.api.logger)
+            except Exception as e:
+                _toast('error', '写入失败', str(e), parent=self, logger=self.plugin.api.logger)
+
+        _run_bg(self.plugin.download_clash_script, '获取Clash扩展脚本', done)
 
     def _copy_pac_url(self):
         url = f'http://127.0.0.1:{self.plugin.control_port}/proxy.pac'
@@ -706,6 +722,7 @@ class Plugin:
         self._poll_timer: Optional[QTimer] = None
         self._twfid_connected = False
         self._poll_busy = False
+        self._stop_requested = False
 
         self._reload_cfg()
         self._data_dir = os.path.join(api.CFG_DIR, 'webvpn_proxy')
@@ -807,12 +824,12 @@ class Plugin:
 
     @hook
     def on_disable(self):
-        self._cleanup()
+        self._cleanup(fast=False)
         self.sdk.logger_info('插件已禁用并清理代理服务')
 
     @hook
     def on_exit(self):
-        self._cleanup()
+        self._cleanup(fast=True)
 
     def apply_settings(self):
         """通用 config.toml 编辑器保存后的热应用回调"""
@@ -851,7 +868,8 @@ class Plugin:
         self.enable_poll_log = bool(enabled)
         return True, '已开启轮询调试日志 (DEBUG)' if enabled else '已禁用状态轮询日志'
 
-    def _cleanup(self):
+    def _cleanup(self, fast: bool = False):
+        self._stop_requested = True
         if self._poll_timer is not None:
             try:
                 self._poll_timer.stop()
@@ -879,13 +897,44 @@ class Plugin:
                 pass
             self._dialog = None
 
-        self.stop_daemon()
-        if self._callback_srv is not None:
-            self._callback_srv.stop()
-        try:
-            self._http.close()
-        except Exception:
-            pass
+        callback_srv = self._callback_srv
+        self._callback_srv = None
+
+        if fast:
+            # 程序退出路径：短超时清理，不等待耗时的后台锁或轮询，防止界面卡死
+            self._stop_daemon_fast()
+            if callback_srv is not None:
+                threading.Thread(
+                    target=callback_srv.stop,
+                    name='WebVPNProxyCallbackStop',
+                    daemon=True,
+                ).start()
+            try:
+                self._http.close()
+            except Exception:
+                pass
+        else:
+            # 禁用插件路径：将停止守护进程与回调服务放到后台线程，避免阻塞设置界面
+            def bg_cleanup():
+                try:
+                    self.stop_daemon()
+                except Exception:
+                    pass
+                if callback_srv is not None:
+                    try:
+                        callback_srv.stop()
+                    except Exception:
+                        pass
+                try:
+                    self._http.close()
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=bg_cleanup,
+                name='WebVPNProxyDisableCleanup',
+                daemon=True,
+            ).start()
 
     @staticmethod
     def is_admin() -> bool:
@@ -910,11 +959,14 @@ class Plugin:
 
     def start_daemon(self) -> tuple[bool, str]:
         with self._daemon_lock:
+            if self._stop_requested:
+                return False, '插件已停止'
             if self.fetch_status() is not None:
                 return True, '代理内核已在运行'
             if not PROXY_EXE.exists():
                 return False, f'缺少内核程序 {PROXY_EXE}'
 
+            cb_url = self._callback_srv.url if self._callback_srv is not None else ''
             cmd = [
                 str(PROXY_EXE),
                 '--data-dir', self._data_dir,
@@ -922,7 +974,7 @@ class Plugin:
                 '--control-port', str(self.control_port),
                 '--parent-pid', str(os.getpid()),
                 '--control-token', self._control_token,
-                '--auth-callback-url', self._callback_srv.url,
+                '--auth-callback-url', cb_url,
             ]
             twfid = getattr(self.api.webvpn, 'twfid', '') or ''
             if twfid:
@@ -941,7 +993,11 @@ class Plugin:
                 return False, f'启动失败: {e}'
 
             for _ in range(25):
+                if self._stop_requested:
+                    return False, '启动已取消'
                 time.sleep(0.15)
+                if self._stop_requested:
+                    return False, '启动已取消'
                 st = self.fetch_status()
                 if st is not None:
                     self.sdk.logger_info(f'代理内核已启动 (控制面板 http://127.0.0.1:{self.control_port}/)')
@@ -950,6 +1006,40 @@ class Plugin:
                     break
 
             return False, '代理内核启动超时或端口被占用，请检查 config/webvpn_proxy/proxy.log'
+
+    def _stop_daemon_fast(self):
+        """退出时使用的快速停止：不无限等待后台启动锁或长达数十秒的轮询"""
+        try:
+            self._http.post(
+                self._ctrl_url('/shutdown'),
+                headers={
+                    'X-Control-Token': self._control_token,
+                    'Connection': 'close',
+                },
+                timeout=0.5,
+            )
+        except Exception:
+            pass
+
+        acquired = self._daemon_lock.acquire(timeout=0.2)
+        try:
+            proc = self._proc
+            if proc is not None:
+                try:
+                    proc.wait(timeout=0.6)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                self._proc = None
+        finally:
+            if acquired:
+                self._daemon_lock.release()
+        self._set_cached_status(None)
 
     def stop_daemon(self) -> tuple[bool, str]:
         with self._daemon_lock:
@@ -1099,7 +1189,11 @@ class Plugin:
             if data.get('elevating'):
                 # 等待提权后的新实例重新上线
                 for _ in range(30):
+                    if self._stop_requested:
+                        return False, '已停止'
                     time.sleep(0.3)
+                    if self._stop_requested:
+                        return False, '已停止'
                     if self.fetch_status() is not None:
                         return True, 'TUN 内核已提权并上线'
                 return False, '等待提权内核启动超时（可能取消了 UAC 授权）'

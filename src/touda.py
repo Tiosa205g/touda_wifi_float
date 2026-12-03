@@ -5,13 +5,40 @@ import pyotp
 import requests
 import re
 
-from PySide6.QtCore import Signal, QObject
+from PySide6.QtCore import Signal, QObject, QThread, Qt
+from PySide6.QtWidgets import QApplication
 from lxml import etree
 
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from src.logging_config import logger
+
+
+# 持有运行中的后台线程与中继对象引用，避免调用方未保存返回值导致 QThread/Relay 被提前 GC
+_ACTIVE_BG_TASKS: set[tuple] = set()
+_ACTIVE_RELAYS: set[QObject] = set()
+
+
+class _CallbackRelay(QObject):
+    """将后台线程结果安全转发回主线程执行普通 Python 回调"""
+
+    def __init__(self, cb):
+        super().__init__()
+        app = QApplication.instance()
+        if app is not None and self.thread() is not app.thread():
+            self.moveToThread(app.thread())
+        self._cb = cb
+        _ACTIVE_RELAYS.add(self)
+
+    def on_done(self, result):
+        cb, self._cb = self._cb, None
+        try:
+            if cb is not None:
+                cb(result)
+        finally:
+            _ACTIVE_RELAYS.discard(self)
+            self.deleteLater()
 
 
 class Worker(QObject):
@@ -43,9 +70,6 @@ class Worker(QObject):
         self.finished.emit(ret)
 
 
-from PySide6.QtCore import QThread
-
-
 def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None, log_level=logging.INFO):
     """创建并启动后台线程执行 callable_func，自动管理线程/Worker 生命周期。
 
@@ -72,7 +96,23 @@ def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None, 
     worker.finished.connect(worker.deleteLater)
     worker.finished.connect(thread.quit)
     thread.finished.connect(thread.deleteLater)
+
+    ref = (thread, worker)
+    _ACTIVE_BG_TASKS.add(ref)
+    thread.finished.connect(lambda r=ref: _ACTIVE_BG_TASKS.discard(r))
+
     thread.start()
+    return thread, worker
+
+
+def run_bg(callable_func, name_prefix="task", on_finished=None, log_level=logging.INFO):
+    """在后台线程执行任务，并确保普通 Python 回调通过 QueuedConnection 回到主线程执行。"""
+    if on_finished is None:
+        return start_worker_in_thread(callable_func, name_prefix, log_level=log_level)
+
+    relay = _CallbackRelay(on_finished)
+    thread, worker = start_worker_in_thread(callable_func, name_prefix, log_level=log_level)
+    worker.finished.connect(relay.on_done, Qt.QueuedConnection)
     return thread, worker
 
 

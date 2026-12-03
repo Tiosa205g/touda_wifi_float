@@ -18,6 +18,7 @@ from pathlib import Path
 from datetime import datetime
 
 from src.logging_config import logger
+from src.touda import run_bg
 
 from plugin_sdk import PluginSDK, PluginMenu
 
@@ -51,9 +52,10 @@ hook = pluggy.HookimplMarker("toudawifi")
 # =========================================================================
 # 网络工具函数
 # =========================================================================
-def _run_cmd(cmd: list[str]) -> str:
+def _run_cmd(cmd: list[str], timeout: float = 8.0) -> str:
     try:
         r = subprocess.run(cmd, capture_output=True, text=False,
+                           timeout=timeout,
                            creationflags=subprocess.CREATE_NO_WINDOW)
         raw = (r.stdout or b'') + (r.stderr or b'')
         for enc in ('utf-8', 'gbk', 'cp936'):
@@ -62,6 +64,9 @@ def _run_cmd(cmd: list[str]) -> str:
             except (UnicodeDecodeError, LookupError):
                 continue
         return raw.decode('utf-8', errors='replace').strip()
+    except subprocess.TimeoutExpired:
+        logger.warning(f'[{PLUGIN_NAME}] 命令执行超时: {cmd}')
+        return ''
     except FileNotFoundError:
         return ''
 
@@ -196,6 +201,7 @@ def _ping_ip(ip: str, timeout: int = 200) -> tuple[str, bool]:
         r = subprocess.run(
             ['ping', '-n', '1', '-w', str(timeout), ip],
             capture_output=True, text=True, encoding='gbk',
+            timeout=max(1.0, timeout / 1000.0 + 1.5),
             creationflags=subprocess.CREATE_NO_WINDOW
         )
         return ip, r.returncode == 0
@@ -515,6 +521,7 @@ class _FramelessDialog(QDialog):
         self._is_dragging = False
         self._drag_start = QPoint()
         self._placed = False
+        self._closed = False
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -653,6 +660,18 @@ class _FramelessDialog(QDialog):
         self._is_dragging = False
         event.accept()
 
+    def reject(self):
+        self._closed = True
+        super().reject()
+
+    def accept(self):
+        self._closed = True
+        super().accept()
+
+    def closeEvent(self, event):
+        self._closed = True
+        super().closeEvent(event)
+
 
 # =========================================================================
 # 适配器信息卡片
@@ -705,29 +724,23 @@ class NetworkInfoDialog(_FramelessDialog):
         super().__init__(parent=parent, title='所有网络适配器')
         self.resize(572, 446)
 
-        adapters = get_adapters()
-
         # 副标题
-        subtitle = BodyLabel(f'共 {len(adapters)} 个适配器')
-        subtitle.setStyleSheet(f'color: {_text_secondary()}; margin-bottom: 4px;')
-        self._content_layout.addWidget(subtitle)
+        self._subtitle = BodyLabel('正在查询网络适配器…')
+        self._subtitle.setStyleSheet(f'color: {_text_secondary()}; margin-bottom: 4px;')
+        self._content_layout.addWidget(self._subtitle)
 
         # 卡片列表
         scroll_widget = QWidget()
         scroll_widget.setStyleSheet('background: transparent;')
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setContentsMargins(0, 0, 0, 0)
-        scroll_layout.setSpacing(8)
+        self._scroll_layout = QVBoxLayout(scroll_widget)
+        self._scroll_layout.setContentsMargins(0, 0, 0, 0)
+        self._scroll_layout.setSpacing(8)
 
-        if not adapters:
-            empty = BodyLabel('未检测到网络适配器')
-            empty.setStyleSheet(f'color: {_text_secondary()}; padding: 20px;')
-            empty.setAlignment(Qt.AlignCenter)
-            scroll_layout.addWidget(empty)
-        else:
-            for a in adapters:
-                scroll_layout.addWidget(_AdapterCard(a))
-        scroll_layout.addStretch()
+        loading_lbl = BodyLabel('正在获取网络适配器信息…')
+        loading_lbl.setStyleSheet(f'color: {_text_secondary()}; padding: 20px;')
+        loading_lbl.setAlignment(Qt.AlignCenter)
+        self._scroll_layout.addWidget(loading_lbl)
+        self._scroll_layout.addStretch()
 
         scroll = QScrollArea()
         scroll.setWidget(scroll_widget)
@@ -748,6 +761,32 @@ class NetworkInfoDialog(_FramelessDialog):
         btn_row.addWidget(btn_ok)
         self._content_layout.addLayout(btn_row)
 
+        run_bg(get_adapters, '获取网络适配器', self._on_adapters_loaded)
+
+    def _on_adapters_loaded(self, result):
+        if self._closed:
+            return
+        adapters = [] if isinstance(result, Exception) else (result or [])
+        try:
+            self._subtitle.setText(f'共 {len(adapters)} 个适配器')
+            while self._scroll_layout.count():
+                item = self._scroll_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+
+            if not adapters:
+                empty = BodyLabel('未检测到网络适配器')
+                empty.setStyleSheet(f'color: {_text_secondary()}; padding: 20px;')
+                empty.setAlignment(Qt.AlignCenter)
+                self._scroll_layout.addWidget(empty)
+            else:
+                for a in adapters:
+                    self._scroll_layout.addWidget(_AdapterCard(a))
+            self._scroll_layout.addStretch()
+        except RuntimeError:
+            pass
+
 
 # =========================================================================
 # 适配器选择对话框
@@ -757,25 +796,11 @@ class AdapterSelectDialog(_FramelessDialog):
                  ok_text: str = '开始扫描', ok_icon=None, parent=None):
         super().__init__(parent=parent, title=title)
         self.resize(452, 226)
+        self._adapters: list[dict] = []
 
         self.combo = ComboBox()
-        self._adapters = [a for a in get_adapters() if a['ip']]
-        if not self._adapters:
-            self._adapters = get_adapters()
-
-        for a in self._adapters:
-            text = a['name']
-            if a['ip']:
-                text += f'  ({a["ip"]})'
-            self.combo.addItem(text)
-
-        preferred = _get_preferred_adapter_name()
-        if preferred:
-            for i, a in enumerate(self._adapters):
-                if a['name'] == preferred:
-                    self.combo.setCurrentIndex(i)
-                    break
-
+        self.combo.addItem('正在加载网络适配器…')
+        self.combo.setEnabled(False)
         self._content_layout.addWidget(self.combo)
 
         tip_label = BodyLabel(tip)
@@ -787,12 +812,47 @@ class AdapterSelectDialog(_FramelessDialog):
         btn_layout = QHBoxLayout()
         btn_cancel = PushButton('取消')
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = PrimaryPushButton(ok_icon or FIF.SEARCH, ok_text)
-        btn_ok.clicked.connect(self.accept)
+        self._btn_ok = PrimaryPushButton(ok_icon or FIF.SEARCH, ok_text)
+        self._btn_ok.setEnabled(False)
+        self._btn_ok.clicked.connect(self.accept)
         btn_layout.addStretch()
         btn_layout.addWidget(btn_cancel)
-        btn_layout.addWidget(btn_ok)
+        btn_layout.addWidget(self._btn_ok)
         self._content_layout.addLayout(btn_layout)
+
+        run_bg(get_adapters, '加载适配器列表', self._on_adapters_loaded)
+
+    def _on_adapters_loaded(self, result):
+        if self._closed:
+            return
+        raw = [] if isinstance(result, Exception) else (result or [])
+        adapters = [a for a in raw if a['ip']] or raw
+        self._adapters = adapters
+        try:
+            self.combo.clear()
+            if not adapters:
+                self.combo.addItem('未检测到网络适配器')
+                self.combo.setEnabled(False)
+                self._btn_ok.setEnabled(False)
+                return
+
+            for a in adapters:
+                text = a['name']
+                if a['ip']:
+                    text += f'  ({a["ip"]})'
+                self.combo.addItem(text)
+
+            preferred = _get_preferred_adapter_name()
+            if preferred:
+                for i, a in enumerate(adapters):
+                    if a['name'] == preferred:
+                        self.combo.setCurrentIndex(i)
+                        break
+
+            self.combo.setEnabled(True)
+            self._btn_ok.setEnabled(True)
+        except RuntimeError:
+            pass
 
     def selected_adapter(self) -> dict | None:
         idx = self.combo.currentIndex()
@@ -1127,12 +1187,8 @@ class ManualIpDialog(_FramelessDialog):
         lbl1 = BodyLabel('网络适配器:')
         lbl1.setFixedWidth(80)
         self.combo_adapter = ComboBox()
-        self._all_adapters = get_adapters()
-        for a in self._all_adapters:
-            self.combo_adapter.addItem(a['name'])
-        idx = self.combo_adapter.findText(adapter['name'])
-        if idx >= 0:
-            self.combo_adapter.setCurrentIndex(idx)
+        self._all_adapters = [adapter]
+        self.combo_adapter.addItem(adapter['name'])
         self.combo_adapter.currentIndexChanged.connect(self._on_adapter_changed)
         row1.addWidget(lbl1)
         row1.addWidget(self.combo_adapter, stretch=1)
@@ -1185,6 +1241,26 @@ class ManualIpDialog(_FramelessDialog):
         btn_layout.addWidget(self.btn_apply)
         self._content_layout.addLayout(btn_layout)
 
+        self._applying = False
+        run_bg(get_adapters, '刷新适配器列表', self._on_adapters_loaded)
+
+    def _on_adapters_loaded(self, result):
+        if self._closed or isinstance(result, Exception) or not result:
+            return
+        try:
+            cur_name = self.combo_adapter.currentText()
+            self._all_adapters = result
+            self.combo_adapter.blockSignals(True)
+            self.combo_adapter.clear()
+            for a in self._all_adapters:
+                self.combo_adapter.addItem(a['name'])
+            idx = self.combo_adapter.findText(cur_name)
+            if idx >= 0:
+                self.combo_adapter.setCurrentIndex(idx)
+            self.combo_adapter.blockSignals(False)
+        except RuntimeError:
+            pass
+
     def _on_adapter_changed(self, index: int):
         if 0 <= index < len(self._all_adapters):
             a = self._all_adapters[index]
@@ -1193,6 +1269,8 @@ class ManualIpDialog(_FramelessDialog):
             self.edit_gateway.setText(a['gateway'] or '')
 
     def _apply(self):
+        if self._applying:
+            return
         adapter_name = self.combo_adapter.currentText()
         ip = self.edit_ip.text().strip()
         mask = self.edit_mask.text().strip()
@@ -1202,12 +1280,35 @@ class ManualIpDialog(_FramelessDialog):
             InfoBar.warning(title='输入错误', content='IP 地址和子网掩码不能为空', parent=self)
             return
 
-        ok, msg = set_static_ip(adapter_name, ip, mask, gateway)
-        if ok:
-            _set_preferred_adapter_name(adapter_name)
-            self.accept()
-        else:
-            InfoBar.error(title='设置失败', content=msg, parent=self, duration=4000)
+        self._applying = True
+        self.btn_apply.setEnabled(False)
+        self.btn_apply.setText('应用中…')
+        self.btn_cancel.setEnabled(False)
+
+        def job():
+            return set_static_ip(adapter_name, ip, mask, gateway)
+
+        def on_done(result):
+            self._applying = False
+            if self._closed:
+                return
+            try:
+                self.btn_apply.setEnabled(True)
+                self.btn_apply.setText('应用')
+                self.btn_cancel.setEnabled(True)
+            except RuntimeError:
+                return
+            if isinstance(result, Exception):
+                InfoBar.error(title='设置失败', content=str(result), parent=self, duration=4000)
+                return
+            ok, msg = result
+            if ok:
+                _set_preferred_adapter_name(adapter_name)
+                self.accept()
+            else:
+                InfoBar.error(title='设置失败', content=msg, parent=self, duration=4000)
+
+        run_bg(job, '设置静态IP', on_done)
 
 
 # =========================================================================
@@ -1281,16 +1382,13 @@ class DdnsConfigDialog(_FramelessDialog):
         r6_lbl = BodyLabel('关联适配器:')
         r6_lbl.setFixedWidth(110)
         self.combo_adapter = ComboBox()
-        adapters = get_adapters()
-        self._ddns_adapters = [a for a in adapters if a['ip']] or adapters
-        for a in self._ddns_adapters:
-            self.combo_adapter.addItem(a['name'])
-        preferred = _get_preferred_adapter_name()
-        if preferred:
-            for i, a in enumerate(self._ddns_adapters):
-                if a['name'] == preferred:
-                    self.combo_adapter.setCurrentIndex(i)
-                    break
+        self._ddns_adapters = []
+        ddns_init = _get_ddns_config()
+        saved_adapter = ddns_init.get('adapter_name', '') or _get_preferred_adapter_name()
+        if saved_adapter:
+            self.combo_adapter.addItem(saved_adapter)
+        else:
+            self.combo_adapter.addItem('正在加载适配器…')
         r6.addWidget(r6_lbl)
         r6.addWidget(self.combo_adapter, stretch=1)
         form.addLayout(r6)
@@ -1322,6 +1420,7 @@ class DdnsConfigDialog(_FramelessDialog):
         self._content_layout.addWidget(self.status_card)
 
         self._load_config()
+        run_bg(get_adapters, 'DDNS加载适配器', self._on_adapters_loaded)
 
         self._content_layout.addStretch()
 
@@ -1357,6 +1456,25 @@ class DdnsConfigDialog(_FramelessDialog):
                 f"域名: {ddns.get('rr', '@')}.{ddns.get('domain', '')}  |  类型: {ddns.get('type', 'A')}"
             )
 
+    def _on_adapters_loaded(self, result):
+        if self._closed or isinstance(result, Exception):
+            return
+        adapters = result or []
+        self._ddns_adapters = [a for a in adapters if a['ip']] or adapters
+        ddns = _get_ddns_config()
+        target = ddns.get('adapter_name', '') or _get_preferred_adapter_name()
+        try:
+            self.combo_adapter.clear()
+            for a in self._ddns_adapters:
+                self.combo_adapter.addItem(a['name'])
+            if target:
+                for i in range(self.combo_adapter.count()):
+                    if self.combo_adapter.itemText(i) == target:
+                        self.combo_adapter.setCurrentIndex(i)
+                        break
+        except RuntimeError:
+            pass
+
     def _test_connection(self):
         ak_id = self.edit_ak_id.text().strip()
         ak_secret = self.edit_ak_secret.text().strip()
@@ -1369,23 +1487,31 @@ class DdnsConfigDialog(_FramelessDialog):
         self.btn_test.setText('测试中…')
         self.status_label.setText('状态: 正在测试…')
         self.status_detail.setText('正在连接阿里云 DNS API…')
-        QTimer.singleShot(100, lambda: self._do_test(ak_id, ak_secret, domain))
 
-    def _do_test(self, ak_id, ak_secret, domain):
-        try:
-            records = ddns_get_records(ak_id, ak_secret, domain)
-            if records:
-                self.status_label.setText('✅ 连接成功')
-                self.status_detail.setText(f'找到 {len(records)} 条 DNS 记录')
-            else:
-                self.status_label.setText('✅ 连接成功（无记录）')
-                self.status_detail.setText('域名验证通过，但没有找到当前类型的记录')
-        except Exception as e:
-            self.status_label.setText('❌ 连接失败')
-            self.status_detail.setText(str(e)[:100])
-        finally:
-            self.btn_test.setEnabled(True)
-            self.btn_test.setText('测试连接')
+        def job():
+            return ddns_get_records(ak_id, ak_secret, domain)
+
+        def on_done(result):
+            if self._closed:
+                return
+            try:
+                if isinstance(result, Exception):
+                    self.status_label.setText('❌ 连接失败')
+                    self.status_detail.setText(str(result)[:100])
+                elif result:
+                    self.status_label.setText('✅ 连接成功')
+                    self.status_detail.setText(f'找到 {len(result)} 条 DNS 记录')
+                else:
+                    self.status_label.setText('✅ 连接成功（无记录）')
+                    self.status_detail.setText('域名验证通过，但没有找到当前类型的记录')
+            finally:
+                try:
+                    self.btn_test.setEnabled(True)
+                    self.btn_test.setText('测试连接')
+                except RuntimeError:
+                    pass
+
+        run_bg(job, 'DDNS测试连接', on_done)
 
     def _save(self):
         ak_id = self.edit_ak_id.text().strip()
@@ -1499,52 +1625,68 @@ class DdnsStatusDialog(_FramelessDialog):
         ddns = _get_ddns_config()
         adapter_name = ddns.get('adapter_name', '')
         self.ip_label.setText('内网 IP: 查询中…')
-        QTimer.singleShot(100, lambda: self._do_refresh_ip(adapter_name))
 
-    def _do_refresh_ip(self, adapter_name):
-        ip = get_current_ip(adapter_name)
-        if ip:
-            self.ip_label.setText(f'内网 IP: {ip}')
-            self._current_ip = ip
-            self.ip_detail.setText(
-                f'适配器: {adapter_name or "自动选择"}  |  {datetime.now().strftime("%H:%M:%S")}'
-            )
-        else:
-            self.ip_label.setText('内网 IP: 获取失败')
-            self._current_ip = None
-            self.ip_detail.setText('无法获取适配器 IP，请检查网络连接')
+        def on_done(result):
+            if self._closed:
+                return
+            ip = None if isinstance(result, Exception) else result
+            try:
+                if ip:
+                    self.ip_label.setText(f'内网 IP: {ip}')
+                    self._current_ip = ip
+                    self.ip_detail.setText(
+                        f'适配器: {adapter_name or "自动选择"}  |  {datetime.now().strftime("%H:%M:%S")}'
+                    )
+                else:
+                    self.ip_label.setText('内网 IP: 获取失败')
+                    self._current_ip = None
+                    self.ip_detail.setText('无法获取适配器 IP，请检查网络连接')
+            except RuntimeError:
+                pass
+
+        run_bg(lambda: get_current_ip(adapter_name), 'DDNS获取内网IP', on_done)
 
     def _refresh_dns_records(self):
         ddns = _get_ddns_config()
         if not ddns.get('access_key_id'):
             self.record_text.setText('未配置认证信息')
             return
-        QTimer.singleShot(100, lambda: self._do_fetch_records(ddns))
+        self.record_text.setText('正在查询 DNS 记录…')
 
-    def _do_fetch_records(self, ddns):
-        try:
-            records = ddns_get_records(
+        def job():
+            return ddns_get_records(
                 ddns['access_key_id'], ddns['access_key_secret'],
                 ddns['domain'], ddns.get('rr', ''), ddns.get('type', 'A'),
             )
-            if records:
-                lines = []
-                for r in records[:5]:
-                    val = r.get('Value', '?')
-                    rr = r.get('RR', '?')
-                    lines.append(f'  {rr}.{ddns["domain"]}  →  {val}')
-                text = f'找到 {len(records)} 条记录:\n' + '\n'.join(lines)
-                if len(records) > 5:
-                    text += '\n  …更多'
-                self.record_text.setText(text)
-                self._records = records
-            else:
-                self.record_text.setText('没有找到匹配的记录')
-                self.record_text.setStyleSheet(f'color: {_text_secondary()};')
-                self._records = []
-        except Exception as e:
-            self.record_text.setText(f'查询失败: {str(e)[:100]}')
-            self._records = []
+
+        def on_done(result):
+            if self._closed:
+                return
+            try:
+                if isinstance(result, Exception):
+                    self.record_text.setText(f'查询失败: {str(result)[:100]}')
+                    self._records = []
+                    return
+                records = result or []
+                if records:
+                    lines = []
+                    for r in records[:5]:
+                        val = r.get('Value', '?')
+                        rr = r.get('RR', '?')
+                        lines.append(f'  {rr}.{ddns["domain"]}  →  {val}')
+                    text = f'找到 {len(records)} 条记录:\n' + '\n'.join(lines)
+                    if len(records) > 5:
+                        text += '\n  …更多'
+                    self.record_text.setText(text)
+                    self._records = records
+                else:
+                    self.record_text.setText('没有找到匹配的记录')
+                    self.record_text.setStyleSheet(f'color: {_text_secondary()};')
+                    self._records = []
+            except RuntimeError:
+                pass
+
+        run_bg(job, 'DDNS查询DNS记录', on_done)
 
     def _do_update(self):
         ddns = _get_ddns_config()
@@ -1564,20 +1706,11 @@ class DdnsStatusDialog(_FramelessDialog):
         self.btn_update.setText('同步中…')
         self.record_text.setText('正在同步…')
 
-        # 优先使用缓存的记录，避免重复 API 请求
         cached_records = getattr(self, '_records', None)
-        if cached_records and isinstance(cached_records, list):
-            QTimer.singleShot(100, lambda: self._do_sync(
-                ak_id, ak_secret, domain, rr, type_, ip, ttl, ddns, cached_records
-            ))
-        else:
-            QTimer.singleShot(100, lambda: self._do_sync(
-                ak_id, ak_secret, domain, rr, type_, ip, ttl, ddns
-            ))
+        existing = list(cached_records) if isinstance(cached_records, list) and cached_records else None
 
-    def _do_sync(self, ak_id, ak_secret, domain, rr, type_, ip, ttl, ddns, existing_records=None):
-        try:
-            records = existing_records or ddns_get_records(ak_id, ak_secret, domain, rr, type_)
+        def job():
+            records = existing or ddns_get_records(ak_id, ak_secret, domain, rr, type_)
             target_rr = rr or '@'
             matched = [r for r in records if r.get('RR', '') == target_rr]
 
@@ -1585,30 +1718,38 @@ class DdnsStatusDialog(_FramelessDialog):
                 record = matched[0]
                 current_value = record.get('Value', '')
                 if current_value == ip:
-                    status_msg = ('no_change', f'IP 未变更 ({ip})')
-                else:
-                    ok, msg = ddns_update_record(ak_id, ak_secret, record['RecordId'],
-                                                 target_rr, type_, ip, ttl)
-                    status_msg = ('updated' if ok else 'error', msg)
+                    return ('no_change', f'IP 未变更 ({ip})')
+                ok, msg = ddns_update_record(ak_id, ak_secret, record['RecordId'],
+                                             target_rr, type_, ip, ttl)
+                return ('updated' if ok else 'error', msg)
+            ok, msg = ddns_add_record(ak_id, ak_secret, domain, target_rr, type_, ip, ttl)
+            return ('created' if ok else 'error', msg)
+
+        def on_done(result):
+            if self._closed:
+                return
+            try:
+                self.btn_update.setEnabled(True)
+                self.btn_update.setText('立即同步')
+            except RuntimeError:
+                return
+
+            if isinstance(result, Exception):
+                status, msg = ('error', str(result))
             else:
-                ok, msg = ddns_add_record(ak_id, ak_secret, domain, target_rr, type_, ip, ttl)
-                status_msg = ('created' if ok else 'error', msg)
-        except Exception as e:
-            status_msg = ('error', str(e))
+                status, msg = result
 
-        self.btn_update.setEnabled(True)
-        self.btn_update.setText('立即同步')
+            if status == 'no_change':
+                InfoBar.info(title='无需更新', content=msg, parent=self, duration=3000)
+            elif status in ('updated', 'created'):
+                ddns['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                _set_ddns_config(ddns)
+                InfoBar.success(title='同步成功', content=msg, parent=self, duration=3000)
+                self._refresh_status()
+            else:
+                InfoBar.error(title='同步失败', content=msg, parent=self, duration=4000)
 
-        status, msg = status_msg
-        if status == 'no_change':
-            InfoBar.info(title='无需更新', content=msg, parent=self, duration=3000)
-        elif status in ('updated', 'created'):
-            ddns['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            _set_ddns_config(ddns)
-            InfoBar.success(title='同步成功', content=msg, parent=self, duration=3000)
-            self._refresh_status()
-        else:
-            InfoBar.error(title='同步失败', content=msg, parent=self, duration=4000)
+        run_bg(job, 'DDNS同步记录', on_done)
 
 
 # =========================================================================
@@ -1788,20 +1929,30 @@ class Plugin:
     def manual_set_ip(self):
         if not _ensure_admin('手动设置 IP'):
             return
-        adapter = self._get_usable_adapter()
-        if not adapter:
-            _toast('warning', '无可用适配器', '未检测到任何网络适配器')
+        if getattr(self, '_ip_action_busy', False):
             return
-        dlg = ManualIpDialog(adapter)
-        if dlg.exec() == QDialog.Accepted:
-            preferred = dlg.combo_adapter.currentText()
-            _toast('success', 'IP 设置成功',
-                   f'{preferred} 已设置为 {dlg.edit_ip.text()}')
-            self.sdk.logger_info(f'静态IP设置成功: {preferred} -> {dlg.edit_ip.text()}')
-            self._do_after_ip_set(preferred)
+        self._ip_action_busy = True
+
+        def on_adapter(result):
+            self._ip_action_busy = False
+            adapter = None if isinstance(result, Exception) else result
+            if not adapter:
+                _toast('warning', '无可用适配器', '未检测到任何网络适配器')
+                return
+            dlg = ManualIpDialog(adapter)
+            if dlg.exec() == QDialog.Accepted:
+                preferred = dlg.combo_adapter.currentText()
+                _toast('success', 'IP 设置成功',
+                       f'{preferred} 已设置为 {dlg.edit_ip.text()}')
+                self.sdk.logger_info(f'静态IP设置成功: {preferred} -> {dlg.edit_ip.text()}')
+                self._do_after_ip_set(preferred)
+
+        run_bg(self._get_usable_adapter, '获取可用适配器', on_adapter)
 
     def revert_dhcp(self):
         if not _ensure_admin('恢复 DHCP'):
+            return
+        if getattr(self, '_ip_action_busy', False):
             return
         adapter = self._adapter_picker(
             '恢复 DHCP',
@@ -1815,13 +1966,23 @@ class Plugin:
             f'确定要将「{adapter["name"]}」恢复为 DHCP 自动获取 IP 吗？\n当前 IP: {adapter["ip"] or "未设置"}'
         ):
             return
-        ok, msg = set_dhcp(adapter['name'])
-        if ok:
-            _toast('success', 'DHCP 恢复成功', msg)
-            self.sdk.logger_info(f'DHCP 恢复成功: {adapter["name"]}')
-            self._do_after_ip_set(adapter['name'])
-        else:
-            _toast('error', '失败', msg, duration=4000)
+
+        self._ip_action_busy = True
+
+        def on_done(result):
+            self._ip_action_busy = False
+            if isinstance(result, Exception):
+                _toast('error', '失败', str(result), duration=4000)
+                return
+            ok, msg = result
+            if ok:
+                _toast('success', 'DHCP 恢复成功', msg)
+                self.sdk.logger_info(f'DHCP 恢复成功: {adapter["name"]}')
+                self._do_after_ip_set(adapter['name'])
+            else:
+                _toast('error', '失败', msg, duration=4000)
+
+        run_bg(lambda: set_dhcp(adapter['name']), '恢复DHCP', on_done)
 
     # ── DDNS ──
 

@@ -442,16 +442,30 @@ class FloatBall(QWidget):
 
     def copy_login_link(self):
         """
-        一键登录webvpn：询问是否在浏览器打开，否则复制链接
+        一键登录webvpn：后台获取登录链接，完成后询问是否在浏览器打开或复制
         """
-        try:
-            link = self.webvpn.create_redirect_url("https://webvpn.stu.edu.cn/")
-            if FramelessDialog.show_confirm("一键登录链接", "是否在浏览器中打开一键登录链接？", self):
-                webbrowser.open(link)
-            else:
-                self.app.clipboard().setText(link)
-        except Exception:
-            logger.exception("获取登录链接失败")
+        if getattr(self, "_webvpn_action_busy", False):
+            logger.info("WebVPN 操作正在进行中，忽略重复请求")
+            return
+        self._webvpn_action_busy = True
+
+        def task():
+            return self.webvpn.create_redirect_url("https://webvpn.stu.edu.cn/")
+
+        def on_done(result):
+            self._webvpn_action_busy = False
+            if isinstance(result, Exception):
+                logger.error(f"获取登录链接失败: {result}")
+                return
+            try:
+                if FramelessDialog.show_confirm("一键登录链接", "是否在浏览器中打开一键登录链接？", self):
+                    webbrowser.open(result)
+                else:
+                    self.app.clipboard().setText(result)
+            except Exception:
+                logger.exception("处理登录链接失败")
+
+        touda.run_bg(task, "获取WebVPN登录链接", on_done)
 
     def copy_totp(self):
         """
@@ -466,15 +480,26 @@ class FloatBall(QWidget):
 
     def copy_twfid(self):
         """
-        复制用于登录的twfid
+        复制用于登录的twfid（后台完成认证，避免阻塞主线程）
         """
-        try:
-            self.webvpn.autoLogin()
-        except Exception:
-            logger.exception("自动登录webvpn失败，无法获取twfid")
+        if getattr(self, "_webvpn_action_busy", False):
+            logger.info("WebVPN 操作正在进行中，忽略重复请求")
             return
-        twfid = self.webvpn.twfid
-        self.app.clipboard().setText(twfid)
+        self._webvpn_action_busy = True
+
+        def task():
+            self.webvpn.autoLogin()
+            return self.webvpn.twfid
+
+        def on_done(result):
+            self._webvpn_action_busy = False
+            if isinstance(result, Exception):
+                logger.error(f"自动登录webvpn失败，无法获取twfid: {result}")
+                return
+            if result:
+                self.app.clipboard().setText(str(result))
+
+        touda.run_bg(task, "获取twfid", on_done)
 
     def open_link_window(self, name: str, link: str, *args):
         if FramelessDialog.show_confirm(
@@ -482,17 +507,23 @@ class FloatBall(QWidget):
             f"是否使用webvpn打开{name[:70] + ('...' if len(name) > 70 else '')}",
             self,
         ):
-            try:
+            def task():
                 self.webvpn.autoLogin()
-                url = touda.get_vpn_url(link)
+                return self.webvpn.twfid, touda.get_vpn_url(link)
+
+            def on_done(result):
+                if isinstance(result, Exception):
+                    logger.error(f"webvpn打开链接失败: {result}")
+                    webbrowser.open(link)
+                    return
+                twfid, url = result
                 # 仅在首次使用该 twfid 时带上 twfid 参数，避免重复传递
-                if self.webvpn.twfid and self.webvpn.twfid != self._used_twfid:
-                    url = f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.webvpn.twfid}&url={url}"
-                    self._used_twfid = self.webvpn.twfid
+                if twfid and twfid != self._used_twfid:
+                    url = f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={twfid}&url={url}"
+                    self._used_twfid = twfid
                 webbrowser.open(url)
-            except Exception:
-                logger.exception("webvpn打开链接失败")
-                webbrowser.open(link)
+
+            touda.run_bg(task, "WebVPN打开链接", on_done)
         else:
             webbrowser.open(link)
 
