@@ -83,6 +83,91 @@ def _request_admin_restart():
     sys.exit(0)
 
 
+_SINGLE_INSTANCE_MUTEX = "Local\\ToudaWiFiFloat_SingleInstance"
+_SINGLE_INSTANCE_IPC = "ToudaWiFiFloat_IPC"
+
+
+class _SingleInstanceLock:
+    """Windows 命名互斥量单实例锁（支持同会话跨权限检测与重启短暂交接）"""
+
+    def __init__(self, name: str = _SINGLE_INSTANCE_MUTEX):
+        self._name = name
+        self._handle = None
+        self._owned = False
+        self._k32 = None
+
+    def acquire(self, wait_ms: int = 500) -> bool:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+            k32.ReleaseMutex.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            self._k32 = k32
+
+            ERROR_ACCESS_DENIED = 5
+            ERROR_ALREADY_EXISTS = 183
+            WAIT_OBJECT_0 = 0x00000000
+            WAIT_ABANDONED = 0x00000080
+
+            handle = k32.CreateMutexW(None, True, self._name)
+            err = ctypes.get_last_error()
+            if not handle:
+                if err == ERROR_ACCESS_DENIED:
+                    # 已有提权实例持有该互斥量
+                    return False
+                logger.warning(f"创建单实例互斥量失败 (err={err})，跳过单实例限制")
+                return True
+
+            if err == ERROR_ALREADY_EXISTS:
+                # 兼容提权重启交接：短暂等待旧进程退出释放互斥量
+                wait_res = k32.WaitForSingleObject(handle, wait_ms)
+                if wait_res not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+                    k32.CloseHandle(handle)
+                    return False
+
+            self._handle = handle
+            self._owned = True
+            return True
+        except Exception as e:
+            logger.warning(f"单实例检测异常，继续启动: {e}")
+            return True
+
+    def release(self):
+        if self._handle and self._k32:
+            try:
+                if self._owned:
+                    self._k32.ReleaseMutex(self._handle)
+                    self._owned = False
+                self._k32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            finally:
+                self._handle = None
+
+
+def _notify_existing_instance(server_name: str = _SINGLE_INSTANCE_IPC):
+    """尝试通知已运行实例显示主窗口"""
+    try:
+        from PySide6.QtNetwork import QLocalSocket
+        sock = QLocalSocket()
+        sock.connectToServer(server_name)
+        if sock.waitForConnected(300):
+            sock.write(b"show")
+            sock.flush()
+            sock.waitForBytesWritten(300)
+            sock.disconnectFromServer()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     argv = sys.argv
     logger.info(f"argv: {argv}")
@@ -96,12 +181,20 @@ if __name__ == "__main__":
         logger.info("检测到管理员启动配置，正在请求提权…")
         _request_admin_restart()
 
+    # ── 单实例检查（放在提权重启之后，避免与自身提权进程互斥） ──
+    instance_lock = _SingleInstanceLock()
+    if not instance_lock.acquire(wait_ms=500):
+        logger.info("检测到已有 Touda WiFi 实例正在运行，尝试唤醒已有窗口并退出")
+        _notify_existing_instance()
+        sys.exit(0)
+
     # ── 静默启动标志 ──
     silent_start = str(cfg.get('startup', 'silent', False)).lower() == 'true'
     if silent_start:
         logger.info("静默启动模式：窗口启动后自动隐藏到托盘")
 
     from PySide6.QtGui import QIcon, QPixmapCache
+    from PySide6.QtNetwork import QLocalServer
     from PySide6.QtWidgets import QApplication
     from src.touda import start_worker_in_thread
     from src import win_float_ball
@@ -158,10 +251,47 @@ if __name__ == "__main__":
     except Exception:
         pass
 
+    # ── 本地 IPC：供重复启动时唤醒已隐藏的悬浮球 ──
+    ipc_server = QLocalServer(app)
+    QLocalServer.removeServer(_SINGLE_INSTANCE_IPC)
+    if ipc_server.listen(_SINGLE_INSTANCE_IPC):
+        def _on_ipc_connection():
+            conn = ipc_server.nextPendingConnection()
+            if conn is None:
+                return
+            conn.waitForReadyRead(200)
+            try:
+                conn.readAll()
+            finally:
+                conn.disconnectFromServer()
+                conn.deleteLater()
+            win.setHidden(False)
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+
+        ipc_server.newConnection.connect(_on_ipc_connection)
+
+    def _on_app_about_to_quit():
+        try:
+            ipc_server.close()
+        except Exception:
+            pass
+        instance_lock.release()
+        try:
+            win.tray.cleanup()
+        except Exception:
+            logger.exception("退出清理异常")
+
+    app.aboutToQuit.connect(_on_app_about_to_quit)
+
     win.show()
 
     if silent_start:
         # 静默启动：窗口显示后立即隐藏到系统托盘
         win.setHidden(True)
 
-    app.exec()
+    try:
+        app.exec()
+    finally:
+        instance_lock.release()

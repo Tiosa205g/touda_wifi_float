@@ -1,4 +1,6 @@
 # Desc: 配置文件解析模块
+import os
+import tempfile
 import threading
 import tomlkit
 from tomlkit.exceptions import NonExistentKey
@@ -11,18 +13,38 @@ class CfgParse:
     _lock = threading.RLock()
 
     def __init__(self, path: str):
-        self.path = path
+        # 规范化绝对路径；Windows 路径大小写不敏感，缓存键使用 normcase 统一命中
+        self.path = os.path.abspath(path)
+        self._cache_key = os.path.normcase(self.path)
         self._ensure_cache()
 
     def _ensure_cache(self):
-        """缓存未命中时从磁盘加载，超出上限时淘汰最早未使用的缓存"""
+        """缓存未命中时从磁盘加载，超出上限时淘汰缓存"""
         with self._lock:
-            if self.path not in self._cache:
+            if self._cache_key not in self._cache:
                 # 淘汰机制：超出上限时清空缓存（安全简单，config 文件数量通常 < 10）
                 if len(self._cache) >= self._MAX_CACHE:
                     self._cache.clear()
                 with open(self.path, 'r', encoding='utf-8') as f:
-                    self._cache[self.path] = tomlkit.load(f)
+                    self._cache[self._cache_key] = tomlkit.load(f)
+
+    def _atomic_write_text(self, content: str):
+        """原子写入配置文件：同目录写临时文件后 os.replace，避免崩溃导致文件截断损坏"""
+        parent = os.path.dirname(self.path) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def clear_cache(cls):
@@ -30,24 +52,31 @@ class CfgParse:
         with cls._lock:
             cls._cache.clear()
 
+    @classmethod
+    def invalidate(cls, path: str):
+        """移除指定文件的缓存条目（例如删除账号文件后调用）"""
+        key = os.path.normcase(os.path.abspath(path))
+        with cls._lock:
+            cls._cache.pop(key, None)
+
     def reload(self):
         """强制从磁盘重载并更新缓存"""
         with self._lock:
             with open(self.path, 'r', encoding='utf-8') as f:
-                self._cache[self.path] = tomlkit.load(f)
+                self._cache[self._cache_key] = tomlkit.load(f)
 
     def get_all(self):
-        """获取所有配置项（直接从缓存读取）"""
+        """获取所有配置项的独立副本（避免调用方原地修改污染内存缓存）"""
         with self._lock:
             self._ensure_cache()
-            return self._cache[self.path]
+            return tomlkit.parse(tomlkit.dumps(self._cache[self._cache_key]))
 
     def set_all(self, cfg):
         """写入全部配置项，同步更新缓存"""
         with self._lock:
-            self._cache[self.path] = cfg
-            with open(self.path, 'w', encoding='utf-8') as f:
-                tomlkit.dump(cfg, f)
+            content = tomlkit.dumps(cfg)
+            self._atomic_write_text(content)
+            self._cache[self._cache_key] = tomlkit.parse(content)
 
     def get(self, section: str, option: str, default=None):
         """
@@ -59,7 +88,7 @@ class CfgParse:
         with self._lock:
             self._ensure_cache()
             try:
-                return self._cache[self.path][section][option]
+                return self._cache[self._cache_key][section][option]
             except (NonExistentKey, KeyError):
                 return default
 
@@ -78,10 +107,9 @@ class CfgParse:
                 self.reload()
             else:
                 self._ensure_cache()
-            doc = self._cache[self.path]
+            doc = self._cache[self._cache_key]
             if section not in doc:
                 doc[section] = {option: value}
             else:
                 doc[section][option] = value
-            with open(self.path, 'w', encoding='utf-8') as f:
-                tomlkit.dump(doc, f)
+            self._atomic_write_text(tomlkit.dumps(doc))

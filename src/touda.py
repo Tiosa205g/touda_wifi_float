@@ -1,6 +1,7 @@
 import logging
 import os
 import threading
+from urllib.parse import urlsplit
 import pyotp
 import requests
 import re
@@ -114,6 +115,19 @@ def run_bg(callable_func, name_prefix="task", on_finished=None, log_level=loggin
     thread, worker = start_worker_in_thread(callable_func, name_prefix, log_level=log_level)
     worker.finished.connect(relay.on_done, Qt.QueuedConnection)
     return thread, worker
+
+
+def wait_bg_tasks(timeout_ms: int = 2000):
+    """程序退出时尝试等待后台 QThread 结束，避免 QThread 析构崩溃"""
+    for thread, _worker in list(_ACTIVE_BG_TASKS):
+        try:
+            if thread.isRunning():
+                thread.quit()
+                thread.wait(timeout_ms)
+        except RuntimeError:
+            pass
+    _ACTIVE_BG_TASKS.clear()
+    _ACTIVE_RELAYS.clear()
 
 
 class encrypt:
@@ -294,21 +308,48 @@ class webvpn(QObject):
             return self._login()
 
     def _login(self):
+        if not self.name or not self.password:
+            return "WebVPN 用户名或密码未配置"
+
         # 需要使用会话来保持登录状态
         # 第一步：获取 CSRF_RAND_CODE 和 TwfID
         url_auth = "https://webvpn.stu.edu.cn/por/login_auth.csp?apiversion=1"
-        response_auth = self.session.get(url_auth, headers=self.header, timeout=(3, 7))
+        try:
+            response_auth = self.session.get(url_auth, headers=self.header, timeout=(3, 7))
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"访问 WebVPN 认证接口失败: {e}")
+            return "访问webvpn失败,请检查是否连接WiFi"
         if response_auth.status_code != 200:
             return "访问webvpn失败,请检查是否连接WiFi"
-        xml_data = response_auth.content
-        root = etree.fromstring(xml_data)
-        csrf_rand_code = root.find(".//CSRF_RAND_CODE").text
-        twfid = root.find(".//TwfID").text
-        r = root.find(".//RSA_ENCRYPT_KEY").text
+
+        try:
+            root = etree.fromstring(response_auth.content)
+        except etree.XMLSyntaxError as e:
+            logger.warning(f"解析 WebVPN 认证响应 XML 失败: {e}")
+            return "解析webvpn认证响应失败，请检查网络状态"
+
+        csrf_el = root.find(".//CSRF_RAND_CODE")
+        twfid_el = root.find(".//TwfID")
+        rsa_el = root.find(".//RSA_ENCRYPT_KEY")
+        if (
+            csrf_el is None or not csrf_el.text
+            or twfid_el is None or not twfid_el.text
+            or rsa_el is None or not rsa_el.text
+        ):
+            logger.warning("WebVPN 认证响应缺少必要字段")
+            return "webvpn认证响应异常，请检查网络或手动登录"
+
+        csrf_rand_code = csrf_el.text.strip()
+        twfid = twfid_el.text.strip()
+        r = rsa_el.text.strip()
 
         # 第二步：登录
         url_login = "https://webvpn.stu.edu.cn/por/login_psw.csp?anti_replay=1&encrypt=1&apiversion=1"
-        pwd2 = self.encrypt.getpwds(self.password, csrf_rand_code, r)
+        try:
+            pwd2 = self.encrypt.getpwds(self.password, csrf_rand_code, r)
+        except Exception as e:
+            logger.exception(f"WebVPN 密码加密失败: {e}")
+            return "webvpn密码加密失败"
 
         data_login = {
             "mitm_result": "",
@@ -318,32 +359,42 @@ class webvpn(QObject):
             "svpn_rand_code": "",
         }
 
-        response_login = self.session.post(
-            url_login, data=data_login, headers=self.header, timeout=(3, 7)
-        )
+        try:
+            response_login = self.session.post(
+                url_login, data=data_login, headers=self.header, timeout=(3, 7)
+            )
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"WebVPN 密码登录请求异常: {e}")
+            return "webvpn登录请求失败，请检查网络连接"
         if response_login.status_code != 200:
             return "可能多次输入错密码出现了验证码，请自己手动登录一次webvpn"
-        elif response_login.text.find("锁定") != -1:
+        elif "锁定" in response_login.text:
             return "认证错误次数过多，被系统锁定"
+
         # 第三步：输入动态口令,需要绑定了数盾otp
         passkey = self.encrypt.gettotpkey(self.key)
         url_token = "https://webvpn.stu.edu.cn/auth/token?apiversion=1"
         data_token = {"twfid": twfid, "svpn_inputtoken": passkey}
-        response_token = self.session.post(
-            url_token, data=data_token, headers=self.header, timeout=(3, 7)
-        )
+        try:
+            response_token = self.session.post(
+                url_token, data=data_token, headers=self.header, timeout=(3, 7)
+            )
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"WebVPN 动态口令验证请求异常: {e}")
+            return "动态口令验证请求失败，请检查网络连接"
         if response_token.status_code != 200:
             return "动态口令错误，请检查key是否正确"
-        cookies = self.session.cookies
+
         cookies_v = ""
-        for co in cookies:
+        for co in self.session.cookies:
             if co.name == "TWFID":
                 cookies_v = co.value
         if cookies_v == "":
             return "未成功获取到TWFID，请检查key是否输入正确"
         self.twfid = cookies_v
         self.twfid_update.emit(self.twfid)
-        logger.info(f"登录成功，TWFID: {self.twfid}")
+        masked = f"{self.twfid[:4]}***{self.twfid[-4:]}" if len(self.twfid) > 8 else "***"
+        logger.info(f"登录成功，TWFID: {masked}")
         return cookies_v
 
     def _clear_twfid(self):
@@ -351,17 +402,26 @@ class webvpn(QObject):
         self.twfid = ""
         self.twfid_update.emit(self.twfid)
 
+    def clear_session(self):
+        """清空当前内存与会话中的 TWFID 登录态"""
+        with self._lock:
+            self.session.cookies.clear()
+            self.twfid = ""
+
     def getState(self):
         with self._lock:
-            r = self.session.get(
-                "https://webvpn.stu.edu.cn/por/conf.csp?apiversion=1",
-                headers=self.header,
-                timeout=(3, 7),
-            )
+            try:
+                r = self.session.get(
+                    "https://webvpn.stu.edu.cn/por/conf.csp?apiversion=1",
+                    headers=self.header,
+                    timeout=(3, 7),
+                )
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"检查 WebVPN 状态失败: {e}")
+                return False
             if r.status_code == 200:
-                data = r.content.decode()
+                data = r.content.decode("utf-8", errors="replace")
                 if "unexpected user service" in data or len(data) < 50:
-                    # logger.info(f"data:{data}")
                     self._clear_twfid()
                     return False
                 return True
@@ -373,25 +433,36 @@ class webvpn(QObject):
         """
         创建webvpn访问链接
         """
-        if not self.getState():
-            self.login()
-        return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.twfid}&url={get_vpn_url(url)}"
+        with self._lock:
+            if not self.getState():
+                res = self._login()
+                if not self.twfid:
+                    raise RuntimeError(f"WebVPN 登录失败: {res}")
+            return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.twfid}&url={get_vpn_url(url)}"
 
     def create_redirect_url(self, url: str) -> str:
         """
         用webvpn重定向访问链接
         """
-        if not self.getState():
-            self.login()
-        return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.twfid}&url={url}"
+        with self._lock:
+            if not self.getState():
+                res = self._login()
+                if not self.twfid:
+                    raise RuntimeError(f"WebVPN 登录失败: {res}")
+            return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.twfid}&url={url}"
 
 
-def GtoM(b):
-    b = b.replace("M", "")
-    if b.find("G") != -1:
-        b = b.replace("G", "")
-        b = str(float(b) * 1024)
-    return b
+def GtoM(b) -> str:
+    s = str(b or "").strip().upper()
+    s = s.replace("IB", "").replace("B", "")
+    try:
+        if "G" in s:
+            return str(float(s.replace("G", "").strip()) * 1024)
+        if "K" in s:
+            return str(float(s.replace("K", "").strip()) / 1024)
+        return str(float(s.replace("M", "").strip()))
+    except ValueError:
+        return "0.0"
 
 
 def get_data(put) -> tuple[float, float, str]:
@@ -416,23 +487,42 @@ def get_data(put) -> tuple[float, float, str]:
 
 def get_vpn_url(site) -> str:
     """
+    将普通 URL 转换为汕大 WebVPN 访问地址。
     格式：xxx://xxxx(:xxx)(/xxx)
     """
+    if not isinstance(site, str):
+        return ""
+    site = site.strip()
+    if not site:
+        return ""
     if "webvpn.stu.edu.cn:8118" in site:
         return site
-    ret = re.match("([a-zA-z]+://)([^/]*)(/.*)", site, re.I)
-    if ret is None:
-        ret = re.match("([a-zA-z]+://)([^/]*)(/.*)", site + "/", re.I)
-        if ret is None:
-            return ""
 
-    web = ret.group(2).replace("-", "--").replace(".", "-")
-    if ":" in web:
-        web = web.replace(":", "-") + "-p"
-    web = ret.group(1) + web
-    if "https" not in web:
-        return web + ".webvpn.stu.edu.cn:8118" + ret.group(3)
-    return web.replace("https", "http") + "-s.webvpn.stu.edu.cn:8118" + ret.group(3)
+    try:
+        parsed = urlsplit(site)
+        port = parsed.port
+    except ValueError:
+        return ""
+
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if not scheme or not hostname:
+        return ""
+
+    web = hostname.replace("-", "--").replace(".", "-")
+    if port is not None:
+        web = f"{web}-{port}-p"
+
+    path = parsed.path or "/"
+    tail = path
+    if parsed.query:
+        tail += f"?{parsed.query}"
+    if parsed.fragment:
+        tail += f"#{parsed.fragment}"
+
+    if scheme == "https":
+        return f"http://{web}-s.webvpn.stu.edu.cn:8118{tail}"
+    return f"{scheme}://{web}.webvpn.stu.edu.cn:8118{tail}"
 
 
 def extract_text(text, start_marker, end_marker):
@@ -542,13 +632,15 @@ class wifi(QObject):
                 r = self.session.post(
                     self.url,
                     headers=self.header,
-                    data="opr=logout&ipv4or6=",
+                    data={"opr": "logout", "ipv4or6": ""},
                     timeout=(1, 2),
                 )
             except requests.exceptions.Timeout:
                 return "注销请求超时，可能处于临时用户阶段或不在校园网环境"
+            except requests.exceptions.RequestException as e:
+                return f"注销请求异常: {e}"
             if r.status_code == 200:
-                return r.content.decode()
+                return r.content.decode("utf-8", errors="replace")
             else:
                 return "注销失败，请检查网络连接"
 
@@ -570,7 +662,13 @@ class wifi(QObject):
             r = self.session.post(
                 self.url,
                 headers=self.header,
-                data=f"opr=pwdLogin&userName={self.name}&pwd={self.password}&ipv4or6=&rememberPwd=1",
+                data={
+                    "opr": "pwdLogin",
+                    "userName": self.name,
+                    "pwd": self.password,
+                    "ipv4or6": "",
+                    "rememberPwd": "1",
+                },
                 timeout=(3, 7),
             )
         except requests.exceptions.RequestException as e:

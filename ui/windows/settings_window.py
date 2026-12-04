@@ -1,10 +1,12 @@
 import ast
 import os
+import re
 import sys
-import subprocess
 import winreg
 import base64
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+import shiboken6
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon
@@ -65,21 +67,21 @@ def ensure_cfg():
                 pass
 
 
+def _parse_account_index(path: str) -> Optional[int]:
+    """从 account_<n>.toml 解析真实账号编号，不匹配返回 None"""
+    m = re.fullmatch(r"account_(\d+)\.toml", os.path.basename(path))
+    return int(m.group(1)) if m else None
+
+
 def list_account_files() -> List[str]:
     ensure_cfg()
     files = []
     cfg_dir = _get_config_dir()
     for f in os.listdir(cfg_dir):
-        if f.startswith("account_") and f.endswith(".toml"):
+        if _parse_account_index(f) is not None:
             files.append(os.path.join(cfg_dir, f))
-    # sort by index number
-    def _idx(name: str) -> int:
-        try:
-            base = os.path.basename(name)
-            return int(base.replace("account_", "").replace(".toml", ""))
-        except Exception:
-            return 0
-    files.sort(key=_idx)
+    # 按文件真实数字编号排序
+    files.sort(key=lambda p: _parse_account_index(p) or 0)
     return files
 
 
@@ -449,37 +451,31 @@ class GeneralInterface(_BaseInterface):
         self.btnCheckNow.setText("检查中...")
 
         from src.update_checker import check_for_update
-        from src.config import CfgParse
-        from PySide6.QtCore import QTimer
+        from src.touda import run_bg
 
         current_version = self._version
 
-        # 用 list 做闭包容器存储线程结果，避免通过 Signal(object) 传递自定义对象（QueuedConnection 会序列化失败）
-        _result = []
-
         def do_check():
-            try:
-                _result.append(check_for_update(current_version))
-            except Exception as e:
-                _result.append(e)
+            return check_for_update(current_version)
 
-        def on_finished():
+        def on_finished(raw):
+            # 设置窗口可能在请求期间已被关闭销毁，先检查对象存活
+            if not shiboken6.isValid(self) or not shiboken6.isValid(self.btnCheckNow):
+                return
             self.btnCheckNow.setEnabled(True)
             self.btnCheckNow.setText("立即检查更新")
             if self._update_thread is thread and self._update_worker is worker:
                 self._update_thread = None
                 self._update_worker = None
 
-            raw = _result[0] if _result else None
-            if isinstance(raw, Exception) or raw is None:
-                if raw is None:
-                    InfoBar.info(title='已是最新版', content=f'当前 {current_version} 已是最新版本', duration=3000, parent=self)
-                else:
-                    InfoBar.error(title='检查失败', content='网络异常，请稍后重试', duration=3000, parent=self)
+            if isinstance(raw, Exception):
+                InfoBar.error(title='检查失败', content='网络异常，请稍后重试', duration=3000, parent=self)
+                return
+            if raw is None:
+                InfoBar.info(title='已是最新版', content=f'当前 {current_version} 已是最新版本', duration=3000, parent=self)
                 return
 
             # 有新版本
-            desc = raw.summary()
             from ui.components.frameless_dialog import UpdateDialog
             dlg = UpdateDialog(
                 current_version=current_version,
@@ -490,10 +486,7 @@ class GeneralInterface(_BaseInterface):
             )
             dlg.exec()
 
-        from src.touda import start_worker_in_thread
-        thread, worker = start_worker_in_thread(do_check, "检查更新")
-        from PySide6.QtCore import Qt as QtNS
-        thread.finished.connect(on_finished, QtNS.QueuedConnection)
+        thread, worker = run_bg(do_check, "检查更新", on_finished)
         self._update_thread = thread
         self._update_worker = worker
 
@@ -660,15 +653,24 @@ class AccountsInterface(_BaseInterface):
         self.addFooterSpacer()
 
     def reload(self):
-        self.combo.clear()
-        self.accounts = list_account_files()
-        for i, p in enumerate(self.accounts):
-            cfg = CfgParse(p)
-            name = cfg.get('setting', 'name', f"account_{i}")
-            self.combo.addItem(f"{i} - {name}", userData=i)
-        if self.combo.count() > 0:
-            self.combo.setCurrentIndex(0)
-            self.load_current_to_editor()
+        self.combo.blockSignals(True)
+        try:
+            self.combo.clear()
+            self.accounts = list_account_files()
+            self._account_map: Dict[int, str] = {}
+            for p in self.accounts:
+                file_idx = _parse_account_index(p)
+                if file_idx is None:
+                    continue
+                self._account_map[file_idx] = p
+                cfg = CfgParse(p)
+                name = cfg.get('setting', 'name', f"account_{file_idx}")
+                self.combo.addItem(f"{file_idx} - {name}", userData=file_idx)
+            if self.combo.count() > 0:
+                self.combo.setCurrentIndex(0)
+        finally:
+            self.combo.blockSignals(False)
+        self.load_current_to_editor()
 
     def load_current_to_editor(self):
         if self.combo.count() == 0:
@@ -676,7 +678,11 @@ class AccountsInterface(_BaseInterface):
             self.editPwd.setText("")
             return
         idx = self.combo.currentData()
-        path = self.accounts[idx]
+        path = self._account_map.get(idx)
+        if not path:
+            self.editName.setText("")
+            self.editPwd.setText("")
+            return
         cfg = CfgParse(path)
         name = cfg.get('setting', 'name', '')
         pwd_b64 = cfg.get('setting', 'password', '')
@@ -687,13 +693,11 @@ class AccountsInterface(_BaseInterface):
         # 创建一个新的连续 index 文件
         files = list_account_files()
         # 找到最小可用索引
-        used = set()
-        for p in files:
-            base = os.path.basename(p)
-            try:
-                used.add(int(base.replace('account_', '').replace('.toml', '')))
-            except Exception:
-                pass
+        used = {
+            file_idx
+            for p in files
+            if (file_idx := _parse_account_index(p)) is not None
+        }
         idx = 0
         while idx in used:
             idx += 1
@@ -712,7 +716,10 @@ class AccountsInterface(_BaseInterface):
             InfoBar.error(title='无账号', content='请先添加账号', duration=1500, parent=self)
             return
         idx = self.combo.currentData()
-        path = self.accounts[idx]
+        path = self._account_map.get(idx)
+        if not path:
+            InfoBar.error(title='账号不存在', content='请先刷新账号列表', duration=1500, parent=self)
+            return
         cfg = CfgParse(path)
         cfg.write('setting', 'name', self.editName.text().strip())
         cfg.write('setting', 'password', write_b64(self.editPwd.text()))
@@ -727,11 +734,22 @@ class AccountsInterface(_BaseInterface):
         if idx == 0:
             InfoBar.warning(title='不允许删除', content='0 号账户不能删除，只能修改', duration=2000, parent=self)
             return
-        base = os.path.basename(self.accounts[idx])
+        path = self._account_map.get(idx)
+        if not path:
+            return
+        base = os.path.basename(path)
         # 以设置窗口为父级：弹窗居中于设置窗口，且不继承页面的按钮样式
         if FramelessDialog.show_confirm("确认删除", f"确定删除 {base} ?", self.window()):
             try:
-                os.remove(self.accounts[idx])
+                os.remove(path)
+                CfgParse.invalidate(path)
+                # 若删掉的是当前选中账号，自动回退到 0 号，避免下次启动找不到文件
+                try:
+                    cur = int(self.mainCfg.get('main', 'current_account', 0))
+                    if cur == idx:
+                        self.mainCfg.write('main', 'current_account', 0)
+                except Exception:
+                    pass
                 InfoBar.success(title='已删除', content=base, duration=1200, parent=self)
             except Exception as e:
                 InfoBar.error(title='删除失败', content=str(e), duration=2000, parent=self)
@@ -741,6 +759,8 @@ class AccountsInterface(_BaseInterface):
         if self.combo.count() == 0:
             return
         idx = self.combo.currentData()
+        if idx is None or idx not in self._account_map:
+            return
         self.mainCfg.write('main', 'current_account', int(idx))
         InfoBar.success(title='已更新', content=f'当前账号: {idx}', duration=1200, parent=self)
 
@@ -1332,6 +1352,20 @@ class SettingsWindow(FluentWindow):
         super().showEvent(event)
         # 窗口真正创建后再次清理 DWM 材质残留，防止原生窗口重建时属性回退
         self._resetNativeBackdrop()
+
+    def closeEvent(self, event):
+        # 断开全局 qconfig 单例信号，防止窗口关闭后被强引用泄漏或触发悬空回调
+        try:
+            from qfluentwidgets.common.config import qconfig
+            qconfig.themeChangedFinished.disconnect(self._resetNativeBackdrop)
+        except Exception:
+            pass
+        try:
+            from qfluentwidgets.common.config import qconfig
+            qconfig.themeChanged.disconnect(self._onThemeChanged)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _onThemeChanged(self, *_):
         """主题变化时刷新页面配色，保持内容区 QSS 背景与主题一致"""

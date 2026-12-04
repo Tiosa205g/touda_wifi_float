@@ -30,6 +30,7 @@ class Tray(QSystemTrayIcon):
         self.show()
         logger.info('托盘创建完毕')
         self._settings_win = None
+        self._cleaned_up = False
     def onMenuShow(self):
         self.menu.setFocus()
     def toggle(self, reason):
@@ -67,26 +68,61 @@ class Tray(QSystemTrayIcon):
         except Exception as e:
             logger.exception(f"打开设置窗口失败: {e}")
 
-    def quit(self):
-        x,y=self.parent().geometry().x(),self.parent().geometry().y()
-        mainc = config.CfgParse(os.getcwd()+"/config/main.toml")
-        mainc.write('main','x',x, reload_first=False)
-        mainc.write('main','y',y, reload_first=False)
-        # 通知所有插件释放资源
-        if hasattr(self.parent(), 'pm') and self.parent().pm is not None:
-            self.parent().pm.shutdown()
-        # 清理配置文件缓存
-        config.CfgParse.clear_cache()
+    def cleanup(self):
+        """幂等退出清理：保存位置、停定时器/动画、卸载插件、等待后台线程、释放会话"""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
+        parent = self.parent()
+        if parent is not None:
+            try:
+                x, y = parent.geometry().x(), parent.geometry().y()
+                mainc = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
+                mainc.write('main', 'x', x, reload_first=False)
+                mainc.write('main', 'y', y, reload_first=False)
+            except Exception:
+                logger.exception("保存悬浮球位置失败")
+
+            # 先停轮询定时器与波浪动画，避免退出阶段继续派发新任务
+            try:
+                if hasattr(parent, 'update_timer') and parent.update_timer is not None:
+                    parent.update_timer.stop()
+            except Exception:
+                pass
+            try:
+                if hasattr(parent, 'ui') and parent.ui.waterBall is not None:
+                    parent.ui.waterBall.wave_animation.stop()
+            except Exception:
+                pass
+
+            # 通知所有插件释放资源
+            if hasattr(parent, 'pm') and parent.pm is not None:
+                parent.pm.shutdown()
+
+        # 等待运行中的后台 QThread 收尾，避免 QThread 析构崩溃
+        try:
+            from src.touda import wait_bg_tasks
+            wait_bg_tasks(timeout_ms=2000)
+        except Exception:
+            logger.exception("等待后台任务结束异常")
+
         # 关闭网络会话连接池，释放 socket/内存资源
         try:
-            parent = self.parent()
-            if hasattr(parent, 'wifi') and parent.wifi is not None:
-                parent.wifi.session.close()
-            if hasattr(parent, 'webvpn') and parent.webvpn is not None:
-                parent.webvpn.session.close()
+            if parent is not None:
+                if hasattr(parent, 'wifi') and parent.wifi is not None:
+                    parent.wifi.session.close()
+                if hasattr(parent, 'webvpn') and parent.webvpn is not None:
+                    parent.webvpn.session.close()
         except Exception:
             pass
+
+        # 清理配置文件缓存
+        config.CfgParse.clear_cache()
         logger.info('quit')
+
+    def quit(self):
+        self.cleanup()
         from PySide6.QtCore import QCoreApplication
         QCoreApplication.instance().quit()
 

@@ -3,20 +3,74 @@ import re
 import webbrowser
 import base64
 from functools import partial
-from PySide6.QtCore import QPoint, QSize, QTimer, QPropertyAnimation
+from PySide6.QtCore import QPoint, QSize, QTimer, QPropertyAnimation, Slot
 from PySide6.QtGui import Qt
 from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import TeachingTip, RoundMenu, Action, InfoBar
+from qfluentwidgets import RoundMenu, Action, InfoBar
 from qfluentwidgets import FluentIcon as FIF
 from ui.float_ball import UI_FloatBall
 from src import touda, config, update_checker
 from src.logging_config import logger
-from ui.components.frameless_dialog import FramelessDialog
+from ui.components.frameless_dialog import FramelessDialog, _remove_native_border
 
 
 def _cfg_dir() -> str:
     """获取配置目录路径（延迟求值，避免模块导入时锁定 os.getcwd()）"""
     return os.path.join(os.getcwd(), "config")
+
+
+def _decode_b64(raw) -> str:
+    """容错 Base64 解码，避免配置文件损坏导致崩溃"""
+    if not raw:
+        return ""
+    try:
+        return base64.b64decode(str(raw).encode("utf-8")).decode("utf-8")
+    except Exception:
+        logger.warning("Base64 解码失败，已回退为空字符串")
+        return ""
+
+
+def _show_toast(kind: str, title: str, content: str, duration: int = 3000):
+    """在安全宿主窗口显示 InfoBar，避免挂在 100x100 悬浮球上被裁剪"""
+    host = None
+    try:
+        w = QApplication.activeWindow()
+        if w and w.objectName() != "FloatBall":
+            host = w
+        else:
+            for top in QApplication.topLevelWidgets():
+                if (
+                    top.isVisible()
+                    and top.isWindow()
+                    and not top.isMinimized()
+                    and top.objectName() != "FloatBall"
+                ):
+                    host = top
+                    break
+    except Exception:
+        host = None
+
+    if host is None:
+        try:
+            view = InfoBar.desktopView()
+            _remove_native_border(view)
+            host = view
+        except Exception:
+            host = None
+
+    if host is None:
+        logger.info(f"[Toast/{kind}] {title}: {content}")
+        return
+
+    try:
+        getattr(InfoBar, kind)(
+            title=title,
+            content=content,
+            duration=duration,
+            parent=host,
+        )
+    except Exception:
+        logger.info(f"[Toast/{kind}] {title}: {content}")
 
 
 class MyRoundMenu(RoundMenu):
@@ -69,28 +123,30 @@ class FloatBall(QWidget):
         self.ui.waterBall.customContextMenuRequested.connect(self.waterBall_menu)
 
         # 初始化配置和核心对象
-        self.main_cfg = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
-        current_cfg = config.CfgParse(
-            os.path.join(os.getcwd(), "config", f"account_{self.main_cfg.get('main','current_account',0)}.toml")
-        )
+        cfg_dir = _cfg_dir()
+        self.main_cfg = config.CfgParse(os.path.join(cfg_dir, "main.toml"))
+        cur_idx = self.main_cfg.get("main", "current_account", 0)
+        account_path = os.path.join(cfg_dir, f"account_{cur_idx}.toml")
+        if not os.path.exists(account_path):
+            logger.warning(f"当前账号配置不存在({account_path})，回退到 account_0.toml")
+            account_path = os.path.join(cfg_dir, "account_0.toml")
+            if not os.path.exists(account_path):
+                open(account_path, "a", encoding="utf-8").close()
+            self.main_cfg.write("main", "current_account", 0)
+        current_cfg = config.CfgParse(account_path)
+
         webvpn_name = self.main_cfg.get("webvpn", "name", "")
-        webvpn_password = base64.b64decode(
-            self.main_cfg.get("webvpn", "password", "").encode("utf-8")
-        ).decode("utf-8")
+        webvpn_password = _decode_b64(self.main_cfg.get("webvpn", "password", ""))
         webvpn_key = self.main_cfg.get("webvpn", "key", "")
         webvpn_twfid = self.main_cfg.get("webvpn", "twfid", "")
         name = current_cfg.get("setting", "name", "")
-        password = base64.b64decode(
-            current_cfg.get("setting", "password", "").encode("utf-8")
-        ).decode("utf-8")
+        password = _decode_b64(current_cfg.get("setting", "password", ""))
 
         self.wifi = touda.wifi(name, password)
         self.webvpn = touda.webvpn(
             webvpn_name, webvpn_password, webvpn_key, webvpn_twfid
         )
-        self.webvpn.twfid_update.connect(
-            lambda twfid: self.main_cfg.write("webvpn", "twfid", twfid)
-        )
+        self.webvpn.twfid_update.connect(self._on_twfid_update)
         self._used_twfid = None  # 记录已使用过的 twfid，用于判断是否首次使用
 
         self.update_timer = Update_timer(self.wifi, parent=self)
@@ -163,6 +219,14 @@ class FloatBall(QWidget):
         if self.ui.waterBall.wave_animation.state() == QPropertyAnimation.Running:
             self.ui.waterBall.wave_animation.pause()
         super().hideEvent(event)
+
+    @Slot(str)
+    def _on_twfid_update(self, twfid: str):
+        """主线程槽：保存最新的 TWFID"""
+        try:
+            self.main_cfg.write("webvpn", "twfid", twfid)
+        except Exception:
+            logger.exception("保存 TWFID 失败")
 
     def on_flux_update(self, total: float, used: float):
         """流量更新槽：水球显示剩余百分比。
@@ -335,14 +399,13 @@ class FloatBall(QWidget):
         menu = self._account_menu
         self._clear_menu_for_rebuild(menu)
         try:
-            for file in sorted(os.listdir("config")):
-                match = re.match(r"account_(\d+)\.toml", file)
+            cfg_dir = _cfg_dir()
+            for file in sorted(os.listdir(cfg_dir)):
+                match = re.match(r"account_(\d+)\.toml$", file)
                 if match:
-                    now = config.CfgParse("config/" + file)
+                    now = config.CfgParse(os.path.join(cfg_dir, file))
                     name = now.get("setting", "name")
-                    password = base64.b64decode(
-                        now.get("setting", "password", "").encode("utf-8")
-                    ).decode("utf-8")
+                    password = _decode_b64(now.get("setting", "password", ""))
                     if name and password:
                         index = int(match.group(1))
                         menu.addAction(
@@ -565,8 +628,7 @@ class FloatBall(QWidget):
             return
 
         try:
-            main = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
-            from PySide6.QtCore import Qt as QtNS
+            main = config.CfgParse(os.path.join(_cfg_dir(), "main.toml"))
 
             # 先保存当前账号索引，确保重启后使用新账号（无论登录是否成功）
             try:
@@ -586,9 +648,8 @@ class FloatBall(QWidget):
                 else:
                     logger.info("切换账号失败，但账号配置已保存，重启后将使用新账号")
 
-            # 创建后台线程，on_finished 使用 QueuedConnection 确保在主线程执行
-            thread, worker = touda.start_worker_in_thread(do_switch, "切换账号")
-            worker.finished.connect(on_finished, QtNS.QueuedConnection)
+            # 使用 run_bg 通过主线程 _CallbackRelay 队列化回调，确保主线程安全
+            thread, worker = touda.run_bg(do_switch, "切换账号", on_finished)
 
             self._switch_thread = thread
             self._switch_worker = worker
@@ -618,21 +679,10 @@ class FloatBall(QWidget):
             if thread_busy:
                 return
 
-            from src.touda import start_worker_in_thread
-            from PySide6.QtCore import Qt as QtNS
-
-            # 用 list 做闭包容器存储线程结果，避免通过 Signal(object) 传递自定义对象（QueuedConnection 会序列化失败）
-            _result = []
-
             def do_check():
-                try:
-                    _result.append(update_checker.check_for_update(self._version))
-                except Exception as e:
-                    _result.append(e)
+                return update_checker.check_for_update(self._version)
 
-            def on_finished():
-                # 线程结束后读取闭包中的结果
-                raw = _result[0] if _result else None
+            def on_finished(raw):
                 # 清理线程引用
                 if self._update_thread is thread and self._update_worker is worker:
                     self._update_thread = None
@@ -640,22 +690,12 @@ class FloatBall(QWidget):
 
                 if isinstance(raw, Exception):
                     if not silent:
-                        InfoBar.error(
-                            title="检查更新失败",
-                            content="网络异常，请稍后重试",
-                            duration=3000,
-                            parent=self,
-                        )
+                        _show_toast("error", "检查更新失败", "网络异常，请稍后重试", 3000)
                     return
 
                 if raw is None:
                     if not silent:
-                        InfoBar.info(
-                            title="已是最新版",
-                            content="当前没有可用更新",
-                            duration=3000,
-                            parent=self,
-                        )
+                        _show_toast("info", "已是最新版", "当前没有可用更新", 3000)
                     return
 
                 # 有新版本：窗口可见直接弹，隐藏时缓存等 showEvent
@@ -672,8 +712,7 @@ class FloatBall(QWidget):
                 else:
                     self._pending_update = raw
 
-            thread, worker = start_worker_in_thread(do_check, "检查更新")
-            thread.finished.connect(on_finished, QtNS.QueuedConnection)
+            thread, worker = touda.run_bg(do_check, "检查更新", on_finished)
             self._update_thread = thread
             self._update_worker = worker
 

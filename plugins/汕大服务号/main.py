@@ -190,7 +190,13 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         def job():
             r = self.session.post(
                 url='http://wechat.stu.edu.cn/wechat/login/login_verify',
-                data=f'ldap_account={name}&ldap_password={pwd}&btn_ok=登录&source_type=dorm_information&openid={open_id}',
+                data={
+                    'ldap_account': name,
+                    'ldap_password': pwd,
+                    'btn_ok': '登录',
+                    'source_type': 'dorm_information',
+                    'openid': open_id,
+                },
                 timeout=3,
             )
             return r.status_code == 200 and r.text.find('成功') != -1
@@ -228,13 +234,21 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             if r.status_code != 200:
                 return False
 
-            soup = BeautifulSoup(r.text,'lxml')
-            __VIEWSTATE = soup.find('input',attrs={'type':'hidden','name':'__VIEWSTATE'}).get('value')
-            __EVENTVALIDATION = soup.find('input',attrs={'type':'hidden','name':'__EVENTVALIDATION'}).get('value')
+            soup = BeautifulSoup(r.text, 'lxml')
+            vs_el = soup.find('input', attrs={'type': 'hidden', 'name': '__VIEWSTATE'})
+            ev_el = soup.find('input', attrs={'type': 'hidden', 'name': '__EVENTVALIDATION'})
+            if vs_el is None or ev_el is None:
+                return False
+            __VIEWSTATE = vs_el.get('value', '')
+            __EVENTVALIDATION = ev_el.get('value', '')
 
             r = self.session.post(
                 url=f'http://wechat.stu.edu.cn/wechat/ldap_openid_ok.aspx?openid={open_id}',
-                data=f'__VIEWSTATE={__VIEWSTATE}&__EVENTVALIDATION={__EVENTVALIDATION}&Btn_cancel_bind=',
+                data={
+                    '__VIEWSTATE': __VIEWSTATE,
+                    '__EVENTVALIDATION': __EVENTVALIDATION,
+                    'Btn_cancel_bind': '',
+                },
                 timeout=3,
             )
             return r.status_code == 200 and r.text.find('取消绑定成功') != -1
