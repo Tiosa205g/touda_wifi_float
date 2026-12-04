@@ -30,9 +30,9 @@ from qfluentwidgets import (
 )
 
 from plugin_sdk import PluginMenu, PluginSDK
-from src.touda import start_worker_in_thread
+from src.touda import run_bg
 from ui.components.frameless_dialog import (
-    FramelessDialog, _position_dialog, _theme_colors,
+    FramelessDialog, _position_dialog, _theme_colors, show_toast,
 )
 
 PLUGIN_NAME = 'WebVPN全局代理'
@@ -98,77 +98,12 @@ def _ensure_config() -> dict:
     return data
 
 
-def _toast_parent():
-    """选择安全宿主窗口（避开 100x100 悬浮球）"""
-    try:
-        w = QApplication.activeWindow()
-        if w and w.objectName() != 'FloatBall':
-            return w
-        for top in QApplication.topLevelWidgets():
-            if (top.isVisible() and top.isWindow()
-                    and not top.isMinimized()
-                    and top.objectName() != 'FloatBall'):
-                return top
-    except Exception:
-        pass
-    return None
-
-
 def _toast(kind: str, title: str, content: str, duration: int = 3000, parent=None, logger=None):
-    host = parent if isinstance(parent, QWidget) else _toast_parent()
-    if host is None:
-        try:
-            from ui.components.frameless_dialog import _remove_native_border
-            view = InfoBar.desktopView()
-            _remove_native_border(view)
-            host = view
-        except Exception:
-            host = None
-    if host is None:
-        if logger:
-            logger.info(f'[{PLUGIN_NAME}] {title}: {content}')
-        return
-    try:
-        getattr(InfoBar, kind)(title=title, content=content, duration=duration, parent=host)
-    except Exception:
-        if logger:
-            logger.info(f'[{PLUGIN_NAME}] {title}: {content}')
-
-
-class _Job(QObject):
-    """将后台线程结果排队回主线程执行回调"""
-
-    def __init__(self, cb):
-        super().__init__()
-        self._cb = cb
-
-    def on_done(self, result):
-        cb, self._cb = self._cb, None
-        try:
-            if cb is not None:
-                cb(result)
-        finally:
-            self.deleteLater()
-
-
-_BG_REFS = set()
-
-
-def _keep_bg_ref(*objs):
-    key = tuple(objs)
-    _BG_REFS.add(key)
-    first = objs[0]
-    first.finished.connect(lambda _=None, r=key: _BG_REFS.discard(r))
+    show_toast(kind, title, content, duration=duration, parent=parent, logger=logger)
 
 
 def _run_bg(fn, name: str, callback=None, log_level=logging.INFO):
-    if callback is not None:
-        job = _Job(callback)
-        th, wk = start_worker_in_thread(fn, name, job.on_done, log_level=log_level)
-        _keep_bg_ref(th, wk, job)
-    else:
-        th, wk = start_worker_in_thread(fn, name, log_level=log_level)
-        _keep_bg_ref(th, wk)
+    run_bg(fn, name, callback, log_level=log_level)
 
 
 class _TwfidReceiver(QObject):

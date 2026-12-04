@@ -17,8 +17,10 @@ import base64
 from pathlib import Path
 from datetime import datetime
 
-from src.logging_config import logger
+from src.config import CfgParse
+from src.logging_config import logger, is_source
 from src.touda import run_bg
+from ui.components.frameless_dialog import show_toast
 
 from plugin_sdk import PluginSDK, PluginMenu
 
@@ -78,56 +80,15 @@ def is_admin() -> bool:
         return False
 
 
-def _toast_parent():
-    """为 InfoBar 选择宿主窗口
-
-    InfoBar 不传 parent 会退化成带原生标题栏的独立弹窗（Qt 默认居中显示）；
-    挂到悬浮球上又会被 100x100 的窗口裁剪显示不全。
-    因此只认普通窗口：活动窗口 → 任意可见顶层窗口（悬浮球除外）。
-    """
-    try:
-        w = QApplication.activeWindow()
-        if w and w.objectName() != 'FloatBall':
-            return w
-        for top in QApplication.topLevelWidgets():
-            if (top.isVisible() and top.isWindow()
-                    and not top.isMinimized()
-                    and top.objectName() != 'FloatBall'):
-                return top
-    except Exception:
-        pass
-    return None
-
-
 def _toast(kind: str, title: str, content: str, duration: int = 3000, parent=None):
-    """统一 toast 入口
-
-    无窗口宿主时挂到库提供的桌面视图（全屏透明覆盖层，toast 显示在屏幕右上角，
-    宽度充足不会被裁剪），并移除该覆盖层在 Win11 上的系统边框。
-    连桌面视图都不可用时降级为日志，绝不弹出独立原生弹窗。
-    """
-    host = parent if isinstance(parent, QWidget) else _toast_parent()
-    if host is None:
-        try:
-            from ui.components.frameless_dialog import _remove_native_border
-            view = InfoBar.desktopView()
-            _remove_native_border(view)
-            host = view
-        except Exception:
-            host = None
-    if host is None:
-        logger.error(f'[切换静态IP] {title}: {content}')
-        return
-    try:
-        getattr(InfoBar, kind)(title=title, content=content, duration=duration, parent=host)
-    except Exception:
-        logger.error(f'[切换静态IP] {title}: {content}')
+    """统一 toast 入口（复用主程序公共实现）"""
+    show_toast(kind, title, content, duration=duration, parent=parent, logger=logger)
 
 
 def _request_admin_restart() -> bool:
     """以管理员身份重启程序（弹 UAC），成功发起则退出当前进程"""
     try:
-        if sys.argv[0].endswith('.py'):
+        if is_source():
             exe = sys.executable
             params = ' '.join([f'"{Path(sys.argv[0]).resolve()}"'] +
                               [f'"{a}"' for a in sys.argv[1:]])
@@ -379,35 +340,33 @@ def ddns_add_record(ak_id: str, ak_secret: str,
 
 
 # =========================================================================
-# 插件配置（带进程内缓存）
+# 插件配置（统一复用主程序 CfgParse 缓存，与设置页编辑器实时同步）
 # =========================================================================
-_cfg_cache: dict | None = None
+def _ensure_cfg_file() -> str:
+    if not PLUGIN_CFG.exists():
+        PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
+        PLUGIN_CFG.touch()
+    return str(PLUGIN_CFG)
 
 
 def _load_cfg() -> dict:
-    global _cfg_cache
-    if _cfg_cache is not None:
-        return _cfg_cache
-    return _reload_cfg()
+    try:
+        return CfgParse(_ensure_cfg_file()).get_all()
+    except Exception:
+        return {}
 
 
 def _reload_cfg() -> dict:
-    global _cfg_cache
     try:
-        with open(PLUGIN_CFG, 'r', encoding='utf-8') as f:
-            _cfg_cache = tomlkit.load(f)
-            return _cfg_cache
+        cfg = CfgParse(_ensure_cfg_file())
+        cfg.reload()
+        return cfg.get_all()
     except Exception:
-        _cfg_cache = {}
-        return _cfg_cache
+        return {}
 
 
 def _save_cfg(data: dict):
-    global _cfg_cache
-    _cfg_cache = data
-    PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
-    with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-        tomlkit.dump(data, f)
+    CfgParse(_ensure_cfg_file()).set_all(data)
 
 
 def _get_preferred_adapter_name() -> str:

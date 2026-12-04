@@ -1,0 +1,230 @@
+"""核心逻辑单元测试：CfgParse、WebVPN/WiFi 工具、RSA 加密、更新检查、单实例锁与版本一致性"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.config import CfgParse
+from src.touda import GtoM, encrypt, get_data, get_vpn_url, webvpn, wifi
+from src.update_checker import UpdateInfo, compare_versions, parse_version
+from src.win_float_ball import _decode_b64
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ── CfgParse ──
+
+def test_cfg_parse_path_normalization_isolation_and_invalidate():
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        cfg_file = Path(td) / "sample.toml"
+        cfg_file.write_text("[main]\nval = 1\n", encoding="utf-8")
+
+        c1 = CfgParse(str(cfg_file))
+        # 混用正斜杠和大小写应命中同一缓存键
+        alt_path = str(cfg_file).replace(os.sep, "/").upper()
+        c2 = CfgParse(alt_path)
+        assert len(CfgParse._cache) == 1
+
+        c1.write("main", "val", 2)
+        assert c2.get("main", "val") == 2
+
+        # get_all 返回独立副本，外部原地修改不得污染缓存
+        snap = c1.get_all()
+        snap["main"]["val"] = 999
+        assert c1.get("main", "val") == 2
+
+        c1.set_all({"main": {"val": 3}})
+        assert c2.get("main", "val") == 3
+
+        CfgParse.invalidate(str(cfg_file))
+        assert len(CfgParse._cache) == 0
+
+
+# ── get_vpn_url ──
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (
+            "http://oa.stu.edu.cn/csweb/list.jsp",
+            "http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/csweb/list.jsp",
+        ),
+        (
+            "https://www.stu.edu.cn/",
+            "http://www-stu-edu-cn-s.webvpn.stu.edu.cn:8118/",
+        ),
+        (
+            "https://www.stu.edu.cn",
+            "http://www-stu-edu-cn-s.webvpn.stu.edu.cn:8118/",
+        ),
+        (
+            "https://my-host.stu.edu.cn:8443/path?a=1#frag",
+            "http://my--host-stu-edu-cn-8443-p-s.webvpn.stu.edu.cn:8118/path?a=1#frag",
+        ),
+        (
+            "http://myhttps.example.com/a",
+            "http://myhttps-example-com.webvpn.stu.edu.cn:8118/a",
+        ),
+        (
+            "http://already.webvpn.stu.edu.cn:8118/x",
+            "http://already.webvpn.stu.edu.cn:8118/x",
+        ),
+        ("not-a-url", ""),
+        ("", ""),
+    ],
+)
+def test_get_vpn_url(raw, expected):
+    assert get_vpn_url(raw) == expected
+
+
+# ── GtoM / get_data / _decode_b64 ──
+
+def test_gtom_and_get_data():
+    assert float(GtoM("1.5G")) == 1536.0
+    assert float(GtoM("512M")) == 512.0
+    assert float(GtoM("2048KB")) == 2.0
+    assert float(GtoM("invalid")) == 0.0
+    assert float(GtoM("")) == 0.0
+
+    html_sample = (
+        "<tr> <td>用户名</td> <td>2024test</td>"
+        "<tr> <td>流量额</td> <td>10G</td>"
+        "<tr> <td>当天使用</td> <td>512M</td>"
+    )
+    limit, now, name = get_data(html_sample)
+    assert (limit, now, name) == (10240.0, 512.0, "2024test")
+
+
+def test_decode_b64_resilience():
+    assert _decode_b64("YWJjMTIz") == "abc123"
+    assert _decode_b64("!!!broken!!!") == ""
+    assert _decode_b64("") == ""
+    assert _decode_b64(None) == ""
+
+
+# ── RSA PKCS#1 v1.5 ──
+
+def test_rsa_encrypt_padding_and_hex_length():
+    enc = encrypt()
+    # 使用合法 256-bit 测试模数（仅用于验证填充与定长 hex 逻辑）
+    modulus_hex = "c" * 64
+    key_bytes = (int(modulus_hex, 16).bit_length() + 7) // 8
+    padded = enc._pkcs1_pad(b"pwd_rand", key_bytes)
+    assert len(padded) == key_bytes
+    assert padded[:2] == b"\x00\x02"
+    assert b"\x00" not in padded[2 : padded.index(b"\x00", 2)]
+
+    cipher_hex = enc.getpwds("secret", "1234", modulus_hex)
+    assert len(cipher_hex) == key_bytes * 2
+    int(cipher_hex, 16)  # 必为合法十六进制
+
+
+# ── wifi / webvpn 网络容错 ──
+
+def test_wifi_login_uses_dict_for_special_chars():
+    w = wifi("user&1=2", "p&w=d+1%2#3")
+    captured = []
+
+    def fake_post(url, headers=None, data=None, timeout=None):
+        captured.append(data)
+        return MagicMock(status_code=200, content=b"logon success")
+
+    with patch.object(w.session, "post", side_effect=fake_post), patch.object(w, "getState"):
+        assert w.login() is True
+
+    assert isinstance(captured[-1], dict)
+    assert captured[-1]["userName"] == "user&1=2"
+    assert captured[-1]["pwd"] == "p&w=d+1%2#3"
+
+
+def test_webvpn_login_handles_malformed_and_incomplete_xml():
+    v = webvpn("u", "p", "JBSWY3DPEHPK3PXP")
+    with patch.object(v.session, "get", return_value=MagicMock(status_code=200, content=b"<html>no-fields</html>")):
+        msg = v.login()
+        assert isinstance(msg, str) and "异常" in msg
+
+    with patch.object(v.session, "get", return_value=MagicMock(status_code=200, content=b"<<<bad-xml")):
+        msg = v.login()
+        assert isinstance(msg, str) and "失败" in msg
+
+
+# ── update_checker ──
+
+def test_version_parsing_and_comparison():
+    assert parse_version("v1.4.7.6") == (1, 4, 7, 6)
+    assert parse_version("2.0") == (2, 0)
+    assert compare_versions("v1.4.7.5", "v1.4.7.6") == -1
+    assert compare_versions("v1.4.7.6", "1.4.7.6") == 0
+    assert compare_versions("v1.5", "v1.4.9.9") == 1
+
+    info = UpdateInfo("v1.5.0.0", "https://example.com", "\n## 更新内容\n- 修复 bug", "2026-01-01")
+    assert info.version == "1.5.0.0"
+    assert info.summary() == "更新内容"
+
+
+# ── 版本号单一来源一致性 ──
+
+def test_version_consistent_between_main_and_pyproject():
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    py_ver = pyproject["project"]["version"]
+
+    main_src = (REPO_ROOT / "main.py").read_text(encoding="utf-8")
+    m = re.search(r'^VERSION\s*=\s*"([^"]+)"', main_src, re.MULTILINE)
+    assert m is not None, "main.py 中未找到 VERSION 定义"
+    assert m.group(1).lstrip("v") == py_ver
+
+
+# ── 单实例互斥量跨进程验证 ──
+
+def test_single_instance_lock_cross_process():
+    # 注意：测试内避免在主进程 import main 触发 _fix_working_dir 影响其他测试，
+    # 直接通过两个子进程验证跨进程互斥行为
+    lock_name = f"Local\\ToudaWiFiFloat_PytestLock_{os.getpid()}"
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys, time; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                f"from main import _SingleInstanceLock; "
+                f"l = _SingleInstanceLock({lock_name!r}); "
+                f"assert l.acquire(wait_ms=100); print('READY', flush=True); "
+                f"sys.stdin.readline(); l.release()"
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    try:
+        assert holder.stdout.readline().strip() == "READY"
+        contender = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                    f"from main import _SingleInstanceLock; "
+                    f"l = _SingleInstanceLock({lock_name!r}); "
+                    f"assert l.acquire(wait_ms=150) is False"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+        )
+        assert contender.returncode == 0, contender.stderr
+    finally:
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.wait(timeout=5)

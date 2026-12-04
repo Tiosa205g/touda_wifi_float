@@ -3,15 +3,15 @@ import re
 import webbrowser
 import base64
 from functools import partial
-from PySide6.QtCore import QPoint, QSize, QTimer, QPropertyAnimation, Slot
-from PySide6.QtGui import Qt
+from PySide6.QtCore import QPoint, QSize, QTimer, Slot
+from PySide6.QtGui import Qt, QGuiApplication
 from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import RoundMenu, Action, InfoBar
+from qfluentwidgets import RoundMenu, Action
 from qfluentwidgets import FluentIcon as FIF
 from ui.float_ball import UI_FloatBall
 from src import touda, config, update_checker
 from src.logging_config import logger
-from ui.components.frameless_dialog import FramelessDialog, _remove_native_border
+from ui.components.frameless_dialog import FramelessDialog, show_toast
 
 
 def _cfg_dir() -> str:
@@ -30,49 +30,6 @@ def _decode_b64(raw) -> str:
         return ""
 
 
-def _show_toast(kind: str, title: str, content: str, duration: int = 3000):
-    """在安全宿主窗口显示 InfoBar，避免挂在 100x100 悬浮球上被裁剪"""
-    host = None
-    try:
-        w = QApplication.activeWindow()
-        if w and w.objectName() != "FloatBall":
-            host = w
-        else:
-            for top in QApplication.topLevelWidgets():
-                if (
-                    top.isVisible()
-                    and top.isWindow()
-                    and not top.isMinimized()
-                    and top.objectName() != "FloatBall"
-                ):
-                    host = top
-                    break
-    except Exception:
-        host = None
-
-    if host is None:
-        try:
-            view = InfoBar.desktopView()
-            _remove_native_border(view)
-            host = view
-        except Exception:
-            host = None
-
-    if host is None:
-        logger.info(f"[Toast/{kind}] {title}: {content}")
-        return
-
-    try:
-        getattr(InfoBar, kind)(
-            title=title,
-            content=content,
-            duration=duration,
-            parent=host,
-        )
-    except Exception:
-        logger.info(f"[Toast/{kind}] {title}: {content}")
-
-
 class MyRoundMenu(RoundMenu):
     # 重写方法：点击有子菜单的项时在右侧展开子菜单
     def _onItemClicked(self, item):
@@ -85,11 +42,11 @@ class MyRoundMenu(RoundMenu):
     def mousePressEvent(self, e):
         rect = self.geometry()
         rect.setX(rect.x() - self.width())
-        w = self.childAt(e.pos())
+        w = self.childAt(e.position().toPoint())
         if (
             (w is not self.view)
             and (not self.view.isAncestorOf(w))
-            and (not rect.contains(e.globalPos()))
+            and (not rect.contains(e.globalPosition().toPoint()))
         ):
             self._hideMenu(True)
 
@@ -184,30 +141,44 @@ class FloatBall(QWidget):
         # 所有初始化完成后再显示窗口（确保窗口标志和透明背景已设置）
         self.show()
 
-    # ── 拖拽支持（替代 DragWindow） ──
+    # ── 拖拽支持（支持多显示器，替代 DragWindow） ──
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.__is_dragging = True
-            self.__start_drag_position = event.globalPos() - self.pos()
+            self.__start_drag_position = event.globalPosition().toPoint() - self.pos()
             event.accept()
 
     def mouseMoveEvent(self, event):
         if self.__is_dragging:
-            pos = event.globalPos() - self.__start_drag_position
+            global_pt = event.globalPosition().toPoint()
+            pos = global_pt - self.__start_drag_position
             if not self.__leftScreen:
-                width = self.__screen_size.width()
-                height = self.__screen_size.height()
-                geo = self.geometry()
-                if pos.x() > width - geo.width():
-                    pos.setX(width - geo.width())
-                elif pos.x() < 0:
-                    pos.setX(0)
-                if pos.y() > height - geo.height():
-                    pos.setY(height - geo.height())
-                elif pos.y() < 0:
-                    pos.setY(0)
+                pos = self._clamp_to_screens(pos, global_pt)
             self.move(pos)
             event.accept()
+
+    def _clamp_to_screens(self, pos: QPoint, cursor_pt: QPoint) -> QPoint:
+        """多屏边界钳制：允许跨屏顺滑移动，仅在超出所有显示器外边界时吸附"""
+        w, h = self.width(), self.height()
+        cx, cy = pos.x() + w // 2, pos.y() + h // 2
+        scr = (
+            QGuiApplication.screenAt(QPoint(cx, cy))
+            or QGuiApplication.screenAt(cursor_pt)
+            or QGuiApplication.primaryScreen()
+        )
+        if scr is None:
+            return pos
+        sg = scr.geometry()
+        x, y = pos.x(), pos.y()
+        if QGuiApplication.screenAt(QPoint(x, cy)) is None and x < sg.left():
+            x = sg.left()
+        if QGuiApplication.screenAt(QPoint(x + w - 1, cy)) is None and x + w - 1 > sg.right():
+            x = sg.right() - w + 1
+        if QGuiApplication.screenAt(QPoint(cx, y)) is None and y < sg.top():
+            y = sg.top()
+        if QGuiApplication.screenAt(QPoint(cx, y + h - 1)) is None and y + h - 1 > sg.bottom():
+            y = sg.bottom() - h + 1
+        return QPoint(x, y)
 
     def mouseReleaseEvent(self, event):
         if self.__is_dragging:
@@ -216,8 +187,7 @@ class FloatBall(QWidget):
 
     def hideEvent(self, event):
         """窗口隐藏时暂停波浪动画，减少 GPU/CPU 占用（定时器保持运行，保证网络认证状态）"""
-        if self.ui.waterBall.wave_animation.state() == QPropertyAnimation.Running:
-            self.ui.waterBall.wave_animation.pause()
+        self.ui.waterBall.pause_animation()
         super().hideEvent(event)
 
     @Slot(str)
@@ -240,8 +210,7 @@ class FloatBall(QWidget):
 
     def showEvent(self, event):
         """窗口显示时恢复波浪动画，并弹出缓存的更新提示（静默启动场景）"""
-        if self.ui.waterBall.wave_animation.state() == QPropertyAnimation.Paused:
-            self.ui.waterBall.wave_animation.resume()
+        self.ui.waterBall.resume_animation()
 
         # 如果有待显示的更新信息，此时弹出
         if self._pending_update is not None:
@@ -690,12 +659,12 @@ class FloatBall(QWidget):
 
                 if isinstance(raw, Exception):
                     if not silent:
-                        _show_toast("error", "检查更新失败", "网络异常，请稍后重试", 3000)
+                        show_toast("error", "检查更新失败", "网络异常，请稍后重试", 3000, logger=logger)
                     return
 
                 if raw is None:
                     if not silent:
-                        _show_toast("info", "已是最新版", "当前没有可用更新", 3000)
+                        show_toast("info", "已是最新版", "当前没有可用更新", 3000, logger=logger)
                     return
 
                 # 有新版本：窗口可见直接弹，隐藏时缓存等 showEvent

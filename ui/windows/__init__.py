@@ -1,1 +1,3 @@
-from .drag_window import DragWindow
+from .settings_window import SettingsWindow
+
+__all__ = ["SettingsWindow"]

@@ -37,7 +37,9 @@ def scan_plugin_imports(plugin_dir: Path) -> set[str]:
     """
     imports: set[str] = set()
 
-    for root, _dirs, files in os.walk(plugin_dir):
+    for root, dirs, files in os.walk(plugin_dir):
+        # 跳过示例插件和缓存目录
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "example")]
         for fname in files:
             if not fname.endswith(".py"):
                 continue
@@ -84,7 +86,7 @@ def main():
     extra: set[str] = set()
     for mod in plugin_imports:
         top = mod.split(".")[0]
-        if top in MAIN_COVERED or top in ("plugin_sdk", "src"):
+        if top in MAIN_COVERED or top in ("plugin_sdk", "src", "ui"):
             continue
         extra.add(mod)
 

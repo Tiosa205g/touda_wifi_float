@@ -10,12 +10,13 @@ import re
 import ssl
 import time
 import json
-import tomlkit
+import queue
 import smtplib
 import requests
 import webbrowser
 import pluggy
 import base64
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote
 from datetime import datetime, timezone
@@ -41,7 +42,8 @@ from qfluentwidgets import (
 from ui.components.frameless_dialog import (
     FramelessDialog, _position_dialog, _theme_colors,
 )
-from src.touda import start_worker_in_thread
+from src.config import CfgParse
+from src.touda import run_bg
 
 PLUGIN_NAME = '汕大邮箱助手'
 PLUGIN_VERSION = '2.3.2'
@@ -77,35 +79,35 @@ _TOKEN_CACHE = {}
 
 
 # =========================================================================
-# 插件配置（config.toml）
+# 插件配置（统一复用主程序 CfgParse 缓存，避免高频读盘并与设置页同步）
 # =========================================================================
+def _cfg_obj() -> CfgParse:
+    if not PLUGIN_CFG.exists():
+        PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
+        PLUGIN_CFG.touch()
+    return CfgParse(str(PLUGIN_CFG))
+
+
 def _load_cfg() -> dict:
     try:
-        with open(PLUGIN_CFG, 'r', encoding='utf-8') as f:
-            return tomlkit.load(f)
+        return _cfg_obj().get_all()
     except Exception:
         return {}
 
 
 def _save_cfg(data):
-    PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
-    with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-        tomlkit.dump(data, f)
+    _cfg_obj().set_all(data)
 
 
 def _get_cfg(section: str, option: str, default=None):
     try:
-        return _load_cfg()[section][option]
+        return _cfg_obj().get(section, option, default)
     except Exception:
         return default
 
 
 def _set_cfg(section: str, option: str, value):
-    cfg = _load_cfg()
-    if section not in cfg:
-        cfg[section] = {}
-    cfg[section][option] = value
-    _save_cfg(cfg)
+    _cfg_obj().write(section, option, value, reload_first=False)
 
 
 def _get_poll_minutes() -> int:
@@ -215,35 +217,6 @@ def _append_notify_log(entries: list):
 
 
 # =========================================================================
-# 后台任务结果回流（Plugin 不是 QObject，用独立 _Job 排队回主线程）
-# =========================================================================
-class _Job(QObject):
-    def __init__(self, cb):
-        super().__init__()
-        self._cb = cb
-
-    def on_done(self, result):
-        cb, self._cb = self._cb, None
-        try:
-            if cb is not None:
-                cb(result)
-        finally:
-            self.deleteLater()
-
-
-# start_worker_in_thread 返回的 QThread/Worker 必须被持有引用，
-# 否则函数一返回就被 GC，运行中的 QThread 被销毁会直接崩进程
-_BG_REFS = set()
-
-
-def _keep_bg_ref(*objs):
-    key = tuple(objs)
-    _BG_REFS.add(key)
-    first = objs[0]
-    first.finished.connect(lambda _=None, r=key: _BG_REFS.discard(r))
-
-
-# =========================================================================
 # OAuth 令牌获取（ROPC 密码流 + 刷新令牌缓存）
 # =========================================================================
 class MailError(Exception):
@@ -263,11 +236,46 @@ def _friendly_aad_err(desc: str) -> str:
     return f'登录失败：{line[0][:120] if line else "未知错误"}'
 
 
-def _http_session() -> requests.Session:
+# 线程安全 HTTP Session 复用池（避免每次请求重建连接池与 TLS 握手）
+_SESSION_POOL: queue.LifoQueue = queue.LifoQueue(maxsize=4)
+
+
+def _new_http_session() -> requests.Session:
     s = requests.Session()
     s.trust_env = False   # 校园网/代理环境下直连身份服务器最稳
     s.verify = False
     return s
+
+
+@contextmanager
+def _borrow_http_session():
+    try:
+        s = _SESSION_POOL.get_nowait()
+    except queue.Empty:
+        s = _new_http_session()
+    try:
+        yield s
+    finally:
+        try:
+            s.cookies.clear()
+            _SESSION_POOL.put_nowait(s)
+        except queue.Full:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _close_http_sessions():
+    while True:
+        try:
+            s = _SESSION_POOL.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            s.close()
+        except Exception:
+            pass
 
 
 def _jwt_exp(token: str) -> float:
@@ -286,38 +294,38 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
     if cached and cached[1] > now + 60:
         return cached[0]
 
-    s = _http_session()
-    refresh = str(_get_cfg('mail', f'{cache_key}_refresh', '') or '')
-    if refresh:
+    with _borrow_http_session() as s:
+        refresh = str(_get_cfg('mail', f'{cache_key}_refresh', '') or '')
+        if refresh:
+            try:
+                r = s.post(TOKEN_URL, data={
+                    'grant_type': 'refresh_token', 'client_id': CLIENT_ID,
+                    'refresh_token': refresh, 'scope': scope,
+                }, timeout=20)
+                j = r.json()
+                if 'access_token' in j:
+                    _cache_token(cache_key, j)
+                    return j['access_token']
+            except Exception:
+                pass
+
+        if not account or not password:
+            raise MailError('未配置邮箱账号或密码，请先在「设置」中填写')
+
         try:
             r = s.post(TOKEN_URL, data={
-                'grant_type': 'refresh_token', 'client_id': CLIENT_ID,
-                'refresh_token': refresh, 'scope': scope,
+                'grant_type': 'password', 'client_id': CLIENT_ID,
+                'username': account, 'password': password, 'scope': scope,
             }, timeout=20)
-            j = r.json()
-            if 'access_token' in j:
-                _cache_token(cache_key, j)
-                return j['access_token']
-        except Exception:
-            pass
+        except requests.RequestException as e:
+            raise MailError(f'无法连接身份服务器：{e}') from e
 
-    if not account or not password:
-        raise MailError('未配置邮箱账号或密码，请先在「设置」中填写')
-
-    try:
-        r = s.post(TOKEN_URL, data={
-            'grant_type': 'password', 'client_id': CLIENT_ID,
-            'username': account, 'password': password, 'scope': scope,
-        }, timeout=20)
-    except requests.RequestException as e:
-        raise MailError(f'无法连接身份服务器：{e}') from e
-
-    j = r.json()
-    if 'access_token' not in j:
-        desc = j.get('error_description') or j.get('error') or str(r.status_code)
-        raise MailError(_friendly_aad_err(desc))
-    _cache_token(cache_key, j)
-    return j['access_token']
+        j = r.json()
+        if 'access_token' not in j:
+            desc = j.get('error_description') or j.get('error') or str(r.status_code)
+            raise MailError(_friendly_aad_err(desc))
+        _cache_token(cache_key, j)
+        return j['access_token']
 
 
 def _cache_token(cache_key: str, token_resp: dict):
@@ -385,11 +393,11 @@ class MailClient:
         return _acquire_token('rest', SCOPE_REST, self.account, self.password)
 
     def _graph_get(self, path: str, params: dict | None = None) -> dict:
-        s = _http_session()
-        r = s.get(f'{GRAPH_BASE}{path}', params=params or {}, timeout=20, headers={
-            'Authorization': f'Bearer {self._graph_token()}',
-            'Accept': 'application/json',
-        })
+        with _borrow_http_session() as s:
+            r = s.get(f'{GRAPH_BASE}{path}', params=params or {}, timeout=20, headers={
+                'Authorization': f'Bearer {self._graph_token()}',
+                'Accept': 'application/json',
+            })
         if r.status_code == 401:
             raise MailError('登录已过期，请重新打开收件箱')
         if r.status_code >= 400:
@@ -397,11 +405,11 @@ class MailClient:
         return r.json()
 
     def _graph_patch(self, path: str, payload: dict):
-        s = _http_session()
-        r = s.patch(f'{GRAPH_BASE}{path}', json=payload, timeout=20, headers={
-            'Authorization': f'Bearer {self._graph_token()}',
-            'Accept': 'application/json',
-        })
+        with _borrow_http_session() as s:
+            r = s.patch(f'{GRAPH_BASE}{path}', json=payload, timeout=20, headers={
+                'Authorization': f'Bearer {self._graph_token()}',
+                'Accept': 'application/json',
+            })
         if r.status_code >= 400:
             raise MailError(f'操作失败 HTTP {r.status_code}: {r.text[:160]}')
 
@@ -531,106 +539,106 @@ class MailClient:
         if not raw:
             return atts, True
 
-        s = _http_session()
-        for a in raw:
-            name = str(a.get('name') or 'attachment')
-            typ = str(a.get('@odata.type') or '')
-            ct = str(a.get('contentType') or '').lower()
-            try:
-                asize = int(a.get('size') or 0)
-            except Exception:
-                asize = 0
-            data = b''
-            content_id = ''
-            jj = {}
-            is_ref = 'referenceAttachment' in typ
-            want_data = not is_ref and (
-                (not inline_only)
-                or bool(a.get('isInline'))                      # 内嵌图：渲染必需
-                or (ct.startswith('image/') and asize <= IMAGE_FETCH_MAX)
-                or (asize <= SMALL_FETCH_MAX and asize > 0)     # 小附件顺手取
-            )
-            if want_data:
+        with _borrow_http_session() as s:
+            for a in raw:
+                name = str(a.get('name') or 'attachment')
+                typ = str(a.get('@odata.type') or '')
+                ct = str(a.get('contentType') or '').lower()
                 try:
-                    r = s.get(
-                        f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}',
-                        timeout=60,
-                        headers={'Authorization': f'Bearer {self._graph_token()}',
-                                 'Accept': 'application/json'})
-                    if r.status_code == 200:
-                        try:
-                            jj = r.json() or {}
-                        except Exception:
-                            jj = {}
-                    typ = str(jj.get('@odata.type') or typ)
-                    content_id = str(jj.get('contentId') or '').strip().strip('<>')
-                    b64 = str(jj.get('contentBytes') or '')
-                    if b64:
-                        try:
-                            # 服务端偶发返回无 padding 的 base64，补齐再解
-                            data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
-                        except Exception:
-                            data = b''
+                    asize = int(a.get('size') or 0)
                 except Exception:
-                    data = b''
-                if not data:
-                    # contentBytes 缺失/解码失败 → /$value 兜底取原始字节
+                    asize = 0
+                data = b''
+                content_id = ''
+                jj = {}
+                is_ref = 'referenceAttachment' in typ
+                want_data = not is_ref and (
+                    (not inline_only)
+                    or bool(a.get('isInline'))                      # 内嵌图：渲染必需
+                    or (ct.startswith('image/') and asize <= IMAGE_FETCH_MAX)
+                    or (asize <= SMALL_FETCH_MAX and asize > 0)     # 小附件顺手取
+                )
+                if want_data:
                     try:
-                        r2 = s.get(
-                            f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}/$value',
+                        r = s.get(
+                            f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}',
                             timeout=60,
-                            headers={'Authorization': f'Bearer {self._graph_token()}'})
-                        if r2.status_code == 200 and r2.content:
-                            data = r2.content
+                            headers={'Authorization': f'Bearer {self._graph_token()}',
+                                     'Accept': 'application/json'})
+                        if r.status_code == 200:
+                            try:
+                                jj = r.json() or {}
+                            except Exception:
+                                jj = {}
+                        typ = str(jj.get('@odata.type') or typ)
+                        content_id = str(jj.get('contentId') or '').strip().strip('<>')
+                        b64 = str(jj.get('contentBytes') or '')
+                        if b64:
+                            try:
+                                # 服务端偶发返回无 padding 的 base64，补齐再解
+                                data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
+                            except Exception:
+                                data = b''
                     except Exception:
-                        pass
-            if 'itemAttachment' in typ and not name.lower().endswith('.eml'):
-                name += '.eml'
-            atts.append({
-                'id': str(a.get('id') or ''),
-                'filename': name,
-                'data': data,
-                'inline': bool(a.get('isInline')),
-                # 实体 GET 可能给出更准的 @odata.type，故在此重判（预取 is_ref 只用于懒加载决策）
-                'link': 'referenceAttachment' in typ,
-                'size': int(a.get('size') or len(data) or 0),
-                # cid 图片映射：<img src="cid:xxx"> ↔ contentId（尖括号剥掉）
-                'content_id': content_id,
-            })
+                        data = b''
+                    if not data:
+                        # contentBytes 缺失/解码失败 → /$value 兜底取原始字节
+                        try:
+                            r2 = s.get(
+                                f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}/$value',
+                                timeout=60,
+                                headers={'Authorization': f'Bearer {self._graph_token()}'})
+                            if r2.status_code == 200 and r2.content:
+                                data = r2.content
+                        except Exception:
+                            pass
+                if 'itemAttachment' in typ and not name.lower().endswith('.eml'):
+                    name += '.eml'
+                atts.append({
+                    'id': str(a.get('id') or ''),
+                    'filename': name,
+                    'data': data,
+                    'inline': bool(a.get('isInline')),
+                    # 实体 GET 可能给出更准的 @odata.type，故在此重判（预取 is_ref 只用于懒加载决策）
+                    'link': 'referenceAttachment' in typ,
+                    'size': int(a.get('size') or len(data) or 0),
+                    # cid 图片映射：<img src="cid:xxx"> ↔ contentId（尖括号剥掉）
+                    'content_id': content_id,
+                })
         return atts, True
 
     def download_attachment(self, msg_id: str, att_id: str) -> bytes:
         """按需下载单个附件字节（预览不带普通附件数据，保存时才拉）"""
-        s = _http_session()
         hdr = {'Authorization': f'Bearer {self._graph_token()}'}
         data = b''
-        try:
-            r = s.get(
-                f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}',
-                timeout=60,
-                headers={**hdr, 'Accept': 'application/json'})
-            if r.status_code == 200:
-                try:
-                    jj = r.json() or {}
-                except Exception:
-                    jj = {}
-                b64 = str(jj.get('contentBytes') or '')
-                if b64:
-                    try:
-                        data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
-                    except Exception:
-                        data = b''
-        except Exception:
-            data = b''
-        if not data:
+        with _borrow_http_session() as s:
             try:
-                r2 = s.get(
-                    f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}/$value',
-                    timeout=60, headers=hdr)
-                if r2.status_code == 200 and r2.content:
-                    data = r2.content
+                r = s.get(
+                    f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}',
+                    timeout=60,
+                    headers={**hdr, 'Accept': 'application/json'})
+                if r.status_code == 200:
+                    try:
+                        jj = r.json() or {}
+                    except Exception:
+                        jj = {}
+                    b64 = str(jj.get('contentBytes') or '')
+                    if b64:
+                        try:
+                            data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
+                        except Exception:
+                            data = b''
             except Exception:
-                pass
+                data = b''
+            if not data:
+                try:
+                    r2 = s.get(
+                        f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}/$value',
+                        timeout=60, headers=hdr)
+                    if r2.status_code == 200 and r2.content:
+                        data = r2.content
+                except Exception:
+                    pass
         return data
 
     def set_seen(self, msg_id: str, seen: bool = True):
@@ -672,10 +680,10 @@ class MailClient:
         return n
 
     def delete(self, msg_id: str):
-        s = _http_session()
-        r = s.delete(f'{GRAPH_BASE}/me/messages/{msg_id}', timeout=20, headers={
-            'Authorization': f'Bearer {self._graph_token()}',
-        })
+        with _borrow_http_session() as s:
+            r = s.delete(f'{GRAPH_BASE}/me/messages/{msg_id}', timeout=20, headers={
+                'Authorization': f'Bearer {self._graph_token()}',
+            })
         if r.status_code >= 400:
             raise MailError(f'删除失败 HTTP {r.status_code}: {r.text[:160]}')
 
@@ -730,12 +738,12 @@ class MailClient:
         # 优先 Outlook REST v2.0 sendmail，失败回退 SMTP 密码发送
         rest_err = None
         try:
-            s = _http_session()
-            r = s.post(f'{REST_BASE}/me/sendmail', json=payload, timeout=30, headers={
-                'Authorization': f'Bearer {self._rest_token()}',
-                'Accept': 'application/json',
-                'X-AnchorMailbox': self.account,
-            })
+            with _borrow_http_session() as s:
+                r = s.post(f'{REST_BASE}/me/sendmail', json=payload, timeout=30, headers={
+                    'Authorization': f'Bearer {self._rest_token()}',
+                    'Accept': 'application/json',
+                    'X-AnchorMailbox': self.account,
+                })
             if r.status_code in (200, 201, 202):
                 return
             rest_err = MailError(f'HTTP {r.status_code}: {r.text[:160]}')
@@ -1064,9 +1072,7 @@ class _MailBodyView(QTextBrowser):
             self._put_res(url, data)
             self._schedule_relayout()
 
-        j = _Job(done)
-        th, wk = start_worker_in_thread(job, 'mail_img', j.on_done)
-        _keep_bg_ref(th, wk, j)
+        run_bg(job, 'mail_img', done)
 
     def _schedule_relayout(self):
         """合并多张图的回填触发（200ms 去抖），避免逐图全量重排抖动"""
@@ -1101,8 +1107,8 @@ class _MailBodyView(QTextBrowser):
     def _fetch_remote(self, url: str) -> bytes:
         """下载外链图字节（工作线程调用；成败缓存由主线程回调统一记）"""
         try:
-            s = _http_session()
-            r = s.get(url, timeout=6)
+            with _borrow_http_session() as s:
+                r = s.get(url, timeout=6)
             if r.status_code != 200 or not r.content:
                 return b''
             if len(r.content) > 5 * 1024 * 1024:
@@ -1374,10 +1380,7 @@ class InboxDialog(FramelessDialog):
         def job():
             return plugin.make_client().list_messages(page_, pagesize)
 
-        # 只能连接 QObject 绑定槽（跨线程自动排队回主线程），
-        # 绝不能传普通闭包——否则回调跑在工作线程里操作 UI 会直接崩
-        th, wk = start_worker_in_thread(job, 'mail_list', self._on_loaded)
-        _keep_bg_ref(th, wk)
+        run_bg(job, 'mail_list', self._on_loaded)
 
     def _on_loaded(self, result):
         if self._closed:
@@ -1555,10 +1558,7 @@ class InboxDialog(FramelessDialog):
         def done(result):
             self._on_fetched(uid, result)
 
-        # 回调经 _Job 排队回主线程（普通闭包直连工作线程信号会崩）
-        j = _Job(done)
-        th, wk = start_worker_in_thread(job, 'mail_read', j.on_done)
-        _keep_bg_ref(th, wk, j)
+        run_bg(job, 'mail_read', done)
 
     def _on_fetched(self, uid: str, result):
         self._inflight_uids.discard(uid)
@@ -1661,9 +1661,7 @@ class InboxDialog(FramelessDialog):
             self.reload()
             self._set_status(f'已全部标为已读（{n} 封）')
 
-        j = _Job(done)
-        th, wk = start_worker_in_thread(job, 'mail_flag', j.on_done)
-        _keep_bg_ref(th, wk, j)
+        run_bg(job, 'mail_flag', done)
 
     def delete_selected(self):
         uid = self._selected_uid()
@@ -1691,9 +1689,7 @@ class InboxDialog(FramelessDialog):
             self._set_status(done_msg)
             self.reload()
 
-        j = _Job(done)
-        th, wk = start_worker_in_thread(job, 'mail_flag', j.on_done)
-        _keep_bg_ref(th, wk, j)
+        run_bg(job, 'mail_flag', done)
 
     def save_attachments(self):
         msg = self._current_msg
@@ -1751,9 +1747,7 @@ class InboxDialog(FramelessDialog):
 
         self.btn_save_att.setEnabled(False)
         self._set_status('正在保存附件…')
-        j = _Job(done)
-        th, wk = start_worker_in_thread(job, 'mail_save_att', j.on_done)
-        _keep_bg_ref(th, wk, j)
+        run_bg(job, 'mail_save_att', done)
 
 
 # =========================================================================
@@ -1906,9 +1900,7 @@ class ComposeDialog(FramelessDialog):
             self.accept()
 
         try:
-            j = _Job(done)
-            th, wk = start_worker_in_thread(job, 'mail_send', j.on_done)
-            _keep_bg_ref(th, wk, j)
+            run_bg(job, 'mail_send', done)
         except Exception:
             _restore_btn()
             raise
@@ -1984,9 +1976,7 @@ class MailSettingDialog(FramelessDialog):
                 self.plugin.sdk.show_message(
                     '测试连接', f'连接成功！\n{result}')
 
-        j = _Job(done)
-        th, wk = start_worker_in_thread(job, 'mail_test', j.on_done)
-        _keep_bg_ref(th, wk, j)
+        run_bg(job, 'mail_test', done)
 
 
 # =========================================================================
@@ -2024,7 +2014,16 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._timer.stop()
         except Exception:
             pass
+        _close_http_sessions()
         self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
+
+    @hook
+    def on_exit(self):
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        _close_http_sessions()
 
     @hook
     def get_name(self) -> str:
@@ -2153,12 +2152,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     def set_unread(self, n: int):
         self._unread = max(int(n), 0)
 
-    # ── 后台任务（Plugin 非 QObject，用 _Job 排队回主线程） ──
+    # ── 后台任务（统一复用主程序 run_bg 排队回主线程） ──
 
     def _run_bg(self, fn, name: str, callback):
-        job = _Job(callback)
-        th, wk = start_worker_in_thread(fn, name, job.on_done)
-        _keep_bg_ref(th, wk, job)
+        run_bg(fn, name, callback)
 
     # ── 定时检查新邮件 ──
 

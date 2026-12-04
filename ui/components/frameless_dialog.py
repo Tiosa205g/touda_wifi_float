@@ -1,13 +1,14 @@
 """通用无边框弹窗基类 — 支持深浅主题、拖拽、按钮自定义"""
 
+from html import escape as html_escape
 from PySide6.QtCore import Qt, QPoint, QEasingCurve, QPropertyAnimation
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QWidget, QTextBrowser, QGraphicsDropShadowEffect,
 )
 from qfluentwidgets import (
-    PrimaryPushButton, PushButton,
+    PrimaryPushButton, PushButton, InfoBar,
     FluentIcon as FIF, isDarkTheme,
 )
 from typing import Optional
@@ -65,6 +66,58 @@ def _position_dialog(widget: QWidget, parent: Optional[QWidget] = None):
 def _center_on_screen(widget, width: int, height: int):
     """兼容入口：旧版本导出过此函数，统一改走 _position_dialog"""
     _position_dialog(widget, None)
+
+
+def find_toast_parent() -> Optional[QWidget]:
+    """为 InfoBar 选择安全宿主窗口（避开 100x100 悬浮球以免被裁剪）"""
+    try:
+        w = QApplication.activeWindow()
+        if w and w.objectName() != "FloatBall":
+            return w
+        for top in QApplication.topLevelWidgets():
+            if (
+                top.isVisible()
+                and top.isWindow()
+                and not top.isMinimized()
+                and top.objectName() != "FloatBall"
+            ):
+                return top
+    except Exception:
+        pass
+    return None
+
+
+def show_toast(
+    kind: str,
+    title: str,
+    content: str,
+    duration: int = 3000,
+    parent: Optional[QWidget] = None,
+    logger=None,
+):
+    """统一安全 InfoBar 提示入口（主程序与插件共用）"""
+    host = parent if isinstance(parent, QWidget) else find_toast_parent()
+    if host is None:
+        try:
+            view = InfoBar.desktopView()
+            _remove_native_border(view)
+            host = view
+        except Exception:
+            host = None
+    if host is None:
+        if logger is not None:
+            logger.info(f"[Toast/{kind}] {title}: {content}")
+        return
+    try:
+        getattr(InfoBar, kind)(
+            title=title,
+            content=content,
+            duration=duration,
+            parent=host,
+        )
+    except Exception:
+        if logger is not None:
+            logger.info(f"[Toast/{kind}] {title}: {content}")
 
 
 class FramelessDialog(QDialog):
@@ -360,14 +413,15 @@ class UpdateDialog(FramelessDialog):
         body = body.lstrip('\n\r ')
 
         def _inline(text: str) -> str:
-            text = re.sub(r'`([^`]+)`', r'<code>\1</code>', text)
-            text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
-            return text
+            escaped = html_escape(text, quote=False)
+            escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
+            escaped = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', escaped)
+            return escaped
 
         # 保护代码块，防止内部被解析
         _codes = []
         def _save_cb(m):
-            _codes.append(m.group(2))
+            _codes.append(html_escape(m.group(2), quote=False))
             return f"\x00CODE{len(_codes)-1}\x00"
         body = re.sub(r'```(\w*)\n(.*?)```', _save_cb, body, flags=re.DOTALL)
 
@@ -409,11 +463,11 @@ class UpdateDialog(FramelessDialog):
 
         if in_ul: out.append('</ul>')
 
-        html = '\n'.join(out)
+        html_body = '\n'.join(out)
         return (
             f'<html><body style="font-family: -apple-system, Microsoft YaHei, sans-serif; '
             f'line-height: 1.6; color: {text_color};">'
-            f'{html}'
+            f'{html_body}'
             '</body></html>'
         )
 

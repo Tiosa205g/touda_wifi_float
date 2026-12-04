@@ -1,16 +1,21 @@
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import os
-from datetime import datetime
 
-def _is_source():
-    """检测是否为源码运行（而非打包 exe）"""
+
+def is_source() -> bool:
+    """检测是否为源码运行（而非 Nuitka 打包 exe）"""
     return sys.argv[0].endswith('.py')
+
+
+# 兼容旧名称
+_is_source = is_source
 
 
 def get_main_program_directory():
     """获取主程序入口文件所在的目录"""
-    if _is_source():
+    if is_source():
         # Python 环境
         main_path = sys.argv[0]
         if not os.path.isabs(main_path):
@@ -20,6 +25,7 @@ def get_main_program_directory():
         main_path = sys.executable
 
     return os.path.dirname(main_path)
+
 
 # Configure logging on import
 def setup_logging(log_level=logging.INFO):
@@ -34,8 +40,10 @@ def setup_logging(log_level=logging.INFO):
     # Formatter: [YYYY-MM-DD HH:MM:SS][LEVEL] message
     fmt = logging.Formatter('[%(asctime)s][%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 
-    # File handler (overwrite last.log each run)
-    fh2 = logging.FileHandler(last_fname, encoding='utf-8', mode='w')
+    # 轮转日志（单文件 2MB，最多保留 3 份历史，避免长挂撑爆磁盘并保留上次崩溃现场）
+    fh2 = RotatingFileHandler(
+        last_fname, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8'
+    )
     fh2.setLevel(log_level)
     fh2.setFormatter(fmt)
     root.addHandler(fh2)
@@ -61,3 +69,4 @@ def setup_logging(log_level=logging.INFO):
 
 # Initialize logging immediately on import
 logger = setup_logging()
+

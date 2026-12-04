@@ -52,9 +52,10 @@ class Tray(QSystemTrayIcon):
 
         # 创建新的设置窗口，并在销毁时自动清理引用
         try:
-            # 传入插件管理器供「插件」管理页使用（parent 为悬浮球窗口，持有 pm）
-            pm = getattr(self.parent(), 'pm', None)
-            self._settings_win = SettingsWindow(version=self._version, pm=pm)
+            # 传入插件管理器与宿主悬浮球，供「插件」页及设置即时生效使用
+            host = self.parent()
+            pm = getattr(host, 'pm', None)
+            self._settings_win = SettingsWindow(version=self._version, pm=pm, host=host)
             # 窗口关闭并删除后，自动将引用置空，避免悬空对象
             # 使用弱引用避免 lambda 强捕获 self 导致引用循环
             weak_self = weakref.ref(self)
@@ -92,7 +93,7 @@ class Tray(QSystemTrayIcon):
                 pass
             try:
                 if hasattr(parent, 'ui') and parent.ui.waterBall is not None:
-                    parent.ui.waterBall.wave_animation.stop()
+                    parent.ui.waterBall.stop_animation()
             except Exception:
                 pass
 

@@ -1,6 +1,6 @@
 """Plugin SDK - 为插件提供通用工具类，消除各插件间的重复代码"""
 
-import time
+from ui.components.frameless_dialog import FramelessDialog, show_toast
 from typing import Optional, Callable
 
 from PySide6.QtCore import QObject, QEvent, Qt, QTimer
@@ -71,56 +71,40 @@ class PluginSDK:
     def show_input_list(self, title: str, prompt: str, items: list[str]) -> Optional[str]:
         """显示列表选择弹窗，返回选中项或 None"""
         try:
-            from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel
-            from PySide6.QtCore import Qt
+            from PySide6.QtWidgets import QDialog
             from qfluentwidgets import (
                 PrimaryPushButton, PushButton,
                 ListWidget, FluentIcon as FIF,
             )
             from ui.components.frameless_dialog import _position_dialog, _theme_colors
 
-            dlg = QDialog()
+            dlg = FramelessDialog()
             dlg.setWindowTitle(title)
-            dlg.setWindowFlags(
-                Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
-            dlg.setAttribute(Qt.WA_TranslucentBackground, True)
-            dlg.setFixedSize(380, 400)
+            dlg._title_label.setText(title)
+            dlg.setFixedSize(412, 432)
             _position_dialog(dlg, None)
 
-            bg, text, sec, border = _theme_colors()
-            layout = QVBoxLayout(dlg)
-            layout.setContentsMargins(0, 0, 0, 0)
+            bg, text, _sec, border = _theme_colors()
 
-            from PySide6.QtWidgets import QWidget
-            outer = QWidget(dlg)
-            outer.setObjectName("ilOuter")
-            outer.setStyleSheet(f"#ilOuter {{ background: {bg}; border: 1px solid {border}; border-radius: 12px; }}")
-            ol = QVBoxLayout(outer)
-            ol.setContentsMargins(24, 16, 24, 20)
-            ol.setSpacing(12)
-
-            lbl = QLabel(prompt, outer)
+            lbl = QLabel(prompt, dlg._outer)
             lbl.setWordWrap(True)
             lbl.setStyleSheet(f"color: {text}; font-size: 13px; background: transparent;")
-            ol.addWidget(lbl)
+            dlg.add_content(lbl, 0)
 
-            list_widget = ListWidget(outer)
+            list_widget = ListWidget(dlg._outer)
             list_widget.addItems(items)
-            list_widget.setStyleSheet(f"background: {bg}; color: {text}; border: 1px solid {border}; border-radius: 6px;")
-            ol.addWidget(list_widget, 1)
+            list_widget.setStyleSheet(
+                f"background: {bg}; color: {text}; border: 1px solid {border}; border-radius: 6px;"
+            )
+            dlg.add_content(list_widget, 1)
 
-            br = QHBoxLayout()
-            cancel_btn = PushButton(FIF.CANCEL, "取消", outer)
+            cancel_btn = PushButton(FIF.CANCEL, "取消", dlg._outer)
             cancel_btn.setFixedWidth(100)
             cancel_btn.clicked.connect(dlg.reject)
-            ok_btn = PrimaryPushButton(FIF.ACCEPT, "确定", outer)
+            ok_btn = PrimaryPushButton(FIF.ACCEPT, "确定", dlg._outer)
             ok_btn.setFixedWidth(100)
             ok_btn.clicked.connect(dlg.accept)
-            br.addStretch()
-            br.addWidget(cancel_btn)
-            br.addWidget(ok_btn)
-            ol.addLayout(br)
-            layout.addWidget(outer)
+            dlg.add_buttons(cancel_btn, ok_btn)
 
             if dlg.exec() == QDialog.Accepted and list_widget.currentItem():
                 return list_widget.currentItem().text()

@@ -40,7 +40,7 @@ from qfluentwidgets import (
 )
 
 from src.config import CfgParse
-from src.logging_config import logger
+from src.logging_config import logger, is_source
 from ui.components.frameless_dialog import FramelessDialog
 
 
@@ -144,9 +144,10 @@ class _BaseInterface(ScrollArea):
 
 class GeneralInterface(_BaseInterface):
     """常规设置：打开配置文件夹"""
-    def __init__(self, parent=None, version: str = "v1.0.0"):
+    def __init__(self, parent=None, version: str = "v1.0.0", host=None):
         super().__init__(parent)
         self._version = version
+        self._host = host
         self.mainCfg = CfgParse(_get_main_cfg())
         self._update_thread = None
         self._update_worker = None
@@ -328,7 +329,7 @@ class GeneralInterface(_BaseInterface):
     @staticmethod
     def _is_source() -> bool:
         """检测是否为源码运行（而非打包 exe）"""
-        return sys.argv[0].endswith('.py')
+        return is_source()
 
     @staticmethod
     def _get_app_exe_path() -> str:
@@ -394,6 +395,14 @@ class GeneralInterface(_BaseInterface):
         seconds = int(self.spinInterval.value())
         ms = max(10000, seconds * 1000)
         self.mainCfg.write('main', 'timer_interval', ms)
+        timer = getattr(self._host, 'update_timer', None)
+        if timer is not None:
+            try:
+                timer.setInterval(ms)
+                InfoBar.success(title='已保存', content=f'已设置间隔为 {seconds} 秒，已立即生效', duration=1500, parent=self)
+                return
+            except Exception:
+                logger.exception("即时更新轮询间隔失败")
         InfoBar.success(title='已保存', content=f'已设置间隔为 {seconds} 秒，重启软件后生效', duration=1500, parent=self)
 
     def applyTheme(self, *_):
@@ -493,8 +502,9 @@ class GeneralInterface(_BaseInterface):
 
 class WebVpnInterface(_BaseInterface):
     """WebVPN 设置：账号/密码/密钥，TWFID 操作"""
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, host=None):
         super().__init__(parent)
+        self._host = host
         self.mainCfg = CfgParse(_get_main_cfg())
 
         g_webvpn = self.addGroup("WebVPN")
@@ -586,15 +596,25 @@ class WebVpnInterface(_BaseInterface):
         InfoBar.success(title='已复制', content='TWFID 已复制到剪贴板', duration=1200, parent=self)
 
     def clearTwfid(self):
-        # 清空登录态
+        # 清空配置文件及运行中内存/会话登录态
         self.mainCfg.write('webvpn', 'twfid', '')
-        InfoBar.success(title='已清空', content='已清空 TWFID,下次登录时将不再使用', duration=1200, parent=self)
+        vpn = getattr(self._host, 'webvpn', None)
+        if vpn is not None and hasattr(vpn, 'clear_session'):
+            try:
+                vpn.clear_session()
+            except Exception:
+                logger.exception("清空内存 WebVPN 会话失败")
+        else:
+            from src.touda import webvpn as WebVpnCls
+            WebVpnCls._twfid = ''
+        InfoBar.success(title='已清空', content='已清空 TWFID，下次操作将重新认证', duration=1200, parent=self)
 
 
 class AccountsInterface(_BaseInterface):
     """账户管理：新增/修改/删除 WiFi 账户"""
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, host=None):
         super().__init__(parent)
+        self._host = host
         self.mainCfg = CfgParse(_get_main_cfg())
 
         g = self.addGroup("WiFi账户管理")
@@ -721,8 +741,17 @@ class AccountsInterface(_BaseInterface):
             InfoBar.error(title='账号不存在', content='请先刷新账号列表', duration=1500, parent=self)
             return
         cfg = CfgParse(path)
-        cfg.write('setting', 'name', self.editName.text().strip())
-        cfg.write('setting', 'password', write_b64(self.editPwd.text()))
+        new_name = self.editName.text().strip()
+        new_pwd = self.editPwd.text()
+        cfg.write('setting', 'name', new_name)
+        cfg.write('setting', 'password', write_b64(new_pwd))
+        # 若修改的是当前激活账号，同步更新运行中的 wifi 凭据
+        try:
+            if int(self.mainCfg.get('main', 'current_account', 0)) == idx:
+                from src.touda import wifi as WifiCls
+                WifiCls.update_config(new_name, new_pwd)
+        except Exception:
+            pass
         InfoBar.success(title='已保存', content='账号信息已保存', duration=1200, parent=self)
         self.reload()
 
@@ -1262,9 +1291,10 @@ class PluginsInterface(QWidget):
 
 
 class SettingsWindow(FluentWindow):
-    def __init__(self, parent=None, version: str = "v1.0.0", pm=None):
+    def __init__(self, parent=None, version: str = "v1.0.0", pm=None, host=None):
         super().__init__(parent)
         self._version = version
+        self._host = host
         ensure_cfg()  # 确保配置目录和文件存在（一次即可）
         self.setWindowTitle('设置 - Touda WiFi')
         self.setFixedSize(1000, 600)  # 固定宽度 1000，高度 600
@@ -1306,11 +1336,11 @@ class SettingsWindow(FluentWindow):
             self.applyCustomStyleForTheme(Theme.LIGHT)
 
         # pages
-        self.generalInterface = GeneralInterface(self, version=self._version)
+        self.generalInterface = GeneralInterface(self, version=self._version, host=self._host)
         self.generalInterface.setObjectName('generalInterface')
-        self.webvpnInterface = WebVpnInterface(self)
+        self.webvpnInterface = WebVpnInterface(self, host=self._host)
         self.webvpnInterface.setObjectName('webvpnInterface')
-        self.accountsInterface = AccountsInterface(self)
+        self.accountsInterface = AccountsInterface(self, host=self._host)
         self.accountsInterface.setObjectName('accountsInterface')
         self.linksInterface = LinksInterface(self)
         self.linksInterface.setObjectName('linksInterface')

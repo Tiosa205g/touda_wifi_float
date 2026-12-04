@@ -5,7 +5,6 @@ import html
 import time
 import webbrowser
 import requests
-import tomlkit
 import pluggy
 from pathlib import Path
 
@@ -28,7 +27,8 @@ from qfluentwidgets import (
 from ui.components.frameless_dialog import (
     FramelessDialog, _position_dialog, _theme_colors,
 )
-from src.touda import start_worker_in_thread, get_vpn_url
+from src.config import CfgParse
+from src.touda import run_bg, get_vpn_url
 
 PLUGIN_NAME = 'OA通知查看'
 PLUGIN_VERSION = '1.0.0'
@@ -73,35 +73,35 @@ _ATT_RE = re.compile(
 
 
 # =========================================================================
-# 插件配置（config.toml）
+# 插件配置（统一复用主程序 CfgParse 缓存，避免渲染列表时重复读盘）
 # =========================================================================
+def _cfg_obj() -> CfgParse:
+    if not PLUGIN_CFG.exists():
+        PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
+        PLUGIN_CFG.touch()
+    return CfgParse(str(PLUGIN_CFG))
+
+
 def _load_cfg() -> dict:
     try:
-        with open(PLUGIN_CFG, 'r', encoding='utf-8') as f:
-            return tomlkit.load(f)
+        return _cfg_obj().get_all()
     except Exception:
         return {}
 
 
 def _save_cfg(data):
-    PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
-    with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-        tomlkit.dump(data, f)
+    _cfg_obj().set_all(data)
 
 
 def _get_cfg(section: str, option: str, default=None):
     try:
-        return _load_cfg()[section][option]
+        return _cfg_obj().get(section, option, default)
     except Exception:
         return default
 
 
 def _set_cfg(section: str, option: str, value):
-    cfg = _load_cfg()
-    if section not in cfg:
-        cfg[section] = {}
-    cfg[section][option] = value
-    _save_cfg(cfg)
+    _cfg_obj().write(section, option, value, reload_first=False)
 
 
 def _get_watermark() -> int:
@@ -422,34 +422,7 @@ class OAClient:
         return self._get(OA_FILE_DL_FMT.format(int(fileid)))
 
 
-# =========================================================================
-# 后台任务结果回流（Plugin 不是 QObject，需显式排队回主线程）
-# =========================================================================
-class _Job(QObject):
-    """将后台结果排队回主线程执行回调（QObject 绑定槽 → 自动 QueuedConnection）"""
-    def __init__(self, cb):
-        super().__init__()
-        self._cb = cb
-
-    def on_done(self, result):
-        cb, self._cb = self._cb, None
-        try:
-            if cb is not None:
-                cb(result)
-        finally:
-            self.deleteLater()
-
-
-# start_worker_in_thread 返回的 QThread/Worker 必须被持有引用，
-# 否则函数一返回就被 GC，运行中的 QThread 被销毁会直接崩进程
-_BG_REFS = set()
-
-
-def _keep_bg_ref(*objs):
-    key = tuple(objs)
-    _BG_REFS.add(key)
-    first = objs[0]
-    first.finished.connect(lambda _=None, r=key: _BG_REFS.discard(r))
+# 后台任务统一使用主程序 src.touda.run_bg（内置 QObject 中继与引用保持）
 
 
 # =========================================================================
@@ -615,10 +588,7 @@ class NoticeViewerDialog(FramelessDialog):
         def job():
             return plugin.client.fetch_page(page, fwdw, pagesize)
 
-        # 只能连接 QObject 绑定槽（跨线程自动排队回主线程），
-        # 绝不能传普通闭包——否则回调跑在工作线程里操作 UI 会直接崩
-        th, wk = start_worker_in_thread(job, 'oa_notice', self._on_loaded)
-        _keep_bg_ref(th, wk)
+        run_bg(job, 'oa_notice', self._on_loaded)
 
     def _on_loaded(self, result):
         if self._closed:
@@ -877,9 +847,7 @@ class NoticeDetailDialog(FramelessDialog):
         def job():
             return plugin.client.fetch_detail(docid)
 
-        # 回调必须是 QObject 绑定槽（跨线程自动排队回主线程）
-        th, wk = start_worker_in_thread(job, 'oa_detail', self._on_loaded)
-        _keep_bg_ref(th, wk)
+        run_bg(job, 'oa_detail', self._on_loaded)
 
     def _on_loaded(self, result):
         if self._closed:
@@ -957,9 +925,7 @@ class NoticeDetailDialog(FramelessDialog):
                 f.write(data)
             return {'fileid': fid, 'path': path}
 
-        # 回调必须是 QObject 绑定槽
-        th, wk = start_worker_in_thread(job, 'oa_dl', self._on_dl_done)
-        _keep_bg_ref(th, wk)
+        run_bg(job, 'oa_dl', self._on_dl_done)
 
     def _on_dl_done(self, result):
         if self._closed:
@@ -1188,12 +1154,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         except Exception as e:
             self.sdk.logger_error(f'打开设置失败: {e}')
 
-    # ── 后台任务（Plugin 非 QObject，用 _Job 排队回主线程） ──
+    # ── 后台任务（统一复用主程序 run_bg 排队回主线程） ──
 
     def _run_bg(self, fn, name: str, callback):
-        job = _Job(callback)
-        th, wk = start_worker_in_thread(fn, name, job.on_done)
-        _keep_bg_ref(th, wk, job)
+        run_bg(fn, name, callback)
 
     # ── 定时检查新通知 ──
 

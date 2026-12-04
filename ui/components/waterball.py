@@ -1,27 +1,113 @@
 import math
-from PySide6.QtCore import Qt, QRectF, QPropertyAnimation, Property, QSize
-from PySide6.QtGui import QPainter, QPainterPath, QColor, QBrush, QLinearGradient, QRadialGradient
+from PySide6.QtCore import Qt, QRectF, Property, QSize, QTimer
+from PySide6.QtGui import (
+    QPainter, QPainterPath, QColor, QBrush, QPen,
+    QLinearGradient, QRadialGradient,
+)
 from PySide6.QtWidgets import QWidget
 
+
 class WaterBall(QWidget):
-    def __init__(self, x=200, speed=1, border_color=QColor(100, 100, 100), background_color=QColor(128,128,128), parent=None):
+    # ~28fps 足够流畅，较 60fps QPropertyAnimation 显著降低常驻重绘功耗
+    _FRAME_INTERVAL_MS = 36
+
+    def __init__(
+        self,
+        x=200,
+        speed=1,
+        border_color=QColor(100, 100, 100),
+        background_color=QColor(128, 128, 128),
+        parent=None,
+    ):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TranslucentBackground)  # 阻止默认 widget 背景绘制
         scale = x / 200
-        self._progress = 0
-        self._wave_offset = 0
-        self._wave_height = 10*scale
-        self._wave_speed = 0.05
-        self._border_color = border_color
-        self._background_color = background_color
-        self.setFixedSize(x, x)
+        self._progress = 0.0
+        self._wave_offset = 0.0
+        self._wave_height = 10 * scale
+        self._wave_speed = float(speed)
+        self._border_pen = QPen(border_color)
+        self._background_brush = QBrush(background_color)
+        self._paused = False
 
-        self.wave_animation = QPropertyAnimation(self, b"wave_offset")
-        self.wave_animation.setDuration(int(100000/speed))
-        self.wave_animation.setLoopCount(-1)
-        self.wave_animation.setStartValue(math.pi*18)
-        self.wave_animation.setEndValue(math.pi*1800)
-        self.wave_animation.start()
+        # 缓存与尺寸/进度绑定的绘制对象，避免每帧重复构造
+        self._diameter = 0.0
+        self._rect = QRectF()
+        self._clip_path = QPainterPath()
+        self._highlight_brush = QBrush()
+        self._water_brush = QBrush()
+        self._text_font = self.font()
+        self._wave_period = 1.0
+        self._wave_step = 2.0
+
+        self.setFixedSize(x, x)
+        self._rebuild_geometry_cache()
+        self._rebuild_progress_cache()
+
+        self._wave_timer = QTimer(self)
+        self._wave_timer.setInterval(self._FRAME_INTERVAL_MS)
+        self._wave_timer.timeout.connect(self._on_wave_tick)
+        self._wave_timer.start()
+
+    def _rebuild_geometry_cache(self):
+        w, h = self.width(), self.height()
+        diameter = max(1.0, min(w, h) - 10)
+        self._diameter = diameter
+        self._rect = QRectF(5, 5, diameter, diameter)
+
+        clip = QPainterPath()
+        clip.addEllipse(self._rect)
+        self._clip_path = clip
+
+        highlight = QRadialGradient(
+            diameter / 2, diameter / 2, diameter / 2,
+            diameter / 4, diameter / 4,
+        )
+        highlight.setColorAt(0, QColor(255, 255, 255, 80))
+        highlight.setColorAt(1, QColor(255, 255, 255, 0))
+        self._highlight_brush = QBrush(highlight)
+
+        font = self.font()
+        font.setPointSize(max(1, int(w / 10)))
+        self._text_font = font
+
+        wave_width = diameter / 2
+        self._wave_period = max(1.0, 2.0 * wave_width)
+        # 匹配原 QPropertyAnimation 速度量级：约 56 像素/秒 × speed
+        self._wave_step = (0.056 * self._FRAME_INTERVAL_MS) * self._wave_speed
+
+    def _rebuild_progress_cache(self):
+        water_color = self.get_color_by_progress(self._progress / 100.0)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, water_color.lighter(120))
+        gradient.setColorAt(0.5, water_color)
+        gradient.setColorAt(1, water_color.darker(120))
+        self._water_brush = QBrush(gradient)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rebuild_geometry_cache()
+        self._rebuild_progress_cache()
+
+    def _on_wave_tick(self):
+        if self._paused or not self.isVisible():
+            return
+        self._wave_offset = (self._wave_offset + self._wave_step) % self._wave_period
+        self.update()
+
+    def pause_animation(self):
+        self._paused = True
+        if self._wave_timer.isActive():
+            self._wave_timer.stop()
+
+    def resume_animation(self):
+        self._paused = False
+        if not self._wave_timer.isActive():
+            self._wave_timer.start()
+
+    def stop_animation(self):
+        self._paused = True
+        self._wave_timer.stop()
 
     def get_color_by_progress(self, percent):
         start = (76, 175, 80)
@@ -35,7 +121,10 @@ class WaterBall(QWidget):
         return self._progress
 
     def set_progress(self, value):
-        self._progress = max(0, min(value, 100))
+        clamped = max(0.0, min(float(value), 100.0))
+        if clamped != self._progress:
+            self._progress = clamped
+            self._rebuild_progress_cache()
         self.update()
 
     progress = Property(float, get_progress, set_progress)
@@ -44,7 +133,7 @@ class WaterBall(QWidget):
         return self._wave_offset
 
     def set_wave_offset(self, value):
-        self._wave_offset = value
+        self._wave_offset = float(value) % self._wave_period
         if self.isVisible():
             self.update()
 
@@ -54,60 +143,45 @@ class WaterBall(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        diameter = min(self.width(), self.height()) - 10
-        rect = QRectF(5, 5, diameter, diameter)
-        painter.setPen(self._border_color)
+        rect = self._rect
+        diameter = self._diameter
+        w, h = self.width(), self.height()
+
+        painter.setPen(self._border_pen)
+        painter.setBrush(self._background_brush)
         painter.drawEllipse(rect)
 
-        painter.setBrush(QBrush(self._background_color))
-        painter.drawEllipse(rect)
-
-        water_height = (self._progress / 100) * diameter
-        water_level = diameter - water_height + 5
+        water_height = (self._progress / 100.0) * diameter
+        water_level = diameter - water_height + 5.0
 
         wave_path = QPainterPath()
         wave_path.moveTo(0, water_level)
 
-        wave_width = diameter / 2
+        wave_width = diameter / 2.0
+        phase_scale = math.pi / wave_width
         wave_density = 5
-        for x in range(0, self.width()+wave_density, wave_density):
-            y = math.sin((x + self._wave_offset) * math.pi / wave_width) * self._wave_height
+        offset = self._wave_offset
+        amp = self._wave_height
+        for x in range(0, w + wave_density, wave_density):
+            y = math.sin((x + offset) * phase_scale) * amp
             wave_path.lineTo(x, water_level + y)
 
-        wave_path.lineTo(self.width(), self.height())
-        wave_path.lineTo(0, self.height())
+        wave_path.lineTo(w, h)
+        wave_path.lineTo(0, h)
         wave_path.closeSubpath()
 
-        clip_path = QPainterPath()
-        clip_path.addEllipse(rect)
-        painter.setClipPath(clip_path)
-
-        # 这里根据进度设置水的颜色
-        progress_percent = self._progress / 100
-        water_color = self.get_color_by_progress(progress_percent)
-
-        gradient = QLinearGradient(0, 0, 0, self.height())
-        gradient.setColorAt(0, water_color.lighter(120))
-        gradient.setColorAt(0.5, water_color)
-        gradient.setColorAt(1, water_color.darker(120))
+        painter.setClipPath(self._clip_path)
 
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(gradient))
+        painter.setBrush(self._water_brush)
         painter.drawPath(wave_path)
 
-        highlight_gradient = QRadialGradient(diameter / 2, diameter / 2, diameter / 2, diameter / 4, diameter / 4)
-        highlight_gradient.setColorAt(0, QColor(255, 255, 255, 80))
-        highlight_gradient.setColorAt(1, QColor(255, 255, 255, 0))
-        painter.setBrush(highlight_gradient)
+        painter.setBrush(self._highlight_brush)
         painter.drawEllipse(rect)
 
         painter.setPen(Qt.white)
-        font = painter.font()
-        font.setPointSize(int(self.size().width()/10))
-        painter.setFont(font)
-        text = f"{int(self._progress)}%"
-        text_rect = painter.boundingRect(rect, Qt.AlignCenter, text)
-        painter.drawText(text_rect, Qt.AlignCenter, text)
+        painter.setFont(self._text_font)
+        painter.drawText(rect, Qt.AlignCenter, f"{int(self._progress)}%")
 
     def sizeHint(self):
         return QSize(200, 200)
