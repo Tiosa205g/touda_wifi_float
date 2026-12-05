@@ -116,6 +116,7 @@ jobs:
             --windows-icon-from-ico=res/ico/favicon.ico `
             --enable-plugin=pyside6 --include-qt-plugins=sensible,styles `
             --include-data-dir=res/ico=res/ico `
+            --include-data-dir=res/assets=res/assets `
             --follow-imports `
             --remove-output `
             --show-memory `

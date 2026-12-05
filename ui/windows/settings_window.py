@@ -42,6 +42,8 @@ from qfluentwidgets import (
 from src.config import CfgParse
 from src.logging_config import logger, is_source
 from ui.components.frameless_dialog import FramelessDialog
+from ui.components.waterball import WaterBall
+from ui.skins import list_skins, reload_custom_skins
 
 
 def _get_config_dir() -> str:
@@ -498,6 +500,196 @@ class GeneralInterface(_BaseInterface):
         thread, worker = run_bg(do_check, "检查更新", on_finished)
         self._update_thread = thread
         self._update_worker = worker
+
+
+class SkinInterface(_BaseInterface):
+    """皮肤与外观设置：悬浮球皮肤选择、实时预览、自定义皮肤目录及屏幕吸边设置"""
+
+    def __init__(self, parent=None, host=None):
+        super().__init__(parent)
+        self._host = host
+        self.mainCfg = CfgParse(_get_main_cfg())
+
+        # ── 悬浮球皮肤 ──
+        g_skin = self.addGroup("悬浮球皮肤")
+
+        rowSelector = QWidget(self.scrollWidget)
+        hs = QHBoxLayout(rowSelector)
+        hs.setContentsMargins(12, 8, 12, 8)
+        hs.setSpacing(12)
+
+        self.cmbSkin = ComboBox(rowSelector)
+        self.cmbSkin.setMinimumWidth(180)
+        try:
+            self.cmbSkin.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.btnRefreshSkins = PushButton("刷新")
+        self.btnRefreshSkins.clicked.connect(self.reloadSkins)
+        self.btnSkinDir = PushButton("打开皮肤目录")
+        self.btnSkinDir.clicked.connect(self._open_skin_dir)
+
+        hs.addWidget(StrongBodyLabel("当前皮肤:"))
+        hs.addWidget(self.cmbSkin)
+        hs.addWidget(self.btnRefreshSkins)
+        hs.addWidget(self.btnSkinDir)
+        hs.addStretch(1)
+        g_skin.addWidget(rowSelector)
+
+        rowPreview = QWidget(self.scrollWidget)
+        hp = QHBoxLayout(rowPreview)
+        hp.setContentsMargins(12, 8, 12, 8)
+        hp.setSpacing(18)
+
+        self.skinPreview = WaterBall(108, parent=rowPreview)
+        self.skinPreview.setFixedSize(108, 108)
+        self.skinPreview.set_progress(78)
+
+        infoCol = QWidget(rowPreview)
+        iv = QVBoxLayout(infoCol)
+        iv.setContentsMargins(0, 4, 0, 4)
+        iv.setSpacing(6)
+        self.lblSkinDesc = CaptionLabel("", infoCol)
+        self.lblSkinDesc.setWordWrap(True)
+        tipLabel = CaptionLabel(
+            "支持动态实时预览（将鼠标移到左侧预览球上可查看悬停效果）。\n"
+            "可将自定义 PNG / JPG / WebP 图片放入 config/skins 目录后点击「刷新」使用。",
+            infoCol,
+        )
+        tipLabel.setWordWrap(True)
+        iv.addWidget(self.lblSkinDesc)
+        iv.addWidget(tipLabel)
+        iv.addStretch(1)
+
+        hp.addWidget(self.skinPreview)
+        hp.addWidget(infoCol, 1)
+        g_skin.addWidget(rowPreview)
+
+        # ── 贴边与交互 ──
+        g_dock = self.addGroup("贴边行为")
+
+        rowSnap = QWidget(self.scrollWidget)
+        hsnap = QHBoxLayout(rowSnap)
+        hsnap.setContentsMargins(12, 8, 12, 8)
+        hsnap.setSpacing(12)
+        self.switchEdgeSnap = SwitchButton(rowSnap)
+        self.switchEdgeSnap.setOnText("开")
+        self.switchEdgeSnap.setOffText("关")
+        self.switchEdgeSnap.checkedChanged.connect(self.toggleEdgeSnap)
+
+        self.switchEdgeAutoHide = SwitchButton(rowSnap)
+        self.switchEdgeAutoHide.setOnText("开")
+        self.switchEdgeAutoHide.setOffText("关")
+        self.switchEdgeAutoHide.checkedChanged.connect(self.toggleEdgeAutoHide)
+
+        hsnap.addWidget(StrongBodyLabel("屏幕吸边:"))
+        hsnap.addWidget(self.switchEdgeSnap)
+        hsnap.addSpacing(16)
+        hsnap.addWidget(StrongBodyLabel("贴边自动隐藏:"))
+        hsnap.addWidget(self.switchEdgeAutoHide)
+        hsnap.addStretch(1)
+        g_dock.addWidget(rowSnap)
+
+        dockHint = CaptionLabel(
+            "开启后拖拽悬浮球靠近屏幕上/左/右/下边缘会自动吸附；鼠标离开后收缩为垂直或水平状态条，移入即展开。",
+            self.scrollWidget,
+        )
+        dockHint.setWordWrap(True)
+        dockHintRow = QWidget(self.scrollWidget)
+        hl_hint = QHBoxLayout(dockHintRow)
+        hl_hint.setContentsMargins(12, 0, 12, 8)
+        hl_hint.addWidget(dockHint)
+        g_dock.addWidget(dockHintRow)
+
+        self._load_config()
+        self.cmbSkin.currentIndexChanged.connect(self.applySkin)
+        self.addFooterSpacer()
+
+    def _load_config(self):
+        """加载皮肤与吸边配置（阻止信号触发通知）"""
+        reload_custom_skins()
+        skins = list_skins()
+        cur_skin = str(self.mainCfg.get('ui', 'skin', 'crystal') or 'crystal')
+
+        self.cmbSkin.blockSignals(True)
+        self.switchEdgeSnap.blockSignals(True)
+        self.switchEdgeAutoHide.blockSignals(True)
+        try:
+            self.cmbSkin.clear()
+            selected_idx = 0
+            for idx, skin in enumerate(skins):
+                self.cmbSkin.addItem(skin.metadata.name, userData=skin.metadata.id)
+                if skin.metadata.id == cur_skin:
+                    selected_idx = idx
+            if self.cmbSkin.count() > 0:
+                self.cmbSkin.setCurrentIndex(selected_idx)
+                active_skin = skins[selected_idx]
+                self.skinPreview.set_skin(active_skin.metadata.id)
+                self.lblSkinDesc.setText(active_skin.metadata.description)
+
+            snap_raw = self.mainCfg.get('ui', 'edge_snap', True)
+            snap_on = str(snap_raw).lower() == 'true' or snap_raw is True
+            self.switchEdgeSnap.setChecked(snap_on)
+
+            hide_raw = self.mainCfg.get('ui', 'edge_auto_hide', True)
+            hide_on = str(hide_raw).lower() == 'true' or hide_raw is True
+            self.switchEdgeAutoHide.setChecked(hide_on)
+            self.switchEdgeAutoHide.setEnabled(snap_on)
+        finally:
+            self.cmbSkin.blockSignals(False)
+            self.switchEdgeSnap.blockSignals(False)
+            self.switchEdgeAutoHide.blockSignals(False)
+
+    def reloadSkins(self):
+        self._load_config()
+        InfoBar.success(title='已刷新', content='皮肤列表已更新', duration=1200, parent=self)
+
+    def _open_skin_dir(self):
+        skin_dir = os.path.join(_get_config_dir(), "skins")
+        os.makedirs(skin_dir, exist_ok=True)
+        os.startfile(skin_dir)
+
+    def applySkin(self, *_):
+        skin_id = self.cmbSkin.currentData()
+        if not skin_id:
+            return
+        self.mainCfg.write('ui', 'skin', skin_id)
+        self.skinPreview.set_skin(skin_id)
+        for skin in list_skins():
+            if skin.metadata.id == skin_id:
+                self.lblSkinDesc.setText(skin.metadata.description)
+                break
+        if self._host is not None and hasattr(self._host, 'set_skin'):
+            try:
+                self._host.set_skin(skin_id, persist=False)
+            except Exception:
+                logger.exception("即时切换悬浮球皮肤失败")
+        InfoBar.success(title='已切换', content=f'悬浮球皮肤: {self.cmbSkin.currentText()}', duration=1200, parent=self)
+
+    def toggleEdgeSnap(self, checked: bool):
+        self.mainCfg.write('ui', 'edge_snap', checked)
+        self.switchEdgeAutoHide.setEnabled(checked)
+        if self._host is not None and hasattr(self._host, 'set_edge_snap'):
+            try:
+                self._host.set_edge_snap(checked, persist=False)
+            except Exception:
+                logger.exception("即时更新屏幕吸边失败")
+        if checked:
+            InfoBar.success(title='已开启', content='悬浮球靠近屏幕边缘将自动吸附', duration=1500, parent=self)
+        else:
+            InfoBar.info(title='已关闭', content='已禁用屏幕吸边', duration=1500, parent=self)
+
+    def toggleEdgeAutoHide(self, checked: bool):
+        self.mainCfg.write('ui', 'edge_auto_hide', checked)
+        if self._host is not None and hasattr(self._host, 'set_edge_auto_hide'):
+            try:
+                self._host.set_edge_auto_hide(checked, persist=False)
+            except Exception:
+                logger.exception("即时更新贴边自动隐藏失败")
+        if checked:
+            InfoBar.success(title='已开启', content='吸边后鼠标移开将自动收缩为条状，悬停展开', duration=1500, parent=self)
+        else:
+            InfoBar.info(title='已关闭', content='贴边后将保持完整显示', duration=1500, parent=self)
 
 
 class WebVpnInterface(_BaseInterface):
@@ -1338,6 +1530,8 @@ class SettingsWindow(FluentWindow):
         # pages
         self.generalInterface = GeneralInterface(self, version=self._version, host=self._host)
         self.generalInterface.setObjectName('generalInterface')
+        self.skinInterface = SkinInterface(self, host=self._host)
+        self.skinInterface.setObjectName('skinInterface')
         self.webvpnInterface = WebVpnInterface(self, host=self._host)
         self.webvpnInterface.setObjectName('webvpnInterface')
         self.accountsInterface = AccountsInterface(self, host=self._host)
@@ -1348,8 +1542,8 @@ class SettingsWindow(FluentWindow):
         self.pluginsInterface.setObjectName('pluginsInterface')
 
         # 避免子页面成为原生子窗口，破坏弹出层父级判断
-        for w in (self.generalInterface, self.webvpnInterface, self.accountsInterface,
-                  self.linksInterface, self.pluginsInterface):
+        for w in (self.generalInterface, self.skinInterface, self.webvpnInterface,
+                  self.accountsInterface, self.linksInterface, self.pluginsInterface):
             try:
                 w.setAttribute(Qt.WA_NativeWindow, False)
                 w.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
@@ -1361,6 +1555,7 @@ class SettingsWindow(FluentWindow):
         # isTransparent=True：页面背景透明，标题栏/内容区共用云母材质，
         # 消除标题栏与内容区之间的颜色断层和"框中框"嵌套
         self.addSubInterface(self.generalInterface, FIF.SETTING, '常规', NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.skinInterface, FIF.PALETTE, '皮肤', NavigationItemPosition.TOP, isTransparent=True)
         self.addSubInterface(self.webvpnInterface, FIF.VPN, 'WebVPN', NavigationItemPosition.TOP, isTransparent=True)
         self.addSubInterface(self.accountsInterface, FIF.PEOPLE, 'WiFi账户', NavigationItemPosition.TOP, isTransparent=True)
         self.addSubInterface(self.linksInterface, FIF.LINK, '链接', NavigationItemPosition.TOP, isTransparent=True)
@@ -1393,6 +1588,12 @@ class SettingsWindow(FluentWindow):
         try:
             from qfluentwidgets.common.config import qconfig
             qconfig.themeChanged.disconnect(self._onThemeChanged)
+        except Exception:
+            pass
+        # 停止预览水球动画定时器
+        try:
+            if hasattr(self, 'skinInterface') and hasattr(self.skinInterface, 'skinPreview'):
+                self.skinInterface.skinPreview.stop_animation()
         except Exception:
             pass
         super().closeEvent(event)
@@ -1431,7 +1632,7 @@ class SettingsWindow(FluentWindow):
         避免标题栏与内容区的颜色断层和"框中框"嵌套。
         选择器限定在四个设置页内，防止样式经父子关系级联到确认弹窗的按钮上。
         """
-        pages = ('#generalInterface', '#webvpnInterface',
+        pages = ('#generalInterface', '#skinInterface', '#webvpnInterface',
                  '#accountsInterface', '#linksInterface', '#pluginsInterface')
 
         def scoped(selector: str) -> str:

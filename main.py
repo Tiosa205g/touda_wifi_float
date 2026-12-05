@@ -26,7 +26,7 @@ _fix_working_dir()
 from src.logging_config import logger
 from src.config import CfgParse
 
-VERSION = "v1.4.7.6"
+VERSION = "v1.4.8.0"
 CONFIG_DIR = os.path.join(os.getcwd(), "config")
 MAIN_CFG = os.path.join(CONFIG_DIR, "main.toml")
 LINKS_CFG = os.path.join(CONFIG_DIR, "links.toml")
@@ -225,6 +225,7 @@ if __name__ == "__main__":
     )
 
     win.wifi.state_update.connect(win.tray.profile.onUpdateState)
+    win.wifi.state_update.connect(win.on_state_update)
     win.wifi.state_update.connect(
         lambda state: logger.info(f"校园网状态更新：{state}")
     )

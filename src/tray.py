@@ -78,10 +78,19 @@ class Tray(QSystemTrayIcon):
         parent = self.parent()
         if parent is not None:
             try:
-                x, y = parent.geometry().x(), parent.geometry().y()
+                if hasattr(parent, 'get_save_position'):
+                    x, y = parent.get_save_position()
+                else:
+                    x, y = parent.geometry().x(), parent.geometry().y()
                 mainc = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
                 mainc.write('main', 'x', x, reload_first=False)
                 mainc.write('main', 'y', y, reload_first=False)
+                if hasattr(parent, 'get_skin_id'):
+                    mainc.write('ui', 'skin', parent.get_skin_id(), reload_first=False)
+                if hasattr(parent, 'is_edge_snap_enabled'):
+                    mainc.write('ui', 'edge_snap', parent.is_edge_snap_enabled(), reload_first=False)
+                if hasattr(parent, 'is_edge_auto_hide_enabled'):
+                    mainc.write('ui', 'edge_auto_hide', parent.is_edge_auto_hide_enabled(), reload_first=False)
             except Exception:
                 logger.exception("保存悬浮球位置失败")
 

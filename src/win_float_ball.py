@@ -3,12 +3,15 @@ import re
 import webbrowser
 import base64
 from functools import partial
-from PySide6.QtCore import QPoint, QSize, QTimer, Slot
-from PySide6.QtGui import Qt, QGuiApplication
+from typing import Optional
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, QTimer, Slot
+from PySide6.QtGui import QCursor, QGuiApplication, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import RoundMenu, Action
 from qfluentwidgets import FluentIcon as FIF
 from ui.float_ball import UI_FloatBall
+from ui.skins import list_skins, reload_custom_skins
+from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
 from src.logging_config import logger
 from ui.components.frameless_dialog import FramelessDialog, show_toast
@@ -28,6 +31,14 @@ def _decode_b64(raw) -> str:
     except Exception:
         logger.warning("Base64 解码失败，已回退为空字符串")
         return ""
+
+
+def _parse_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("true", "1", "yes", "on")
 
 
 class MyRoundMenu(RoundMenu):
@@ -57,6 +68,12 @@ class FloatBall(QWidget):
     __leftScreen = True
     __screen_size = QSize()
 
+    _SNAP_THRESHOLD = 56
+    _HIDE_DELAY_MS = 300
+    _SNAP_ANIM_MS = 160
+    _BAR_WIN_THICK = 18
+    _BAR_WIN_LEN = 84
+
     def __init__(self, screen_size, app: QApplication, version: str = "v0.0.0"):
         super().__init__()
         self.setObjectName("FloatBall")
@@ -72,12 +89,14 @@ class FloatBall(QWidget):
 
         self.ui = UI_FloatBall()
         self.ui.setupUI(self)
+        self._ball_size = self.ui.waterBall.width()
         self.setFixedSize(self.ui.waterBall.size())
         self.__screen_size = screen_size
         self.__leftScreen = False
 
         self.ui.waterBall.setContextMenuPolicy(Qt.CustomContextMenu)
         self.ui.waterBall.customContextMenuRequested.connect(self.waterBall_menu)
+        self.ui.waterBall.setToolTip("Touda WiFi · 正在初始化\n左键拖拽 | 双击刷新状态 | 右键菜单")
 
         # 初始化配置和核心对象
         cfg_dir = _cfg_dir()
@@ -91,6 +110,38 @@ class FloatBall(QWidget):
                 open(account_path, "a", encoding="utf-8").close()
             self.main_cfg.write("main", "current_account", 0)
         current_cfg = config.CfgParse(account_path)
+
+        # 应用悬浮球皮肤与吸边配置
+        skin_id = str(self.main_cfg.get("ui", "skin", "crystal") or "crystal")
+        self.ui.waterBall.set_skin(skin_id)
+        self._edge_snap_enabled = _parse_bool(self.main_cfg.get("ui", "edge_snap", True), True)
+        self._edge_auto_hide = _parse_bool(self.main_cfg.get("ui", "edge_auto_hide", True), True)
+
+        # 屏幕吸边与自动隐藏状态
+        self._docked_edge: Optional[str] = None
+        self._is_tucked: bool = False
+        self._drag_moved: bool = False
+        self._press_global_pos: QPoint = QPoint()
+
+        self._snap_anim = QPropertyAnimation(self, b"pos", self)
+        self._snap_anim.setDuration(self._SNAP_ANIM_MS)
+        self._snap_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._snap_anim.finished.connect(self._on_snap_finished)
+
+        self._morph_anim = QPropertyAnimation(self.ui.waterBall, b"dock_morph", self)
+        self._morph_anim.setDuration(self._SNAP_ANIM_MS)
+        self._morph_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._morph_anim.finished.connect(self._on_morph_finished)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(self._HIDE_DELAY_MS)
+        self._hide_timer.timeout.connect(self._tuck_to_edge)
+
+        # 仅在贴边展开态激活的轻量光标离开监测器，兜底 Windows 透明窗偶发漏发 leaveEvent
+        self._dock_watch_timer = QTimer(self)
+        self._dock_watch_timer.setInterval(150)
+        self._dock_watch_timer.timeout.connect(self._check_dock_cursor_leave)
 
         webvpn_name = self.main_cfg.get("webvpn", "name", "")
         webvpn_password = _decode_b64(self.main_cfg.get("webvpn", "password", ""))
@@ -112,20 +163,17 @@ class FloatBall(QWidget):
         self._webvpn_menu = None
         self._account_menu = None
         self._plugin_menu = None
+        self._appearance_menu = None
         self._dynamic_spec = None  # 动态菜单区内容指纹（未变化时跳过重建，避免无谓的内存churn）
         self._switch_thread = None  # 账号切换后台线程引用
         self._switch_worker = None  # 账号切换 Worker 引用
         self._update_thread = None  # 检查更新后台线程引用
         self._update_worker = None  # 检查更新 Worker 引用
-        # 已在上方 setupUI 前初始化
-        x, y = self.main_cfg.get("main", "x", 0), self.main_cfg.get(
-            "main", "y", 0
-        )  # 设置初始位置为上一次关闭位置
+
+        x = int(self.main_cfg.get("main", "x", 0) or 0)
+        y = int(self.main_cfg.get("main", "y", 0) or 0)
 
         # 验证坐标在任意可用屏幕范围内，防止副屏移除后窗口显示到不可见区域
-        from PySide6.QtCore import QRect
-        from PySide6.QtGui import QGuiApplication
-
         win_rect = QRect(x, y, self.width(), self.height())
         if not any(screen.geometry().intersects(win_rect) for screen in QGuiApplication.screens()):
             primary_geo = QGuiApplication.primaryScreen().availableGeometry()
@@ -136,57 +184,426 @@ class FloatBall(QWidget):
                 win_rect.x(), win_rect.y(), x, y
             )
 
-        self.move(x, y)
+        init_pos = QPoint(x, y)
+        if self._edge_snap_enabled:
+            edge, snapped = self._evaluate_edge_snap(init_pos)
+            if edge is not None:
+                init_pos = snapped
+                self._docked_edge = edge
+                self.ui.waterBall.set_dock_state(edge, False)
+        self._logical_pos = QPoint(init_pos)
+        self.move(init_pos)
 
         # 所有初始化完成后再显示窗口（确保窗口标志和透明背景已设置）
         self.show()
 
-    # ── 拖拽支持（支持多显示器，替代 DragWindow） ──
+        if self._docked_edge and self._edge_auto_hide:
+            self._hide_timer.start(1200)
+
+    # ── 皮肤与吸边公共控制接口 ──
+    def set_skin(self, skin_id: str, *, persist: bool = True):
+        """切换悬浮球皮肤并可选持久化到 main.toml"""
+        self.ui.waterBall.set_skin(skin_id)
+        if persist:
+            try:
+                self.main_cfg.write("ui", "skin", self.ui.waterBall.get_skin_id())
+            except Exception:
+                logger.exception("保存皮肤配置失败")
+
+    def get_skin_id(self) -> str:
+        return self.ui.waterBall.get_skin_id()
+
+    def set_edge_snap(self, enabled: bool, *, persist: bool = True):
+        """开启/关闭屏幕吸边"""
+        self._edge_snap_enabled = bool(enabled)
+        if persist:
+            try:
+                self.main_cfg.write("ui", "edge_snap", self._edge_snap_enabled)
+            except Exception:
+                logger.exception("保存屏幕吸边配置失败")
+
+        if not self._edge_snap_enabled:
+            self._hide_timer.stop()
+            self._reveal_from_edge(animate=True)
+            self._docked_edge = None
+            self._is_tucked = False
+            self.ui.waterBall.set_dock_state(None, False)
+        else:
+            self._snap_current_position(animate=True)
+
+    def is_edge_snap_enabled(self) -> bool:
+        return self._edge_snap_enabled
+
+    def set_edge_auto_hide(self, enabled: bool, *, persist: bool = True):
+        """开启/关闭贴边自动隐藏"""
+        self._edge_auto_hide = bool(enabled)
+        if persist:
+            try:
+                self.main_cfg.write("ui", "edge_auto_hide", self._edge_auto_hide)
+            except Exception:
+                logger.exception("保存贴边自动隐藏配置失败")
+
+        if not self._edge_auto_hide:
+            self._hide_timer.stop()
+            self._dock_watch_timer.stop()
+            self._reveal_from_edge(animate=True)
+        else:
+            if not self._docked_edge:
+                self._snap_current_position(animate=True)
+            elif not self._is_tucked:
+                self._sync_dock_watch()
+                if not self._is_cursor_inside():
+                    self._hide_timer.start(self._HIDE_DELAY_MS)
+
+    def is_edge_auto_hide_enabled(self) -> bool:
+        return self._edge_auto_hide
+
+    def get_save_position(self) -> tuple[int, int]:
+        """返回用于持久化保存的坐标（若当前贴边隐藏，则返回展开后的逻辑坐标）"""
+        if self._docked_edge is not None and self._is_tucked:
+            return self._logical_pos.x(), self._logical_pos.y()
+        return self.geometry().x(), self.geometry().y()
+
+    def _save_position_now(self):
+        try:
+            x, y = self.get_save_position()
+            self.main_cfg.write("main", "x", int(x), reload_first=False)
+            self.main_cfg.write("main", "y", int(y), reload_first=False)
+        except Exception:
+            logger.exception("保存悬浮球位置失败")
+
+    # ── 屏幕吸边与贴边隐藏计算 ──
+    def _visual_margin(self) -> int:
+        return int(round(self.ui.waterBall.visual_margin()))
+
+    def _set_expanded_geometry(self, pos: QPoint):
+        size = QSize(self._ball_size, self._ball_size)
+        if self.ui.waterBall.size() != size:
+            self.ui.waterBall.setFixedSize(size)
+        if self.size() != size:
+            self.setFixedSize(size)
+        if self.pos() != pos:
+            self.move(pos)
+
+    def _compute_tucked_geometry(self, edge: str, base_pos: QPoint) -> QRect:
+        """计算贴边收缩后的垂直/水平条状窗口精确几何位置"""
+        margin = self._visual_margin()
+        bsize = self._ball_size
+        offset = (bsize - self._BAR_WIN_LEN) // 2
+        if edge == "left":
+            return QRect(base_pos.x() + margin, base_pos.y() + offset, self._BAR_WIN_THICK, self._BAR_WIN_LEN)
+        if edge == "right":
+            return QRect(base_pos.x() + bsize - margin - self._BAR_WIN_THICK, base_pos.y() + offset, self._BAR_WIN_THICK, self._BAR_WIN_LEN)
+        if edge == "top":
+            return QRect(base_pos.x() + offset, base_pos.y() + margin, self._BAR_WIN_LEN, self._BAR_WIN_THICK)
+        if edge == "bottom":
+            return QRect(base_pos.x() + offset, base_pos.y() + bsize - margin - self._BAR_WIN_THICK, self._BAR_WIN_LEN, self._BAR_WIN_THICK)
+        return QRect(base_pos.x(), base_pos.y(), bsize, bsize)
+
+    def _screen_for_pos(self, pos: QPoint, cursor_pt: Optional[QPoint] = None):
+        bsize = self._ball_size
+        center = QPoint(pos.x() + bsize // 2, pos.y() + bsize // 2)
+        return (
+            QGuiApplication.screenAt(center)
+            or (QGuiApplication.screenAt(cursor_pt) if cursor_pt is not None else None)
+            or QGuiApplication.primaryScreen()
+        )
+
+    def _is_outer_edge(self, scr, edge: str, pos: QPoint) -> bool:
+        """判断指定方向是否为外边界（两侧无相邻显示器时才吸附/变为条状）"""
+        sg = scr.geometry()
+        bsize = self._ball_size
+        cx, cy = pos.x() + bsize // 2, pos.y() + bsize // 2
+        if edge == "left":
+            return QGuiApplication.screenAt(QPoint(sg.left() - 12, cy)) is None
+        if edge == "right":
+            return QGuiApplication.screenAt(QPoint(sg.right() + 12, cy)) is None
+        if edge == "top":
+            return QGuiApplication.screenAt(QPoint(cx, sg.top() - 12)) is None
+        if edge == "bottom":
+            return QGuiApplication.screenAt(QPoint(cx, sg.bottom() + 12)) is None
+        return False
+
+    def _clamp_to_screens(self, pos: QPoint, cursor_pt: Optional[QPoint] = None) -> QPoint:
+        """多屏边界钳制：允许跨屏顺滑移动，仅在超出所有显示器外边界时吸附"""
+        w = h = self._ball_size
+        margin = self._visual_margin()
+        cx, cy = pos.x() + w // 2, pos.y() + h // 2
+        scr = self._screen_for_pos(pos, cursor_pt)
+        if scr is None:
+            return pos
+        sg = scr.geometry()
+        x, y = pos.x(), pos.y()
+        if QGuiApplication.screenAt(QPoint(x + margin, cy)) is None and x + margin < sg.left():
+            x = sg.left() - margin
+        if QGuiApplication.screenAt(QPoint(x + w - margin - 1, cy)) is None and x + w - margin - 1 > sg.right():
+            x = sg.right() - w + margin + 1
+        if QGuiApplication.screenAt(QPoint(cx, y + margin)) is None and y + margin < sg.top():
+            y = sg.top() - margin
+        if QGuiApplication.screenAt(QPoint(cx, y + h - margin - 1)) is None and y + h - margin - 1 > sg.bottom():
+            y = sg.bottom() - h + margin + 1
+        return QPoint(x, y)
+
+    def _evaluate_edge_snap(self, pos: QPoint) -> tuple[Optional[str], QPoint]:
+        """检测 pos 是否靠近屏幕外边缘，返回 (edge_or_None, target_pos)"""
+        scr = self._screen_for_pos(pos)
+        if scr is None:
+            return None, pos
+
+        ag = scr.availableGeometry()
+        w = h = self._ball_size
+        margin = self._visual_margin()
+
+        min_x = ag.left() - margin
+        max_x = max(min_x, ag.right() + 1 - w + margin)
+        min_y = ag.top() - margin
+        max_y = max(min_y, ag.bottom() + 1 - h + margin)
+
+        clamped_x = max(min_x, min(pos.x(), max_x))
+        clamped_y = max(min_y, min(pos.y(), max_y))
+
+        vis_left = pos.x() + margin
+        vis_right = pos.x() + w - margin - 1
+        vis_top = pos.y() + margin
+        vis_bottom = pos.y() + h - margin - 1
+
+        candidates: list[tuple[int, str, QPoint]] = []
+        if self._is_outer_edge(scr, "left", pos) and vis_left <= ag.left() + self._SNAP_THRESHOLD:
+            candidates.append((abs(vis_left - ag.left()), "left", QPoint(min_x, clamped_y)))
+        if self._is_outer_edge(scr, "right", pos) and vis_right >= ag.right() - self._SNAP_THRESHOLD:
+            candidates.append((abs(ag.right() - vis_right), "right", QPoint(max_x, clamped_y)))
+        if self._is_outer_edge(scr, "top", pos) and vis_top <= ag.top() + self._SNAP_THRESHOLD:
+            candidates.append((abs(vis_top - ag.top()), "top", QPoint(clamped_x, min_y)))
+        if self._is_outer_edge(scr, "bottom", pos) and vis_bottom >= ag.bottom() - self._SNAP_THRESHOLD:
+            candidates.append((abs(ag.bottom() - vis_bottom), "bottom", QPoint(clamped_x, max_y)))
+
+        if not candidates:
+            safe_pos = QPoint(pos.x(), min(pos.y(), max_y)) if self._is_outer_edge(scr, "bottom", pos) else pos
+            return None, safe_pos
+
+        _, best_edge, target = min(candidates, key=lambda item: item[0])
+        return best_edge, target
+
+    def _animate_to(self, target: QPoint):
+        if self.pos() == target:
+            return
+        self._snap_anim.stop()
+        self._snap_anim.setStartValue(self.pos())
+        self._snap_anim.setEndValue(target)
+        self._snap_anim.start()
+
+    def _is_menu_open(self) -> bool:
+        if self._cached_menu is not None and self._cached_menu.isVisible():
+            return True
+        return QApplication.activePopupWidget() is not None
+
+    def _on_menu_closed(self):
+        self._sync_dock_watch()
+        if (
+            self._edge_snap_enabled
+            and self._edge_auto_hide
+            and self._docked_edge
+            and not self._is_tucked
+            and not self._is_cursor_inside()
+        ):
+            self._hide_timer.start(self._HIDE_DELAY_MS)
+
+    def _sync_dock_watch(self):
+        if (
+            self._edge_snap_enabled
+            and self._edge_auto_hide
+            and self._docked_edge
+            and not self._is_tucked
+            and self.isVisible()
+        ):
+            if not self._dock_watch_timer.isActive():
+                self._dock_watch_timer.start()
+        elif self._dock_watch_timer.isActive():
+            self._dock_watch_timer.stop()
+
+    def _check_dock_cursor_leave(self):
+        if (
+            not self._edge_snap_enabled
+            or not self._edge_auto_hide
+            or not self._docked_edge
+            or self._is_tucked
+            or self.__is_dragging
+            or self._is_menu_open()
+            or not self.isVisible()
+        ):
+            if self._is_tucked or not self._docked_edge or not self.isVisible():
+                self._dock_watch_timer.stop()
+            return
+        if self._is_cursor_inside():
+            if self._hide_timer.isActive():
+                self._hide_timer.stop()
+        elif not self._hide_timer.isActive() and self._snap_anim.state() != QPropertyAnimation.Running:
+            self._hide_timer.start(self._HIDE_DELAY_MS)
+
+    def _on_snap_finished(self):
+        self._sync_dock_watch()
+        if (
+            self._edge_snap_enabled
+            and self._edge_auto_hide
+            and self._docked_edge
+            and not self._is_tucked
+            and not self.__is_dragging
+            and not self._is_menu_open()
+            and not self._is_cursor_inside()
+        ):
+            self._hide_timer.start(self._HIDE_DELAY_MS)
+
+    def _snap_current_position(self, animate: bool = True):
+        if not self._edge_snap_enabled:
+            self._docked_edge = None
+            self._is_tucked = False
+            self._dock_watch_timer.stop()
+            self.ui.waterBall.set_dock_state(None, False)
+            return
+
+        edge, target = self._evaluate_edge_snap(self.pos())
+        self._docked_edge = edge
+        self._is_tucked = False
+        self._logical_pos = QPoint(target)
+        self.ui.waterBall.set_dock_state(edge, False)
+        if edge is not None:
+            logger.info(f"悬浮球吸附边缘: edge={edge}, pos=({target.x()}, {target.y()})")
+        if animate and self.pos() != target:
+            self._animate_to(target)
+        else:
+            if self.pos() != target:
+                self.move(target)
+            self._on_snap_finished()
+
+    def _is_cursor_inside(self) -> bool:
+        return self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
+
+    def _tuck_to_edge(self):
+        if (
+            self._is_tucked
+            or not self._edge_snap_enabled
+            or not self._edge_auto_hide
+            or not self._docked_edge
+            or self.__is_dragging
+            or self._is_menu_open()
+            or not self.isVisible()
+            or self._is_cursor_inside()
+        ):
+            return
+        self._hide_timer.stop()
+        self._dock_watch_timer.stop()
+        self._snap_anim.stop()
+        self._set_expanded_geometry(self._logical_pos)
+        self._is_tucked = True
+        self.ui.waterBall.set_dock_state(self._docked_edge, True)
+        self._morph_anim.stop()
+        self._morph_anim.setStartValue(self.ui.waterBall.get_dock_morph())
+        self._morph_anim.setEndValue(1.0)
+        self._morph_anim.start()
+
+    def _on_morph_finished(self):
+        if (
+            self._is_tucked
+            and self.ui.waterBall.get_dock_morph() >= 0.99
+            and self._docked_edge
+            and not self.__is_dragging
+        ):
+            compact = self._compute_tucked_geometry(self._docked_edge, self._logical_pos)
+            self.ui.waterBall.setFixedSize(compact.size())
+            self.setFixedSize(compact.size())
+            self.move(compact.topLeft())
+            logger.info(f"悬浮球已贴边隐藏为条状: edge={self._docked_edge}, rect=({compact.x()}, {compact.y()}, {compact.width()}, {compact.height()})")
+
+    def _reveal_from_edge(self, animate: bool = True):
+        self._hide_timer.stop()
+        self._morph_anim.stop()
+        needs_restore = (
+            self._is_tucked
+            or self.size() != QSize(self._ball_size, self._ball_size)
+            or self.ui.waterBall.get_dock_morph() > 0.0
+        )
+        if not needs_restore:
+            self._sync_dock_watch()
+            return
+        self._set_expanded_geometry(self._logical_pos)
+        self._is_tucked = False
+        self.ui.waterBall.set_dock_state(self._docked_edge, False)
+        if animate:
+            self._morph_anim.setStartValue(self.ui.waterBall.get_dock_morph())
+            self._morph_anim.setEndValue(0.0)
+            self._morph_anim.start()
+        else:
+            self.ui.waterBall.set_dock_morph(0.0)
+        self._sync_dock_watch()
+
+    # ── 悬停与拖拽支持（支持多显示器及屏幕吸边） ──
+    def enterEvent(self, event):
+        self._hide_timer.stop()
+        self.ui.waterBall.set_hovered(True)
+        if self._is_tucked:
+            self._reveal_from_edge(animate=True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.ui.waterBall.set_hovered(False)
+        self.ui.waterBall.set_pressed(False)
+        if (
+            not self._is_tucked
+            and self._edge_snap_enabled
+            and self._edge_auto_hide
+            and self._docked_edge
+            and not self.__is_dragging
+            and not self._is_menu_open()
+        ):
+            self._hide_timer.start(self._HIDE_DELAY_MS)
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._hide_timer.stop()
+            self._snap_anim.stop()
+            self._reveal_from_edge(animate=False)
             self.__is_dragging = True
-            self.__start_drag_position = event.globalPosition().toPoint() - self.pos()
+            self._drag_moved = False
+            self._press_global_pos = event.globalPosition().toPoint()
+            self.__start_drag_position = self._press_global_pos - self.pos()
+            self.ui.waterBall.set_pressed(True)
             event.accept()
 
     def mouseMoveEvent(self, event):
         if self.__is_dragging:
             global_pt = event.globalPosition().toPoint()
+            if not self._drag_moved and (global_pt - self._press_global_pos).manhattanLength() >= 4:
+                self._drag_moved = True
+                # 开始实际拖拽时解除贴边锁定状态
+                if self._docked_edge is not None or self._is_tucked:
+                    self._docked_edge = None
+                    self._is_tucked = False
+                    self.ui.waterBall.set_dock_state(None, False)
             pos = global_pt - self.__start_drag_position
             if not self.__leftScreen:
                 pos = self._clamp_to_screens(pos, global_pt)
             self.move(pos)
             event.accept()
 
-    def _clamp_to_screens(self, pos: QPoint, cursor_pt: QPoint) -> QPoint:
-        """多屏边界钳制：允许跨屏顺滑移动，仅在超出所有显示器外边界时吸附"""
-        w, h = self.width(), self.height()
-        cx, cy = pos.x() + w // 2, pos.y() + h // 2
-        scr = (
-            QGuiApplication.screenAt(QPoint(cx, cy))
-            or QGuiApplication.screenAt(cursor_pt)
-            or QGuiApplication.primaryScreen()
-        )
-        if scr is None:
-            return pos
-        sg = scr.geometry()
-        x, y = pos.x(), pos.y()
-        if QGuiApplication.screenAt(QPoint(x, cy)) is None and x < sg.left():
-            x = sg.left()
-        if QGuiApplication.screenAt(QPoint(x + w - 1, cy)) is None and x + w - 1 > sg.right():
-            x = sg.right() - w + 1
-        if QGuiApplication.screenAt(QPoint(cx, y)) is None and y < sg.top():
-            y = sg.top()
-        if QGuiApplication.screenAt(QPoint(cx, y + h - 1)) is None and y + h - 1 > sg.bottom():
-            y = sg.bottom() - h + 1
-        return QPoint(x, y)
-
     def mouseReleaseEvent(self, event):
         if self.__is_dragging:
             self.__is_dragging = False
+            self.ui.waterBall.set_pressed(False)
+            if self._drag_moved:
+                self._snap_current_position(animate=True)
+                self._save_position_now()
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.update_timer.update()
             event.accept()
 
     def hideEvent(self, event):
         """窗口隐藏时暂停波浪动画，减少 GPU/CPU 占用（定时器保持运行，保证网络认证状态）"""
+        self._hide_timer.stop()
+        self._dock_watch_timer.stop()
         self.ui.waterBall.pause_animation()
         super().hideEvent(event)
 
@@ -197,6 +614,30 @@ class FloatBall(QWidget):
             self.main_cfg.write("webvpn", "twfid", twfid)
         except Exception:
             logger.exception("保存 TWFID 失败")
+
+    @Slot(object)
+    def on_state_update(self, state):
+        """WiFi 状态更新槽：同步皮肤状态与悬停提示"""
+        try:
+            st = getattr(state, "state", "未登录")
+            used = float(getattr(state, "used", 0.0) or 0.0)
+            total = float(getattr(state, "total", 0.0) or 0.0)
+            name = getattr(state, "name", "") or ""
+            self.ui.waterBall.set_wifi_state(st, used, total)
+
+            if st == "未登录":
+                tip = "Touda WiFi · 未登录\n左键拖拽 | 双击刷新状态 | 右键菜单"
+            elif st == "无限流":
+                tip = "Touda WiFi · 无限流模式\n左键拖拽 | 双击刷新状态 | 右键菜单"
+            else:
+                rem = format_remaining_quota(used, total)
+                pct = ((total - used) * 100.0 / total) if total > 0 else 100.0
+                user_part = f" ({name})" if name and name != "<UNK>" else ""
+                quota_part = f"\n已用 {used:.1f} / {total:.1f} MiB ({rem}, {pct:.0f}%)" if total > 0 else ""
+                tip = f"Touda WiFi · 在线{user_part}{quota_part}\n左键拖拽 | 双击刷新状态 | 右键菜单"
+            self.ui.waterBall.setToolTip(tip)
+        except Exception:
+            logger.exception("更新悬浮球状态失败")
 
     def on_flux_update(self, total: float, used: float):
         """流量更新槽：水球显示剩余百分比。
@@ -211,6 +652,8 @@ class FloatBall(QWidget):
     def showEvent(self, event):
         """窗口显示时恢复波浪动画，并弹出缓存的更新提示（静默启动场景）"""
         self.ui.waterBall.resume_animation()
+        if self._is_tucked:
+            self._reveal_from_edge(animate=False)
 
         # 如果有待显示的更新信息，此时弹出
         if self._pending_update is not None:
@@ -227,14 +670,26 @@ class FloatBall(QWidget):
             dlg.exec()
 
         super().showEvent(event)
+        self._sync_dock_watch()
+        if (
+            self._edge_snap_enabled
+            and self._edge_auto_hide
+            and self._docked_edge
+            and not self._is_cursor_inside()
+        ):
+            self._hide_timer.start(800)
 
     def waterBall_menu(self, pos):
-        """右键菜单：菜单框架缓存复用（防内存增长），账号/链接/插件区每次打开时刷新"""
+        """右键菜单：菜单框架缓存复用（防内存增长），账号/链接/插件/外观区每次打开时刷新"""
+        global_pos = self.mapToGlobal(pos)
+        self._hide_timer.stop()
+        self._reveal_from_edge(animate=False)
         if self._cached_menu is None:
             self._cached_menu = self._build_menu()
+            self._cached_menu.closedSignal.connect(self._on_menu_closed)
         else:
             self._refresh_dynamic_menus()
-        self._cached_menu.exec(self.mapToGlobal(pos))
+        self._cached_menu.exec(global_pos)
 
     def _build_menu(self):
         """一次性构建右键菜单框架（静态部分 + 动态区容器，内容刷新见 _refresh_dynamic_menus）"""
@@ -243,6 +698,7 @@ class FloatBall(QWidget):
         self._webvpn_menu = MyRoundMenu("webvpn相关", parent=menu)
         self._account_menu = MyRoundMenu("账号", parent=menu)
         self._plugin_menu = MyRoundMenu("插件", parent=menu)
+        self._appearance_menu = MyRoundMenu("外观与吸边", parent=menu)
 
         self._webvpn_menu.addActions(
             [
@@ -269,6 +725,7 @@ class FloatBall(QWidget):
         menu.addMenu(self._account_menu)
         # 插件子菜单常驻（空时显示占位项），运行时启用/禁用插件后结构保持正确
         menu.addMenu(self._plugin_menu)
+        menu.addMenu(self._appearance_menu)
 
         menu.addSeparator()
         menu.addAction(
@@ -284,7 +741,7 @@ class FloatBall(QWidget):
         return menu
 
     def _refresh_dynamic_menus(self, force: bool = False):
-        """刷新动态菜单区（账号/链接/插件）。
+        """刷新动态菜单区（账号/链接/插件/外观）。
 
         先计算内容指纹，与上次一致时直接跳过重建——既保证菜单反映最新
         状态，又让"内容未变的日常打开"不产生任何 Qt 对象分配（每次重建
@@ -293,6 +750,7 @@ class FloatBall(QWidget):
         if self._account_menu is None:
             # 菜单框架尚未构建（首次右键前），无需刷新；构建时会填充最新内容
             return
+        reload_custom_skins()
         spec = self._dynamic_menus_spec()
         if not force and spec is not None and spec == self._dynamic_spec:
             return
@@ -300,6 +758,7 @@ class FloatBall(QWidget):
         self._repopulate_account_menu()
         self._repopulate_link_menu()
         self._repopulate_plugin_menu()
+        self._repopulate_appearance_menu()
 
     def _dynamic_menus_spec(self):
         """计算动态菜单区内容指纹（纯 Python 计算，不创建 Qt 对象）。
@@ -342,7 +801,15 @@ class FloatBall(QWidget):
                 except Exception:
                     plugins.append((plg.get("name", "?"), "ERROR"))
 
-            return (tuple(accounts), links, tuple(plugins))
+            # 外观与吸边区：当前皮肤 + 可用皮肤列表 + 吸边设置
+            appearance = (
+                self.get_skin_id(),
+                self._edge_snap_enabled,
+                self._edge_auto_hide,
+                tuple(s.metadata.id for s in list_skins()),
+            )
+
+            return (tuple(accounts), links, tuple(plugins), appearance)
         except Exception:
             return None
 
@@ -356,12 +823,52 @@ class FloatBall(QWidget):
         """
         old_submenus = list(menu._subMenus)
         menu.clear()
+        # RoundMenu.clear() 只移除 action 与 submenu，不会清理 QListWidget 里的分隔线项，
+        # 必须显式清空 view，否则每次重建都会在菜单顶部累积空白分割线。
+        menu.view.clear()
+        menu.adjustSize()
         for sub in old_submenus:
             try:
                 sub.hide()
             except RuntimeError:
                 pass  # C++ 对象已销毁，无需处理
             sub.deleteLater()
+
+    def _repopulate_appearance_menu(self):
+        """重建外观与吸边子菜单"""
+        if self._appearance_menu is None:
+            return
+        menu = self._appearance_menu
+        self._clear_menu_for_rebuild(menu)
+
+        skin_sub = MyRoundMenu("切换皮肤", parent=menu)
+        cur_skin = self.get_skin_id()
+        for skin in list_skins():
+            meta = skin.metadata
+            prefix = "✓ " if meta.id == cur_skin else "   "
+            skin_sub.addAction(
+                Action(
+                    text=f"{prefix}{meta.name}",
+                    triggered=lambda _checked=False, sid=meta.id: self.set_skin(sid, persist=True),
+                )
+            )
+        menu.addMenu(skin_sub)
+        menu.addSeparator()
+
+        snap_prefix = "✓ " if self._edge_snap_enabled else "   "
+        menu.addAction(
+            Action(
+                text=f"{snap_prefix}屏幕吸边",
+                triggered=lambda: self.set_edge_snap(not self._edge_snap_enabled),
+            )
+        )
+        hide_prefix = "✓ " if self._edge_auto_hide else "   "
+        auto_hide_act = Action(
+            text=f"{hide_prefix}贴边自动隐藏",
+            triggered=lambda: self.set_edge_auto_hide(not self._edge_auto_hide),
+        )
+        auto_hide_act.setEnabled(self._edge_snap_enabled)
+        menu.addAction(auto_hide_act)
 
     def _repopulate_account_menu(self):
         """重建账号子菜单（读取全部 account_*.toml）"""

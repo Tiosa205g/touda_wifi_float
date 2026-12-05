@@ -14,8 +14,8 @@ class UI_FloatBall:
         self.mainLayout = QHBoxLayout(FloatBall)
         self.mainLayout.setContentsMargins(0, 0, 0, 0)
 
-        self.waterBall = WaterBall(100)
-        self.waterBall.setFixedSize(100, 100)
+        self.waterBall = WaterBall(108)
+        self.waterBall.setFixedSize(108, 108)
         self.waterBall.progress = 100
         self.mainLayout.addWidget(self.waterBall)
         FloatBall.setLayout(self.mainLayout)

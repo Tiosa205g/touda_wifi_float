@@ -1,10 +1,33 @@
-import math
-from PySide6.QtCore import Qt, QRectF, Property, QSize, QTimer
-from PySide6.QtGui import (
-    QPainter, QPainterPath, QColor, QBrush, QPen,
-    QLinearGradient, QRadialGradient,
-)
+import time
+from typing import Optional
+
+from PySide6.QtCore import Property, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import QWidget
+
+from ui.skins import DEFAULT_SKIN_ID, SkinRenderContext, get_skin
+from ui.skins.base import compute_docked_bar_rect
+
+
+def _is_dark_theme() -> bool:
+    try:
+        from qfluentwidgets import isDarkTheme
+        return bool(isDarkTheme())
+    except Exception:
+        return False
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def _lerp_rect(r1: QRectF, r2: QRectF, t: float) -> QRectF:
+    return QRectF(
+        _lerp(r1.x(), r2.x(), t),
+        _lerp(r1.y(), r2.y(), t),
+        _lerp(r1.width(), r2.width(), t),
+        _lerp(r1.height(), r2.height(), t),
+    )
 
 
 class WaterBall(QWidget):
@@ -18,81 +41,78 @@ class WaterBall(QWidget):
         border_color=QColor(100, 100, 100),
         background_color=QColor(128, 128, 128),
         parent=None,
+        skin_id: Optional[str] = None,
     ):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TranslucentBackground)  # 阻止默认 widget 背景绘制
-        scale = x / 200
+        self._base_size = int(x)
         self._progress = 0.0
+        self._display_progress = 0.0
         self._wave_offset = 0.0
-        self._wave_height = 10 * scale
         self._wave_speed = float(speed)
-        self._border_pen = QPen(border_color)
-        self._background_brush = QBrush(background_color)
         self._paused = False
+        self._hovered = False
+        self._pressed = False
+        self._docked_edge: Optional[str] = None
+        self._is_tucked = False
+        self._dock_morph = 0.0
+        self._wifi_state = "已登录"
+        self._used_mb = 0.0
+        self._total_mb = 0.0
+        self._start_ts = time.monotonic()
 
-        # 缓存与尺寸/进度绑定的绘制对象，避免每帧重复构造
-        self._diameter = 0.0
-        self._rect = QRectF()
-        self._clip_path = QPainterPath()
-        self._highlight_brush = QBrush()
-        self._water_brush = QBrush()
-        self._text_font = self.font()
-        self._wave_period = 1.0
+        # 保留兼容属性（供外部或皮肤参考）
+        self._legacy_border_color = border_color
+        self._legacy_bg_color = background_color
+
+        self._skin_id = skin_id or DEFAULT_SKIN_ID
+        self._skin = get_skin(self._skin_id)
+
+        self._wave_period = 200.0
         self._wave_step = 2.0
 
         self.setFixedSize(x, x)
         self._rebuild_geometry_cache()
-        self._rebuild_progress_cache()
 
         self._wave_timer = QTimer(self)
         self._wave_timer.setInterval(self._FRAME_INTERVAL_MS)
         self._wave_timer.timeout.connect(self._on_wave_tick)
         self._wave_timer.start()
 
+    def visual_margin(self) -> float:
+        """球体主体与展开控件外框之间的留白（用于投影及贴边吸边计算）"""
+        return max(6.0, round(self._base_size * 0.075, 1))
+
     def _rebuild_geometry_cache(self):
-        w, h = self.width(), self.height()
-        diameter = max(1.0, min(w, h) - 10)
-        self._diameter = diameter
-        self._rect = QRectF(5, 5, diameter, diameter)
-
-        clip = QPainterPath()
-        clip.addEllipse(self._rect)
-        self._clip_path = clip
-
-        highlight = QRadialGradient(
-            diameter / 2, diameter / 2, diameter / 2,
-            diameter / 4, diameter / 4,
-        )
-        highlight.setColorAt(0, QColor(255, 255, 255, 80))
-        highlight.setColorAt(1, QColor(255, 255, 255, 0))
-        self._highlight_brush = QBrush(highlight)
-
-        font = self.font()
-        font.setPointSize(max(1, int(w / 10)))
-        self._text_font = font
-
-        wave_width = diameter / 2
+        diameter = max(1.0, self._base_size - 2.0 * self.visual_margin())
+        wave_width = diameter / 2.0
         self._wave_period = max(1.0, 2.0 * wave_width)
-        # 匹配原 QPropertyAnimation 速度量级：约 56 像素/秒 × speed
         self._wave_step = (0.056 * self._FRAME_INTERVAL_MS) * self._wave_speed
-
-    def _rebuild_progress_cache(self):
-        water_color = self.get_color_by_progress(self._progress / 100.0)
-        gradient = QLinearGradient(0, 0, 0, self.height())
-        gradient.setColorAt(0, water_color.lighter(120))
-        gradient.setColorAt(0.5, water_color)
-        gradient.setColorAt(1, water_color.darker(120))
-        self._water_brush = QBrush(gradient)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._rebuild_geometry_cache()
-        self._rebuild_progress_cache()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
 
     def _on_wave_tick(self):
         if self._paused or not self.isVisible():
             return
         self._wave_offset = (self._wave_offset + self._wave_step) % self._wave_period
+        diff = self._progress - self._display_progress
+        if abs(diff) <= 0.15:
+            self._display_progress = self._progress
+        else:
+            self._display_progress += diff * 0.22
         self.update()
 
     def pause_animation(self):
@@ -109,22 +129,57 @@ class WaterBall(QWidget):
         self._paused = True
         self._wave_timer.stop()
 
-    def get_color_by_progress(self, percent):
-        start = (76, 175, 80)
-        end = (244, 67, 54)
-        r = start[0] + (end[0] - start[0]) * (1 - percent)
-        g = start[1] + (end[1] - start[1]) * (1 - percent)
-        b = start[2] + (end[2] - start[2]) * (1 - percent)
-        return QColor(int(r), int(g), int(b))
+    def set_skin(self, skin_id: Optional[str]):
+        """切换悬浮球皮肤"""
+        skin = get_skin(skin_id)
+        self._skin = skin
+        self._skin_id = skin.metadata.id
+        self.update()
+
+    def get_skin_id(self) -> str:
+        return self._skin_id
+
+    def set_hovered(self, hovered: bool):
+        if self._hovered != hovered:
+            self._hovered = hovered
+            self.update()
+
+    def set_pressed(self, pressed: bool):
+        if self._pressed != pressed:
+            self._pressed = pressed
+            self.update()
+
+    def set_dock_state(self, edge: Optional[str], is_tucked: bool):
+        if self._docked_edge != edge or self._is_tucked != is_tucked:
+            self._docked_edge = edge
+            self._is_tucked = is_tucked
+            self.update()
+
+    def get_dock_morph(self) -> float:
+        return self._dock_morph
+
+    def set_dock_morph(self, value: float):
+        clamped = max(0.0, min(1.0, float(value)))
+        if clamped != self._dock_morph:
+            self._dock_morph = clamped
+            self.update()
+
+    dock_morph = Property(float, get_dock_morph, set_dock_morph)
+
+    def set_wifi_state(self, wifi_state: str, used_mb: float = 0.0, total_mb: float = 0.0):
+        self._wifi_state = wifi_state or "已登录"
+        self._used_mb = float(used_mb or 0.0)
+        self._total_mb = float(total_mb or 0.0)
+        self.update()
 
     def get_progress(self):
         return self._progress
 
     def set_progress(self, value):
         clamped = max(0.0, min(float(value), 100.0))
-        if clamped != self._progress:
-            self._progress = clamped
-            self._rebuild_progress_cache()
+        self._progress = clamped
+        if self._paused or not self.isVisible():
+            self._display_progress = clamped
         self.update()
 
     progress = Property(float, get_progress, set_progress)
@@ -141,47 +196,54 @@ class WaterBall(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-        rect = self._rect
-        diameter = self._diameter
-        w, h = self.width(), self.height()
+        ctx = SkinRenderContext(
+            width=self.width(),
+            height=self.height(),
+            margin=self.visual_margin(),
+            progress=self._display_progress,
+            wave_offset=self._wave_offset,
+            anim_time=time.monotonic() - self._start_ts,
+            hovered=self._hovered,
+            pressed=self._pressed,
+            docked_edge=self._docked_edge,
+            is_tucked=self._is_tucked,
+            dock_morph=self._dock_morph,
+            wifi_state=self._wifi_state,
+            used_mb=self._used_mb,
+            total_mb=self._total_mb,
+            dark_theme=_is_dark_theme(),
+        )
 
-        painter.setPen(self._border_pen)
-        painter.setBrush(self._background_brush)
-        painter.drawEllipse(rect)
+        t = self._dock_morph
+        if t <= 0.01:
+            self._skin.paint(painter, ctx)
+            return
 
-        water_height = (self._progress / 100.0) * diameter
-        water_level = diameter - water_height + 5.0
+        bar_rect = compute_docked_bar_rect(self.width(), self.height(), ctx.margin, self._docked_edge)
+        if t >= 0.99:
+            self._skin.paint_docked_bar(painter, bar_rect, self._docked_edge, ctx)
+            return
 
-        wave_path = QPainterPath()
-        wave_path.moveTo(0, water_level)
+        # 形变过渡帧：球体平滑收缩并交叉淡化为垂直/水平条状
+        ball_rect = ctx.ball_rect
+        cur_rect = _lerp_rect(ball_rect, bar_rect, t)
+        cur_r = _lerp(ball_rect.width() / 2.0, min(bar_rect.width(), bar_rect.height()) / 2.0, t)
+        clip = QPainterPath()
+        clip.addRoundedRect(cur_rect, cur_r, cur_r)
 
-        wave_width = diameter / 2.0
-        phase_scale = math.pi / wave_width
-        wave_density = 5
-        offset = self._wave_offset
-        amp = self._wave_height
-        for x in range(0, w + wave_density, wave_density):
-            y = math.sin((x + offset) * phase_scale) * amp
-            wave_path.lineTo(x, water_level + y)
+        painter.save()
+        painter.setClipPath(clip)
+        painter.setOpacity(max(0.0, 1.0 - t))
+        self._skin.paint(painter, ctx)
+        painter.restore()
 
-        wave_path.lineTo(w, h)
-        wave_path.lineTo(0, h)
-        wave_path.closeSubpath()
-
-        painter.setClipPath(self._clip_path)
-
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(self._water_brush)
-        painter.drawPath(wave_path)
-
-        painter.setBrush(self._highlight_brush)
-        painter.drawEllipse(rect)
-
-        painter.setPen(Qt.white)
-        painter.setFont(self._text_font)
-        painter.drawText(rect, Qt.AlignCenter, f"{int(self._progress)}%")
+        painter.save()
+        painter.setOpacity(t)
+        self._skin.paint_docked_bar(painter, cur_rect, self._docked_edge, ctx)
+        painter.restore()
 
     def sizeHint(self):
-        return QSize(200, 200)
+        return QSize(self._base_size, self._base_size)
