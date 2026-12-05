@@ -1,0 +1,948 @@
+"""新用户引导与快速上手页面 — 分步配置校园网、WebVPN、外观习惯并介绍核心交互"""
+
+import base64
+import os
+from typing import Callable, Optional
+
+import pyotp
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QGridLayout,
+    QHBoxLayout,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    ComboBox,
+    FluentIcon as FIF,
+    HorizontalSeparator,
+    IconWidget,
+    InfoBar,
+    LineEdit,
+    PasswordLineEdit,
+    PopupTeachingTip,
+    PrimaryPushButton,
+    ProgressBar,
+    PushButton,
+    ScrollArea,
+    StrongBodyLabel,
+    SwitchButton,
+    TeachingTipTailPosition,
+    TransparentPushButton,
+    setFont,
+)
+
+from src.config import CfgParse
+from src.logging_config import logger
+from ui.components.settings_cards import (
+    FormFieldRow,
+    PageHeader,
+    StatusPill,
+    theme_palette,
+)
+from ui.components.waterball import WaterBall
+from ui.skins import list_skins
+
+
+def _b64_decode(s: str) -> str:
+    try:
+        return base64.b64decode(s.encode("utf-8")).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def _b64_encode(s: str) -> str:
+    try:
+        return base64.b64encode(s.encode("utf-8")).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def _parse_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    return str(val).strip().lower() == "true"
+
+
+def is_first_run_guide_needed(config_dir: str) -> bool:
+    """判断是否需要为新用户默认展示设置引导。
+
+    仅当 [guide].completed 不为 True 且 account_0 尚未填写账号时返回 True，
+    避免打扰已经配置过账号的老用户。
+    """
+    try:
+        main_path = os.path.join(config_dir, "main.toml")
+        if os.path.exists(main_path):
+            main_cfg = CfgParse(main_path)
+            if _parse_bool(main_cfg.get("guide", "completed", False), False):
+                return False
+
+        acc0_path = os.path.join(config_dir, "account_0.toml")
+        if os.path.exists(acc0_path):
+            acc0_cfg = CfgParse(acc0_path)
+            name = str(acc0_cfg.get("setting", "name", "") or "").strip()
+            if name:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+class _StepPill(QWidget):
+    """顶部步骤条单个可点击步骤按钮"""
+
+    clicked = Signal(int)
+
+    def __init__(self, index: int, title: str, parent=None):
+        super().__init__(parent)
+        self._index = index
+        self._active = False
+        self._done = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setObjectName(f"guideStepPill_{index}")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(8)
+
+        self.badgeLabel = CaptionLabel(str(index + 1), self)
+        self.badgeLabel.setFixedSize(22, 22)
+        self.badgeLabel.setAlignment(Qt.AlignCenter)
+        self.textLabel = BodyLabel(title, self)
+
+        lay.addWidget(self.badgeLabel)
+        lay.addWidget(self.textLabel, 1)
+        self.refresh_theme()
+
+    def set_state(self, active: bool, done: bool):
+        self._active = active
+        self._done = done
+        self.badgeLabel.setText("✓" if (done and not active) else str(self._index + 1))
+        self.refresh_theme()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self._index)
+            event.accept()
+
+    def refresh_theme(self):
+        p = theme_palette()
+        if self._active:
+            bg, bd, fg = p["accent_bg"], p["accent_border"], p["accent"]
+            badge_bg, badge_fg = p["accent"], "#ffffff" if not p["dark"] else "#101418"
+        elif self._done:
+            bg, bd, fg = p["success_bg"], p["success_border"], p["success_fg"]
+            badge_bg, badge_fg = p["success_fg"], "#ffffff" if not p["dark"] else "#101418"
+        else:
+            bg, bd, fg = p["surface_alt"], p["surface_border"], p["subtext"]
+            badge_bg, badge_fg = p["muted_bg"], p["subtext"]
+
+        self.setStyleSheet(
+            f"#{self.objectName()} {{ background: {bg}; border: 1px solid {bd}; border-radius: 10px; }}"
+        )
+        self.badgeLabel.setStyleSheet(
+            f"QLabel {{ background: {badge_bg}; color: {badge_fg}; border-radius: 11px; "
+            f"font-size: 11px; font-weight: bold; }}"
+        )
+        weight = "600" if self._active else "500"
+        self.textLabel.setStyleSheet(
+            f"QLabel {{ color: {fg}; background: transparent; font-weight: {weight}; font-size: 13px; }}"
+        )
+
+
+class _AutoHeightStackedWidget(QStackedWidget):
+    """按当前可见页动态计算尺寸的 QStackedWidget，避免矮页面被最高页撑出空白"""
+
+    def sizeHint(self):
+        cur = self.currentWidget()
+        return cur.sizeHint() if cur is not None else super().sizeHint()
+
+    def minimumSizeHint(self):
+        cur = self.currentWidget()
+        return cur.minimumSizeHint() if cur is not None else super().minimumSizeHint()
+
+
+class GuideInterface(ScrollArea):
+    """新用户引导页面：实时配置进度 + 4步交互向导 + 悬浮球交互教学"""
+
+    navigateRequested = Signal(str)  # 请求跳转到指定设置页 objectName
+    configChanged = Signal()         # 在向导中保存配置后通知其他设置页同步刷新
+    guideFinished = Signal()         # 用户完成或跳过引导时触发
+
+    def __init__(
+        self,
+        parent=None,
+        version: str = "v1.0.0",
+        config_dir_getter: Optional[Callable[[], str]] = None,
+        host=None,
+    ):
+        super().__init__(parent)
+        self._version = version
+        self._get_config_dir = config_dir_getter or (
+            lambda: os.path.join(os.getcwd(), "config")
+        )
+        self._host = host
+        self._current_step = 0
+        self._syncing = False
+
+        self.scrollWidget = QWidget()
+        self.scrollWidget.setObjectName("guideScrollContent")
+        self.scrollWidget.setStyleSheet("#guideScrollContent { background: transparent; }")
+        self.vLayout = QVBoxLayout(self.scrollWidget)
+        self.vLayout.setContentsMargins(32, 12, 32, 14)
+        self.vLayout.setSpacing(10)
+        self.setWidget(self.scrollWidget)
+        self.setWidgetResizable(True)
+        try:
+            self.viewport().setStyleSheet("background: transparent;")
+            self.setAttribute(Qt.WA_NativeWindow, False)
+            self.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+            self.scrollWidget.setAttribute(Qt.WA_NativeWindow, False)
+            self.viewport().setAttribute(Qt.WA_NativeWindow, False)
+        except Exception:
+            pass
+
+        self._build_ui()
+        self.refresh_state()
+
+    def _main_cfg(self) -> CfgParse:
+        return CfgParse(os.path.join(self._get_config_dir(), "main.toml"))
+
+    def _acc0_path(self) -> str:
+        return os.path.join(self._get_config_dir(), "account_0.toml")
+
+    def _build_ui(self):
+        # ── 顶部标题区 ──
+        self.pageHeader = PageHeader(
+            "快速上手与新手引导",
+            "跟随 4 个步骤完成校园网账号、WebVPN 与个性化设置，1 分钟即可投入使用",
+            self.scrollWidget,
+        )
+        self.guideStatusPill = StatusPill("待完成引导", "info", self.pageHeader)
+        self.btnSkipGuide = TransparentPushButton("跳过引导", self.pageHeader)
+        self.btnSkipGuide.clicked.connect(self.mark_completed)
+        self.pageHeader.add_right_widget(self.guideStatusPill)
+        self.pageHeader.add_right_widget(self.btnSkipGuide)
+        self.vLayout.addWidget(self.pageHeader)
+
+        # ── 欢迎与配置完成度卡片 ──
+        self.heroCard = CardWidget(self.scrollWidget)
+        hl = QHBoxLayout(self.heroCard)
+        hl.setContentsMargins(16, 10, 16, 10)
+        hl.setSpacing(14)
+
+        self.previewBall = WaterBall(56, parent=self.heroCard)
+        self.previewBall.setFixedSize(56, 56)
+        self.previewBall.set_progress(76)
+        hl.addWidget(self.previewBall, 0, Qt.AlignVCenter)
+
+        heroMid = QVBoxLayout()
+        heroMid.setContentsMargins(0, 0, 0, 0)
+        heroMid.setSpacing(4)
+
+        titleRow = QHBoxLayout()
+        titleRow.setSpacing(10)
+        self.lblWelcome = StrongBodyLabel("欢迎使用 Touda WiFi 悬浮球", self.heroCard)
+        setFont(self.lblWelcome, 16, QFont.Weight.Bold)
+        self.versionPill = StatusPill(self._version, "muted", self.heroCard)
+        titleRow.addWidget(self.lblWelcome)
+        titleRow.addWidget(self.versionPill)
+        titleRow.addStretch(1)
+        heroMid.addLayout(titleRow)
+
+        self.lblProgressDesc = CaptionLabel("", self.heroCard)
+        self.lblProgressDesc.setWordWrap(True)
+        heroMid.addWidget(self.lblProgressDesc)
+
+        self.progressBar = ProgressBar(self.heroCard)
+        self.progressBar.setRange(0, 100)
+        self.progressBar.setFixedHeight(6)
+        heroMid.addWidget(self.progressBar)
+
+        chipsRow = QHBoxLayout()
+        chipsRow.setSpacing(8)
+        self.chipWifi = StatusPill("校园网账号: 未配置", "warning", self.heroCard)
+        self.chipVpn = StatusPill("WebVPN: 未配置(可选)", "muted", self.heroCard)
+        self.chipSkin = StatusPill("外观: 水晶球", "info", self.heroCard)
+        chipsRow.addWidget(self.chipWifi)
+        chipsRow.addWidget(self.chipVpn)
+        chipsRow.addWidget(self.chipSkin)
+        chipsRow.addStretch(1)
+        heroMid.addLayout(chipsRow)
+
+        hl.addLayout(heroMid, 1)
+        self.vLayout.addWidget(self.heroCard)
+
+        # ── 步骤导航条 ──
+        stepBar = QWidget(self.scrollWidget)
+        stepBar.setStyleSheet("background: transparent;")
+        sbl = QHBoxLayout(stepBar)
+        sbl.setContentsMargins(0, 0, 0, 0)
+        sbl.setSpacing(10)
+        self.stepPills: list[_StepPill] = []
+        step_titles = [
+            "校园网账号",
+            "WebVPN (可选)",
+            "外观与习惯",
+            "悬浮球玩法",
+        ]
+        for idx, t in enumerate(step_titles):
+            pill = _StepPill(idx, t, stepBar)
+            pill.clicked.connect(self.set_step)
+            sbl.addWidget(pill, 1)
+            self.stepPills.append(pill)
+        self.vLayout.addWidget(stepBar)
+
+        # ── 步骤内容卡片 ──
+        self.wizardCard = CardWidget(self.scrollWidget)
+        wl = QVBoxLayout(self.wizardCard)
+        wl.setContentsMargins(18, 12, 18, 12)
+        wl.setSpacing(8)
+
+        self.stack = _AutoHeightStackedWidget(self.wizardCard)
+        self.stack.setStyleSheet("background: transparent;")
+        self.stack.addWidget(self._build_step_wifi())
+        self.stack.addWidget(self._build_step_webvpn())
+        self.stack.addWidget(self._build_step_appearance())
+        self.stack.addWidget(self._build_step_usage())
+        wl.addWidget(self.stack)
+
+        self.vLayout.addWidget(self.wizardCard)
+        self.vLayout.addStretch(1)
+        self._sync_stack_size()
+
+    def _sync_stack_size(self):
+        """按当前步骤页的真实内容高度精确设置堆叠容器高度，消除多余留白"""
+        cur = self.stack.currentWidget()
+        for i in range(self.stack.count()):
+            w = self.stack.widget(i)
+            if w is cur:
+                w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            else:
+                w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        if cur is not None:
+            avail_w = max(560, self.wizardCard.width() - 40)
+            lay = cur.layout()
+            if lay is not None and lay.hasHeightForWidth():
+                h = lay.totalHeightForWidth(avail_w)
+            else:
+                h = cur.sizeHint().height()
+            self.stack.setFixedHeight(max(120, h))
+        self.stack.updateGeometry()
+        self.wizardCard.updateGeometry()
+        self.wizardCard.adjustSize()
+        self.scrollWidget.adjustSize()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_stack_size()
+
+    # ── Step 1: 校园网账号 ──
+    def _build_step_wifi(self) -> QWidget:
+        page = QWidget(self.stack)
+        page.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = StrongBodyLabel("第 1 步 · 配置校园网主账号 (account_0)", page)
+        setFont(title, 15, QFont.Weight.DemiBold)
+        self.lblWifiSavedState = StatusPill("尚未填写", "warning", page)
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(self.lblWifiSavedState)
+        lay.addLayout(head)
+
+        desc = CaptionLabel(
+            "填写你的汕大校园网账号（一般为学号）与密码。保存后软件启动即自动登录，并在悬浮球实时显示已用/剩余流量。",
+            page,
+        )
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        self.editWifiName = LineEdit(page)
+        self.editWifiName.setPlaceholderText("请输入校园网账号（如 2023xxxxxx）")
+        self.editWifiName.setClearButtonEnabled(True)
+        lay.addWidget(FormFieldRow("校园网账号", self.editWifiName, 96, parent=page))
+
+        self.editWifiPwd = PasswordLineEdit(page)
+        self.editWifiPwd.setPlaceholderText("请输入校园网登录密码")
+        lay.addWidget(FormFieldRow("校园网密码", self.editWifiPwd, 96, parent=page))
+
+        lay.addSpacing(4)
+        lay.addWidget(HorizontalSeparator(page))
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        btnManageAcc = TransparentPushButton(FIF.PEOPLE, "管理多个账号", page)
+        btnManageAcc.clicked.connect(lambda: self.navigateRequested.emit("accountsInterface"))
+        self.btnSaveWifiStep = PrimaryPushButton(FIF.RIGHT_ARROW, "保存并下一步", page)
+        self.btnSaveWifiStep.clicked.connect(self._on_save_wifi_and_next)
+        btnSkip1 = PushButton("先跳过这步", page)
+        btnSkip1.clicked.connect(lambda: self.set_step(1))
+        btnRow.addWidget(btnManageAcc)
+        btnRow.addStretch(1)
+        btnRow.addWidget(btnSkip1)
+        btnRow.addWidget(self.btnSaveWifiStep)
+        lay.addLayout(btnRow)
+        return page
+
+    # ── Step 2: WebVPN ──
+    def _build_step_webvpn(self) -> QWidget:
+        page = QWidget(self.stack)
+        page.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        title = StrongBodyLabel("第 2 步 · 配置 WebVPN（校外访问校园网，可选）", page)
+        setFont(title, 15, QFont.Weight.DemiBold)
+        self.btnFillSameUser = TransparentPushButton(FIF.SYNC, "填入校园网同款学号", page)
+        self.btnFillSameUser.clicked.connect(self._copy_wifi_user_to_vpn)
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(self.btnFillSameUser)
+        lay.addLayout(head)
+
+        desc = CaptionLabel(
+            "填写后可在校外免扫码一键登录 WebVPN、自动转换剪贴板链接、生成 6 位动态口令。不需要可点击下方「跳过」。",
+            page,
+        )
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        self.editVpnName = LineEdit(page)
+        self.editVpnName.setPlaceholderText("WebVPN 用户名（通常为学号）")
+        self.editVpnName.setClearButtonEnabled(True)
+        lay.addWidget(FormFieldRow("用户名", self.editVpnName, 96, parent=page))
+
+        self.editVpnPwd = PasswordLineEdit(page)
+        self.editVpnPwd.setPlaceholderText("WebVPN 登录密码")
+        lay.addWidget(FormFieldRow("密码", self.editVpnPwd, 96, parent=page))
+
+        self.editVpnKey = LineEdit(page)
+        self.editVpnKey.setPlaceholderText("数盾动态口令密钥 (Base32)，如 JBSWY3DPEHPK3PXP")
+        self.editVpnKey.setClearButtonEnabled(True)
+        self.editVpnKey.textChanged.connect(self._update_totp_preview)
+        lay.addWidget(FormFieldRow("数盾密钥", self.editVpnKey, 96, parent=page))
+
+        otpRow = QHBoxLayout()
+        otpRow.setContentsMargins(108, 0, 0, 0)
+        otpRow.setSpacing(8)
+        self.lblOtpPreview = StatusPill("输入密钥后可实时验证 6 位动态口令", "muted", page)
+        self.btnVpnKeyHelp = TransparentPushButton(FIF.HELP, "如何获取数盾密钥？", page)
+        self.btnVpnKeyHelp.clicked.connect(self._show_vpn_key_tip)
+        otpRow.addWidget(self.lblOtpPreview)
+        otpRow.addStretch(1)
+        otpRow.addWidget(self.btnVpnKeyHelp)
+        lay.addLayout(otpRow)
+
+        lay.addSpacing(4)
+        lay.addWidget(HorizontalSeparator(page))
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        btnPrev = PushButton(FIF.LEFT_ARROW, "上一步", page)
+        btnPrev.clicked.connect(lambda: self.set_step(0))
+        btnSkip = PushButton("暂时跳过", page)
+        btnSkip.clicked.connect(lambda: self.set_step(2))
+        self.btnSaveVpnStep = PrimaryPushButton(FIF.RIGHT_ARROW, "保存并下一步", page)
+        self.btnSaveVpnStep.clicked.connect(self._on_save_vpn_and_next)
+        btnRow.addWidget(btnPrev)
+        btnRow.addStretch(1)
+        btnRow.addWidget(btnSkip)
+        btnRow.addWidget(self.btnSaveVpnStep)
+        lay.addLayout(btnRow)
+        return page
+
+    # ── Step 3: 外观与习惯 ──
+    def _build_step_appearance(self) -> QWidget:
+        page = QWidget(self.stack)
+        page.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        title = StrongBodyLabel("第 3 步 · 选择悬浮球皮肤与启动习惯", page)
+        setFont(title, 15, QFont.Weight.DemiBold)
+        lay.addWidget(title)
+
+        desc = CaptionLabel(
+            "以下偏好均即时保存并生效，之后也可在左侧「常规」「外观与皮肤」页面随时调整。",
+            page,
+        )
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        self.cmbGuideSkin = ComboBox(page)
+        try:
+            self.cmbGuideSkin.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbGuideSkin.currentIndexChanged.connect(self._on_guide_skin_changed)
+        lay.addWidget(FormFieldRow("悬浮球皮肤", self.cmbGuideSkin, 110, parent=page))
+
+        self.cmbGuideTheme = ComboBox(page)
+        self.cmbGuideTheme.addItems(["跟随系统 (自动)", "浅色模式", "深色模式"])
+        try:
+            self.cmbGuideTheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbGuideTheme.currentIndexChanged.connect(self._on_guide_theme_changed)
+        lay.addWidget(FormFieldRow("界面主题", self.cmbGuideTheme, 110, parent=page))
+
+        switchesGrid = QGridLayout()
+        switchesGrid.setHorizontalSpacing(24)
+        switchesGrid.setVerticalSpacing(10)
+
+        self.swGuideSnap = SwitchButton(page)
+        self.swGuideSnap.setOnText("开")
+        self.swGuideSnap.setOffText("关")
+        self.swGuideSnap.checkedChanged.connect(self._on_guide_snap_changed)
+
+        self.swGuideAutoHide = SwitchButton(page)
+        self.swGuideAutoHide.setOnText("开")
+        self.swGuideAutoHide.setOffText("关")
+        self.swGuideAutoHide.checkedChanged.connect(self._on_guide_autohide_changed)
+
+        self.swGuideSilent = SwitchButton(page)
+        self.swGuideSilent.setOnText("开")
+        self.swGuideSilent.setOffText("关")
+        self.swGuideSilent.checkedChanged.connect(self._on_guide_silent_changed)
+
+        self.swGuideAutoStart = SwitchButton(page)
+        self.swGuideAutoStart.setOnText("开")
+        self.swGuideAutoStart.setOffText("关")
+        self.swGuideAutoStart.checkedChanged.connect(self._on_guide_autostart_changed)
+
+        self._add_switch_cell(switchesGrid, 0, 0, "屏幕吸边", "靠近屏幕边缘自动吸附", self.swGuideSnap)
+        self._add_switch_cell(switchesGrid, 0, 1, "贴边自动隐藏", "吸附后鼠标移开收缩为状态条", self.swGuideAutoHide)
+        self._add_switch_cell(switchesGrid, 1, 0, "静默启动", "启动后自动隐藏到系统托盘", self.swGuideSilent)
+        self._add_switch_cell(switchesGrid, 1, 1, "开机自启", "登录 Windows 时自动运行", self.swGuideAutoStart)
+
+        lay.addLayout(switchesGrid)
+
+        lay.addSpacing(4)
+        lay.addWidget(HorizontalSeparator(page))
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        btnPrev = PushButton(FIF.LEFT_ARROW, "上一步", page)
+        btnPrev.clicked.connect(lambda: self.set_step(1))
+        btnMoreSkin = TransparentPushButton(FIF.PALETTE, "前往皮肤详情页", page)
+        btnMoreSkin.clicked.connect(lambda: self.navigateRequested.emit("skinInterface"))
+        btnNext = PrimaryPushButton(FIF.RIGHT_ARROW, "下一步：功能速览", page)
+        btnNext.clicked.connect(lambda: self.set_step(3))
+        btnRow.addWidget(btnPrev)
+        btnRow.addWidget(btnMoreSkin)
+        btnRow.addStretch(1)
+        btnRow.addWidget(btnNext)
+        lay.addLayout(btnRow)
+        return page
+
+    @staticmethod
+    def _add_switch_cell(grid: QGridLayout, row: int, col: int, title: str, hint: str, sw: SwitchButton):
+        cell = QWidget()
+        cell.setStyleSheet("background: transparent;")
+        cl = QHBoxLayout(cell)
+        cl.setContentsMargins(0, 4, 0, 4)
+        cl.setSpacing(10)
+        tc = QVBoxLayout()
+        tc.setSpacing(1)
+        tc.addWidget(BodyLabel(title, cell))
+        cap = CaptionLabel(hint, cell)
+        cap.setWordWrap(True)
+        tc.addWidget(cap)
+        cl.addLayout(tc, 1)
+        cl.addWidget(sw)
+        grid.addWidget(cell, row, col)
+
+    # ── Step 4: 悬浮球操作指南 ──
+    def _build_step_usage(self) -> QWidget:
+        page = QWidget(self.stack)
+        page.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        title = StrongBodyLabel("第 4 步 · 认识悬浮球与常用操作", page)
+        setFont(title, 15, QFont.Weight.DemiBold)
+        lay.addWidget(title)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        tips = [
+            (FIF.MOVE, "左键拖拽与贴边", "按住悬浮球拖动到任意位置；靠近屏幕四边会自动吸附并收缩为状态条，悬停即展开。"),
+            (FIF.SYNC, "左键双击刷新", "双击悬浮球立即检测最新校园网在线状态与剩余流量百分比。"),
+            (FIF.MENU, "右键快捷菜单", "打开常用校园链接、转换剪贴板 WebVPN 链接、复制 6 位动态口令、切换账号与插件。"),
+            (FIF.PIN, "系统托盘管理", "左键托盘图标可快速显示/隐藏悬浮球；右键托盘可随时打开「设置」或退出程序。"),
+        ]
+        self._tipCards: list[CardWidget] = []
+        for idx, (icon, t, d) in enumerate(tips):
+            card = CardWidget(page)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(10)
+            ic = IconWidget(icon, card)
+            ic.setFixedSize(20, 20)
+            cl.addWidget(ic, 0, Qt.AlignTop)
+            tc = QVBoxLayout()
+            tc.setSpacing(3)
+            tc.addWidget(StrongBodyLabel(t, card))
+            cap = CaptionLabel(d, card)
+            cap.setWordWrap(True)
+            tc.addWidget(cap)
+            cl.addLayout(tc, 1)
+            grid.addWidget(card, idx // 2, idx % 2)
+            self._tipCards.append(card)
+        lay.addLayout(grid)
+
+        lay.addSpacing(4)
+        lay.addWidget(HorizontalSeparator(page))
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        btnPrev = PushButton(FIF.LEFT_ARROW, "上一步", page)
+        btnPrev.clicked.connect(lambda: self.set_step(2))
+        btnLinks = TransparentPushButton(FIF.LINK, "去配置常用链接", page)
+        btnLinks.clicked.connect(lambda: self.navigateRequested.emit("linksInterface"))
+        self.btnFinishGuide = PrimaryPushButton(FIF.ACCEPT, "完成新手引导", page)
+        self.btnFinishGuide.clicked.connect(self.finish_and_go_general)
+        btnRow.addWidget(btnPrev)
+        btnRow.addWidget(btnLinks)
+        btnRow.addStretch(1)
+        btnRow.addWidget(self.btnFinishGuide)
+        lay.addLayout(btnRow)
+        return page
+
+    # ── 状态加载与同步 ──
+
+    def set_step(self, index: int):
+        index = max(0, min(3, int(index)))
+        self._current_step = index
+        self.stack.setCurrentIndex(index)
+        self._sync_stack_size()
+        self._refresh_step_pills()
+
+    def _refresh_step_pills(self):
+        wifi_ok, vpn_ok, completed = self._compute_completion()
+        done_flags = [wifi_ok, vpn_ok, completed or self._current_step > 2, completed]
+        for idx, pill in enumerate(self.stepPills):
+            pill.set_state(active=(idx == self._current_step), done=done_flags[idx])
+
+    def _compute_completion(self) -> tuple[bool, bool, bool]:
+        acc0_path = self._acc0_path()
+        wifi_name = ""
+        if os.path.exists(acc0_path):
+            wifi_name = str(CfgParse(acc0_path).get("setting", "name", "") or "").strip()
+
+        main_cfg = self._main_cfg()
+        vpn_name = str(main_cfg.get("webvpn", "name", "") or "").strip()
+        vpn_key = str(main_cfg.get("webvpn", "key", "") or "").strip()
+        completed = _parse_bool(main_cfg.get("guide", "completed", False), False)
+        return bool(wifi_name), bool(vpn_name and vpn_key), completed
+
+    def refresh_state(self):
+        """从配置文件重载向导状态并刷新进度条与表单"""
+        self._syncing = True
+        try:
+            acc0_path = self._acc0_path()
+            wifi_name, wifi_pwd = "", ""
+            if os.path.exists(acc0_path):
+                acc0 = CfgParse(acc0_path)
+                wifi_name = str(acc0.get("setting", "name", "") or "")
+                wifi_pwd = _b64_decode(acc0.get("setting", "password", "") or "")
+            self.editWifiName.setText(wifi_name)
+            self.editWifiPwd.setText(wifi_pwd)
+
+            main_cfg = self._main_cfg()
+            vpn_name = str(main_cfg.get("webvpn", "name", "") or "")
+            vpn_pwd = _b64_decode(main_cfg.get("webvpn", "password", "") or "")
+            vpn_key = str(main_cfg.get("webvpn", "key", "") or "")
+            self.editVpnName.setText(vpn_name)
+            self.editVpnPwd.setText(vpn_pwd)
+            self.editVpnKey.setText(vpn_key)
+            self._update_totp_preview(vpn_key)
+
+            # 皮肤 & 主题 & 开关
+            cur_skin = str(main_cfg.get("ui", "skin", "crystal") or "crystal")
+            self.previewBall.set_skin(cur_skin)
+            skins = list_skins()
+            self.cmbGuideSkin.blockSignals(True)
+            self.cmbGuideSkin.clear()
+            sel_skin_idx = 0
+            skin_label = cur_skin
+            for i, sk in enumerate(skins):
+                self.cmbGuideSkin.addItem(sk.metadata.name, userData=sk.metadata.id)
+                if sk.metadata.id == cur_skin:
+                    sel_skin_idx = i
+                    skin_label = sk.metadata.name
+            if self.cmbGuideSkin.count() > 0:
+                self.cmbGuideSkin.setCurrentIndex(sel_skin_idx)
+            self.cmbGuideSkin.blockSignals(False)
+
+            theme_val = str(main_cfg.get("ui", "theme", "auto") or "auto").lower()
+            self.cmbGuideTheme.blockSignals(True)
+            self.cmbGuideTheme.setCurrentIndex({"auto": 0, "light": 1, "dark": 2}.get(theme_val, 0))
+            self.cmbGuideTheme.blockSignals(False)
+
+            snap_on = _parse_bool(main_cfg.get("ui", "edge_snap", True), True)
+            hide_on = _parse_bool(main_cfg.get("ui", "edge_auto_hide", True), True)
+            silent_on = _parse_bool(main_cfg.get("startup", "silent", False), False)
+
+            self.swGuideSnap.blockSignals(True)
+            self.swGuideAutoHide.blockSignals(True)
+            self.swGuideSilent.blockSignals(True)
+            self.swGuideAutoStart.blockSignals(True)
+            self.swGuideSnap.setChecked(snap_on)
+            self.swGuideAutoHide.setChecked(hide_on)
+            self.swGuideAutoHide.setEnabled(snap_on)
+            self.swGuideSilent.setChecked(silent_on)
+            sw = self.window()
+            if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "_is_auto_start_enabled"):
+                self.swGuideAutoStart.setChecked(sw.generalInterface._is_auto_start_enabled())
+            self.swGuideSnap.blockSignals(False)
+            self.swGuideAutoHide.blockSignals(False)
+            self.swGuideSilent.blockSignals(False)
+            self.swGuideAutoStart.blockSignals(False)
+
+            # 进度统计
+            wifi_ok, vpn_ok, completed = self._compute_completion()
+            score = (45 if wifi_ok else 0) + (30 if vpn_ok else 0) + (25 if completed else 0)
+            if wifi_ok and vpn_ok and completed:
+                score = 100
+            self.progressBar.setValue(score)
+
+            if wifi_ok:
+                self.chipWifi.set_state(f"校园网: {wifi_name}", "success")
+                self.lblWifiSavedState.set_state(f"已配置: {wifi_name}", "success")
+            else:
+                self.chipWifi.set_state("校园网: 待配置", "warning")
+                self.lblWifiSavedState.set_state("尚未填写", "warning")
+
+            if vpn_ok:
+                self.chipVpn.set_state(f"WebVPN: {vpn_name}", "success")
+            else:
+                self.chipVpn.set_state("WebVPN: 未配置(可选)", "muted")
+
+            self.chipSkin.set_state(f"皮肤: {skin_label}", "info")
+
+            if completed:
+                self.guideStatusPill.set_state("已完成引导", "success")
+                self.btnSkipGuide.hide()
+                self.lblProgressDesc.setText("初始配置引导已完成！你可以随时使用下方步骤卡片修改核心设置或温习功能。")
+            else:
+                self.guideStatusPill.set_state("新手引导中", "info")
+                self.btnSkipGuide.show()
+                if not wifi_ok:
+                    self.lblProgressDesc.setText("建议先完成第 1 步「校园网账号」，即可自动登录校园网并开启悬浮球流量监控。")
+                else:
+                    self.lblProgressDesc.setText("校园网账号已就绪！你可以继续设置 WebVPN 与悬浮球外观，或直接点击右上角完成引导。")
+
+            self._refresh_step_pills()
+        finally:
+            self._syncing = False
+
+    def _show_vpn_key_tip(self):
+        PopupTeachingTip.create(
+            target=self.btnVpnKeyHelp,
+            title="获取数盾动态口令密钥 (Key) 教程",
+            content=(
+                "1. 若尚未激活 WebVPN，先到「汕大服务号」激活；已绑定数盾请先在网页解绑。\n"
+                "2. 浏览器登录 WebVPN 进入绑定页面，在二维码下方点「切换为另一种格式 / 无法扫码」。\n"
+                "3. 复制密钥粘贴到上方输入框，确认实时 6 位口令与数盾一致后，继续扫码完成绑定。"
+            ),
+            icon=FIF.HELP,
+            isClosable=True,
+            duration=-1,
+            tailPosition=TeachingTipTailPosition.BOTTOM,
+            parent=self.window(),
+        )
+
+    def refresh_theme(self):
+        self.pageHeader.refresh_theme()
+        for p in (
+            self.guideStatusPill,
+            self.versionPill,
+            self.chipWifi,
+            self.chipVpn,
+            self.chipSkin,
+            self.lblWifiSavedState,
+            self.lblOtpPreview,
+        ):
+            p.refresh_theme()
+        for sp in self.stepPills:
+            sp.refresh_theme()
+
+    # ── 交互处理 ──
+
+    def _on_save_wifi_and_next(self):
+        name = self.editWifiName.text().strip()
+        pwd = self.editWifiPwd.text()
+        if not name or not pwd:
+            InfoBar.warning(
+                title="请填写完整",
+                content="请输入校园网账号和密码（若暂不配置可点「先跳过这步」）",
+                duration=2200,
+                parent=self,
+            )
+            return
+        acc0_path = self._acc0_path()
+        if not os.path.exists(acc0_path):
+            open(acc0_path, "w", encoding="utf-8").close()
+        cfg = CfgParse(acc0_path)
+        cfg.write("setting", "name", name)
+        cfg.write("setting", "password", _b64_encode(pwd))
+        main_cfg = self._main_cfg()
+        try:
+            cur_acc = int(main_cfg.get("main", "current_account", 0))
+        except Exception:
+            cur_acc = 0
+        if cur_acc == 0:
+            try:
+                from src.touda import wifi as WifiCls
+                WifiCls.update_config(name, pwd)
+            except Exception:
+                pass
+        InfoBar.success(title="已保存", content=f"校园网账号 {name} 已保存", duration=1500, parent=self)
+        self.configChanged.emit()
+        self.refresh_state()
+        self.set_step(1)
+
+    def _copy_wifi_user_to_vpn(self):
+        name = self.editWifiName.text().strip()
+        if not name:
+            InfoBar.info(title="提示", content="第 1 步尚未填写校园网账号", duration=1500, parent=self)
+            return
+        self.editVpnName.setText(name)
+
+    def _update_totp_preview(self, key_text: str):
+        key = (key_text or "").strip().replace(" ", "")
+        if not key:
+            self.lblOtpPreview.set_state("输入密钥后可实时验证 6 位动态口令", "muted")
+            return
+        try:
+            code = pyotp.TOTP(key).now()
+            self.lblOtpPreview.set_state(f"当前 6 位口令预览: {code} (格式有效)", "success")
+        except Exception:
+            self.lblOtpPreview.set_state("密钥格式似乎有误，请确认是 Base32 字符", "warning")
+
+    def _on_save_vpn_and_next(self):
+        name = self.editVpnName.text().strip()
+        pwd = self.editVpnPwd.text()
+        key = self.editVpnKey.text().strip().replace(" ", "")
+        if not name or not pwd or not key:
+            InfoBar.warning(
+                title="缺少信息",
+                content="请填写完整用户名、密码和数盾密钥，或点击「暂时跳过」",
+                duration=2200,
+                parent=self,
+            )
+            return
+        main_cfg = self._main_cfg()
+        main_cfg.write("webvpn", "name", name)
+        main_cfg.write("webvpn", "password", _b64_encode(pwd))
+        main_cfg.write("webvpn", "key", key)
+        try:
+            from src.touda import webvpn as WebVpnCls
+            WebVpnCls.update_config(name, pwd, key)
+        except Exception:
+            pass
+        InfoBar.success(title="已保存", content="WebVPN 配置已保存", duration=1500, parent=self)
+        self.configChanged.emit()
+        self.refresh_state()
+        self.set_step(2)
+
+    def _on_guide_skin_changed(self, *_):
+        if self._syncing:
+            return
+        skin_id = self.cmbGuideSkin.currentData()
+        if not skin_id:
+            return
+        self._main_cfg().write("ui", "skin", skin_id)
+        self.previewBall.set_skin(skin_id)
+        if self._host is not None and hasattr(self._host, "set_skin"):
+            try:
+                self._host.set_skin(skin_id, persist=False)
+            except Exception:
+                logger.exception("引导页切换皮肤失败")
+        self.configChanged.emit()
+        self.refresh_state()
+
+    def _on_guide_theme_changed(self, idx: int):
+        if self._syncing:
+            return
+        val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
+        sw = self.window()
+        if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "cmbTheme"):
+            sw.generalInterface.cmbTheme.setCurrentIndex(idx)
+            return
+        self._main_cfg().write("ui", "theme", val)
+        self.configChanged.emit()
+
+    def _on_guide_snap_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._main_cfg().write("ui", "edge_snap", checked)
+        self.swGuideAutoHide.setEnabled(checked)
+        if self._host is not None and hasattr(self._host, "set_edge_snap"):
+            try:
+                self._host.set_edge_snap(checked, persist=False)
+            except Exception:
+                pass
+        self.configChanged.emit()
+
+    def _on_guide_autohide_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._main_cfg().write("ui", "edge_auto_hide", checked)
+        if self._host is not None and hasattr(self._host, "set_edge_auto_hide"):
+            try:
+                self._host.set_edge_auto_hide(checked, persist=False)
+            except Exception:
+                pass
+        self.configChanged.emit()
+
+    def _on_guide_silent_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._main_cfg().write("startup", "silent", checked)
+        self.configChanged.emit()
+
+    def _on_guide_autostart_changed(self, checked: bool):
+        if self._syncing:
+            return
+        sw = self.window()
+        if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "switchAutoStart"):
+            sw.generalInterface.switchAutoStart.setChecked(checked)
+            self.configChanged.emit()
+
+    def mark_completed(self):
+        self._main_cfg().write("guide", "completed", True)
+        self.refresh_state()
+        InfoBar.success(
+            title="引导已完成",
+            content="后续可在「常规 → 新手引导」随时重新进入",
+            duration=2200,
+            parent=self,
+        )
+        self.guideFinished.emit()
+
+    def finish_and_go_general(self):
+        self._main_cfg().write("guide", "completed", True)
+        self.refresh_state()
+        InfoBar.success(
+            title="全部设置就绪",
+            content="欢迎使用 Touda WiFi！已隐藏引导页，可在「常规」重新进入",
+            duration=2200,
+            parent=self,
+        )
+        self.guideFinished.emit()

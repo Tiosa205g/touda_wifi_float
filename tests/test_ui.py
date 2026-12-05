@@ -543,3 +543,121 @@ def test_my_round_menu_mouse_move_allows_crossing_to_submenu(qapp):
     root.leaveEvent(QEvent(QEvent.Type.Leave))
     assert not root.timer.isActive()
     root.close()
+
+
+def test_first_run_guide_detection_and_wizard_flow(qapp):
+    import pyotp
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text('["常用"]\n', encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text("", encoding="utf-8")
+
+        # 1. 新用户（account_0 为空且未完成引导）默认停留在快速上手页
+        assert sw_mod.is_first_run_guide_needed(str(tmp_path)) is True
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+            win = sw_mod.SettingsWindow(version="v1.4.8.0", pm=None, host=None)
+            assert win.stackedWidget.currentWidget() is win.guideInterface
+
+            gi = win.guideInterface
+            assert gi.stack.currentIndex() == 0
+
+            # 第 1 步保存校园网账号后自动进入第 2 步并同步账户页
+            gi.editWifiName.setText("2023123456")
+            gi.editWifiPwd.setText("secret_wifi")
+            gi._on_save_wifi_and_next()
+            assert gi.stack.currentIndex() == 1
+            assert CfgParse(str(tmp_path / "account_0.toml")).get("setting", "name") == "2023123456"
+            assert win.accountsInterface.editName.text() == "2023123456"
+
+            # 第 2 步复制学号并校验实时 TOTP 预览与保存
+            gi._copy_wifi_user_to_vpn()
+            assert gi.editVpnName.text() == "2023123456"
+            secret = pyotp.random_base32()
+            gi.editVpnPwd.setText("vpn_pwd")
+            gi.editVpnKey.setText(secret)
+            assert "格式有效" in gi.lblOtpPreview.text()
+            gi.editVpnKey.setText("INVALID!KEY")
+            assert "有误" in gi.lblOtpPreview.text()
+            gi.editVpnKey.setText(secret)
+            gi._on_save_vpn_and_next()
+            assert gi.stack.currentIndex() == 2
+            assert CfgParse(str(tmp_path / "main.toml")).get("webvpn", "name") == "2023123456"
+
+            # 完成新手引导后写入 completed=true，跳转常规设置页，并隐藏左侧引导页入口
+            gi.finish_and_go_general()
+            assert CfgParse(str(tmp_path / "main.toml")).get("guide", "completed") is True
+            assert sw_mod.is_first_run_guide_needed(str(tmp_path)) is False
+            assert win.stackedWidget.currentWidget() is win.generalInterface
+            nav_guide = win.navigationInterface.widget("guideInterface")
+            assert nav_guide is not None and nav_guide.isHidden() is True
+
+            # 从常规页再次进入新手引导时，左侧引导入口重新显示并切换过去
+            win.generalInterface._open_guide()
+            assert nav_guide.isHidden() is False
+            assert win.stackedWidget.currentWidget() is win.guideInterface
+            win.close()
+            qapp.processEvents()
+
+            # 2. 已完成引导后再打开窗口，默认打开常规设置页且左侧隐藏引导页入口
+            win2 = sw_mod.SettingsWindow(version="v1.4.8.0", pm=None, host=None)
+            assert win2.stackedWidget.currentWidget() is win2.generalInterface
+            nav_guide2 = win2.navigationInterface.widget("guideInterface")
+            assert nav_guide2 is not None and nav_guide2.isHidden() is True
+            win2.close()
+            qapp.processEvents()
+
+
+def test_tray_profile_card_states(qapp):
+    from src.touda import wifi
+    from ui.components.profile import ProfileCard
+
+    card = ProfileCard("res/ico/favicon.ico", "<UNK>", "<UNK>@stu.edu.cn", "v1.4.8.0")
+    assert card.nameLabel.text() == "未登录校园网"
+
+    card.onUpdateState(wifi.state("已登录", 2048.0, 512.0, "20230001"))
+    assert card.nameLabel.text() == "20230001"
+    assert card.emailLabel.text() == "20230001@stu.edu.cn"
+    assert card.fluxBar.value() == 75
+    assert card.statusPill.text() == "在线"
+
+    card.onUpdateState(wifi.state("无限流", 0.0, 0.0, ""))
+    assert card.nameLabel.text() == "无限流账号"
+    assert card.fluxBar.value() == 100
+    assert card.statusPill.text() == "无限流"
+
+    card.onUpdateState(wifi.state("未登录", 0.0, 0.0, ""))
+    assert card.fluxBar.value() == 0
+    assert card.statusPill.text() == "离线"
+
+
+def test_links_list_selection_and_webvpn_otp_preview(qapp):
+    import pyotp
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text(
+            '["汕大"]\n"教务系统" = "https://jw.stu.edu.cn/"\nmystu = "https://my.stu.edu.cn/"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "account_0.toml").write_text('[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8")
+
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+            win = sw_mod.SettingsWindow(version="v1.4.8.0", pm=None, host=None)
+            li = win.linksInterface
+            assert li.linksList.count() == 2
+            li.linksList.setCurrentRow(1)
+            assert li.cmbName.currentText() == "mystu"
+            assert li.editLink.text() == "https://my.stu.edu.cn/"
+
+            wi = win.webvpnInterface
+            secret = pyotp.random_base32()
+            wi.editKey.setText(secret)
+            assert wi.btnCopyOtp.isEnabled() is True
+            assert "实时动态口令:" in wi.otpPreviewPill.text()
+            win.close()
+            qapp.processEvents()

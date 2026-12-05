@@ -1,15 +1,15 @@
 import ast
+import base64
 import os
 import re
 import sys
 import winreg
-import base64
 from typing import Dict, List, Optional
 
+import pyotp
 import shiboken6
-
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QCursor, QGuiApplication, QIcon
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QListWidget,
@@ -18,39 +18,58 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
 from qfluentwidgets import (
-    FluentWindow,
-    NavigationItemPosition,
-    ScrollArea,
-    LineEdit,
-    SpinBox,
-    PasswordLineEdit,
+    CaptionLabel,
+    CardWidget,
     ComboBox,
     EditableComboBox,
-    PushButton,
-    StrongBodyLabel,
-    CaptionLabel,
-    InfoBar,
     FluentIcon as FIF,
-    setTheme,
-    Theme,
-    isDarkTheme,
+    FluentWindow,
+    InfoBar,
+    LineEdit,
+    NavigationItemPosition,
+    PasswordLineEdit,
+    PillPushButton,
+    PrimaryPushButton,
+    PushButton,
+    ScrollArea,
+    SearchLineEdit,
+    SettingCardGroup,
+    SpinBox,
+    StrongBodyLabel,
     SwitchButton,
+    Theme,
+    ToolButton,
+    TransparentPushButton,
+    isDarkTheme,
+    setFont,
+    setTheme,
 )
 
 from src.config import CfgParse
-from src.logging_config import logger, is_source
+from src.logging_config import is_source, logger
 from ui.components.frameless_dialog import FramelessDialog
+from ui.components.settings_cards import (
+    CollapsibleTipCard,
+    FormFieldRow,
+    GuideBanner,
+    PageHeader,
+    StatusPill,
+    make_setting_card,
+    theme_palette,
+)
 from ui.components.waterball import WaterBall
 from ui.skins import list_skins, reload_custom_skins
+from ui.windows.guide_interface import GuideInterface, is_first_run_guide_needed
 
 
 def _get_config_dir() -> str:
     return os.path.join(os.getcwd(), "config")
 
+
 def _get_main_cfg() -> str:
     return os.path.join(_get_config_dir(), "main.toml")
+
 
 def _get_links_cfg() -> str:
     return os.path.join(_get_config_dir(), "links.toml")
@@ -63,7 +82,7 @@ def ensure_cfg():
     for p in (_get_main_cfg(), _get_links_cfg()):
         if not os.path.exists(p):
             try:
-                with open(p, 'a', encoding='utf-8'):
+                with open(p, "a", encoding="utf-8"):
                     pass
             except Exception:
                 pass
@@ -82,7 +101,6 @@ def list_account_files() -> List[str]:
     for f in os.listdir(cfg_dir):
         if _parse_account_index(f) is not None:
             files.append(os.path.join(cfg_dir, f))
-    # 按文件真实数字编号排序
     files.sort(key=lambda p: _parse_account_index(p) or 0)
     return files
 
@@ -102,23 +120,25 @@ def write_b64(s: str) -> str:
 
 
 class _BaseInterface(ScrollArea):
+    """设置子页面基类：统一边距、透明视口与主题刷新钩子"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._theme_targets: list = []
+
         self.scrollWidget = QWidget()
-        # 使用透明背景以适配浅/深主题，由外层窗口样式负责上色
-        self.scrollWidget.setStyleSheet("background: transparent;")
+        self.scrollWidget.setObjectName("scrollContent")
+        self.scrollWidget.setStyleSheet("#scrollContent { background: transparent; }")
         self.vLayout = QVBoxLayout(self.scrollWidget)
-        self.vLayout.setContentsMargins(36, 20, 36, 20)
-        self.vLayout.setSpacing(20)
+        self.vLayout.setContentsMargins(32, 20, 32, 24)
+        self.vLayout.setSpacing(18)
         self.setWidget(self.scrollWidget)
         self.setWidgetResizable(True)
-        # 让滚动区域视口也透明，避免在深色主题下显示浅色底
         try:
             self.viewport().setStyleSheet("background: transparent;")
         except Exception:
             pass
-        # 关键：避免中间层成为原生窗口，防止下拉框弹出时将其视为父级导致
-        # “QWidgetWindow(... ) must be a top level window” 的报错
+        # 避免中间层成为原生窗口，防止下拉框弹出时父级判断出错
         try:
             self.setAttribute(Qt.WA_NativeWindow, False)
             self.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
@@ -127,25 +147,35 @@ class _BaseInterface(ScrollArea):
         except Exception:
             pass
 
-    def addGroup(self, title: str):
-        """创建一个简单分组容器，返回其 QVBoxLayout，可直接 addWidget(row)"""
-        groupWidget = QWidget(self.scrollWidget)
-        groupLayout = QVBoxLayout(groupWidget)
-        groupLayout.setContentsMargins(12, 4, 12, 4)
-        groupLayout.setSpacing(8)
-        titleLabel = StrongBodyLabel(title, groupWidget)
-        # 不在此处固定颜色，交由外层 QSS 根据主题决定
-        titleLabel.setStyleSheet("font-weight: bold;")
-        groupLayout.addWidget(titleLabel)
-        self.vLayout.addWidget(groupWidget)
-        return groupLayout
+    def addHeader(self, title: str, subtitle: str = "") -> PageHeader:
+        header = PageHeader(title, subtitle, self.scrollWidget)
+        self.vLayout.addWidget(header)
+        self._theme_targets.append(header)
+        return header
+
+    def addGroup(self, title: str) -> SettingCardGroup:
+        """创建 Fluent SettingCardGroup 分组容器"""
+        group = SettingCardGroup(title, self.scrollWidget)
+        setFont(group.titleLabel, 15, QFont.Weight.DemiBold)
+        self.vLayout.addWidget(group)
+        return group
+
+    def registerThemeTarget(self, widget):
+        self._theme_targets.append(widget)
+        return widget
+
+    def refresh_theme(self):
+        for target in self._theme_targets:
+            if hasattr(target, "refresh_theme"):
+                target.refresh_theme()
 
     def addFooterSpacer(self):
         self.vLayout.addStretch(1)
 
 
 class GeneralInterface(_BaseInterface):
-    """常规设置：打开配置文件夹"""
+    """常规设置：状态检查、主题、启动选项与版本更新"""
+
     def __init__(self, parent=None, version: str = "v1.0.0", host=None):
         super().__init__(parent)
         self._version = version
@@ -154,153 +184,177 @@ class GeneralInterface(_BaseInterface):
         self._update_thread = None
         self._update_worker = None
 
-        # 常规：WiFi 状态检查间隔（秒）
-        g_account = self.addGroup("常规")
+        header = self.addHeader(
+            "常规设置",
+            "管理校园网状态轮询频率、界面主题、系统启动选项与版本更新",
+        )
+        self.btnOpenGuide = TransparentPushButton(FIF.HELP, "新手引导", header)
+        self.btnOpenGuide.clicked.connect(self._open_guide)
+        header.add_right_widget(self.btnOpenGuide)
 
-        rowInterval = QWidget(self.scrollWidget)
-        h1 = QHBoxLayout(rowInterval)
-        h1.setContentsMargins(12, 8, 12, 8)
-        h1.setSpacing(12)
-        self.spinInterval = SpinBox(rowInterval)
-        self.spinInterval.setRange(10, 3600)  # 秒
+        # ── 网络与界面 ──
+        g_general = self.addGroup("网络与界面")
+
+        self.spinInterval = SpinBox(self.scrollWidget)
+        self.spinInterval.setRange(10, 3600)
         self.spinInterval.setSingleStep(10)
-        # 读取配置（毫秒），转换为秒
-        interval_ms = self.mainCfg.get('main', 'timer_interval', 60000)
-        try:
-            interval_s = max(10, int(int(interval_ms) / 1000))
-        except Exception:
-            interval_s = 60
-        self.spinInterval.setValue(interval_s)
-        self.btnSaveInterval = PushButton("保存")
-        self.btnOpenDir = PushButton("打开配置文件夹")
-        self.btnOpenDir.clicked.connect(lambda: os.startfile(_get_config_dir()))
+        self.spinInterval.setFixedWidth(135)
+        self.btnSaveInterval = PrimaryPushButton("保存", self.scrollWidget)
         self.btnSaveInterval.clicked.connect(self.saveInterval)
-        h1.addWidget(StrongBodyLabel("WiFi 状态检查间隔(秒):"))
-        h1.addWidget(self.spinInterval)
-        h1.addWidget(self.btnSaveInterval)
-        h1.addWidget(self.btnOpenDir)
-        h1.addStretch(1)
-        g_account.addWidget(rowInterval)
+        g_general.addSettingCard(
+            make_setting_card(
+                FIF.SYNC,
+                "WiFi 状态检查间隔（秒）",
+                "定时检测校园网在线状态与剩余流量的周期，范围 10 – 3600 秒",
+                self.spinInterval,
+                self.btnSaveInterval,
+                parent=g_general,
+            )
+        )
 
-        # 主题选择（自动/浅色/深色）
-        rowTheme = QWidget(self.scrollWidget)
-        h2 = QHBoxLayout(rowTheme)
-        h2.setContentsMargins(12, 8, 12, 8)
-        h2.setSpacing(12)
-        self.cmbTheme = ComboBox(rowTheme)
+        self.cmbTheme = ComboBox(self.scrollWidget)
+        self.cmbTheme.setMinimumWidth(135)
         self.cmbTheme.addItems(["自动", "浅色", "深色"])
-        # 避免 ComboBox 弹出层找错父级
         try:
             self.cmbTheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
         except Exception:
             pass
-        # 从配置读取默认主题
-        theme_value = str(self.mainCfg.get('ui', 'theme', 'auto') or 'auto').lower()
-        idx_map = { 'auto': 0, 'light': 1, 'dark': 2 }
-        self.cmbTheme.setCurrentIndex(idx_map.get(theme_value, 0))
-        # 选择变化即刻应用并保存
         self.cmbTheme.currentIndexChanged.connect(self.applyTheme)
-        h2.addWidget(StrongBodyLabel("主题: "))
-        h2.addWidget(self.cmbTheme)
-        h2.addStretch(1)
-        g_account.addWidget(rowTheme)
+        g_general.addSettingCard(
+            make_setting_card(
+                FIF.BRUSH,
+                "应用主题",
+                "切换设置与弹窗的明暗配色模式，默认跟随 Windows 系统设置",
+                self.cmbTheme,
+                parent=g_general,
+            )
+        )
+
+        self.btnOpenDir = PushButton(FIF.FOLDER, "打开目录", self.scrollWidget)
+        self.btnOpenDir.clicked.connect(lambda: os.startfile(_get_config_dir()))
+        g_general.addSettingCard(
+            make_setting_card(
+                FIF.FOLDER,
+                "本地配置目录",
+                "存放 main.toml、账号文件、自定义链接与自定义皮肤图片",
+                self.btnOpenDir,
+                parent=g_general,
+            )
+        )
 
         # ── 启动管理 ──
-        g_startup = self.addGroup("启动")
+        g_startup = self.addGroup("启动选项")
 
-        # 开机自启（注册表 HKCU\Run）
-        rowAutoStart = QWidget(self.scrollWidget)
-        h3 = QHBoxLayout(rowAutoStart)
-        h3.setContentsMargins(12, 8, 12, 8)
-        h3.setSpacing(12)
-        self.switchAutoStart = SwitchButton(rowAutoStart)
+        self.switchAutoStart = SwitchButton(self.scrollWidget)
         self.switchAutoStart.setOnText("开")
         self.switchAutoStart.setOffText("关")
         self.switchAutoStart.checkedChanged.connect(self.toggleAutoStart)
-        h3.addWidget(StrongBodyLabel("开机自启:"))
-        h3.addWidget(self.switchAutoStart)
-        h3.addStretch(1)
-        g_startup.addWidget(rowAutoStart)
+        g_startup.addSettingCard(
+            make_setting_card(
+                FIF.POWER_BUTTON,
+                "开机自动启动",
+                "登录 Windows 后自动运行 Touda WiFi（写入当前用户启动项）",
+                self.switchAutoStart,
+                parent=g_startup,
+            )
+        )
 
-        # 管理员启动
-        rowAdmin = QWidget(self.scrollWidget)
-        h4 = QHBoxLayout(rowAdmin)
-        h4.setContentsMargins(12, 8, 12, 8)
-        h4.setSpacing(12)
-        self.switchAdmin = SwitchButton(rowAdmin)
+        self.switchAdmin = SwitchButton(self.scrollWidget)
         self.switchAdmin.setOnText("开")
         self.switchAdmin.setOffText("关")
         self.switchAdmin.checkedChanged.connect(self.toggleAdmin)
-        h4.addWidget(StrongBodyLabel("管理员启动:"))
-        h4.addWidget(self.switchAdmin)
-        h4.addStretch(1)
-        g_startup.addWidget(rowAdmin)
+        g_startup.addSettingCard(
+            make_setting_card(
+                FIF.CERTIFICATE,
+                "以管理员权限启动",
+                "使用「切换 IP」或「WebVPN 全局代理」插件时推荐开启（打包版生效）",
+                self.switchAdmin,
+                parent=g_startup,
+            )
+        )
 
-        # 静默启动
-        rowSilent = QWidget(self.scrollWidget)
-        h5 = QHBoxLayout(rowSilent)
-        h5.setContentsMargins(12, 8, 12, 8)
-        h5.setSpacing(12)
-        self.switchSilent = SwitchButton(rowSilent)
+        self.switchSilent = SwitchButton(self.scrollWidget)
         self.switchSilent.setOnText("开")
         self.switchSilent.setOffText("关")
         self.switchSilent.checkedChanged.connect(self.toggleSilent)
-        h5.addWidget(StrongBodyLabel("静默启动:"))
-        h5.addWidget(self.switchSilent)
-        h5.addStretch(1)
-        g_startup.addWidget(rowSilent)
-
-        # 加载启动配置状态
-        self._load_startup_config()
+        g_startup.addSettingCard(
+            make_setting_card(
+                FIF.HIDE,
+                "静默启动到托盘",
+                "启动后自动隐藏悬浮球，仅保留系统托盘图标与后台自动登录",
+                self.switchSilent,
+                parent=g_startup,
+            )
+        )
 
         # ── 更新管理 ──
-        g_update = self.addGroup("更新")
+        g_update = self.addGroup("版本与更新")
 
-        # 自动检查更新
-        rowAutoUpdate = QWidget(self.scrollWidget)
-        h6 = QHBoxLayout(rowAutoUpdate)
-        h6.setContentsMargins(12, 8, 12, 8)
-        h6.setSpacing(12)
-        self.switchAutoUpdate = SwitchButton(rowAutoUpdate)
+        self.switchAutoUpdate = SwitchButton(self.scrollWidget)
         self.switchAutoUpdate.setOnText("开")
         self.switchAutoUpdate.setOffText("关")
         self.switchAutoUpdate.checkedChanged.connect(self.toggleAutoUpdate)
-        h6.addWidget(StrongBodyLabel("自动检查更新:"))
-        h6.addWidget(self.switchAutoUpdate)
-        h6.addStretch(1)
-        g_update.addWidget(rowAutoUpdate)
+        g_update.addSettingCard(
+            make_setting_card(
+                FIF.UPDATE,
+                "启动时自动检查更新",
+                "启动约 3 秒后静默查询 GitHub Releases 是否有新版本",
+                self.switchAutoUpdate,
+                parent=g_update,
+            )
+        )
 
-        # 检查更新按钮
-        rowCheckNow = QWidget(self.scrollWidget)
-        h7 = QHBoxLayout(rowCheckNow)
-        h7.setContentsMargins(12, 8, 12, 8)
-        h7.setSpacing(12)
-        self.btnCheckNow = PushButton("立即检查更新")
-        self.btnCheckNow.setFixedWidth(130)
+        self.btnCheckNow = PushButton(FIF.SYNC, "立即检查更新", self.scrollWidget)
         self.btnCheckNow.clicked.connect(self.checkUpdateNow)
-        h7.addWidget(self.btnCheckNow)
-        h7.addStretch(1)
-        g_update.addWidget(rowCheckNow)
+        g_update.addSettingCard(
+            make_setting_card(
+                FIF.INFO,
+                f"当前版本 {self._version}",
+                "手动联网检测最新版本与更新日志",
+                self.btnCheckNow,
+                parent=g_update,
+            )
+        )
 
-        # 加载更新配置状态
-        self._load_update_config()
-
+        self.reload_from_config()
         self.addFooterSpacer()
+
+    def _open_guide(self):
+        sw = self.window()
+        if hasattr(sw, "navigate_to"):
+            sw.navigate_to("guideInterface")
+
+    def reload_from_config(self):
+        """从磁盘/缓存刷新本页所有控件状态（不触发保存信号）"""
+        interval_ms = self.mainCfg.get("main", "timer_interval", 60000)
+        try:
+            interval_s = max(10, int(int(interval_ms) / 1000))
+        except Exception:
+            interval_s = 60
+        self.spinInterval.blockSignals(True)
+        self.spinInterval.setValue(interval_s)
+        self.spinInterval.blockSignals(False)
+
+        theme_value = str(self.mainCfg.get("ui", "theme", "auto") or "auto").lower()
+        idx_map = {"auto": 0, "light": 1, "dark": 2}
+        self.cmbTheme.blockSignals(True)
+        self.cmbTheme.setCurrentIndex(idx_map.get(theme_value, 0))
+        self.cmbTheme.blockSignals(False)
+
+        self._load_startup_config()
+        self._load_update_config()
 
     def _load_startup_config(self):
         """从配置和注册表加载启动相关的开关状态（阻止信号触发通知）"""
-        # 阻断信号，避免 setChecked 触发 checkedChanged → InfoBar 弹窗
         self.switchAutoStart.blockSignals(True)
         self.switchAdmin.blockSignals(True)
         self.switchSilent.blockSignals(True)
         try:
-            # 开机自启：检查注册表
             self.switchAutoStart.setChecked(self._is_auto_start_enabled())
-            # 管理员启动 & 静默启动：从配置读取
-            admin = self.mainCfg.get('startup', 'run_as_admin', False)
-            self.switchAdmin.setChecked(str(admin).lower() == 'true' or admin is True)
-            silent = self.mainCfg.get('startup', 'silent', False)
-            self.switchSilent.setChecked(str(silent).lower() == 'true' or silent is True)
+            admin = self.mainCfg.get("startup", "run_as_admin", False)
+            self.switchAdmin.setChecked(str(admin).lower() == "true" or admin is True)
+            silent = self.mainCfg.get("startup", "silent", False)
+            self.switchSilent.setChecked(str(silent).lower() == "true" or silent is True)
         finally:
             self.switchAutoStart.blockSignals(False)
             self.switchAdmin.blockSignals(False)
@@ -312,12 +366,11 @@ class GeneralInterface(_BaseInterface):
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
                 r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0, winreg.KEY_READ
+                0,
+                winreg.KEY_READ,
             )
             val, _ = winreg.QueryValueEx(key, "ToudaWiFi")
             winreg.CloseKey(key)
-            # 或带引号："python.exe" "main.py"
-            # 需要提取出真正的可执行文件路径
             if val.startswith('"'):
                 exe_path = val.split('"')[1]
             else:
@@ -337,13 +390,10 @@ class GeneralInterface(_BaseInterface):
     def _get_app_exe_path() -> str:
         """获取可执行文件路径（兼容 exe 和 .py 运行模式）"""
         if GeneralInterface._is_source():
-            # 源码运行：python.exe + main.py 全路径
-            main_py = os.path.join(os.getcwd(), 'main.py')
+            main_py = os.path.join(os.getcwd(), "main.py")
             if os.path.exists(main_py):
                 return f'"{sys.executable}" "{main_py}"'
-            # fallback
             return sys.executable
-        # Nuitka 打包的 exe
         return sys.executable
 
     def toggleAutoStart(self, checked: bool):
@@ -352,105 +402,104 @@ class GeneralInterface(_BaseInterface):
             key = winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
                 r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0, winreg.KEY_SET_VALUE
+                0,
+                winreg.KEY_SET_VALUE,
             )
             if checked:
                 exe_path = self._get_app_exe_path()
                 winreg.SetValueEx(key, "ToudaWiFi", 0, winreg.REG_SZ, exe_path)
-                InfoBar.success(title='已开启', content='开机自启已启用', duration=1500, parent=self)
+                InfoBar.success(title="已开启", content="开机自启已启用", duration=1500, parent=self)
             else:
                 try:
                     winreg.DeleteValue(key, "ToudaWiFi")
                 except FileNotFoundError:
                     pass
-                InfoBar.info(title='已关闭', content='开机自启已禁用', duration=1500, parent=self)
+                InfoBar.info(title="已关闭", content="开机自启已禁用", duration=1500, parent=self)
             winreg.CloseKey(key)
         except Exception as e:
-            InfoBar.error(title='操作失败', content=str(e), duration=2000, parent=self)
-            # 回退开关状态
+            InfoBar.error(title="操作失败", content=str(e), duration=2000, parent=self)
             self.switchAutoStart.setChecked(not checked)
 
     def toggleAdmin(self, checked: bool):
         """开关管理员启动（写入配置，启动时自动提权）"""
         if self._is_source() and checked:
-            # 源码运行：提示不支持，回退开关
-            InfoBar.warning(title='提示', content='源码运行无需管理员权限，打包为 exe 后生效', duration=3000, parent=self)
+            InfoBar.warning(
+                title="提示",
+                content="源码运行无需管理员权限，打包为 exe 后生效",
+                duration=3000,
+                parent=self,
+            )
             self.switchAdmin.blockSignals(True)
             self.switchAdmin.setChecked(False)
             self.switchAdmin.blockSignals(False)
             return
-        self.mainCfg.write('startup', 'run_as_admin', checked)
+        self.mainCfg.write("startup", "run_as_admin", checked)
         if checked:
-            InfoBar.success(title='已开启', content='下次启动时将自动请求管理员权限', duration=2000, parent=self)
+            InfoBar.success(title="已开启", content="下次启动时将自动请求管理员权限", duration=2000, parent=self)
         else:
-            InfoBar.info(title='已关闭', content='管理员启动已禁用', duration=1500, parent=self)
+            InfoBar.info(title="已关闭", content="管理员启动已禁用", duration=1500, parent=self)
 
     def toggleSilent(self, checked: bool):
         """开关静默启动（写入配置，启动时自动隐藏窗口）"""
-        self.mainCfg.write('startup', 'silent', checked)
+        self.mainCfg.write("startup", "silent", checked)
         if checked:
-            InfoBar.success(title='已开启', content='下次启动时窗口将自动隐藏到托盘', duration=2000, parent=self)
+            InfoBar.success(title="已开启", content="下次启动时窗口将自动隐藏到托盘", duration=2000, parent=self)
         else:
-            InfoBar.info(title='已关闭', content='静默启动已禁用', duration=1500, parent=self)
+            InfoBar.info(title="已关闭", content="静默启动已禁用", duration=1500, parent=self)
 
     def saveInterval(self):
         seconds = int(self.spinInterval.value())
         ms = max(10000, seconds * 1000)
-        self.mainCfg.write('main', 'timer_interval', ms)
-        timer = getattr(self._host, 'update_timer', None)
+        self.mainCfg.write("main", "timer_interval", ms)
+        timer = getattr(self._host, "update_timer", None)
         if timer is not None:
             try:
                 timer.setInterval(ms)
-                InfoBar.success(title='已保存', content=f'已设置间隔为 {seconds} 秒，已立即生效', duration=1500, parent=self)
+                InfoBar.success(title="已保存", content=f"已设置间隔为 {seconds} 秒，已立即生效", duration=1500, parent=self)
                 return
             except Exception:
                 logger.exception("即时更新轮询间隔失败")
-        InfoBar.success(title='已保存', content=f'已设置间隔为 {seconds} 秒，重启软件后生效', duration=1500, parent=self)
+        InfoBar.success(title="已保存", content=f"已设置间隔为 {seconds} 秒，重启软件后生效", duration=1500, parent=self)
 
     def applyTheme(self, *_):
         idx = self.cmbTheme.currentIndex()
-        val = 'auto' if idx == 0 else ('light' if idx == 1 else 'dark')
-        self.mainCfg.write('ui', 'theme', val)
-        t = Theme.AUTO if val == 'auto' else (Theme.LIGHT if val == 'light' else Theme.DARK)
+        val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
+        self.mainCfg.write("ui", "theme", val)
+        t = Theme.AUTO if val == "auto" else (Theme.LIGHT if val == "light" else Theme.DARK)
         try:
             setTheme(t)
         except Exception:
             pass
-        # 通知父窗口更新样式
         try:
             sw = self.window()
-            if hasattr(sw, 'applyCustomStyleForTheme'):
+            if hasattr(sw, "applyCustomStyleForTheme"):
                 is_dark = t == Theme.DARK or (t == Theme.AUTO and isDarkTheme())
                 sw.applyCustomStyleForTheme(Theme.DARK if is_dark else Theme.LIGHT)
         except Exception:
             pass
-        InfoBar.success(title='已应用', content=f'主题已切换为 {self.cmbTheme.currentText()}', duration=1200, parent=self)
+        InfoBar.success(title="已应用", content=f"主题已切换为 {self.cmbTheme.currentText()}", duration=1200, parent=self)
 
     def _load_update_config(self):
         """加载更新相关的配置状态"""
         self.switchAutoUpdate.blockSignals(True)
         try:
-            auto_check = self.mainCfg.get('update', 'auto_check', True)
-            self.switchAutoUpdate.setChecked(str(auto_check).lower() == 'true' or auto_check is True)
+            auto_check = self.mainCfg.get("update", "auto_check", True)
+            self.switchAutoUpdate.setChecked(str(auto_check).lower() == "true" or auto_check is True)
         finally:
             self.switchAutoUpdate.blockSignals(False)
 
     def toggleAutoUpdate(self, checked: bool):
         """开关自动检查更新"""
-        self.mainCfg.write('update', 'auto_check', checked)
+        self.mainCfg.write("update", "auto_check", checked)
         if checked:
-            InfoBar.success(title='已开启', content='下次启动时将自动检查更新', duration=2000, parent=self)
+            InfoBar.success(title="已开启", content="下次启动时将自动检查更新", duration=2000, parent=self)
         else:
-            InfoBar.info(title='已关闭', content='启动时将不再自动检查更新', duration=1500, parent=self)
+            InfoBar.info(title="已关闭", content="启动时将不再自动检查更新", duration=1500, parent=self)
 
     def checkUpdateNow(self):
         """立即检查更新"""
-        # 防止重复点击和线程泄漏
         try:
-            thread_busy = (
-                self._update_thread is not None
-                and self._update_thread.isRunning()
-            )
+            thread_busy = self._update_thread is not None and self._update_thread.isRunning()
         except RuntimeError:
             thread_busy = False
             self._update_thread = None
@@ -461,8 +510,8 @@ class GeneralInterface(_BaseInterface):
         self.btnCheckNow.setEnabled(False)
         self.btnCheckNow.setText("检查中...")
 
-        from src.update_checker import check_for_update
         from src.touda import run_bg
+        from src.update_checker import check_for_update
 
         current_version = self._version
 
@@ -470,7 +519,6 @@ class GeneralInterface(_BaseInterface):
             return check_for_update(current_version)
 
         def on_finished(raw):
-            # 设置窗口可能在请求期间已被关闭销毁，先检查对象存活
             if not shiboken6.isValid(self) or not shiboken6.isValid(self.btnCheckNow):
                 return
             self.btnCheckNow.setEnabled(True)
@@ -480,14 +528,14 @@ class GeneralInterface(_BaseInterface):
                 self._update_worker = None
 
             if isinstance(raw, Exception):
-                InfoBar.error(title='检查失败', content='网络异常，请稍后重试', duration=3000, parent=self)
+                InfoBar.error(title="检查失败", content="网络异常，请稍后重试", duration=3000, parent=self)
                 return
             if raw is None:
-                InfoBar.info(title='已是最新版', content=f'当前 {current_version} 已是最新版本', duration=3000, parent=self)
+                InfoBar.info(title="已是最新版", content=f"当前 {current_version} 已是最新版本", duration=3000, parent=self)
                 return
 
-            # 有新版本
             from ui.components.frameless_dialog import UpdateDialog
+
             dlg = UpdateDialog(
                 current_version=current_version,
                 latest_tag=raw.tag_name,
@@ -503,113 +551,148 @@ class GeneralInterface(_BaseInterface):
 
 
 class SkinInterface(_BaseInterface):
-    """皮肤与外观设置：悬浮球皮肤选择、实时预览、自定义皮肤目录及屏幕吸边设置"""
+    """皮肤与外观设置：悬浮球皮肤选择、多状态实时预览、自定义皮肤目录及屏幕吸边设置"""
 
     def __init__(self, parent=None, host=None):
         super().__init__(parent)
         self._host = host
         self.mainCfg = CfgParse(_get_main_cfg())
 
-        # ── 悬浮球皮肤 ──
-        g_skin = self.addGroup("悬浮球皮肤")
+        self.addHeader(
+            "外观与皮肤",
+            "自定义悬浮球视觉皮肤、预览不同网络状态样式，并配置屏幕边缘吸附行为",
+        )
 
-        rowSelector = QWidget(self.scrollWidget)
-        hs = QHBoxLayout(rowSelector)
-        hs.setContentsMargins(12, 8, 12, 8)
-        hs.setSpacing(12)
+        # ── 皮肤预览主卡片 ──
+        heroCard = CardWidget(self.scrollWidget)
+        hp = QHBoxLayout(heroCard)
+        hp.setContentsMargins(20, 18, 20, 18)
+        hp.setSpacing(20)
 
-        self.cmbSkin = ComboBox(rowSelector)
+        # 左侧预览舞台
+        self.previewStage = QWidget(heroCard)
+        self.previewStage.setObjectName("previewStage")
+        self.previewStage.setFixedSize(164, 164)
+        stageLay = QVBoxLayout(self.previewStage)
+        stageLay.setContentsMargins(12, 12, 12, 10)
+        stageLay.setSpacing(6)
+        self.skinPreview = WaterBall(108, parent=self.previewStage)
+        self.skinPreview.setFixedSize(108, 108)
+        self.skinPreview.set_progress(78)
+        stageLay.addWidget(self.skinPreview, 0, Qt.AlignCenter)
+        self.lblPreviewHint = CaptionLabel("悬停查看动效", self.previewStage)
+        self.lblPreviewHint.setAlignment(Qt.AlignCenter)
+        stageLay.addWidget(self.lblPreviewHint)
+        hp.addWidget(self.previewStage, 0, Qt.AlignVCenter)
+
+        # 右侧控制与介绍
+        infoCol = QVBoxLayout()
+        infoCol.setContentsMargins(0, 2, 0, 2)
+        infoCol.setSpacing(10)
+
+        topRow = QHBoxLayout()
+        topRow.setSpacing(10)
+        topRow.addWidget(StrongBodyLabel("当前皮肤", heroCard))
+        self.cmbSkin = ComboBox(heroCard)
         self.cmbSkin.setMinimumWidth(180)
         try:
             self.cmbSkin.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
         except Exception:
             pass
-        self.btnRefreshSkins = PushButton("刷新")
+        self.btnRefreshSkins = PushButton(FIF.SYNC, "刷新", heroCard)
         self.btnRefreshSkins.clicked.connect(self.reloadSkins)
-        self.btnSkinDir = PushButton("打开皮肤目录")
+        self.btnSkinDir = PushButton(FIF.FOLDER, "打开皮肤目录", heroCard)
         self.btnSkinDir.clicked.connect(self._open_skin_dir)
+        topRow.addWidget(self.cmbSkin, 1)
+        topRow.addWidget(self.btnRefreshSkins)
+        topRow.addWidget(self.btnSkinDir)
+        infoCol.addLayout(topRow)
 
-        hs.addWidget(StrongBodyLabel("当前皮肤:"))
-        hs.addWidget(self.cmbSkin)
-        hs.addWidget(self.btnRefreshSkins)
-        hs.addWidget(self.btnSkinDir)
-        hs.addStretch(1)
-        g_skin.addWidget(rowSelector)
-
-        rowPreview = QWidget(self.scrollWidget)
-        hp = QHBoxLayout(rowPreview)
-        hp.setContentsMargins(12, 8, 12, 8)
-        hp.setSpacing(18)
-
-        self.skinPreview = WaterBall(108, parent=rowPreview)
-        self.skinPreview.setFixedSize(108, 108)
-        self.skinPreview.set_progress(78)
-
-        infoCol = QWidget(rowPreview)
-        iv = QVBoxLayout(infoCol)
-        iv.setContentsMargins(0, 4, 0, 4)
-        iv.setSpacing(6)
-        self.lblSkinDesc = CaptionLabel("", infoCol)
+        self.lblSkinDesc = CaptionLabel("", heroCard)
         self.lblSkinDesc.setWordWrap(True)
+        infoCol.addWidget(self.lblSkinDesc)
+
+        # 模拟状态切换按钮组
+        simRow = QHBoxLayout()
+        simRow.setSpacing(6)
+        simLabel = CaptionLabel("预览状态:", heroCard)
+        simRow.addWidget(simLabel)
+        self._simButtons: list[PillPushButton] = []
+        sim_states = [
+            ("在线 78%", "已登录", 220.0, 1000.0, 78.0),
+            ("流量紧张", "已登录", 850.0, 1000.0, 15.0),
+            ("无限流", "无限流", 0.0, 0.0, 100.0),
+            ("未登录", "未登录", 0.0, 0.0, 0.0),
+        ]
+        for idx, (label, st, used, total, pct) in enumerate(sim_states):
+            btn = PillPushButton(label, heroCard)
+            btn.setCheckable(True)
+            btn.setChecked(idx == 0)
+            btn.clicked.connect(
+                lambda _c=False, b=btn, s=st, u=used, t=total, p=pct: self._preview_state(b, s, u, t, p)
+            )
+            simRow.addWidget(btn)
+            self._simButtons.append(btn)
+        simRow.addStretch(1)
+        infoCol.addLayout(simRow)
+
         tipLabel = CaptionLabel(
-            "支持动态实时预览（将鼠标移到左侧预览球上可查看悬停效果）。\n"
-            "可将自定义 PNG / JPG / WebP 图片放入 config/skins 目录后点击「刷新」使用。",
-            infoCol,
+            "小提示：将自定义 PNG / JPG / WebP 图片放入 config/skins 目录后点击「刷新」，即可作为头像皮肤使用。",
+            heroCard,
         )
         tipLabel.setWordWrap(True)
-        iv.addWidget(self.lblSkinDesc)
-        iv.addWidget(tipLabel)
-        iv.addStretch(1)
+        infoCol.addWidget(tipLabel)
+        infoCol.addStretch(1)
 
-        hp.addWidget(self.skinPreview)
-        hp.addWidget(infoCol, 1)
-        g_skin.addWidget(rowPreview)
+        hp.addLayout(infoCol, 1)
+        self.vLayout.addWidget(heroCard)
 
         # ── 贴边与交互 ──
-        g_dock = self.addGroup("贴边行为")
+        g_dock = self.addGroup("贴边与隐藏")
 
-        rowSnap = QWidget(self.scrollWidget)
-        hsnap = QHBoxLayout(rowSnap)
-        hsnap.setContentsMargins(12, 8, 12, 8)
-        hsnap.setSpacing(12)
-        self.switchEdgeSnap = SwitchButton(rowSnap)
+        self.switchEdgeSnap = SwitchButton(self.scrollWidget)
         self.switchEdgeSnap.setOnText("开")
         self.switchEdgeSnap.setOffText("关")
         self.switchEdgeSnap.checkedChanged.connect(self.toggleEdgeSnap)
+        g_dock.addSettingCard(
+            make_setting_card(
+                FIF.PIN,
+                "屏幕边缘吸附",
+                "拖拽悬浮球靠近屏幕上 / 左 / 右 / 下边缘时自动贴合吸附",
+                self.switchEdgeSnap,
+                parent=g_dock,
+            )
+        )
 
-        self.switchEdgeAutoHide = SwitchButton(rowSnap)
+        self.switchEdgeAutoHide = SwitchButton(self.scrollWidget)
         self.switchEdgeAutoHide.setOnText("开")
         self.switchEdgeAutoHide.setOffText("关")
         self.switchEdgeAutoHide.checkedChanged.connect(self.toggleEdgeAutoHide)
-
-        hsnap.addWidget(StrongBodyLabel("屏幕吸边:"))
-        hsnap.addWidget(self.switchEdgeSnap)
-        hsnap.addSpacing(16)
-        hsnap.addWidget(StrongBodyLabel("贴边自动隐藏:"))
-        hsnap.addWidget(self.switchEdgeAutoHide)
-        hsnap.addStretch(1)
-        g_dock.addWidget(rowSnap)
-
-        dockHint = CaptionLabel(
-            "开启后拖拽悬浮球靠近屏幕上/左/右/下边缘会自动吸附；鼠标离开后收缩为垂直或水平状态条，移入即展开。",
-            self.scrollWidget,
+        g_dock.addSettingCard(
+            make_setting_card(
+                FIF.HIDE,
+                "贴边自动收起",
+                "吸附边缘且鼠标移开后自动收缩为轻量状态条，鼠标移入立即展开",
+                self.switchEdgeAutoHide,
+                parent=g_dock,
+            )
         )
-        dockHint.setWordWrap(True)
-        dockHintRow = QWidget(self.scrollWidget)
-        hl_hint = QHBoxLayout(dockHintRow)
-        hl_hint.setContentsMargins(12, 0, 12, 8)
-        hl_hint.addWidget(dockHint)
-        g_dock.addWidget(dockHintRow)
 
         self._load_config()
         self.cmbSkin.currentIndexChanged.connect(self.applySkin)
         self.addFooterSpacer()
 
+    def _preview_state(self, active_btn: PillPushButton, state: str, used: float, total: float, pct: float):
+        for btn in self._simButtons:
+            btn.setChecked(btn is active_btn)
+        self.skinPreview.set_wifi_state(state, used, total)
+        self.skinPreview.set_progress(pct)
+
     def _load_config(self):
         """加载皮肤与吸边配置（阻止信号触发通知）"""
         reload_custom_skins()
         skins = list_skins()
-        cur_skin = str(self.mainCfg.get('ui', 'skin', 'crystal') or 'crystal')
+        cur_skin = str(self.mainCfg.get("ui", "skin", "crystal") or "crystal")
 
         self.cmbSkin.blockSignals(True)
         self.switchEdgeSnap.blockSignals(True)
@@ -627,12 +710,12 @@ class SkinInterface(_BaseInterface):
                 self.skinPreview.set_skin(active_skin.metadata.id)
                 self.lblSkinDesc.setText(active_skin.metadata.description)
 
-            snap_raw = self.mainCfg.get('ui', 'edge_snap', True)
-            snap_on = str(snap_raw).lower() == 'true' or snap_raw is True
+            snap_raw = self.mainCfg.get("ui", "edge_snap", True)
+            snap_on = str(snap_raw).lower() == "true" or snap_raw is True
             self.switchEdgeSnap.setChecked(snap_on)
 
-            hide_raw = self.mainCfg.get('ui', 'edge_auto_hide', True)
-            hide_on = str(hide_raw).lower() == 'true' or hide_raw is True
+            hide_raw = self.mainCfg.get("ui", "edge_auto_hide", True)
+            hide_on = str(hide_raw).lower() == "true" or hide_raw is True
             self.switchEdgeAutoHide.setChecked(hide_on)
             self.switchEdgeAutoHide.setEnabled(snap_on)
         finally:
@@ -642,7 +725,7 @@ class SkinInterface(_BaseInterface):
 
     def reloadSkins(self):
         self._load_config()
-        InfoBar.success(title='已刷新', content='皮肤列表已更新', duration=1200, parent=self)
+        InfoBar.success(title="已刷新", content="皮肤列表已更新", duration=1200, parent=self)
 
     def _open_skin_dir(self):
         skin_dir = os.path.join(_get_config_dir(), "skins")
@@ -653,233 +736,366 @@ class SkinInterface(_BaseInterface):
         skin_id = self.cmbSkin.currentData()
         if not skin_id:
             return
-        self.mainCfg.write('ui', 'skin', skin_id)
+        self.mainCfg.write("ui", "skin", skin_id)
         self.skinPreview.set_skin(skin_id)
         for skin in list_skins():
             if skin.metadata.id == skin_id:
                 self.lblSkinDesc.setText(skin.metadata.description)
                 break
-        if self._host is not None and hasattr(self._host, 'set_skin'):
+        if self._host is not None and hasattr(self._host, "set_skin"):
             try:
                 self._host.set_skin(skin_id, persist=False)
             except Exception:
                 logger.exception("即时切换悬浮球皮肤失败")
-        InfoBar.success(title='已切换', content=f'悬浮球皮肤: {self.cmbSkin.currentText()}', duration=1200, parent=self)
+        InfoBar.success(title="已切换", content=f"悬浮球皮肤: {self.cmbSkin.currentText()}", duration=1200, parent=self)
 
     def toggleEdgeSnap(self, checked: bool):
-        self.mainCfg.write('ui', 'edge_snap', checked)
+        self.mainCfg.write("ui", "edge_snap", checked)
         self.switchEdgeAutoHide.setEnabled(checked)
-        if self._host is not None and hasattr(self._host, 'set_edge_snap'):
+        if self._host is not None and hasattr(self._host, "set_edge_snap"):
             try:
                 self._host.set_edge_snap(checked, persist=False)
             except Exception:
                 logger.exception("即时更新屏幕吸边失败")
         if checked:
-            InfoBar.success(title='已开启', content='悬浮球靠近屏幕边缘将自动吸附', duration=1500, parent=self)
+            InfoBar.success(title="已开启", content="悬浮球靠近屏幕边缘将自动吸附", duration=1500, parent=self)
         else:
-            InfoBar.info(title='已关闭', content='已禁用屏幕吸边', duration=1500, parent=self)
+            InfoBar.info(title="已关闭", content="已禁用屏幕吸边", duration=1500, parent=self)
 
     def toggleEdgeAutoHide(self, checked: bool):
-        self.mainCfg.write('ui', 'edge_auto_hide', checked)
-        if self._host is not None and hasattr(self._host, 'set_edge_auto_hide'):
+        self.mainCfg.write("ui", "edge_auto_hide", checked)
+        if self._host is not None and hasattr(self._host, "set_edge_auto_hide"):
             try:
                 self._host.set_edge_auto_hide(checked, persist=False)
             except Exception:
                 logger.exception("即时更新贴边自动隐藏失败")
         if checked:
-            InfoBar.success(title='已开启', content='吸边后鼠标移开将自动收缩为条状，悬停展开', duration=1500, parent=self)
+            InfoBar.success(title="已开启", content="吸边后鼠标移开将自动收缩为条状，悬停展开", duration=1500, parent=self)
         else:
-            InfoBar.info(title='已关闭', content='贴边后将保持完整显示', duration=1500, parent=self)
+            InfoBar.info(title="已关闭", content="贴边后将保持完整显示", duration=1500, parent=self)
 
 
 class WebVpnInterface(_BaseInterface):
-    """WebVPN 设置：账号/密码/密钥，TWFID 操作"""
+    """WebVPN 设置：账号/密码/密钥，实时口令预览与新手获取指引"""
+
     def __init__(self, parent=None, host=None):
         super().__init__(parent)
         self._host = host
         self.mainCfg = CfgParse(_get_main_cfg())
 
-        g_webvpn = self.addGroup("WebVPN")
+        header = self.addHeader(
+            "WebVPN 设置",
+            "配置汕大 WebVPN 登录凭据与数盾动态口令密钥，实现免密登录与链接自动转换",
+        )
+        self.twfidStatusPill = StatusPill("未缓存 TWFID", "muted", header)
+        header.add_right_widget(self.twfidStatusPill)
+        self.registerThemeTarget(self.twfidStatusPill)
 
-        # name
-        row_name = QWidget(self.scrollWidget)
-        l = QHBoxLayout(row_name)
-        l.setContentsMargins(12, 8, 12, 8)
-        self.editName = LineEdit(row_name)
-        self.editName.setPlaceholderText("webvpn 用户名")
+        # ── 凭据编辑卡片 ──
+        formCard = CardWidget(self.scrollWidget)
+        fl = QVBoxLayout(formCard)
+        fl.setContentsMargins(20, 18, 20, 18)
+        fl.setSpacing(14)
+
+        formTitle = StrongBodyLabel("账号与动态口令密钥", formCard)
+        setFont(formTitle, 15, QFont.Weight.DemiBold)
+        fl.addWidget(formTitle)
+
+        self.editName = LineEdit(formCard)
+        self.editName.setPlaceholderText("WebVPN 用户名（一般为学号）")
         self.editName.setClearButtonEnabled(True)
-        l.addWidget(StrongBodyLabel("用户名:"))
-        l.addWidget(self.editName)
-        g_webvpn.addWidget(row_name)
+        fl.addWidget(FormFieldRow("用户名", self.editName, 96, parent=formCard))
 
-        # password
-        row_pwd = QWidget(self.scrollWidget)
-        l2 = QHBoxLayout(row_pwd)
-        l2.setContentsMargins(12, 8, 12, 8)
-        self.editPwd = PasswordLineEdit(row_pwd)
-        self.editPwd.setPlaceholderText("webvpn 密码")
-        l2.addWidget(StrongBodyLabel("密码:"))
-        l2.addWidget(self.editPwd)
-        g_webvpn.addWidget(row_pwd)
+        self.editPwd = PasswordLineEdit(formCard)
+        self.editPwd.setPlaceholderText("WebVPN 登录密码")
+        fl.addWidget(FormFieldRow("密码", self.editPwd, 96, parent=formCard))
 
-        # key
-        row_key = QWidget(self.scrollWidget)
-        l3 = QHBoxLayout(row_key)
-        l3.setContentsMargins(12, 8, 12, 8)
-        self.editKey = LineEdit(row_key)
-        self.editKey.setPlaceholderText("生成动态口令(TOTP)密钥")
+        self.editKey = LineEdit(formCard)
+        self.editKey.setPlaceholderText("生成动态口令 (TOTP) 的 Base32 密钥")
         self.editKey.setClearButtonEnabled(True)
-        l3.addWidget(StrongBodyLabel("密钥:"))
-        l3.addWidget(self.editKey)
-        g_webvpn.addWidget(row_key)
+        self.editKey.textChanged.connect(self._update_totp_preview)
+        fl.addWidget(
+            FormFieldRow(
+                "TOTP 密钥",
+                self.editKey,
+                96,
+                hint="保存后程序将自动生成 6 位动态口令，无需每次打开数盾 App 扫码",
+                parent=formCard,
+            )
+        )
 
-        # buttons
-        row_btn = QWidget(self.scrollWidget)
-        l4 = QHBoxLayout(row_btn)
-        l4.setContentsMargins(12, 8, 12, 8)
-        self.btnSave = PushButton("保存")
-        self.btnCopyTwfid = PushButton("复制 TWFID")
-        self.btnClearTwfid = PushButton("清空 TWFID")
-        # self.btnSave.setIcon(FIF.SAVE.icon())  # 移除图标，仅保留文字
-        # self.btnCopyTwfid.setIcon(FIF.COPY.icon())  # 移除图标，仅保留文字
-        # self.btnClearTwfid.setIcon(FIF.DELETE.icon())  # 移除图标，仅保留文字
+        # 实时动态口令预览行
+        otpRow = QHBoxLayout()
+        otpRow.setContentsMargins(108, 0, 0, 0)
+        otpRow.setSpacing(10)
+        self.otpPreviewPill = StatusPill("输入密钥后可实时验证 6 位动态口令", "muted", formCard)
+        self.registerThemeTarget(self.otpPreviewPill)
+        self.btnCopyOtp = TransparentPushButton(FIF.COPY, "复制口令", formCard)
+        self.btnCopyOtp.clicked.connect(self._copy_current_otp)
+        self.btnCopyOtp.setEnabled(False)
+        otpRow.addWidget(self.otpPreviewPill)
+        otpRow.addWidget(self.btnCopyOtp)
+        otpRow.addStretch(1)
+        fl.addLayout(otpRow)
+
+        # 按钮操作行
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        self.btnCopyTwfid = PushButton(FIF.COPY, "复制 TWFID", formCard)
+        self.btnClearTwfid = PushButton(FIF.DELETE, "清空 TWFID", formCard)
+        self.btnSave = PrimaryPushButton(FIF.SAVE, "保存设置", formCard)
         self.btnSave.clicked.connect(self.save)
         self.btnCopyTwfid.clicked.connect(self.copyTwfid)
         self.btnClearTwfid.clicked.connect(self.clearTwfid)
-        l4.addWidget(self.btnSave)
-        l4.addWidget(self.btnCopyTwfid)
-        l4.addWidget(self.btnClearTwfid)
-        l4.addStretch(1)
-        g_webvpn.addWidget(row_btn)
+        btnRow.addWidget(self.btnCopyTwfid)
+        btnRow.addWidget(self.btnClearTwfid)
+        btnRow.addStretch(1)
+        btnRow.addWidget(self.btnSave)
+        fl.addLayout(btnRow)
+
+        self.vLayout.addWidget(formCard)
+
+        # ── 新手指引卡片 ──
+        self.guideTipCard = CollapsibleTipCard(
+            "新手必看：如何获取数盾动态口令密钥 (Key)？",
+            "只需获取一次 Base32 密钥即可自动完成双因素认证",
+            [
+                "若尚未激活 WebVPN，请先到「汕大服务号」激活；若已绑定数盾 App，需先在 WebVPN 个人设置中解绑动态口令。",
+                "使用浏览器打开汕大 WebVPN 并登录，在弹出的数盾扫码绑定界面点击「切换为另一种格式 / 无法扫码」。",
+                "复制页面显示的密钥文本并填入上方「TOTP 密钥」，若下方预览显示 6 位数字与数盾一致，点击「保存设置」即可。",
+                "完成后记得在网页上用数盾继续扫码并验证一次口令，使绑定正式生效。",
+            ],
+            expanded=True,
+            icon=FIF.HELP,
+            parent=self.scrollWidget,
+        )
+        self.registerThemeTarget(self.guideTipCard)
+        self.vLayout.addWidget(self.guideTipCard)
 
         self.load()
         self.addFooterSpacer()
 
     def load(self):
-        name = self.mainCfg.get('webvpn', 'name', '')
-        pwd_b64 = self.mainCfg.get('webvpn', 'password', '')
-        key = self.mainCfg.get('webvpn', 'key', '')
+        name = self.mainCfg.get("webvpn", "name", "")
+        pwd_b64 = self.mainCfg.get("webvpn", "password", "")
+        key = self.mainCfg.get("webvpn", "key", "")
         self.editName.setText(name or "")
         self.editPwd.setText(read_b64(pwd_b64) if pwd_b64 else "")
         self.editKey.setText(key or "")
+        self._update_totp_preview(key or "")
+        self._refresh_twfid_badge()
+
+    def _refresh_twfid_badge(self):
+        twfid = str(self.mainCfg.get("webvpn", "twfid", "") or "").strip()
+        if twfid:
+            self.twfidStatusPill.set_state("TWFID 会话已缓存", "success")
+        else:
+            self.twfidStatusPill.set_state("暂无缓存 TWFID", "muted")
+
+    def _update_totp_preview(self, key_text: str):
+        key = (key_text or "").strip().replace(" ", "")
+        if not key:
+            self.otpPreviewPill.set_state("输入密钥后可实时验证 6 位动态口令", "muted")
+            self.btnCopyOtp.setEnabled(False)
+            return
+        try:
+            code = pyotp.TOTP(key).now()
+            self.otpPreviewPill.set_state(f"实时动态口令: {code}", "success")
+            self.btnCopyOtp.setEnabled(True)
+        except Exception:
+            self.otpPreviewPill.set_state("密钥格式无效，请检查 Base32 字符", "warning")
+            self.btnCopyOtp.setEnabled(False)
+
+    def _copy_current_otp(self):
+        key = self.editKey.text().strip().replace(" ", "")
+        if not key:
+            return
+        try:
+            code = pyotp.TOTP(key).now()
+            from PySide6.QtWidgets import QApplication
+            QApplication.clipboard().setText(code)
+            InfoBar.success(title="已复制", content=f"动态口令 {code} 已复制到剪贴板", duration=1500, parent=self)
+        except Exception as e:
+            InfoBar.error(title="生成失败", content=str(e), duration=2000, parent=self)
 
     def save(self):
         name = self.editName.text().strip()
         pwd = self.editPwd.text()
-        key = self.editKey.text().strip()
+        key = self.editKey.text().strip().replace(" ", "")
         if not name or not pwd or not key:
-            InfoBar.warning(title='缺少信息', content='请填写完整 用户名/密码/密钥', duration=2000, parent=self)
+            InfoBar.warning(title="缺少信息", content="请填写完整 用户名 / 密码 / 密钥", duration=2000, parent=self)
             return
-        self.mainCfg.write('webvpn', 'name', name)
-        self.mainCfg.write('webvpn', 'password', write_b64(pwd))
-        self.mainCfg.write('webvpn', 'key', key)
-        # 同步更新运行中的 webvpn 对象（类变量共享），无需重启立即生效
+        self.mainCfg.write("webvpn", "name", name)
+        self.mainCfg.write("webvpn", "password", write_b64(pwd))
+        self.mainCfg.write("webvpn", "key", key)
         from src.touda import webvpn as WebVpnCls
+
         WebVpnCls.update_config(name, pwd, key)
-        InfoBar.success(title='已保存', content='WebVPN 设置已保存', duration=1500, parent=self)
+        InfoBar.success(title="已保存", content="WebVPN 设置已保存并立即生效", duration=1500, parent=self)
 
     def copyTwfid(self):
-        twfid = self.mainCfg.get('webvpn', 'twfid', '')
+        twfid = self.mainCfg.get("webvpn", "twfid", "")
         if not twfid:
-            InfoBar.info(title='空 TWFID', content='当前未保存 TWFID', duration=1500, parent=self)
+            InfoBar.info(title="空 TWFID", content="当前未保存 TWFID", duration=1500, parent=self)
             return
         from PySide6.QtWidgets import QApplication
+
         QApplication.clipboard().setText(str(twfid))
-        InfoBar.success(title='已复制', content='TWFID 已复制到剪贴板', duration=1200, parent=self)
+        InfoBar.success(title="已复制", content="TWFID 已复制到剪贴板", duration=1200, parent=self)
 
     def clearTwfid(self):
-        # 清空配置文件及运行中内存/会话登录态
-        self.mainCfg.write('webvpn', 'twfid', '')
-        vpn = getattr(self._host, 'webvpn', None)
-        if vpn is not None and hasattr(vpn, 'clear_session'):
+        self.mainCfg.write("webvpn", "twfid", "")
+        vpn = getattr(self._host, "webvpn", None)
+        if vpn is not None and hasattr(vpn, "clear_session"):
             try:
                 vpn.clear_session()
             except Exception:
                 logger.exception("清空内存 WebVPN 会话失败")
         else:
             from src.touda import webvpn as WebVpnCls
-            WebVpnCls._twfid = ''
-        InfoBar.success(title='已清空', content='已清空 TWFID，下次操作将重新认证', duration=1200, parent=self)
+
+            WebVpnCls._twfid = ""
+        self._refresh_twfid_badge()
+        InfoBar.success(title="已清空", content="已清空 TWFID，下次操作将重新认证", duration=1200, parent=self)
 
 
 class AccountsInterface(_BaseInterface):
-    """账户管理：新增/修改/删除 WiFi 账户"""
+    """账户管理：新增/修改/删除/切换 WiFi 账户"""
+
     def __init__(self, parent=None, host=None):
         super().__init__(parent)
         self._host = host
         self.mainCfg = CfgParse(_get_main_cfg())
 
-        g = self.addGroup("WiFi账户管理")
+        header = self.addHeader(
+            "WiFi 账户管理",
+            "配置用于校园网自动登录的账号，支持保存多个账号并通过悬浮球右键菜单一键切换",
+        )
+        self.currentAccountPill = StatusPill("当前默认: 0 号", "info", header)
+        header.add_right_widget(self.currentAccountPill)
+        self.registerThemeTarget(self.currentAccountPill)
 
-        # selector row
-        row = QWidget(self.scrollWidget)
-        hl = QHBoxLayout(row)
-        hl.setContentsMargins(12, 8, 12, 8)
-        self.combo = ComboBox(row)
-        self.combo.setMinimumWidth(260)
+        # 新手引导横幅（当主账号尚未填写时显示）
+        self.emptyGuideBanner = GuideBanner(
+            "新用户提示：尚未设置主账号 (account_0)",
+            "请在下方输入你的汕大校园网账号与密码后点击「保存修改」，启动时将自动登录并显示流量。",
+            icon=FIF.INFO,
+            kind="warning",
+            parent=self.scrollWidget,
+        )
+        self.registerThemeTarget(self.emptyGuideBanner)
+        self.vLayout.addWidget(self.emptyGuideBanner)
+
+        # ── 账号选择卡片 ──
+        selCard = CardWidget(self.scrollWidget)
+        sl = QVBoxLayout(selCard)
+        sl.setContentsMargins(20, 16, 20, 16)
+        sl.setSpacing(12)
+
+        selTitle = StrongBodyLabel("账号列表与切换", selCard)
+        setFont(selTitle, 15, QFont.Weight.DemiBold)
+        sl.addWidget(selTitle)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.combo = ComboBox(selCard)
+        self.combo.setMinimumWidth(240)
         try:
             self.combo.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
         except Exception:
             pass
-        self.btnRefresh = PushButton("刷新")
-        self.btnAdd = PushButton("添加")
-        self.btnEdit = PushButton("修改")
-        self.btnDel = PushButton("删除")
-        self.btnMakeCurrent = PushButton("设为当前")
-        # for b in (self.btnRefresh, self.btnAdd, self.btnEdit, self.btnDel, self.btnMakeCurrent):
-        #     b.setIcon(FIF.ADD_TO.icon() if b is self.btnAdd else b.icon())  # 移除所有图标，仅保留文字
+        self.btnRefresh = ToolButton(FIF.SYNC, selCard)
+        self.btnRefresh.setToolTip("刷新账号列表")
+        self.btnMakeCurrent = PrimaryPushButton(FIF.ACCEPT, "设为当前账号", selCard)
+        self.btnDel = PushButton(FIF.DELETE, "删除选中", selCard)
+
         self.combo.currentIndexChanged.connect(self.load_current_to_editor)
         self.btnRefresh.clicked.connect(self.reload)
+        self.btnMakeCurrent.clicked.connect(self.makeCurrent)
+        self.btnDel.clicked.connect(self.deleteAccount)
+
+        row.addWidget(self.combo, 1)
+        row.addWidget(self.btnRefresh)
+        row.addWidget(self.btnMakeCurrent)
+        row.addWidget(self.btnDel)
+        sl.addLayout(row)
+
+        tipSel = CaptionLabel(
+            "提示：0 号账户为主账户不可删除但可随时修改；设为当前账号后，下次启动或后台重连将默认使用它。",
+            selCard,
+        )
+        tipSel.setWordWrap(True)
+        sl.addWidget(tipSel)
+        self.vLayout.addWidget(selCard)
+
+        # ── 凭据编辑卡片 ──
+        editCard = CardWidget(self.scrollWidget)
+        el = QVBoxLayout(editCard)
+        el.setContentsMargins(20, 18, 20, 18)
+        el.setSpacing(14)
+
+        editTitle = StrongBodyLabel("编辑账号凭据", editCard)
+        setFont(editTitle, 15, QFont.Weight.DemiBold)
+        el.addWidget(editTitle)
+
+        self.editName = LineEdit(editCard)
+        self.editName.setPlaceholderText("校园网账号（通常为学号）")
+        self.editName.setClearButtonEnabled(True)
+        el.addWidget(FormFieldRow("账号名称", self.editName, 88, parent=editCard))
+
+        self.editPwd = PasswordLineEdit(editCard)
+        self.editPwd.setPlaceholderText("校园网登录密码")
+        el.addWidget(FormFieldRow("登录密码", self.editPwd, 88, parent=editCard))
+
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        self.btnAdd = PushButton(FIF.ADD, "另存为新账号", editCard)
+        self.btnEdit = PrimaryPushButton(FIF.SAVE, "保存修改", editCard)
         self.btnAdd.clicked.connect(self.addAccount)
         self.btnEdit.clicked.connect(self.saveEdit)
-        self.btnDel.clicked.connect(self.deleteAccount)
-        self.btnMakeCurrent.clicked.connect(self.makeCurrent)
-        hl.addWidget(StrongBodyLabel("选择账号:"))
-        hl.addWidget(self.combo, 1)
-        hl.addWidget(self.btnRefresh)
-        hl.addWidget(self.btnAdd)
-        hl.addWidget(self.btnEdit)
-        hl.addWidget(self.btnDel)
-        hl.addWidget(self.btnMakeCurrent)
-        g.addWidget(row)
+        btnRow.addStretch(1)
+        btnRow.addWidget(self.btnAdd)
+        btnRow.addWidget(self.btnEdit)
+        el.addLayout(btnRow)
 
-        # editor row
-        row2 = QWidget(self.scrollWidget)
-        hl2 = QHBoxLayout(row2)
-        hl2.setContentsMargins(12, 8, 12, 8)
-        self.editName = LineEdit(row2)
-        self.editName.setPlaceholderText("WiFi 账号")
-        self.editPwd = PasswordLineEdit(row2)
-        self.editPwd.setPlaceholderText("WiFi 密码")
-        #self.btnSave = PushButton("保存修改")
-        #self.btnSave.setIcon(FIF.SAVE.icon())
-        #self.btnSave.clicked.connect(self.save)
-        hl2.addWidget(StrongBodyLabel("名称:"))
-        hl2.addWidget(self.editName)
-        hl2.addWidget(StrongBodyLabel("密码:"))
-        hl2.addWidget(self.editPwd)
-        #hl2.addWidget(self.btnSave)
-        g.addWidget(row2)
+        self.vLayout.addWidget(editCard)
 
         self.reload()
         self.addFooterSpacer()
 
     def reload(self):
+        try:
+            cur_acc = int(self.mainCfg.get("main", "current_account", 0))
+        except Exception:
+            cur_acc = 0
+
+        self.currentAccountPill.set_state(f"当前激活: {cur_acc} 号账号", "info")
+
+        prev_idx = self.combo.currentData() if self.combo.count() > 0 else None
         self.combo.blockSignals(True)
         try:
             self.combo.clear()
             self.accounts = list_account_files()
             self._account_map: Dict[int, str] = {}
-            for p in self.accounts:
+            restore_row = 0
+            acc0_empty = True
+            for i, p in enumerate(self.accounts):
                 file_idx = _parse_account_index(p)
                 if file_idx is None:
                     continue
                 self._account_map[file_idx] = p
                 cfg = CfgParse(p)
-                name = cfg.get('setting', 'name', f"account_{file_idx}")
-                self.combo.addItem(f"{file_idx} - {name}", userData=file_idx)
+                raw_name = str(cfg.get("setting", "name", "") or "").strip()
+                if file_idx == 0:
+                    acc0_empty = not bool(raw_name)
+                disp_name = raw_name or "未填写"
+                cur_tag = " · 当前使用" if file_idx == cur_acc else ""
+                self.combo.addItem(f"{file_idx} - {disp_name}{cur_tag}", userData=file_idx)
+                if prev_idx is not None and file_idx == prev_idx:
+                    restore_row = i
             if self.combo.count() > 0:
-                self.combo.setCurrentIndex(0)
+                self.combo.setCurrentIndex(restore_row)
+            self.emptyGuideBanner.setVisible(acc0_empty)
         finally:
             self.combo.blockSignals(False)
         self.load_current_to_editor()
@@ -896,15 +1112,13 @@ class AccountsInterface(_BaseInterface):
             self.editPwd.setText("")
             return
         cfg = CfgParse(path)
-        name = cfg.get('setting', 'name', '')
-        pwd_b64 = cfg.get('setting', 'password', '')
+        name = cfg.get("setting", "name", "")
+        pwd_b64 = cfg.get("setting", "password", "")
         self.editName.setText(name or "")
         self.editPwd.setText(read_b64(pwd_b64) if pwd_b64 else "")
 
     def addAccount(self):
-        # 创建一个新的连续 index 文件
         files = list_account_files()
-        # 找到最小可用索引
         used = {
             file_idx
             for p in files
@@ -914,66 +1128,63 @@ class AccountsInterface(_BaseInterface):
         while idx in used:
             idx += 1
         new_path = os.path.join(_get_config_dir(), f"account_{idx}.toml")
-        open(new_path, 'w', encoding='utf-8').close()
+        open(new_path, "w", encoding="utf-8").close()
         name = self.editName.text().strip() or "new_user"
         pwd = self.editPwd.text()
         cfg = CfgParse(new_path)
-        cfg.write('setting', 'name', name)
-        cfg.write('setting', 'password', write_b64(pwd))
-        InfoBar.success(title='已添加', content=f'创建 account_{idx}.toml', duration=1500, parent=self)
+        cfg.write("setting", "name", name)
+        cfg.write("setting", "password", write_b64(pwd))
+        InfoBar.success(title="已添加", content=f"已创建 account_{idx}.toml", duration=1500, parent=self)
         self.reload()
 
     def saveEdit(self):
         if self.combo.count() == 0:
-            InfoBar.error(title='无账号', content='请先添加账号', duration=1500, parent=self)
+            InfoBar.error(title="无账号", content="请先添加账号", duration=1500, parent=self)
             return
         idx = self.combo.currentData()
         path = self._account_map.get(idx)
         if not path:
-            InfoBar.error(title='账号不存在', content='请先刷新账号列表', duration=1500, parent=self)
+            InfoBar.error(title="账号不存在", content="请先刷新账号列表", duration=1500, parent=self)
             return
         cfg = CfgParse(path)
         new_name = self.editName.text().strip()
         new_pwd = self.editPwd.text()
-        cfg.write('setting', 'name', new_name)
-        cfg.write('setting', 'password', write_b64(new_pwd))
-        # 若修改的是当前激活账号，同步更新运行中的 wifi 凭据
+        cfg.write("setting", "name", new_name)
+        cfg.write("setting", "password", write_b64(new_pwd))
         try:
-            if int(self.mainCfg.get('main', 'current_account', 0)) == idx:
+            if int(self.mainCfg.get("main", "current_account", 0)) == idx:
                 from src.touda import wifi as WifiCls
+
                 WifiCls.update_config(new_name, new_pwd)
         except Exception:
             pass
-        InfoBar.success(title='已保存', content='账号信息已保存', duration=1200, parent=self)
+        InfoBar.success(title="已保存", content="账号信息已保存", duration=1200, parent=self)
         self.reload()
 
     def deleteAccount(self):
         if self.combo.count() == 0:
             return
         idx = self.combo.currentData()
-        # 0 号不允许删除（保持和命令行工具一致的约束）
         if idx == 0:
-            InfoBar.warning(title='不允许删除', content='0 号账户不能删除，只能修改', duration=2000, parent=self)
+            InfoBar.warning(title="不允许删除", content="0 号账户不能删除，只能修改", duration=2000, parent=self)
             return
         path = self._account_map.get(idx)
         if not path:
             return
         base = os.path.basename(path)
-        # 以设置窗口为父级：弹窗居中于设置窗口，且不继承页面的按钮样式
         if FramelessDialog.show_confirm("确认删除", f"确定删除 {base} ?", self.window()):
             try:
                 os.remove(path)
                 CfgParse.invalidate(path)
-                # 若删掉的是当前选中账号，自动回退到 0 号，避免下次启动找不到文件
                 try:
-                    cur = int(self.mainCfg.get('main', 'current_account', 0))
+                    cur = int(self.mainCfg.get("main", "current_account", 0))
                     if cur == idx:
-                        self.mainCfg.write('main', 'current_account', 0)
+                        self.mainCfg.write("main", "current_account", 0)
                 except Exception:
                     pass
-                InfoBar.success(title='已删除', content=base, duration=1200, parent=self)
+                InfoBar.success(title="已删除", content=base, duration=1200, parent=self)
             except Exception as e:
-                InfoBar.error(title='删除失败', content=str(e), duration=2000, parent=self)
+                InfoBar.error(title="删除失败", content=str(e), duration=2000, parent=self)
             self.reload()
 
     def makeCurrent(self):
@@ -982,111 +1193,130 @@ class AccountsInterface(_BaseInterface):
         idx = self.combo.currentData()
         if idx is None or idx not in self._account_map:
             return
-        self.mainCfg.write('main', 'current_account', int(idx))
-        InfoBar.success(title='已更新', content=f'当前账号: {idx}', duration=1200, parent=self)
+        self.mainCfg.write("main", "current_account", int(idx))
+        InfoBar.success(title="已更新", content=f"当前账号已切换为 {idx} 号", duration=1200, parent=self)
+        self.reload()
 
 
 class LinksInterface(_BaseInterface):
-    """链接管理：简单的按类别管理、导入/导出"""
+    """链接管理：分类预览、新增/更新、删除与导入/导出"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.linksCfg = CfgParse(_get_links_cfg())
 
-        g = self.addGroup("链接管理")
+        header = self.addHeader(
+            "常用链接管理",
+            "添加后可在「右键悬浮球 → 链接」中一键打开，并支持自动选择是否经 WebVPN 访问",
+        )
+        self.linksCountPill = StatusPill("0 条链接", "info", header)
+        header.add_right_widget(self.linksCountPill)
+        self.registerThemeTarget(self.linksCountPill)
 
-        row1 = QWidget(self.scrollWidget)
-        h1 = QHBoxLayout(row1)
-        h1.setContentsMargins(12, 8, 12, 8)
-        h1.setSpacing(12)
-        self.btnAddOrUpdate = PushButton("新增/更新")
-        self.btnDelete = PushButton("删除")
-        self.btnExport = PushButton("导出当前类别")
-        self.btnImport = PushButton("导入到当前类别")
-        self.btnAddOrUpdate.clicked.connect(self.add_or_update)
-        self.btnDelete.clicked.connect(self.delete)
-        self.btnExport.clicked.connect(self.export_type)
-        self.btnImport.clicked.connect(self.import_to_type)
-        h1.addWidget(self.btnAddOrUpdate)
-        h1.addWidget(self.btnDelete)
-        h1.addWidget(self.btnExport)
-        h1.addWidget(self.btnImport)
-        h1.addStretch(1)
-        g.addWidget(row1)
+        # ── 类别选择与导入导出工具栏 ──
+        topCard = CardWidget(self.scrollWidget)
+        tl = QHBoxLayout(topCard)
+        tl.setContentsMargins(18, 14, 18, 14)
+        tl.setSpacing(12)
 
-        # 操作区：类别、名称、链接 + 按钮
-        row2 = QWidget(self.scrollWidget)
-        h2 = QHBoxLayout(row2)
-        h2.setContentsMargins(12, 8, 12, 8)
-        h2.setSpacing(12)
-        self.cmbType = EditableComboBox(row2)
+        tl.addWidget(StrongBodyLabel("当前类别", topCard))
+        self.cmbType = EditableComboBox(topCard)
         self.cmbType.setMinimumWidth(180)
         try:
             self.cmbType.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
-        except Exception:
-            pass
-        # 设置占位符文本提示用户可输入
-        try:
             self.cmbType.setPlaceholderText("输入或选择类别")
-        except Exception:
-            pass
-        # 启用清除按钮
-        try:
             self.cmbType.setClearButtonEnabled(True)
         except Exception:
             pass
-        try:
-            self.cmbType.currentIndexChanged.connect(self.reload_names)
-            self.cmbType.editTextChanged.connect(self.reload_names)
-        except Exception:
-            pass
-        h2.addWidget(StrongBodyLabel("类别:"))
-        h2.addWidget(self.cmbType, 1)
-        g.addWidget(row2)
+        self.cmbType.currentIndexChanged.connect(self.reload_names)
+        self.cmbType.textChanged.connect(self.reload_names)
 
-        # 名称行
-        self.cmbName = EditableComboBox(self.scrollWidget)
-        self.cmbName.setMinimumWidth(280)
+        self.btnImport = PushButton(FIF.PASTE, "从剪贴板导入", topCard)
+        self.btnExport = PushButton(FIF.SHARE, "导出当前类别", topCard)
+        self.btnImport.clicked.connect(self.import_to_type)
+        self.btnExport.clicked.connect(self.export_type)
+
+        tl.addWidget(self.cmbType, 1)
+        tl.addWidget(self.btnImport)
+        tl.addWidget(self.btnExport)
+        self.vLayout.addWidget(topCard)
+
+        # ── 下半区：左侧列表浏览 + 右侧编辑表单 ──
+        split = QWidget(self.scrollWidget)
+        split.setStyleSheet("background: transparent;")
+        sp = QHBoxLayout(split)
+        sp.setContentsMargins(0, 0, 0, 0)
+        sp.setSpacing(14)
+
+        listCard = CardWidget(split)
+        listCard.setMinimumWidth(290)
+        ll = QVBoxLayout(listCard)
+        ll.setContentsMargins(14, 14, 14, 14)
+        ll.setSpacing(8)
+        ll.addWidget(StrongBodyLabel("当前类别链接列表", listCard))
+        self.linksList = QListWidget(listCard)
+        self.linksList.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.linksList.setMinimumHeight(230)
+        self.linksList.currentRowChanged.connect(self._on_list_row_changed)
+        ll.addWidget(self.linksList, 1)
+        sp.addWidget(listCard, 4)
+
+        editCard = CardWidget(split)
+        el = QVBoxLayout(editCard)
+        el.setContentsMargins(18, 16, 18, 16)
+        el.setSpacing(14)
+
+        editTitle = StrongBodyLabel("编辑 / 新增链接", editCard)
+        setFont(editTitle, 15, QFont.Weight.DemiBold)
+        el.addWidget(editTitle)
+
+        self.cmbName = EditableComboBox(editCard)
         try:
             self.cmbName.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
-        except Exception:
-            pass
-        try:
-            self.cmbName.setPlaceholderText("输入或选择名称")
+            self.cmbName.setPlaceholderText("输入新名称，或选择已有链接修改")
             self.cmbName.setClearButtonEnabled(True)
         except Exception:
             pass
-        rowName = QWidget(self.scrollWidget)
-        hlName = QHBoxLayout(rowName)
-        hlName.setContentsMargins(12, 4, 12, 4)
-        hlName.setSpacing(12)
-        hlName.addWidget(StrongBodyLabel("名称:"))
-        hlName.addWidget(self.cmbName, 1)
-        g.addWidget(rowName)
+        el.addWidget(FormFieldRow("链接名称", self.cmbName, 78, parent=editCard))
 
-        # 链接行（更长、更易点）
-        self.editLink = LineEdit(self.scrollWidget)
-        self.editLink.setPlaceholderText("输入完整链接，如：https://example.com")
+        self.editLink = LineEdit(editCard)
+        self.editLink.setPlaceholderText("https://example.com")
         try:
             self.editLink.setClearButtonEnabled(True)
         except Exception:
             pass
-        self.editLink.setMinimumWidth(700)
-        rowLink = QWidget(self.scrollWidget)
-        hlLink = QHBoxLayout(rowLink)
-        hlLink.setContentsMargins(12, 4, 12, 4)
-        hlLink.setSpacing(12)
-        hlLink.addWidget(StrongBodyLabel("链接:"))
-        hlLink.addWidget(self.editLink, 1)
-        g.addWidget(rowLink)
+        el.addWidget(
+            FormFieldRow(
+                "网址 URL",
+                self.editLink,
+                78,
+                hint="支持 http:// 或 https:// 完整地址；若需要新建分组，直接修改上方「当前类别」文字后保存即可。",
+                parent=editCard,
+            )
+        )
+
+        el.addStretch(1)
+
+        btnRow = QHBoxLayout()
+        btnRow.setSpacing(10)
+        self.btnDelete = PushButton(FIF.DELETE, "删除选中", editCard)
+        self.btnAddOrUpdate = PrimaryPushButton(FIF.SAVE, "新增 / 更新", editCard)
+        self.btnDelete.clicked.connect(self.delete)
+        self.btnAddOrUpdate.clicked.connect(self.add_or_update)
+        btnRow.addWidget(self.btnDelete)
+        btnRow.addStretch(1)
+        btnRow.addWidget(self.btnAddOrUpdate)
+        el.addLayout(btnRow)
+
+        sp.addWidget(editCard, 6)
+        self.vLayout.addWidget(split, 1)
 
         self.reload_types()
         try:
             self.cmbName.currentIndexChanged.connect(self.on_name_selected)
-            self.cmbName.editTextChanged.connect(self.on_name_selected)
+            self.cmbName.textChanged.connect(self.on_name_selected)
         except Exception:
             pass
-        self.addFooterSpacer()
-
         self.on_name_selected()
 
     def _load_all(self) -> Dict:
@@ -1096,31 +1326,63 @@ class LinksInterface(_BaseInterface):
             return {}
 
     def reload_types(self):
+        prev_type = self.cmbType.currentText()
+        self.cmbType.blockSignals(True)
         self.cmbType.clear()
         data = self._load_all()
+        total = sum(len(v) for v in data.values() if isinstance(v, dict))
+        self.linksCountPill.set_state(f"{len(data)} 个分组 · {total} 条链接", "info")
+
         for t in data.keys():
             self.cmbType.addItem(str(t))
-        # 如果没有类别，先放一个默认
         if self.cmbType.count() == 0:
             self.cmbType.addItem("常用")
+        if prev_type and self.cmbType.findText(prev_type) >= 0:
+            self.cmbType.setCurrentText(prev_type)
+        self.cmbType.blockSignals(False)
         self.reload_names()
 
     def reload_names(self):
+        self.cmbName.blockSignals(True)
+        self.linksList.blockSignals(True)
         self.cmbName.clear()
+        self.linksList.clear()
         data = self._load_all()
         t = self.cmbType.currentText()
-        names = []
         if t in data and isinstance(data[t], dict):
-            names = list(data[t].keys())
-        for n in names:
-            self.cmbName.addItem(n)
+            for n, url in data[t].items():
+                self.cmbName.addItem(n)
+                item = QListWidgetItem(f"{n}\n{url}")
+                item.setData(Qt.UserRole, n)
+                item.setSizeHint(QSize(0, 46))
+                self.linksList.addItem(item)
+        else:
+            empty_item = QListWidgetItem("该分组暂无链接，在右侧填写后保存")
+            empty_item.setFlags(Qt.NoItemFlags)
+            empty_item.setSizeHint(QSize(0, 42))
+            self.linksList.addItem(empty_item)
+        self.cmbName.blockSignals(False)
+        self.linksList.blockSignals(False)
+        if self.cmbName.count() > 0:
+            self.linksList.setCurrentRow(0)
+            self.on_name_selected()
+        else:
+            self.editLink.setText("")
+
+    def _on_list_row_changed(self, row: int):
+        item = self.linksList.item(row)
+        if item is None:
+            return
+        name = item.data(Qt.UserRole)
+        if name:
+            self.cmbName.setCurrentText(name)
+            self.on_name_selected()
 
     def on_name_selected(self):
         data = self._load_all()
         t = self.cmbType.currentText()
         n = self.cmbName.currentText()
         if t in data and isinstance(data[t], dict) and n in data[t]:
-            self.cmbName.setCurrentText(n)
             self.editLink.setText(str(data[t][n]))
 
     def add_or_update(self):
@@ -1128,13 +1390,13 @@ class LinksInterface(_BaseInterface):
         n = self.cmbName.currentText().strip()
         link = self.editLink.text().strip()
         if not n or not link:
-            InfoBar.warning(title='缺少信息', content='请填写 名称 与 链接', duration=1500, parent=self)
+            InfoBar.warning(title="缺少信息", content="请填写 名称 与 链接", duration=1500, parent=self)
             return
         data = self._load_all()
         data.setdefault(t, {})
         data[t][n] = link
         self.linksCfg.set_all(data)
-        InfoBar.success(title='已保存', content=f'[{t}] {n}', duration=1200, parent=self)
+        InfoBar.success(title="已保存", content=f"[{t}] {n}", duration=1200, parent=self)
         self.reload_types()
 
     def delete(self):
@@ -1148,47 +1410,45 @@ class LinksInterface(_BaseInterface):
             if not data[t]:
                 del data[t]
             self.linksCfg.set_all(data)
-            InfoBar.success(title='已删除', content=f'[{t}] {n}', duration=1200, parent=self)
+            InfoBar.success(title="已删除", content=f"[{t}] {n}", duration=1200, parent=self)
             self.reload_types()
 
     def export_type(self):
-        # 将当前类别导出为 base64 以兼容 init.py 的逻辑
         t = self.cmbType.currentText().strip()
         data = self._load_all()
         if t not in data:
-            InfoBar.info(title='无数据', content='该类别下没有链接', duration=1200, parent=self)
+            InfoBar.info(title="无数据", content="该类别下没有链接", duration=1200, parent=self)
             return
         from PySide6.QtWidgets import QApplication
+
         s = str(data[t])
-        b64 = base64.b64encode(s.encode('utf-8')).decode('utf-8')
+        b64 = base64.b64encode(s.encode("utf-8")).decode("utf-8")
         QApplication.clipboard().setText(b64)
-        InfoBar.success(title='已复制', content='导出内容已复制到剪贴板', duration=1500, parent=self)
+        InfoBar.success(title="已复制", content="导出内容已复制到剪贴板", duration=1500, parent=self)
 
     def import_to_type(self):
-        # 从 base64 文本导入到指定类别（覆盖/合并）
         from PySide6.QtWidgets import QApplication
+
         b64 = QApplication.clipboard().text().strip()
         try:
-            text = base64.b64decode(b64.encode('utf-8')).decode('utf-8')
-            # 使用 ast.literal_eval 替代 eval，避免执行任意代码的安全风险
+            text = base64.b64decode(b64.encode("utf-8")).decode("utf-8")
             obj = ast.literal_eval(text)
             if not isinstance(obj, dict):
-                raise ValueError('内容不是 dict 类型')
+                raise ValueError("内容不是 dict 类型")
         except Exception as e:
-            InfoBar.error(title='导入失败', content=str(e), duration=2000, parent=self)
+            InfoBar.error(title="导入失败", content=str(e), duration=2000, parent=self)
             return
         t = self.cmbType.currentText().strip() or "常用"
         data = self._load_all()
         data.setdefault(t, {})
-        # 合并（覆盖已存在同名）
         data[t].update(obj)
         self.linksCfg.set_all(data)
-        InfoBar.success(title='导入成功', content=f'已导入到 [{t}]', duration=1500, parent=self)
+        InfoBar.success(title="导入成功", content=f"已导入到 [{t}]", duration=1500, parent=self)
         self.reload_types()
 
 
 class PluginsInterface(QWidget):
-    """插件管理：左侧插件列表，右侧详情（简介/启用/设置）"""
+    """插件管理：左侧搜索与列表，右侧卡片式详情（简介 / 启停 / 设置 / 目录）"""
 
     def __init__(self, parent=None, pm=None):
         super().__init__(parent)
@@ -1197,80 +1457,104 @@ class PluginsInterface(QWidget):
         self._current_id = None
         self._loading_list = False
 
-        root = QHBoxLayout(self)
-        root.setContentsMargins(36, 20, 36, 20)
-        root.setSpacing(16)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(32, 20, 32, 24)
+        outer.setSpacing(14)
 
-        # ── 左侧：插件列表 ──
-        left = QWidget(self)
-        lv = QVBoxLayout(left)
-        lv.setContentsMargins(0, 0, 0, 0)
-        lv.setSpacing(8)
-        self.listWidget = QListWidget(left)
+        self.pageHeader = PageHeader(
+            "插件管理",
+            "管理 plugins/ 目录下的扩展功能，开关即时生效；部分插件支持自定义配置",
+            self,
+        )
+        self.summaryPill = StatusPill("0 个插件", "info", self.pageHeader)
+        self.pageHeader.add_right_widget(self.summaryPill)
+        outer.addWidget(self.pageHeader)
+
+        root = QHBoxLayout()
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(14)
+
+        # ── 左侧：搜索 + 插件列表卡片 ──
+        leftCard = CardWidget(self)
+        leftCard.setFixedWidth(256)
+        lv = QVBoxLayout(leftCard)
+        lv.setContentsMargins(12, 12, 12, 12)
+        lv.setSpacing(10)
+
+        self.searchEdit = SearchLineEdit(leftCard)
+        self.searchEdit.setPlaceholderText("搜索插件...")
+        self.searchEdit.textChanged.connect(self._apply_filter)
+        lv.addWidget(self.searchEdit)
+
+        self.listWidget = QListWidget(leftCard)
         self.listWidget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.listWidget.setSpacing(2)  # 行间距：靠布局实现，不能用 ::item margin（不参与行高计算）
+        self.listWidget.setSpacing(2)
         self.listWidget.currentRowChanged.connect(self._on_select_row)
         lv.addWidget(self.listWidget, 1)
-        left.setFixedWidth(240)
-        root.addWidget(left)
+        root.addWidget(leftCard)
 
-        # ── 右侧：插件详情 ──
-        right = QWidget(self)
-        rv = QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0)
+        # ── 右侧：插件详情卡片 ──
+        rightCard = CardWidget(self)
+        rv = QVBoxLayout(rightCard)
+        rv.setContentsMargins(18, 16, 18, 16)
         rv.setSpacing(12)
 
-        header = QWidget(right)
+        header = QWidget(rightCard)
+        header.setStyleSheet("background: transparent;")
         hh = QHBoxLayout(header)
         hh.setContentsMargins(0, 0, 0, 0)
-        hh.setSpacing(12)
+        hh.setSpacing(10)
 
-        self.nameLabel = StrongBodyLabel('', header)
+        self.nameLabel = StrongBodyLabel("", header)
+        setFont(self.nameLabel, 16, QFont.Weight.Bold)
         hh.addWidget(self.nameLabel)
-        self.stateLabel = CaptionLabel('', header)
+        self.stateLabel = StatusPill("", "muted", header)
         hh.addWidget(self.stateLabel)
         hh.addStretch(1)
 
         self.switch = SwitchButton(header)
-        self.switch.setOnText('启用')
-        self.switch.setOffText('禁用')
+        self.switch.setOnText("启用")
+        self.switch.setOffText("禁用")
         self.switch.checkedChanged.connect(self._on_toggle)
         hh.addWidget(self.switch)
 
-        self.btnSetting = PushButton('设置', header)
-        self.btnSetting.setFixedWidth(80)
+        self.btnSetting = PushButton(FIF.SETTING, "设置", header)
         self.btnSetting.clicked.connect(self._on_setting)
         hh.addWidget(self.btnSetting)
 
-        self.btnDir = PushButton('目录', header)
-        self.btnDir.setFixedWidth(80)
+        self.btnDir = PushButton(FIF.FOLDER, "目录", header)
         self.btnDir.clicked.connect(self._on_dir)
         hh.addWidget(self.btnDir)
         rv.addWidget(header)
 
-        self.errorLabel = CaptionLabel('', right)
+        self.errorLabel = CaptionLabel("", rightCard)
         self.errorLabel.setWordWrap(True)
         self.errorLabel.setStyleSheet(
-            'color: #ef5350; background: transparent; font-size: 12px;'
+            "color: #ef5350; background: transparent; font-size: 12px;"
         )
         self.errorLabel.hide()
         rv.addWidget(self.errorLabel)
 
-        self.descBrowser = QTextBrowser(right)
+        self.descBrowser = QTextBrowser(rightCard)
         self.descBrowser.setOpenExternalLinks(True)
-        self.descBrowser.setMarkdown('从左侧列表选择一个插件查看详情。')
+        self.descBrowser.setMarkdown("从左侧列表选择一个插件查看详情。")
         rv.addWidget(self.descBrowser, 1)
 
         hint = CaptionLabel(
-            '开关即时生效；「设置」打开插件自带设置界面，无自带界面时编辑其 config.toml。'
-            '添加新插件文件后需重启软件。',
-            right,
+            "开关即时生效；「设置」打开插件自带设置界面，无自带界面时编辑其 config.toml。添加新插件目录后需重启软件。",
+            rightCard,
         )
         hint.setWordWrap(True)
         rv.addWidget(hint)
 
-        root.addWidget(right, 1)
+        root.addWidget(rightCard, 1)
+        outer.addLayout(root, 1)
         self.reload()
+
+    def refresh_theme(self):
+        self.pageHeader.refresh_theme()
+        self.summaryPill.refresh_theme()
+        self.stateLabel.refresh_theme()
 
     # ── 列表构建 ──
 
@@ -1283,50 +1567,65 @@ class PluginsInterface(QWidget):
         self._entries.clear()
 
         entries = self.pm.get_plugin_entries() if self.pm is not None else []
+        enabled_cnt = sum(1 for e in entries if e.get("state") == "enabled")
+        self.summaryPill.set_state(f"共 {len(entries)} 个 · 已启用 {enabled_cnt} 个", "info")
 
         if not entries:
             item = QListWidgetItem(
-                '插件管理器不可用' if self.pm is None
-                else '未发现任何插件（plugins 目录为空）'
+                "插件管理器不可用" if self.pm is None
+                else "未发现任何插件（plugins 目录为空）"
             )
-            item.setFlags(Qt.NoItemFlags)  # 占位项不可选
+            item.setFlags(Qt.NoItemFlags)
             item.setSizeHint(QSize(0, 40))
             self.listWidget.addItem(item)
         else:
             for entry in entries:
-                self._entries[entry['id']] = entry
+                self._entries[entry["id"]] = entry
                 item = QListWidgetItem(self._item_text(entry))
-                item.setData(Qt.UserRole, entry['id'])
-                item.setToolTip(self._summary(entry, 120) or entry['name'])
-                # 显式行高：QSS 的 padding 不参与行高计算，必须靠 sizeHint 撑开，
-                # 否则相邻表项文本会重叠
+                item.setData(Qt.UserRole, entry["id"])
+                item.setToolTip(self._summary(entry, 120) or entry["name"])
                 item.setSizeHint(QSize(0, 40))
                 self.listWidget.addItem(item)
 
         self.listWidget.blockSignals(False)
         self._loading_list = False
+        self._apply_filter(self.searchEdit.text(), keep_id=keep_id)
 
-        # 恢复原选中项；失效则选第一项
+    def _apply_filter(self, keyword: str, keep_id: Optional[str] = None):
+        kw = (keyword or "").strip().lower()
+        target_id = keep_id if keep_id is not None else self._current_id
+        first_visible = -1
         target_row = -1
-        if keep_id in self._entries:
-            for row in range(self.listWidget.count()):
-                if self.listWidget.item(row).data(Qt.UserRole) == keep_id:
+        for row in range(self.listWidget.count()):
+            item = self.listWidget.item(row)
+            pid = item.data(Qt.UserRole)
+            if pid is None:
+                item.setHidden(False)
+                continue
+            entry = self._entries.get(pid, {})
+            haystack = f"{entry.get('name', '')} {entry.get('description', '')}".lower()
+            visible = (not kw) or (kw in haystack)
+            item.setHidden(not visible)
+            if visible:
+                if first_visible < 0:
+                    first_visible = row
+                if pid == target_id:
                     target_row = row
-                    break
-        if target_row < 0 and self._entries:
-            target_row = 0
+
+        if target_row < 0:
+            target_row = first_visible
         if target_row >= 0:
-            self.listWidget.setCurrentRow(target_row)  # 触发 _on_select_row
+            self.listWidget.setCurrentRow(target_row)
+            self._on_select_row(target_row)
         else:
             self._show_detail(None)
 
     @staticmethod
     def _item_text(entry: dict) -> str:
-        """列表项文字：名称 + 状态后缀"""
         suffix = {
-            'enabled': '· 已启用',
-            'disabled': '· 已禁用',
-        }.get(entry['state'], '· 加载失败')
+            "enabled": "· 已启用",
+            "disabled": "· 已禁用",
+        }.get(entry["state"], "· 加载失败")
         return f"{entry['name']}  {suffix}"
 
     def _on_select_row(self, row: int):
@@ -1338,66 +1637,50 @@ class PluginsInterface(QWidget):
         self._show_detail(self._entries.get(pid))
 
     def _show_detail(self, entry: dict | None):
-        """填充右侧详情面板"""
         has = entry is not None
         for w in (self.switch, self.btnSetting, self.btnDir):
             w.setEnabled(has)
 
         if not has:
-            self.nameLabel.setText('未选择插件')
-            self.stateLabel.setText('')
+            self.nameLabel.setText("未选择插件")
+            self.stateLabel.set_state("未选中", "muted")
             self.errorLabel.hide()
-            self.descBrowser.setMarkdown('从左侧列表选择一个插件查看详情。')
+            self.descBrowser.setMarkdown("从左侧列表选择一个插件查看详情。")
             return
 
-        self.nameLabel.setText(entry['name'])
-        self.stateLabel.setText(self._state_text(entry))
-        self.stateLabel.setStyleSheet(self._state_style(entry))
+        self.nameLabel.setText(entry["name"])
+        kind_map = {"enabled": ("已启用", "success"), "disabled": ("已禁用", "muted")}
+        st_text, st_kind = kind_map.get(entry["state"], ("加载失败", "warning"))
+        self.stateLabel.set_state(st_text, st_kind)
 
-        if entry.get('error'):
+        if entry.get("error"):
             self.errorLabel.setText(f"加载失败：{entry['error']}")
             self.errorLabel.show()
         else:
             self.errorLabel.hide()
 
-        # 同步开关（阻断信号，避免误触发启停）
         self.switch.blockSignals(True)
-        self.switch.setChecked(entry['state'] == 'enabled')
+        self.switch.setChecked(entry["state"] == "enabled")
         self.switch.blockSignals(False)
 
-        desc = (entry.get('description') or '').strip()
-        self.descBrowser.setMarkdown(desc if desc else '该插件未提供简介。')
-
-    @staticmethod
-    def _state_text(entry: dict) -> str:
-        return {'enabled': '已启用', 'disabled': '已禁用'}.get(
-            entry['state'], '加载失败'
-        )
-
-    @staticmethod
-    def _state_style(entry: dict) -> str:
-        color = {'enabled': '#4caf50', 'disabled': '#9e9e9e'}.get(
-            entry['state'], '#ef5350'
-        )
-        return f"color: {color}; background: transparent; font-size: 12px;"
+        desc = (entry.get("description") or "").strip()
+        self.descBrowser.setMarkdown(desc if desc else "该插件未提供简介。")
 
     @staticmethod
     def _summary(entry: dict, limit: int = 90) -> str:
-        """取描述第一行非空文本（readme 首行）作为单行摘要"""
-        for line in (entry.get('description') or '').splitlines():
-            t = line.strip().lstrip('#').strip()
+        for line in (entry.get("description") or "").splitlines():
+            t = line.strip().lstrip("#").strip()
             if t:
-                return t if len(t) <= limit else t[:limit] + '…'
-        return ''
+                return t if len(t) <= limit else t[:limit] + "…"
+        return ""
 
     # ── 交互 ──
 
     def _find_entry(self, pid: str):
-        """按 id 重新查询最新条目（避免持有过期状态）"""
         if self.pm is None or pid is None:
             return None
         for e in self.pm.get_plugin_entries():
-            if e['id'] == pid:
+            if e["id"] == pid:
                 return e
         return None
 
@@ -1407,325 +1690,359 @@ class PluginsInterface(QWidget):
             return
         ok, msg = self.pm.set_plugin_enabled(pid, checked)
         if not ok:
-            # 回退开关状态（阻断信号避免递归）
             self.switch.blockSignals(True)
             self.switch.setChecked(not checked)
             self.switch.blockSignals(False)
             InfoBar.error(
-                title='操作失败',
-                content=msg or '未知错误',
-                parent=self, duration=4000,
+                title="操作失败",
+                content=msg or "未知错误",
+                parent=self,
+                duration=4000,
             )
             return
         entry = self._find_entry(pid)
         InfoBar.success(
-            title='插件已启用' if checked else '插件已禁用',
-            content=entry['name'] if entry else pid,
-            parent=self, duration=2000,
+            title="插件已启用" if checked else "插件已禁用",
+            content=entry["name"] if entry else pid,
+            parent=self,
+            duration=2000,
         )
-        # 重建列表刷新状态后缀，保持选中项
         self.reload()
 
     def _on_setting(self):
         pid = self._current_id
         entry = self._find_entry(pid)
         if entry is None:
-            InfoBar.warning(title='插件不存在', content=str(pid), parent=self, duration=3000)
+            InfoBar.warning(title="插件不存在", content=str(pid), parent=self, duration=3000)
             return
-        # 1) 运行中的插件且自带设置界面 → 打开插件自己的设置
-        if entry['state'] == 'enabled' and entry['has_setting']:
+        if entry["state"] == "enabled" and entry["has_setting"]:
             ok, msg = self.pm.open_plg_setting_by_id(pid)
             if not ok:
-                InfoBar.error(title='打开设置失败', content=msg, parent=self, duration=4000)
+                InfoBar.error(title="打开设置失败", content=msg, parent=self, duration=4000)
             return
-        # 2) 有 config.toml → 通用参数编辑器（禁用状态下也可编辑）
         cfg_path = self.pm.get_config_path(pid)
         if cfg_path:
             from ui.components.plugin_config_dialog import PluginConfigDialog
+
             dlg = PluginConfigDialog(
-                entry['name'], cfg_path,
+                entry["name"],
+                cfg_path,
                 on_saved=lambda p=pid: self._apply_plugin_config(p),
                 parent=self,
             )
             dlg.exec()
             return
-        # 3) 都没有
         InfoBar.info(
-            title='没有可配置参数',
-            content='该插件未提供设置界面，也没有 config.toml',
-            parent=self, duration=3000,
+            title="没有可配置参数",
+            content="该插件未提供设置界面，也没有 config.toml",
+            parent=self,
+            duration=3000,
         )
 
     def _apply_plugin_config(self, pid: str):
-        """通用编辑器保存后通知运行中的插件应用新配置"""
         entry = self._find_entry(pid)
-        if not entry or entry['state'] != 'enabled':
+        if not entry or entry["state"] != "enabled":
             return
-        obj = entry.get('object')
-        fn = getattr(obj, 'apply_settings', None)
+        obj = entry.get("object")
+        fn = getattr(obj, "apply_settings", None)
         if callable(fn):
             try:
                 fn()
             except Exception:
-                logger.exception(f'插件 {pid} 应用配置失败')
+                logger.exception(f"插件 {pid} 应用配置失败")
 
     def _on_dir(self):
         entry = self._find_entry(self._current_id)
         if entry is None:
             return
-        self._open_dir(entry['dir'])
+        self._open_dir(entry["dir"])
 
     def _open_dir(self, path: str):
         try:
             os.startfile(path)  # noqa: S606  Windows 本项目专用
         except Exception as e:
-            InfoBar.error(title='打开目录失败', content=str(e), parent=self, duration=4000)
+            InfoBar.error(title="打开目录失败", content=str(e), parent=self, duration=4000)
 
 
 class SettingsWindow(FluentWindow):
-    def __init__(self, parent=None, version: str = "v1.0.0", pm=None, host=None):
+    def __init__(
+        self,
+        parent=None,
+        version: str = "v1.0.0",
+        pm=None,
+        host=None,
+        initial_tab: Optional[str] = None,
+    ):
         super().__init__(parent)
         self._version = version
         self._host = host
-        ensure_cfg()  # 确保配置目录和文件存在（一次即可）
-        self.setWindowTitle('设置 - Touda WiFi')
-        self.setFixedSize(1000, 600)  # 固定宽度 1000，高度 600
+        ensure_cfg()
+        self.setWindowTitle("设置 - Touda WiFi")
+        self.setFixedSize(1020, 640)
         self.setResizeEnabled(False)
         self.setAttribute(Qt.WA_QuitOnClose, False)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
-        # 注意：不要调用 setWindowFlags(Qt.Window)！parent=None 时窗口本就是独立的，
-        # 而改写标志会重建原生窗口/丢弃 qframelesswindow 设置的 NoTitleBarBackgroundHint
-        # 等组合，导致 DWM 深色沉浸属性残留，切换主题后窗口渲染成灰色/半透明
         try:
-            self.setWindowIcon(QIcon('res/ico/favicon.ico'))
+            self.setWindowIcon(QIcon("res/ico/favicon.ico"))
         except Exception:
             pass
-        # FluentWindow 自带 FluentTitleBar（构造时已连接 windowTitleChanged 同步标题）。
-        # 不要重新 setTitleBar：新标题栏收不到已发出过的信号，会导致标题栏空白无标题
-        # 隐藏最小化和最大化按钮
         self.titleBar.minBtn.hide()
         self.titleBar.maxBtn.hide()
-        self.titleBar.setDoubleClickEnabled(False) # 禁止双击最大化/还原
-        # 导航栏左上角的返回按钮在本应用中没有功能，隐藏以免误导
+        self.titleBar.setDoubleClickEnabled(False)
         self.navigationInterface.setReturnButtonVisible(False)
 
-        # 显式关闭云母效果：qfluentwidgets 在 Win11 默认开启 mica，开启后窗口背景为全透明，
-        # 完全依赖 DWM 材质兜底；一旦材质失效（系统关闭"透明效果"等）浅色主题会直接露出黑底。
-        # 关闭后由库绘制不透明的主题背景色（浅 #F0F4F9 / 深 #202020），标题栏与内容区同色
         self.setMicaEffectEnabled(False)
         self._resetNativeBackdrop()
-        # 主题切换时同步原生窗口的深浅属性（qfluentwidgets 仅在 mica 开启时才更新）
         from qfluentwidgets.common.config import qconfig
+
         qconfig.themeChangedFinished.connect(self._resetNativeBackdrop)
-        # 主题变化时自动重应用页面配色（不依赖调用方记得调 applyCustomStyleForTheme）
         qconfig.themeChanged.connect(self._onThemeChanged)
-        # 根据主题应用定制样式（浅/深）
-        try:
-            current_theme = Theme.DARK if isDarkTheme() else Theme.LIGHT
-            self.applyCustomStyleForTheme(current_theme)
-        except Exception:
-            # 如果无法检测就按浅色样式
-            self.applyCustomStyleForTheme(Theme.LIGHT)
 
         # pages
+        self.guideInterface = GuideInterface(
+            self,
+            version=self._version,
+            config_dir_getter=_get_config_dir,
+            host=self._host,
+        )
+        self.guideInterface.setObjectName("guideInterface")
         self.generalInterface = GeneralInterface(self, version=self._version, host=self._host)
-        self.generalInterface.setObjectName('generalInterface')
-        self.skinInterface = SkinInterface(self, host=self._host)
-        self.skinInterface.setObjectName('skinInterface')
-        self.webvpnInterface = WebVpnInterface(self, host=self._host)
-        self.webvpnInterface.setObjectName('webvpnInterface')
+        self.generalInterface.setObjectName("generalInterface")
         self.accountsInterface = AccountsInterface(self, host=self._host)
-        self.accountsInterface.setObjectName('accountsInterface')
+        self.accountsInterface.setObjectName("accountsInterface")
+        self.webvpnInterface = WebVpnInterface(self, host=self._host)
+        self.webvpnInterface.setObjectName("webvpnInterface")
+        self.skinInterface = SkinInterface(self, host=self._host)
+        self.skinInterface.setObjectName("skinInterface")
         self.linksInterface = LinksInterface(self)
-        self.linksInterface.setObjectName('linksInterface')
+        self.linksInterface.setObjectName("linksInterface")
         self.pluginsInterface = PluginsInterface(self, pm=pm)
-        self.pluginsInterface.setObjectName('pluginsInterface')
+        self.pluginsInterface.setObjectName("pluginsInterface")
 
-        # 避免子页面成为原生子窗口，破坏弹出层父级判断
-        for w in (self.generalInterface, self.skinInterface, self.webvpnInterface,
-                  self.accountsInterface, self.linksInterface, self.pluginsInterface):
+        self._pages = (
+            self.guideInterface,
+            self.generalInterface,
+            self.accountsInterface,
+            self.webvpnInterface,
+            self.skinInterface,
+            self.linksInterface,
+            self.pluginsInterface,
+        )
+
+        for w in self._pages:
             try:
                 w.setAttribute(Qt.WA_NativeWindow, False)
                 w.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
-                vp = w.viewport() if hasattr(w, 'viewport') else w
+                vp = w.viewport() if hasattr(w, "viewport") else w
                 vp.setAttribute(Qt.WA_NativeWindow, False)
             except Exception:
                 pass
 
-        # isTransparent=True：页面背景透明，标题栏/内容区共用云母材质，
-        # 消除标题栏与内容区之间的颜色断层和"框中框"嵌套
-        self.addSubInterface(self.generalInterface, FIF.SETTING, '常规', NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.skinInterface, FIF.PALETTE, '皮肤', NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.webvpnInterface, FIF.VPN, 'WebVPN', NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.accountsInterface, FIF.PEOPLE, 'WiFi账户', NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.linksInterface, FIF.LINK, '链接', NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.pluginsInterface, FIF.DEVELOPER_TOOLS, '插件', NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.guideInterface, FIF.EDUCATION, "快速上手", NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.generalInterface, FIF.SETTING, "常规", NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.accountsInterface, FIF.PEOPLE, "WiFi 账户", NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.webvpnInterface, FIF.VPN, "WebVPN", NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.skinInterface, FIF.PALETTE, "外观与皮肤", NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.linksInterface, FIF.LINK, "常用链接", NavigationItemPosition.TOP, isTransparent=True)
+        self.addSubInterface(self.pluginsInterface, FIF.DEVELOPER_TOOLS, "插件", NavigationItemPosition.TOP, isTransparent=True)
 
-        self.navigationInterface.setExpandWidth(240)
-        self.stackedWidget.setCurrentWidget(self.generalInterface)
+        self.guideInterface.navigateRequested.connect(self.navigate_to)
+        self.guideInterface.configChanged.connect(self._sync_pages_from_config)
+        self.guideInterface.guideFinished.connect(self._on_guide_finished)
+        self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
-        # 在鼠标所在屏幕居中（入口来自托盘/悬浮球时跟随用户上下文）。
-        # 不能用 geometry()：窗口显示前它无意义，会把窗口丢到屏幕左上角 (0,0)
+        self.navigationInterface.setExpandWidth(210)
+
+        # 决定默认打开页面与引导页导航项可见性：
+        # 仅新用户（未完成引导且无主账号）或显式指定进入引导时展示左侧「快速上手」
+        need_guide = is_first_run_guide_needed(_get_config_dir())
+        show_guide_nav = (initial_tab == "guideInterface") or (
+            not initial_tab and need_guide
+        )
+        self.set_guide_nav_visible(show_guide_nav)
+
+        target_page = self.generalInterface
+        if initial_tab:
+            for w in self._pages:
+                if w.objectName() == initial_tab:
+                    target_page = w
+                    break
+        elif need_guide:
+            target_page = self.guideInterface
+        self.stackedWidget.view.setCurrentWidget(target_page, duration=0)
+
+        try:
+            current_theme = Theme.DARK if isDarkTheme() else Theme.LIGHT
+            self.applyCustomStyleForTheme(current_theme)
+        except Exception:
+            self.applyCustomStyleForTheme(Theme.LIGHT)
+
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is not None:
             sg = screen.availableGeometry()
             self.move(sg.center() - self.rect().center())
 
-        logger.info('设置窗口初始化完毕')
+        logger.info("设置窗口初始化完毕")
+
+    def set_guide_nav_visible(self, visible: bool):
+        """控制左侧导航栏中「快速上手」引导页入口的显示/隐藏"""
+        try:
+            nav_item = self.navigationInterface.widget("guideInterface")
+            if nav_item is not None:
+                nav_item.setVisible(bool(visible))
+        except Exception:
+            pass
+
+    def _on_guide_finished(self):
+        """完成或跳过引导后切回常规页，并隐藏左侧引导页入口"""
+        self.switchTo(self.generalInterface)
+        self.set_guide_nav_visible(False)
+
+    def navigate_to(self, object_name: str):
+        """按 objectName 切换到指定子页面；若目标为引导页则自动恢复其导航项"""
+        if object_name == "guideInterface":
+            self.set_guide_nav_visible(True)
+            self.guideInterface.refresh_state()
+        for w in self._pages:
+            if w.objectName() == object_name:
+                self.switchTo(w)
+                return
+
+    def _sync_pages_from_config(self):
+        """当引导向导修改配置后，同步刷新其他设置页显示"""
+        try:
+            self.generalInterface.reload_from_config()
+            self.accountsInterface.reload()
+            self.webvpnInterface.load()
+            self.skinInterface._load_config()
+        except Exception:
+            logger.exception("同步设置页状态异常")
+
+    def _on_page_changed(self, _index: int):
+        cur = self.stackedWidget.currentWidget()
+        if cur is self.guideInterface:
+            self.guideInterface.refresh_state()
+        elif cur is self.accountsInterface:
+            self.accountsInterface.reload()
+        elif cur is self.webvpnInterface:
+            self.webvpnInterface.load()
+        elif cur is self.generalInterface:
+            self.generalInterface.reload_from_config()
 
     def showEvent(self, event):
         super().showEvent(event)
-        # 窗口真正创建后再次清理 DWM 材质残留，防止原生窗口重建时属性回退
         self._resetNativeBackdrop()
 
     def closeEvent(self, event):
-        # 断开全局 qconfig 单例信号，防止窗口关闭后被强引用泄漏或触发悬空回调
         try:
             from qfluentwidgets.common.config import qconfig
+
             qconfig.themeChangedFinished.disconnect(self._resetNativeBackdrop)
         except Exception:
             pass
         try:
             from qfluentwidgets.common.config import qconfig
+
             qconfig.themeChanged.disconnect(self._onThemeChanged)
         except Exception:
             pass
-        # 停止预览水球动画定时器
-        try:
-            if hasattr(self, 'skinInterface') and hasattr(self.skinInterface, 'skinPreview'):
-                self.skinInterface.skinPreview.stop_animation()
-        except Exception:
-            pass
+        for ball_owner, attr in (
+            (getattr(self, "skinInterface", None), "skinPreview"),
+            (getattr(self, "guideInterface", None), "previewBall"),
+        ):
+            try:
+                ball = getattr(ball_owner, attr, None)
+                if ball is not None:
+                    ball.stop_animation()
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def _onThemeChanged(self, *_):
-        """主题变化时刷新页面配色，保持内容区 QSS 背景与主题一致"""
         try:
             self.applyCustomStyleForTheme(Theme.DARK if isDarkTheme() else Theme.LIGHT)
         except Exception:
             pass
 
     def _resetNativeBackdrop(self, *_):
-        """清理 DWM 云母材质残留
-
-        qfluentwidgets 关闭 mica 时只重置 WCA accent，DWMWA_SYSTEMBACKDROP_TYPE
-        仍为 2（mica），材质会透过透明的内容区把页面染灰/染色，需显式置为
-        DWMSBT_NONE，并让沉浸式深色属性跟随当前主题。
-        """
         if self.isMicaEffectEnabled():
             return
         try:
             import ctypes
+
             hwnd = int(self.winId())
-            backdrop = ctypes.c_int(0)                  # DWMSBT_NONE
+            backdrop = ctypes.c_int(0)  # DWMSBT_NONE
             immersive = ctypes.c_int(1 if isDarkTheme() else 0)
             dwm = ctypes.windll.dwmapi
-            dwm.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), 4)   # SYSTEMBACKDROP_TYPE
-            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(immersive), 4)  # USE_IMMERSIVE_DARK_MODE
+            dwm.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), 4)
+            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(immersive), 4)
         except Exception:
             pass
 
     def applyCustomStyleForTheme(self, theme: Theme):
-        """根据主题切换浅/深控件配色
-
-        只负责控件样式；窗口与页面背景交给 qfluentwidgets 主题/云母材质统一绘制，
-        避免标题栏与内容区的颜色断层和"框中框"嵌套。
-        选择器限定在四个设置页内，防止样式经父子关系级联到确认弹窗的按钮上。
-        """
-        pages = ('#generalInterface', '#skinInterface', '#webvpnInterface',
-                 '#accountsInterface', '#linksInterface', '#pluginsInterface')
-
-        def scoped(selector: str) -> str:
-            return ', '.join(f'{p} {selector}' for p in pages)
-
-        if theme == Theme.DARK:
-            accent = '#90CAF9'
-            btn_bg, btn_hover = '#2B88D8', '#1f6fb5'
-            field_bg = 'rgba(30,30,30,0.95)'
-            field_border, field_fg = '#3b3b3b', '#e6e6e6'
-            focus_border = '#2B88D8'
-            page_bg = '#202020'   # 与 qfluentwidgets 深色窗口底色一致
-        else:
-            accent = '#0078D4'
-            btn_bg, btn_hover = '#0078D4', '#005a9e'
-            field_bg = 'rgba(255,255,255,0.95)'
-            field_border, field_fg = '#cce4f7', '#1f1f1f'
-            focus_border = '#0078D4'
-            page_bg = '#f0f4f9'   # 与 qfluentwidgets 浅色窗口底色一致
-
-        # 内容区自己绘制不透明背景，与窗口底色同值：
-        # 不再依赖"透明页面透出窗口 paint"（该路径在 Qt6.10+ 无边框 alpha
-        # 合成下可能被 DWM 打穿，把窗口后面的内容混进子页面）
-        page_bg_rules = ', '.join(pages)
+        """只覆盖页面底色、预览舞台和原生 Qt 列表/浏览器控件样式，保留 Fluent 控件原生美感"""
+        p = theme_palette()
+        pages = (
+            "#guideInterface",
+            "#generalInterface",
+            "#skinInterface",
+            "#webvpnInterface",
+            "#accountsInterface",
+            "#linksInterface",
+            "#pluginsInterface",
+        )
+        page_bg_rules = ", ".join(pages)
+        list_scoped = ", ".join(f"{pg} QListWidget" for pg in pages)
+        list_item_scoped = ", ".join(f"{pg} QListWidget::item" for pg in pages)
+        list_hover_scoped = ", ".join(f"{pg} QListWidget::item:hover" for pg in pages)
+        list_sel_scoped = ", ".join(f"{pg} QListWidget::item:selected" for pg in pages)
+        browser_scoped = ", ".join(f"{pg} QTextBrowser" for pg in pages)
 
         custom_style = f"""
 {page_bg_rules} {{
-    background-color: {page_bg};
+    background-color: {p['page_bg']};
     border: none;
 }}
-{scoped('StrongBodyLabel')} {{
-    color: {accent};
-    font-weight: bold;
-    font-size: 17px;
+#previewStage {{
+    background-color: {p['surface_alt']};
+    border: 1px solid {p['surface_border']};
+    border-radius: 14px;
 }}
-{scoped('PushButton')} {{
-    background: {btn_bg};
-    color: #fff;
-    border-radius: 8px;
-    padding: 6px 18px;
-    font-weight: 500;
-    border: 1px solid transparent;
-}}
-{scoped('PushButton:hover')} {{
-    background: {btn_hover};
-    color: #fff;
-    border: 1px solid {btn_hover};
-}}
-{scoped('LineEdit')}, {scoped('PasswordLineEdit')}, {scoped('ComboBox')} {{
-    background: {field_bg};
-    color: {field_fg};
-    border: 2px solid {field_border};
-    border-radius: 6px;
-    padding: 4px 8px;
-}}
-{scoped('QAbstractSpinBox')}, {scoped('QSpinBox')} {{
-    background: {field_bg};
-    color: {field_fg};
-    border: 2px solid {field_border};
-    border-radius: 6px;
-    padding: 4px 8px;
-}}
-{scoped('LineEdit:focus')}, {scoped('PasswordLineEdit:focus')}, {scoped('ComboBox:focus')} {{
-    border: 2px solid {focus_border};
-}}
-{scoped('QListWidget')} {{
-    background: {field_bg};
-    border: 2px solid {field_border};
+{list_scoped} {{
+    background: {p['list_bg']};
+    border: 1px solid {p['list_border']};
     border-radius: 8px;
     outline: none;
     padding: 4px;
 }}
-{scoped('QListWidget::item')} {{
+{list_item_scoped} {{
     padding: 6px 10px;
     border-radius: 6px;
-    color: {field_fg};
+    color: {p['text']};
 }}
-{scoped('QListWidget::item:hover')} {{
-    background: {btn_hover};
-    color: #fff;
+{list_hover_scoped} {{
+    background: {p['list_hover']};
+    color: {p['text']};
 }}
-{scoped('QListWidget::item:selected')} {{
-    background: {btn_bg};
-    color: #fff;
+{list_sel_scoped} {{
+    background: {p['list_sel']};
+    color: {p['accent']};
+    font-weight: 600;
 }}
-{scoped('QTextBrowser')} {{
-    background: {field_bg};
-    color: {field_fg};
-    border: 2px solid {field_border};
+{browser_scoped} {{
+    background: {p['surface_alt']};
+    color: {p['text']};
+    border: 1px solid {p['surface_border']};
     border-radius: 8px;
-    padding: 8px;
-    selection-background-color: {btn_bg};
+    padding: 10px 12px;
+    selection-background-color: {p['accent']};
 }}
 """
-        # 直接替换样式，避免多次叠加导致性能与视觉问题
         self.setStyleSheet(custom_style)
+
+        for w in getattr(self, "_pages", ()):
+            if hasattr(w, "refresh_theme"):
+                try:
+                    w.refresh_theme()
+                except Exception:
+                    pass

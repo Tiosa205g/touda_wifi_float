@@ -1055,6 +1055,13 @@ class FloatBall(QWidget):
             )
         )
         menu.addAction(
+            Action(
+                text="设置与引导",
+                icon=FIF.SETTING,
+                triggered=lambda: getattr(self, "tray", None) and self.tray.open_settings(),
+            )
+        )
+        menu.addAction(
             Action(text="隐藏", icon=FIF.HIDE, triggered=lambda: self.setHidden(True))
         )
         return menu

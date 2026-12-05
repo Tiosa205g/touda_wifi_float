@@ -1,7 +1,7 @@
 import os
 import weakref
 from PySide6.QtWidgets import QSystemTrayIcon
-from qfluentwidgets import SystemTrayMenu, Action
+from qfluentwidgets import Action, FluentIcon as FIF, SystemTrayMenu
 from src import config
 from ui.windows.settings_window import SettingsWindow
 from src.logging_config import logger
@@ -17,13 +17,20 @@ class Tray(QSystemTrayIcon):
 
         # 必须先创建 menu，因为 ProfileCard 需要以 menu 为 parent
         self.menu = SystemTrayMenu("touda_wifi", parent=parent)
-        self.profile = ProfileCard("res/ico/favicon.ico", "<UNK>", "<UNK>@stu.edu.cn",version, parent=self.menu)
-        self.menu.addWidget(self.profile,selectable=False)
+        self.profile = ProfileCard("res/ico/favicon.ico", "未登录校园网", "暂未连接到校园网", version, parent=self.menu)
+        self.menu.addWidget(self.profile, selectable=False)
         self.menu.aboutToShow.connect(self.onMenuShow)
-        self.menu.addAction(Action(text='设置', triggered=self.open_settings))
-        self.menu.addActions([Action(text='退出', triggered=self.quit)])
-        self.activated.connect(self.toggle)
+        self.menu.addSeparator()
 
+        self.actToggleBall = Action(FIF.HIDE, "隐藏悬浮球", triggered=self._toggle_ball_visibility)
+        self.actRefresh = Action(FIF.SYNC, "立即刷新状态", triggered=self._refresh_wifi)
+        self.actSettings = Action(FIF.SETTING, "设置与引导", triggered=lambda: self.open_settings())
+        self.menu.addActions([self.actToggleBall, self.actRefresh, self.actSettings])
+
+        self.menu.addSeparator()
+        self.actQuit = Action(FIF.POWER_BUTTON, "退出程序", triggered=self.quit)
+        self.menu.addAction(self.actQuit)
+        self.activated.connect(self.toggle)
 
         self.setContextMenu(self.menu)
 
@@ -31,18 +38,38 @@ class Tray(QSystemTrayIcon):
         logger.info('托盘创建完毕')
         self._settings_win = None
         self._cleaned_up = False
+
     def onMenuShow(self):
         self.menu.setFocus()
+        self.profile.refresh_theme()
+        parent = self.parent()
+        if parent is not None:
+            hidden = parent.isHidden()
+            self.actToggleBall.setText("显示悬浮球" if hidden else "隐藏悬浮球")
+            self.actToggleBall.setIcon(FIF.VIEW.icon() if hidden else FIF.HIDE.icon())
+
+    def _toggle_ball_visibility(self):
+        parent = self.parent()
+        if parent is not None:
+            parent.setHidden(not parent.isHidden())
+
+    def _refresh_wifi(self):
+        parent = self.parent()
+        timer = getattr(parent, "update_timer", None)
+        if timer is not None:
+            timer.update()
     def toggle(self, reason):
         
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.parent().setHidden(not self.parent().isHidden())
-    def open_settings(self):
+    def open_settings(self, initial_tab: str | None = None):
         # 安全地打开设置窗口：处理已删除的 Qt 对象引用
         win = self._settings_win
         if win is not None:
             try:
                 if win.isVisible():
+                    if initial_tab and hasattr(win, 'navigate_to'):
+                        win.navigate_to(initial_tab)
                     win.raise_()
                     win.activateWindow()
                     return
@@ -55,7 +82,9 @@ class Tray(QSystemTrayIcon):
             # 传入插件管理器与宿主悬浮球，供「插件」页及设置即时生效使用
             host = self.parent()
             pm = getattr(host, 'pm', None)
-            self._settings_win = SettingsWindow(version=self._version, pm=pm, host=host)
+            self._settings_win = SettingsWindow(
+                version=self._version, pm=pm, host=host, initial_tab=initial_tab
+            )
             # 窗口关闭并删除后，自动将引用置空，避免悬空对象
             # 使用弱引用避免 lambda 强捕获 self 导致引用循环
             weak_self = weakref.ref(self)

@@ -292,6 +292,16 @@ if __name__ == "__main__":
         # 静默启动：窗口显示后立即隐藏到系统托盘
         win.setHidden(True)
 
+    # 首次使用且尚未配置校园网账号时，直接打开设置引导界面
+    try:
+        from PySide6.QtCore import QTimer
+        from ui.windows.settings_window import is_first_run_guide_needed
+
+        if is_first_run_guide_needed(CONFIG_DIR) and not silent_start:
+            QTimer.singleShot(0, lambda: win.tray.open_settings("guideInterface"))
+    except Exception:
+        logger.exception("检查首次引导状态异常")
+
     try:
         app.exec()
     finally:

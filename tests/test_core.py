@@ -13,7 +13,15 @@ import pytest
 
 from src.config import CfgParse
 from src.touda import GtoM, encrypt, get_data, get_vpn_url, webvpn, wifi
-from src.update_checker import UpdateInfo, compare_versions, parse_version
+from src.update_checker import (
+    UpdateCheckError,
+    UpdateInfo,
+    _extract_changelog_section,
+    _html_to_markdown,
+    check_for_update,
+    compare_versions,
+    parse_version,
+)
 from src.win_float_ball import _decode_b64
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -168,6 +176,71 @@ def test_version_parsing_and_comparison():
     info = UpdateInfo("v1.5.0.0", "https://example.com", "\n## 更新内容\n- 修复 bug", "2026-01-01")
     assert info.version == "1.5.0.0"
     assert info.summary() == "更新内容"
+
+
+def test_update_checker_falls_back_when_github_api_rate_limited():
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>tag:github.com,2008:Repository/1/v1.9.0.0</id>
+        <updated>2026-12-06T00:00:00Z</updated>
+        <link rel="alternate" type="text/html" href="https://github.com/Tiosa205g/touda_wifi_float/releases/tag/v1.9.0.0"/>
+        <title>v1.9.0.0</title>
+        <content type="html">&lt;h3&gt;新功能&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;多源更新&lt;/strong&gt;&lt;/li&gt;&lt;/ul&gt;</content>
+      </entry>
+    </feed>"""
+
+    def fake_get(url, timeout=None, headers=None, proxies=None):
+        if "releases.atom" in url:
+            return MagicMock(status_code=200, text=atom_xml)
+        if "api.github.com" in url:
+            return MagicMock(status_code=403, text='{"message":"API rate limit exceeded"}')
+        raise ConnectionError("blocked")
+
+    with patch("src.update_checker.requests.get", side_effect=fake_get):
+        info = check_for_update("v1.4.8.0")
+        assert info is not None
+        assert info.tag_name == "v1.9.0.0"
+        assert "多源更新" in info.body
+        assert check_for_update("v1.9.0.0") is None
+
+
+def test_update_checker_jsdelivr_and_proxy_direct_fallback():
+    import requests as req_mod
+
+    changelog = "# 更新日志\n\n## [v1.9.1.0] - 2026-12-06\n- 修复大陆直连检查更新\n\n## [v1.4.8.0] - 2026-12-05\n- 旧版\n"
+
+    def fake_get(url, timeout=None, headers=None, proxies=None):
+        # 模拟系统配了 SOCKS 代理但未装 PySocks，直连重试（proxies 非 None）可命中 jsDelivr
+        if proxies is None:
+            raise req_mod.exceptions.InvalidSchema("Missing dependencies for SOCKS support.")
+        if "data.jsdelivr.com" in url:
+            return MagicMock(
+                status_code=200,
+                json=lambda: {"versions": [{"version": "1.9.1.0"}, {"version": "1.4.8.0"}]},
+            )
+        if "cdn.jsdelivr.net" in url:
+            return MagicMock(status_code=200, text=changelog)
+        raise ConnectionError("unreachable")
+
+    with patch("src.update_checker.requests.get", side_effect=fake_get):
+        info = check_for_update("v1.4.8.0")
+        assert info is not None
+        assert info.tag_name == "v1.9.1.0"
+        assert "修复大陆直连检查更新" in info.body
+
+    # 全部源失败时应抛出 UpdateCheckError
+    with patch("src.update_checker.requests.get", side_effect=req_mod.exceptions.ConnectionError("offline")):
+        with pytest.raises(UpdateCheckError):
+            check_for_update("v1.4.8.0")
+
+
+def test_update_html_and_changelog_helpers():
+    md = _html_to_markdown("<h2>[v1.5]</h2><ul><li><strong>A</strong> &amp; B</li></ul>")
+    assert "## [v1.5]" in md
+    assert "- **A** & B" in md
+    sec = _extract_changelog_section("## [v1.5.0] - 2026\n- item1\n## [v1.4.0]\n- old", "v1.5.0")
+    assert sec == "- item1"
 
 
 # ── 版本号单一来源一致性 ──
