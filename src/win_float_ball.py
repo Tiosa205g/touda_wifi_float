@@ -4,11 +4,12 @@ import webbrowser
 import base64
 from functools import partial
 from typing import Optional
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, QTimer, Slot
-from PySide6.QtGui import QCursor, QGuiApplication, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QSize, QTimer, Slot
+from PySide6.QtGui import QCursor, QGuiApplication, QMouseEvent, Qt
 from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import RoundMenu, Action
+from qfluentwidgets import RoundMenu, Action, MenuAnimationType
 from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets.common.screen import getCurrentScreenGeometry
 from ui.float_ball import UI_FloatBall
 from ui.skins import list_skins, reload_custom_skins
 from ui.skins.base import format_remaining_quota
@@ -42,24 +43,342 @@ def _parse_bool(val, default: bool = False) -> bool:
 
 
 class MyRoundMenu(RoundMenu):
-    # 重写方法：点击有子菜单的项时在右侧展开子菜单
+    """支持点击展开且多级子菜单自动避开屏幕边缘的圆角菜单。"""
+
+    def __init__(self, title="", parent=None):
+        super().__init__(title, parent)
+        self._expand_left = False
+        self._aim_anchor: Optional[QPoint] = None
+        self._leave_timer = QTimer(self)
+        self._leave_timer.setSingleShot(True)
+        self._leave_timer.timeout.connect(self._on_leave_timeout)
+        # 缩短悬停展开延迟（默认 400ms 偏慢），滑动切换子菜单更跟手
+        self.timer.setInterval(160)
+
+    def sizeHint(self) -> QSize:
+        # QMenu.sizeHint() 仅统计原生 QAction，对于仅含子菜单的菜单（如“插件”）会返回 (-1, -1)
+        self.adjustSize()
+        return self.size()
+
+    def _stop_ani(self):
+        if self.aniManager is None:
+            return
+        grp = getattr(self.aniManager, "aniGroup", None)
+        if grp is not None:
+            grp.stop()
+        ani_obj = getattr(self.aniManager, "ani", None)
+        if ani_obj is not None:
+            ani_obj.stop()
+
+    def exec(self, pos, ani=True, aniType=MenuAnimationType.FADE_IN_DROP_DOWN):
+        # PySide6 中 QMenu 子类的子类若不显式声明 exec，会回退调用阻塞式的 C++ QMenu.exec
+        self._stop_ani()
+        self.adjustSize()
+        if not ani:
+            aniType = MenuAnimationType.NONE
+        if aniType == MenuAnimationType.NONE:
+            self.clearMask()
+            self.setWindowOpacity(1.0)
+        screen_rect = self._screen_rect_for_point(pos)
+        clamped_pos = self._clamp_menu_pos(pos, screen_rect=screen_rect)
+        if not self.isSubMenu:
+            self._expand_left = False
+        result = super().exec(clamped_pos, ani, aniType)
+        # 若跨屏调用导致库内 MenuAnimationManager 按光标所在屏错误钳制，矫正到目标屏位置
+        m = self.layout().contentsMargins()
+        target_pos = QPoint(clamped_pos.x() - m.left(), clamped_pos.y() - 4)
+        if aniType == MenuAnimationType.NONE:
+            if self.pos() != target_pos:
+                self.move(target_pos)
+        elif (
+            aniType in (MenuAnimationType.DROP_DOWN, MenuAnimationType.FADE_IN_DROP_DOWN)
+            and self.aniManager is not None
+        ):
+            ani_obj = getattr(self.aniManager, "ani", None)
+            if ani_obj is not None and ani_obj.endValue() != target_pos:
+                grp = getattr(self.aniManager, "aniGroup", None)
+                offset_y = 8 if aniType == MenuAnimationType.FADE_IN_DROP_DOWN else int((self.height() + 5) / 2)
+                if grp is not None:
+                    grp.stop()
+                    ani_obj.setStartValue(target_pos - QPoint(0, offset_y))
+                    ani_obj.setEndValue(target_pos)
+                    grp.start()
+                else:
+                    ani_obj.stop()
+                    ani_obj.setStartValue(target_pos - QPoint(0, offset_y))
+                    ani_obj.setEndValue(target_pos)
+                    ani_obj.start()
+        return result
+
+    def _screen_rect_for_point(self, pos: QPoint) -> QRect:
+        screen = QGuiApplication.screenAt(pos)
+        if screen is not None:
+            return screen.availableGeometry()
+        if self.parentMenu is not None and self.parentMenu.isVisible():
+            center = self.parentMenu.view.mapToGlobal(self.parentMenu.view.rect().center())
+            screen = QGuiApplication.screenAt(center)
+            if screen is not None:
+                return screen.availableGeometry()
+        return getCurrentScreenGeometry()
+
+    def _clamp_menu_pos(self, pos: QPoint, screen_rect: Optional[QRect] = None) -> QPoint:
+        """将传入 exec 的坐标钳制在可用屏幕内，确保四周边缘均不越界。"""
+        if screen_rect is None:
+            screen_rect = self._screen_rect_for_point(pos)
+        m = self.layout().contentsMargins()
+        min_x = screen_rect.left()
+        max_x = max(min_x, screen_rect.right() - self.width() - 5 + m.left())
+        min_y = screen_rect.top() + 4 - m.top()
+        max_y = max(min_y, screen_rect.bottom() - self.height() + 14)
+        return QPoint(
+            max(min_x, min(pos.x(), max_x)),
+            max(min_y, min(pos.y(), max_y)),
+        )
+
+    def _final_pos(self) -> QPoint:
+        """返回菜单弹出动画结束后的全局坐标（动画未运行时即当前 pos）。"""
+        if self.aniManager is not None:
+            ani = getattr(self.aniManager, "ani", None)
+            if ani is not None and ani.state() == QPropertyAnimation.Running:
+                end_val = ani.endValue()
+                if isinstance(end_val, QPoint):
+                    return end_val
+        return self.pos()
+
+    def _compute_submenu_pos(self, item) -> tuple[QPoint, bool]:
+        """计算子菜单弹出位置及展开方向，多级菜单在屏幕边缘时自动向有空间一侧避让。"""
+        sub_menu = item.data(Qt.UserRole)
+        sub_menu.adjustSize()
+
+        delta = self._final_pos() - self.pos()
+        parent_view_top_left = self.view.mapToGlobal(QPoint(0, 0)) + delta
+        parent_view_rect = QRect(parent_view_top_left, self.view.size())
+        screen_rect = self._screen_rect_for_point(parent_view_rect.center())
+
+        w = self.view.itemWidget(item)
+        if w is not None:
+            item_top_y = w.mapToGlobal(QPoint(0, 0)).y() + delta.y()
+        else:
+            item_top_y = (
+                self.view.viewport().mapToGlobal(self.view.visualItemRect(item).topLeft()).y()
+                + delta.y()
+            )
+
+        gap = 5
+        sub_margins = sub_menu.layout().contentsMargins()
+        sub_view_w = sub_menu.view.width()
+        sub_w = sub_menu.width()
+
+        right_x = parent_view_rect.right() + 1 + gap
+        max_right_x = screen_rect.right() - sub_w - 5 + sub_margins.left()
+        right_fits = (right_x >= screen_rect.left()) and (right_x <= max_right_x)
+
+        left_x = parent_view_rect.left() - gap - sub_view_w
+        left_fits = (left_x >= screen_rect.left()) and (left_x <= max_right_x)
+
+        prefer_left = bool(getattr(self, "_expand_left", False))
+        candidates = (
+            ((left_x, True, left_fits), (right_x, False, right_fits))
+            if prefer_left
+            else ((right_x, False, right_fits), (left_x, True, left_fits))
+        )
+        chosen = next(((cx, is_left) for cx, is_left, fits in candidates if fits), None)
+        if chosen is not None:
+            x, expand_left = chosen
+        else:
+            avail_left = parent_view_rect.left() - screen_rect.left()
+            avail_right = screen_rect.right() - parent_view_rect.right()
+            if avail_left > avail_right or (prefer_left and avail_left == avail_right):
+                x, expand_left = screen_rect.left(), True
+            else:
+                x, expand_left = max(screen_rect.left(), max_right_x), False
+
+        view_pad_top = sub_menu.view.viewportMargins().top()
+        ideal_y = item_top_y - view_pad_top + 4 - sub_margins.top()
+        pos = sub_menu._clamp_menu_pos(QPoint(x, ideal_y), screen_rect=screen_rect)
+        return pos, expand_left
+
+    def _popup_submenu(self, item, *, ani: Optional[bool] = None):
+        sub_menu = item.data(Qt.UserRole)
+        if not isinstance(sub_menu, RoundMenu) or not sub_menu.isEnabled():
+            return
+        if ani is None:
+            ani = (
+                self.aniManager is None
+                or type(self.aniManager).__name__ != "DummyMenuAnimationManager"
+            )
+        for other in self._subMenus:
+            if other is not sub_menu and other.isVisible():
+                other._hideMenu(False)
+        pos, expand_left = self._compute_submenu_pos(item)
+        if isinstance(sub_menu, MyRoundMenu):
+            sub_menu._expand_left = expand_left
+            sub_menu._leave_timer.stop()
+            cursor = QCursor.pos()
+            pview_rect = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size())
+            sub_menu._aim_anchor = (
+                cursor if pview_rect.contains(cursor) else pview_rect.center()
+            )
+        sub_menu.exec(pos, ani=ani)
+
     def _onItemClicked(self, item):
         super()._onItemClicked(item)
         action = item.data(Qt.UserRole)
         if action in self._subMenus and action.isEnabled():
-            pos = self.mapToGlobal(QPoint(self.width() - 25, 30))
-            action.exec(pos)
+            self.timer.stop()
+            self.lastHoverItem = item
+            self.lastHoverSubMenuItem = item
+            if not action.isVisible():
+                self._popup_submenu(item)
+
+    def _onShowMenuTimeOut(self):
+        if (
+            self.lastHoverSubMenuItem is None
+            or self.lastHoverItem is not self.lastHoverSubMenuItem
+        ):
+            return
+        item = self.lastHoverSubMenuItem
+        w = self.view.itemWidget(item)
+        if w is None or w.menu.parentMenu is None or w.menu.parentMenu.isHidden():
+            return
+        if not w.menu.isVisible():
+            self._popup_submenu(item)
+
+    def _contains_in_ancestors(self, global_pos: QPoint) -> bool:
+        menu = self.parentMenu
+        while menu is not None:
+            if menu.isVisible() and menu.geometry().contains(global_pos):
+                return True
+            menu = getattr(menu, "parentMenu", None)
+        return False
+
+    def _trigger_item_rect(self) -> QRect:
+        """返回触发当前子菜单的父菜单项矩形（横向拉满父菜单可视区域，消除内边距缝隙）。"""
+        pview = self.parentMenu.view
+        vp_origin = pview.viewport().mapToGlobal(QPoint(0, 0))
+        rect = pview.visualItemRect(self.menuItem).translated(vp_origin)
+        parent_view_rect = QRect(pview.mapToGlobal(QPoint(0, 0)), pview.size())
+        rect.setLeft(parent_view_rect.left())
+        rect.setRight(parent_view_rect.right())
+        return rect
+
+    @staticmethod
+    def _point_in_triangle(pt: QPoint, a: QPoint, b: QPoint, c: QPoint) -> bool:
+        def _cross(p1: QPoint, p2: QPoint, p3: QPoint) -> int:
+            return (p1.x() - p3.x()) * (p2.y() - p3.y()) - (p2.x() - p3.x()) * (p1.y() - p3.y())
+
+        d1 = _cross(pt, a, b)
+        d2 = _cross(pt, b, c)
+        d3 = _cross(pt, c, a)
+        return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
+
+    def _onItemEntered(self, item):
+        super()._onItemEntered(item)
+        if not isinstance(item.data(Qt.UserRole), RoundMenu):
+            self.timer.stop()
+
+    def _is_in_safe_triangle(
+        self, pos: QPoint, self_view_rect: QRect, parent_view_rect: QRect
+    ) -> bool:
+        if self._aim_anchor is None:
+            return False
+        m = self.layout().contentsMargins()
+        final_view_rect = QRect(self._final_pos() + QPoint(m.left(), m.top()), self.view.size())
+        target_rect = self_view_rect.united(final_view_rect)
+        is_left = target_rect.center().x() < parent_view_rect.center().x()
+        edge_x = target_rect.right() if is_left else target_rect.left()
+        # 锚点略向反方向回退 4px，避免对角线像素阶梯抖动误退出三角区
+        anchor = QPoint(self._aim_anchor.x() + (4 if is_left else -4), self._aim_anchor.y())
+        pad = 12
+        return self._point_in_triangle(
+            pos,
+            anchor,
+            QPoint(edge_x, target_rect.top() - pad),
+            QPoint(edge_x, target_rect.bottom() + pad),
+        )
+
+    def _on_leave_timeout(self):
+        if not self.isVisible() or not self.isSubMenu or self.parentMenu is None:
+            return
+        cursor = QCursor.pos()
+        self_view_rect = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size())
+        if self_view_rect.contains(cursor):
+            return
+        if self.menuItem is not None and self._trigger_item_rect().contains(cursor):
+            return
+        self.parentMenu.view.clearSelection()
+        self._hideMenu(False)
+
+    def enterEvent(self, e):
+        self._leave_timer.stop()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.timer.stop()
+        self.lastHoverItem = None
+        super().leaveEvent(e)
+
+    def hideEvent(self, e):
+        self._leave_timer.stop()
+        self.timer.stop()
+        self._stop_ani()
+        super().hideEvent(e)
 
     def mousePressEvent(self, e):
-        rect = self.geometry()
-        rect.setX(rect.x() - self.width())
         w = self.childAt(e.position().toPoint())
-        if (
-            (w is not self.view)
-            and (not self.view.isAncestorOf(w))
-            and (not rect.contains(e.globalPosition().toPoint()))
-        ):
-            self._hideMenu(True)
+        if (w is self.view) or self.view.isAncestorOf(w):
+            return
+        global_pos = e.globalPosition().toPoint()
+        if self._contains_in_ancestors(global_pos):
+            if self.isSubMenu and self.parentMenu is not None and self.menuItem is not None:
+                if not self._trigger_item_rect().contains(global_pos):
+                    self._hideMenu(False)
+            return
+        self._hideMenu(True)
+
+    def mouseMoveEvent(self, e):
+        if not self.isSubMenu or self.parentMenu is None or self.menuItem is None:
+            return
+        pos = e.globalPosition().toPoint()
+        view = self.parentMenu.view
+        parent_view_rect = QRect(view.mapToGlobal(QPoint(0, 0)), view.size())
+        self_view_rect = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size())
+        item_rect = self._trigger_item_rect()
+
+        if self_view_rect.contains(pos) or item_rect.contains(pos):
+            self._leave_timer.stop()
+            self._aim_anchor = pos
+            return
+
+        if parent_view_rect.contains(pos):
+            # 沿对角线向子菜单移动时保留安全三角缓冲；垂直滑动到其他父菜单项时立即切换
+            if self._is_in_safe_triangle(pos, self_view_rect, parent_view_rect):
+                if not self._leave_timer.isActive():
+                    self._leave_timer.start(220)
+                return
+
+            self._leave_timer.stop()
+            parent = self.parentMenu
+            view.clearSelection()
+            self._hideMenu(False)
+            vp_pos = view.viewport().mapFromGlobal(pos)
+            QApplication.sendEvent(
+                view.viewport(),
+                QMouseEvent(
+                    QEvent.Type.MouseMove,
+                    vp_pos,
+                    pos,
+                    Qt.NoButton,
+                    Qt.NoButton,
+                    Qt.NoModifier,
+                ),
+            )
+            next_item = view.itemAt(vp_pos)
+            if next_item is not None and parent.lastHoverItem is not next_item:
+                parent._onItemEntered(next_item)
+            return
+
+        self._leave_timer.stop()
 
 
 class FloatBall(QWidget):

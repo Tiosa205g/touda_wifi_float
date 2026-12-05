@@ -339,3 +339,207 @@ def test_settings_window_skin_and_edge_snap_live_apply(qapp):
 
             win.close()
             qapp.processEvents()
+
+
+def _menu_view_rect(menu) -> QRect:
+    m = menu.layout().contentsMargins()
+    return QRect(menu._final_pos() + QPoint(m.left(), m.top()), menu.view.size())
+
+
+def test_my_round_menu_multilevel_avoids_all_screen_edges(qapp):
+    from qfluentwidgets import Action
+    from qfluentwidgets.common.screen import getCurrentScreenGeometry
+    from src.win_float_ball import MyRoundMenu
+
+    screen = getCurrentScreenGeometry()
+
+    root = MyRoundMenu()
+    plugin_menu = MyRoundMenu("插件", parent=root)
+    oa_menu = MyRoundMenu("OA查看", parent=plugin_menu)
+    for i in range(5):
+        oa_menu.addAction(Action(f"OA 较长功能项 {i}"))
+    bili_menu = MyRoundMenu("bilibili", parent=plugin_menu)
+    for i in range(4):
+        bili_menu.addAction(Action(f"B站 功能 {i}"))
+    plugin_menu.addMenu(oa_menu)
+    plugin_menu.addMenu(bili_menu)
+
+    root.addMenu(plugin_menu)
+    root.addAction(Action("立即更新状态"))
+    root.addAction(Action("隐藏"))
+
+    # 纯子菜单容器（如“插件”）sizeHint 必须为有效真实尺寸而非 (-1, -1)
+    assert plugin_menu.sizeHint() == plugin_menu.size()
+    assert plugin_menu.sizeHint().width() > 50
+    assert plugin_menu.sizeHint().height() > 50
+
+    # 1. 右下角：点击打开多级菜单（根 -> 插件 -> OA查看）均须避开右/下边缘且互不遮挡
+    root.exec(QPoint(screen.right() - 10, screen.bottom() - 10), ani=False)
+    root_rect = _menu_view_rect(root)
+    assert screen.contains(root_rect)
+
+    plugin_item = root.view.item(0)
+    root._onItemClicked(plugin_item)
+    plugin_rect = _menu_view_rect(plugin_menu)
+    assert screen.contains(plugin_rect)
+    assert not plugin_rect.intersects(root_rect)
+    assert plugin_menu._expand_left is True
+
+    # 3级子菜单通过悬停超时展开，应延续向左级联，不回弹覆盖 root
+    oa_item = plugin_menu.view.item(0)
+    plugin_menu.lastHoverItem = oa_item
+    plugin_menu.lastHoverSubMenuItem = oa_item
+    plugin_menu._onShowMenuTimeOut()
+    oa_rect = _menu_view_rect(oa_menu)
+    assert screen.contains(oa_rect)
+    assert not oa_rect.intersects(plugin_rect)
+    assert not oa_rect.intersects(root_rect)
+    assert oa_menu._expand_left is True
+    root.close()
+
+    # 2. 右上角 & 左下角 & 左上角均不越界
+    for corner in (
+        QPoint(screen.right() - 5, screen.top() + 2),
+        QPoint(screen.left() + 2, screen.bottom() - 5),
+        QPoint(screen.left() - 10, screen.top() - 10),
+    ):
+        root.exec(corner, ani=False)
+        r_rect = _menu_view_rect(root)
+        assert screen.contains(r_rect)
+        root._onItemClicked(plugin_item)
+        p_rect = _menu_view_rect(plugin_menu)
+        assert screen.contains(p_rect)
+        assert not p_rect.intersects(r_rect)
+        plugin_menu._onItemClicked(oa_item)
+        o_rect = _menu_view_rect(oa_menu)
+        assert screen.contains(o_rect)
+        assert not o_rect.intersects(p_rect)
+        root.close()
+
+
+def test_my_round_menu_mouse_press_respects_left_expanded_parent(qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QMouseEvent
+    from qfluentwidgets import Action
+    from qfluentwidgets.common.screen import getCurrentScreenGeometry
+    from src.win_float_ball import MyRoundMenu
+
+    screen = getCurrentScreenGeometry()
+    root = MyRoundMenu()
+    plugin_menu = MyRoundMenu("插件", parent=root)
+    sub = MyRoundMenu("测试插件", parent=plugin_menu)
+    sub.addAction(Action("功能1"))
+    plugin_menu.addMenu(sub)
+    root.addMenu(plugin_menu)
+    root.addAction(Action("隐藏"))
+
+    # 右侧打开，使 plugin_menu 向左展开（此时 root 在 plugin_menu 右侧）
+    root.exec(QPoint(screen.right() - 10, screen.top() + 100), ani=False)
+    plugin_item = root.view.item(0)
+    root._onItemClicked(plugin_item)
+    assert plugin_menu.isVisible()
+    assert plugin_menu._expand_left is True
+
+    # 点击 root 上的触发项，不应错误关闭整个菜单
+    pview = root.view
+    item_center_global = pview.viewport().mapToGlobal(pview.visualItemRect(plugin_item).center())
+    local_pos = plugin_menu.mapFromGlobal(item_center_global)
+    ev_inside_parent = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        local_pos,
+        item_center_global,
+        Qt.LeftButton,
+        Qt.LeftButton,
+        Qt.NoModifier,
+    )
+    plugin_menu.mousePressEvent(ev_inside_parent)
+    assert root.isVisible()
+    assert plugin_menu.isVisible()
+
+    # 点击所有菜单外部区域时，子菜单与父菜单均应关闭
+    outside_global = QPoint(screen.left() + 5, screen.top() + 5)
+    ev_outside = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        plugin_menu.mapFromGlobal(outside_global),
+        outside_global,
+        Qt.LeftButton,
+        Qt.LeftButton,
+        Qt.NoModifier,
+    )
+    plugin_menu.mousePressEvent(ev_outside)
+    qapp.processEvents()
+    assert not plugin_menu.isVisible()
+    assert not root.isVisible()
+
+
+def test_my_round_menu_mouse_move_allows_crossing_to_submenu(qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QMouseEvent
+    from qfluentwidgets import Action
+    from src.win_float_ball import MyRoundMenu
+
+    root = MyRoundMenu()
+    plugin_menu = MyRoundMenu("插件", parent=root)
+    for i in range(5):
+        plugin_menu.addAction(Action(f"功能 {i}"))
+    webvpn_menu = MyRoundMenu("webvpn相关", parent=root)
+    webvpn_menu.addAction(Action("一键登录"))
+    root.addMenu(plugin_menu)
+    root.addMenu(webvpn_menu)
+    root.addAction(Action("隐藏"))
+
+    root.exec(QPoint(100, 100), ani=False)
+    plugin_item = root.view.item(0)
+    webvpn_item = root.view.item(1)
+    root._onItemClicked(plugin_item)
+    assert plugin_menu.isVisible()
+
+    pview = root.view
+    parent_view_rect = QRect(pview.mapToGlobal(QPoint(0, 0)), pview.size())
+    sub_view_rect = _menu_view_rect(plugin_menu)
+    trigger_rect = plugin_menu._trigger_item_rect()
+
+    def _send_move(global_pt: QPoint):
+        ev = QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            plugin_menu.mapFromGlobal(global_pt),
+            global_pt,
+            Qt.NoButton,
+            Qt.NoButton,
+            Qt.NoModifier,
+        )
+        plugin_menu.mouseMoveEvent(ev)
+
+    # 1. 横向穿过父菜单右侧内边距边缘及菜单间隙，子菜单不得消失
+    for gx in range(trigger_rect.center().x(), sub_view_rect.center().x() + 1, 2):
+        _send_move(QPoint(gx, trigger_rect.center().y()))
+        assert plugin_menu.isVisible()
+        assert not plugin_menu._leave_timer.isActive()
+
+    # 2. 沿对角线经过父菜单下一行（安全三角内）移向子菜单，在抵达子菜单后即使触发超时也不得关闭
+    plugin_menu._aim_anchor = trigger_rect.center()
+    diag_pt = QPoint(parent_view_rect.right() - 4, trigger_rect.bottom() + 6)
+    _send_move(diag_pt)
+    assert plugin_menu.isVisible()
+    assert plugin_menu._leave_timer.interval() == 220
+    with patch("src.win_float_ball.QCursor.pos", return_value=sub_view_rect.center()):
+        plugin_menu._on_leave_timeout()
+    assert plugin_menu.isVisible()
+
+    # 3. 鼠标垂直滑动到父菜单另一子菜单项（三角外），应立即收起旧子菜单并立即响应新项悬停
+    other_item_pt = QPoint(
+        parent_view_rect.left() + 12,
+        pview.viewport().mapToGlobal(pview.visualItemRect(webvpn_item).center()).y(),
+    )
+    _send_move(other_item_pt)
+    assert not plugin_menu.isVisible()
+    assert root.isVisible()
+    assert root.lastHoverItem is webvpn_item
+    assert root.timer.isActive()
+
+    # 4. 离开根菜单后应停止悬停定时，避免幽灵弹出
+    from PySide6.QtCore import QEvent
+
+    root.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert not root.timer.isActive()
+    root.close()
