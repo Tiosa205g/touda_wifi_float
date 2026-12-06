@@ -1,10 +1,11 @@
 import logging
 import os
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import pyotp
 import requests
 import re
+from bs4 import BeautifulSoup
 
 from PySide6.QtCore import Signal, QObject, QThread, Qt
 from PySide6.QtWidgets import QApplication
@@ -465,6 +466,71 @@ def GtoM(b) -> str:
         return "0.0"
 
 
+NETMS_FLUX_URL = "https://netms.stu.edu.cn/wlfw/netpayBuyOrder.aspx"
+_QUOTA_TOKEN_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([GMK](?:i?B)?)?\s*$", re.IGNORECASE)
+_UNIT_PREFIX_RE = re.compile(r"^\s*([GMK](?:i?B)?)", re.IGNORECASE)
+
+
+def _quota_text_to_mb(raw_text: str, next_text: str = "") -> float | None:
+    """将流量数值与单位文本转为 MiB，未带单位时默认按 M 处理。"""
+    m = _QUOTA_TOKEN_RE.match(raw_text or "")
+    if not m:
+        return None
+    num, unit = m.group(1), m.group(2)
+    if not unit and next_text:
+        um = _UNIT_PREFIX_RE.match(next_text)
+        if um:
+            unit = um.group(1)
+    return float(GtoM(f"{num}{unit or 'M'}"))
+
+
+def parse_netms_flux(html: str) -> tuple[float, float] | None:
+    """解析 netms.stu.edu.cn/wlfw/netpayBuyOrder.aspx 页面中的流量信息。
+
+    注意：该页面展示的总流量实际只有真实总流量的一半，返回前需乘以 2。
+    Returns:
+        (total_mb, used_mb) 或解析失败时返回 None。
+    """
+    if not html:
+        return None
+
+    soup = BeautifulSoup(html, "lxml")
+
+    zll_el = soup.find(id="ctl00_Main_Label_zll") or soup.find(id="ctl00_Main_Label_zll_y")
+    yll_el = soup.find(id="ctl00_Main_Label_yll") or soup.find(id="ctl00_Main_Label_yll_y")
+
+    total_raw: float | None = None
+    used_mb: float | None = None
+
+    if zll_el is not None and yll_el is not None:
+        zll_next = zll_el.next_sibling if isinstance(zll_el.next_sibling, str) else ""
+        yll_next = yll_el.next_sibling if isinstance(yll_el.next_sibling, str) else ""
+        total_raw = _quota_text_to_mb(zll_el.get_text(strip=True), zll_next)
+        used_mb = _quota_text_to_mb(yll_el.get_text(strip=True), yll_next)
+
+    if total_raw is None or used_mb is None:
+        plain = soup.get_text(" ", strip=True)
+        total_match = re.search(
+            r"(?:总流量是|whole date of today is)\s*(\d+(?:\.\d+)?)\s*([GMK](?:i?B)?)?",
+            plain,
+            re.IGNORECASE,
+        )
+        used_match = re.search(
+            r"(?:已用流量是|already used)\s*(\d+(?:\.\d+)?)\s*([GMK](?:i?B)?)?",
+            plain,
+            re.IGNORECASE,
+        )
+        if total_match and used_match:
+            total_raw = float(GtoM(f"{total_match.group(1)}{total_match.group(2) or 'M'}"))
+            used_mb = float(GtoM(f"{used_match.group(1)}{used_match.group(2) or 'M'}"))
+
+    if total_raw is None or used_mb is None or total_raw <= 0 or used_mb < 0:
+        return None
+
+    # 页面显示的总流量为实际值的一半
+    return total_raw * 2.0, used_mb
+
+
 def get_data(put) -> tuple[float, float, str]:
     """
     根据流量请求包，分割流量数据
@@ -588,6 +654,7 @@ class wifi(QObject):
 
         # 可重入锁：串行化轮询线程/切换账号线程/启动登录线程对 session 的并发访问
         self._lock = threading.RLock()
+        self._netms_cred: tuple[str, str] | None = None
 
         self.session = requests.Session()
         self.session.trust_env = True
@@ -707,6 +774,84 @@ class wifi(QObject):
         with self._lock:
             return self._get_state()
 
+    def _clear_netms_cookies(self):
+        """清理 SSO 与 netms 域名的旧会话 Cookie，保留校园网认证门户 Cookie"""
+        for cookie in list(self.session.cookies):
+            domain = (cookie.domain or "").lower().lstrip(".")
+            if domain in ("sso.stu.edu.cn", "netms.stu.edu.cn", "stu.edu.cn"):
+                try:
+                    self.session.cookies.clear(
+                        domain=cookie.domain, path=cookie.path, name=cookie.name
+                    )
+                except KeyError:
+                    pass
+
+    def _fetch_netms_flux(self) -> tuple[float, float] | None:
+        """兜底从 netms.stu.edu.cn/wlfw/netpayBuyOrder.aspx 获取流量数据（必要时自动完成 SSO 登录）"""
+        current_cred = (self.name, self.password)
+        if self._netms_cred != current_cred:
+            self._clear_netms_cookies()
+            self._netms_cred = current_cred
+
+        try:
+            r = self.session.get(
+                NETMS_FLUX_URL,
+                headers={"User-Agent": self.header["User-Agent"]},
+                timeout=(3, 7),
+                allow_redirects=True,
+            )
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"访问 netms 流量页面失败: {e}")
+            return None
+
+        if r.status_code == 200:
+            parsed = parse_netms_flux(r.text)
+            if parsed is not None:
+                return parsed
+
+        # 未登录 netms 时会跳转到 sso.stu.edu.cn，尝试提交 CAS 登录表单
+        if not self.name or not self.password:
+            return None
+
+        soup = BeautifulSoup(r.text, "lxml")
+        form = soup.find("form", id="fm1")
+        if form is None:
+            logger.warning("netms 流量页面未返回有效数据且未找到 SSO 登录表单")
+            return None
+
+        action = form.get("action") or r.url or NETMS_FLUX_URL
+        login_url = urljoin(r.url or "https://sso.stu.edu.cn/login", action)
+        payload = {
+            inp["name"]: inp.get("value", "")
+            for inp in form.find_all("input")
+            if inp.get("name")
+        }
+        sso_user = self.name.strip().lower()
+        if "@stu.edu.cn" in sso_user:
+            sso_user = sso_user.split("@stu.edu.cn", 1)[0]
+        payload["username"] = sso_user
+        payload["password"] = self.password
+
+        try:
+            r2 = self.session.post(
+                login_url,
+                headers=self.header,
+                data=payload,
+                timeout=(3, 7),
+                allow_redirects=True,
+            )
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"SSO 登录 netms 失败: {e}")
+            return None
+
+        if r2.status_code == 200:
+            parsed = parse_netms_flux(r2.text)
+            if parsed is not None:
+                return parsed
+
+        logger.warning("从 netms 获取流量失败，可能 SSO 登录未通过或页面结构变更")
+        return None
+
     def _get_state(self) -> state:
         state = self.state()
 
@@ -745,6 +890,10 @@ class wifi(QObject):
                 state.total = 0
                 state.used = 0
                 state.name = self.name
+                logger.info("登录页返回“请求剩余流量时出错”，尝试从 netms 获取流量")
+                fallback = self._fetch_netms_flux()
+                if fallback is not None:
+                    state.total, state.used = fallback
             else:
                 state.total, state.used, parsed_name = get_data(ret)
                 state.state = "已登录"
@@ -752,6 +901,11 @@ class wifi(QObject):
                 if parsed_name and parsed_name != "<UNK>":
                     self.name = parsed_name
                 state.name = self.name
+                if state.total <= 0:
+                    logger.info("登录页未能解析到总流量，尝试从 netms 获取流量")
+                    fallback = self._fetch_netms_flux()
+                    if fallback is not None:
+                        state.total, state.used = fallback
         else:
             state.state = "未登录"
             state.total = 0

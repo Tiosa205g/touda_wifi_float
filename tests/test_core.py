@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.config import CfgParse
-from src.touda import GtoM, encrypt, get_data, get_vpn_url, webvpn, wifi
+from src.touda import GtoM, encrypt, get_data, get_vpn_url, parse_netms_flux, webvpn, wifi
 from src.update_checker import (
     UpdateCheckError,
     UpdateInfo,
@@ -151,6 +151,117 @@ def test_wifi_login_uses_dict_for_special_chars():
     assert isinstance(captured[-1], dict)
     assert captured[-1]["userName"] == "user&1=2"
     assert captured[-1]["pwd"] == "p&w=d+1%2#3"
+
+
+def test_parse_netms_flux_doubles_total_and_handles_variants():
+    netms_html = """
+    <div class="col-md-6">
+        <p>
+            你当天可以用总流量是
+            <span id="ctl00_Main_Label_zll">2000</span>
+            M，
+            已用流量是
+            <span id="ctl00_Main_Label_yll">468</span>
+            M
+        </p>
+    </div>
+    """
+    assert parse_netms_flux(netms_html) == (4000.0, 468.0)
+
+    gb_html = (
+        '<p>你当天可以用总流量是 <span id="ctl00_Main_Label_zll">2</span> G，'
+        '已用流量是 <span id="ctl00_Main_Label_yll">512</span> M</p>'
+    )
+    assert parse_netms_flux(gb_html) == (4096.0, 512.0)
+
+    text_only_html = "<p>The whole date of today is 1500 M, and you have already used 250 M</p>"
+    assert parse_netms_flux(text_only_html) == (3000.0, 250.0)
+
+    assert parse_netms_flux("<html>no quota</html>") is None
+    assert parse_netms_flux("") is None
+
+
+def test_wifi_get_state_falls_back_to_netms_on_userflux_error():
+    w = wifi("24TestUser@stu.edu.cn", "secret_pwd")
+    sso_html = """
+    <form id="fm1" action="/login;jsessionid=ABC?service=https://netms.stu.edu.cn/wlfw/netpayBuyOrder.aspx" method="post">
+        <input id="username" name="username" type="text" value="" />
+        <input id="password" name="password" type="password" value="" />
+        <input type="hidden" name="lt" value="LT-123" />
+        <input type="hidden" name="execution" value="e1s1" />
+        <input type="hidden" name="_eventId" value="submit" />
+    </form>
+    """
+    netms_html = (
+        '<p>你当天可以用总流量是 <span id="ctl00_Main_Label_zll">2000</span> M，'
+        '已用流量是 <span id="ctl00_Main_Label_yll">468</span> M</p>'
+    )
+    post_calls = []
+
+    def fake_post(url, headers=None, data=None, timeout=None, allow_redirects=True):
+        post_calls.append((url, data))
+        if "userflux" in url:
+            return MagicMock(status_code=200, content="请求剩余流量时出错".encode("utf-8"))
+        if "sso.stu.edu.cn" in url:
+            return MagicMock(status_code=200, text=netms_html)
+        raise AssertionError(f"unexpected POST {url}")
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=True):
+        return MagicMock(
+            status_code=200,
+            url="https://sso.stu.edu.cn/login?service=https://netms.stu.edu.cn/wlfw/netpayBuyOrder.aspx",
+            text=sso_html,
+        )
+
+    with patch.object(w.session, "post", side_effect=fake_post), patch.object(
+        w.session, "get", side_effect=fake_get
+    ):
+        st = w.getState()
+
+    assert st.state == "已登录"
+    assert st.total == 4000.0
+    assert st.used == 468.0
+    sso_posts = [d for u, d in post_calls if "sso.stu.edu.cn" in u]
+    assert len(sso_posts) == 1
+    assert sso_posts[0]["username"] == "24testuser"
+    assert sso_posts[0]["password"] == "secret_pwd"
+    assert sso_posts[0]["lt"] == "LT-123"
+
+
+def test_wifi_get_state_falls_back_when_total_zero_and_clears_sso_cookies_on_switch():
+    w = wifi("user_a", "pwd_a")
+    w.session.cookies.set("PORTAL", "1", domain="a.stu.edu.cn")
+    w.session.cookies.set("CASTGC", "tgt", domain=".stu.edu.cn")
+    w.session.cookies.set("ASP.NET_SessionId", "sid", domain="netms.stu.edu.cn")
+
+    netms_html = (
+        '<p>你当天可以用总流量是 <span id="ctl00_Main_Label_zll">2000</span> M，'
+        '已用流量是 <span id="ctl00_Main_Label_yll">100</span> M</p>'
+    )
+
+    def fake_post(url, headers=None, data=None, timeout=None, allow_redirects=True):
+        if "userflux" in url:
+            return MagicMock(status_code=200, content=b"<tr> <td>\xe7\x94\xa8\xe6\x88\xb7\xe5\x90\x8d</td> <td>user_a</td>")
+        raise AssertionError(f"unexpected POST {url}")
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=True):
+        return MagicMock(status_code=200, url=url, text=netms_html)
+
+    with patch.object(w.session, "post", side_effect=fake_post), patch.object(
+        w.session, "get", side_effect=fake_get
+    ):
+        st = w.getState()
+        assert (st.state, st.total, st.used) == ("已登录", 4000.0, 100.0)
+
+        # 切换账号后应清理旧 SSO/netms Cookie，但保留 a.stu.edu.cn Cookie
+        w.name = "user_b"
+        w.password = "pwd_b"
+        w.getState()
+
+    domains = {c.domain for c in w.session.cookies}
+    assert "a.stu.edu.cn" in domains
+    assert ".stu.edu.cn" not in domains
+    assert "netms.stu.edu.cn" not in domains
 
 
 def test_webvpn_login_handles_malformed_and_incomplete_xml():
