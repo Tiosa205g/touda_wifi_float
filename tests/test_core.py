@@ -103,12 +103,12 @@ def test_gtom_and_get_data():
     assert float(GtoM("")) == 0.0
 
     html_sample = (
-        "<tr> <td>用户名</td> <td>2024test</td>"
+        "<tr> <td>用户名</td> <td>24sanzhang</td>"
         "<tr> <td>流量额</td> <td>10G</td>"
         "<tr> <td>当天使用</td> <td>512M</td>"
     )
     limit, now, name = get_data(html_sample)
-    assert (limit, now, name) == (10240.0, 512.0, "2024test")
+    assert (limit, now, name) == (10240.0, 512.0, "24sanzhang")
 
 
 def test_decode_b64_resilience():

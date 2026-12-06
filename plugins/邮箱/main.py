@@ -1805,7 +1805,7 @@ class ComposeDialog(FramelessDialog):
         acc_lay.addWidget(self.combo_account, 1)
         self.add_content(acc_row, 0)
 
-        self.edit_to = _row('收件人:', 'name@stu.edu.cn，多个地址用逗号分隔')
+        self.edit_to = _row('收件人:', '如 24sanzhang@stu.edu.cn，多个地址用逗号分隔')
         self.edit_to.setText(to)
         self.edit_cc = _row('抄送:', '可留空')
         self.edit_subject = _row('主题:', '')

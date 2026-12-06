@@ -802,7 +802,7 @@ class WebVpnInterface(_BaseInterface):
         fl.addWidget(formTitle)
 
         self.editName = LineEdit(formCard)
-        self.editName.setPlaceholderText("WebVPN 用户名（一般为学号）")
+        self.editName.setPlaceholderText("WebVPN 用户名（一般为学号，如 24sanzhang）")
         self.editName.setClearButtonEnabled(True)
         fl.addWidget(FormFieldRow("用户名", self.editName, 96, parent=formCard))
 
@@ -1039,7 +1039,7 @@ class AccountsInterface(_BaseInterface):
         el.addWidget(editTitle)
 
         self.editName = LineEdit(editCard)
-        self.editName.setPlaceholderText("校园网账号（通常为学号）")
+        self.editName.setPlaceholderText("校园网账号（通常为学号，如 24sanzhang）")
         self.editName.setClearButtonEnabled(True)
         el.addWidget(FormFieldRow("账号名称", self.editName, 88, parent=editCard))
 

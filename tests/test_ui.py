@@ -565,16 +565,16 @@ def test_first_run_guide_detection_and_wizard_flow(qapp):
             assert gi.stack.currentIndex() == 0
 
             # 第 1 步保存校园网账号后自动进入第 2 步并同步账户页
-            gi.editWifiName.setText("2023123456")
+            gi.editWifiName.setText("24sanzhang")
             gi.editWifiPwd.setText("secret_wifi")
             gi._on_save_wifi_and_next()
             assert gi.stack.currentIndex() == 1
-            assert CfgParse(str(tmp_path / "account_0.toml")).get("setting", "name") == "2023123456"
-            assert win.accountsInterface.editName.text() == "2023123456"
+            assert CfgParse(str(tmp_path / "account_0.toml")).get("setting", "name") == "24sanzhang"
+            assert win.accountsInterface.editName.text() == "24sanzhang"
 
             # 第 2 步复制学号并校验实时 TOTP 预览与保存
             gi._copy_wifi_user_to_vpn()
-            assert gi.editVpnName.text() == "2023123456"
+            assert gi.editVpnName.text() == "24sanzhang"
             secret = pyotp.random_base32()
             gi.editVpnPwd.setText("vpn_pwd")
             gi.editVpnKey.setText(secret)
@@ -584,7 +584,7 @@ def test_first_run_guide_detection_and_wizard_flow(qapp):
             gi.editVpnKey.setText(secret)
             gi._on_save_vpn_and_next()
             assert gi.stack.currentIndex() == 2
-            assert CfgParse(str(tmp_path / "main.toml")).get("webvpn", "name") == "2023123456"
+            assert CfgParse(str(tmp_path / "main.toml")).get("webvpn", "name") == "24sanzhang"
 
             # 完成新手引导后写入 completed=true，跳转常规设置页，并隐藏左侧引导页入口
             gi.finish_and_go_general()
@@ -617,9 +617,9 @@ def test_tray_profile_card_states(qapp):
     card = ProfileCard("res/ico/favicon.ico", "<UNK>", "<UNK>@stu.edu.cn", "v1.4.8.0")
     assert card.nameLabel.text() == "未登录校园网"
 
-    card.onUpdateState(wifi.state("已登录", 2048.0, 512.0, "20230001"))
-    assert card.nameLabel.text() == "20230001"
-    assert card.emailLabel.text() == "20230001@stu.edu.cn"
+    card.onUpdateState(wifi.state("已登录", 2048.0, 512.0, "23sili"))
+    assert card.nameLabel.text() == "23sili"
+    assert card.emailLabel.text() == "23sili@stu.edu.cn"
     assert card.fluxBar.value() == 75
     assert card.statusPill.text() == "在线"
 

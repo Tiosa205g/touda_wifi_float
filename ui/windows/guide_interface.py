@@ -364,14 +364,14 @@ class GuideInterface(ScrollArea):
         lay.addLayout(head)
 
         desc = CaptionLabel(
-            "填写你的汕大校园网账号（一般为学号）与密码。保存后软件启动即自动登录，并在悬浮球实时显示已用/剩余流量。",
+            "填写你的汕大校园网账号（一般为学号，如 24sanzhang）与密码。保存后软件启动即自动登录，并在悬浮球实时显示已用/剩余流量。",
             page,
         )
         desc.setWordWrap(True)
         lay.addWidget(desc)
 
         self.editWifiName = LineEdit(page)
-        self.editWifiName.setPlaceholderText("请输入校园网账号（如 2023xxxxxx）")
+        self.editWifiName.setPlaceholderText("请输入校园网账号（如 24sanzhang）")
         self.editWifiName.setClearButtonEnabled(True)
         lay.addWidget(FormFieldRow("校园网账号", self.editWifiName, 96, parent=page))
 
@@ -422,7 +422,7 @@ class GuideInterface(ScrollArea):
         lay.addWidget(desc)
 
         self.editVpnName = LineEdit(page)
-        self.editVpnName.setPlaceholderText("WebVPN 用户名（通常为学号）")
+        self.editVpnName.setPlaceholderText("WebVPN 用户名（通常为学号，如 24sanzhang）")
         self.editVpnName.setClearButtonEnabled(True)
         lay.addWidget(FormFieldRow("用户名", self.editVpnName, 96, parent=page))
 

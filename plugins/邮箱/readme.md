@@ -44,4 +44,4 @@
 
 - IMAP: partner.outlook.cn:993（SSL）
 - SMTP: partner.outlook.cn:587（STARTTLS）
-- 登录用户名：完整邮箱地址（name@stu.edu.cn）
+- 登录用户名：完整邮箱地址（如 24sanzhang@stu.edu.cn）
