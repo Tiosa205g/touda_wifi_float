@@ -756,7 +756,7 @@ class GuideInterface(ScrollArea):
             target=self.btnVpnKeyHelp,
             title="获取数盾动态口令密钥 (Key) 教程",
             content=(
-                "1. 若尚未激活 WebVPN，先到「汕大服务号」激活；已绑定数盾请先在网页解绑。\n"
+                "1. 若尚未激活/已绑定过的 WebVPN，先到「汕大服务号」激活/解绑。\n"
                 "2. 浏览器登录 WebVPN 进入绑定页面，在二维码下方点「切换为另一种格式 / 无法扫码」。\n"
                 "3. 复制密钥粘贴到上方输入框，确认实时 6 位口令与数盾一致后，继续扫码完成绑定。"
             ),
