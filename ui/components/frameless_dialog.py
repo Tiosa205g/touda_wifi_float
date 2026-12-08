@@ -594,8 +594,11 @@ class FramelessDialog(QDialog):
 
         btn = PrimaryPushButton(FIF.ACCEPT, "确定", dlg._outer)
         btn.setFixedWidth(100)
+        btn.setDefault(True)
+        btn.setAutoDefault(True)
         btn.clicked.connect(dlg.accept)
         dlg.add_buttons(btn)
+        btn.setFocus()
         return dlg.exec()
 
     @staticmethod
@@ -616,12 +619,59 @@ class FramelessDialog(QDialog):
 
         cancel_btn = PushButton(FIF.CANCEL, "取消", dlg._outer)
         cancel_btn.setFixedWidth(100)
+        cancel_btn.setAutoDefault(False)
         cancel_btn.clicked.connect(dlg.reject)
         ok_btn = PrimaryPushButton(FIF.ACCEPT, "确定", dlg._outer)
         ok_btn.setFixedWidth(100)
+        ok_btn.setDefault(True)
+        ok_btn.setAutoDefault(True)
         ok_btn.clicked.connect(dlg.accept)
         dlg.add_buttons(cancel_btn, ok_btn)
-        return dlg.exec()
+        ok_btn.setFocus()
+        return bool(dlg.exec())
+
+    @staticmethod
+    def show_link_choice(title: str, content: str, parent=None) -> str:
+        """显示三态链接打开方式弹窗，返回 'webvpn' | 'direct' | 'cancel'（Esc/✕ 安全取消）"""
+        dlg = FramelessDialog(parent)
+        dlg.setWindowTitle(title)
+        dlg.setFixedSize(486, 236)
+        dlg._title_label.setText(title)
+        _position_dialog(dlg, parent)
+
+        label = QLabel(content, dlg._outer)
+        label.setWordWrap(True)
+        bg, text, sec, border = _theme_colors()
+        label.setStyleSheet(f"color: {text}; font-size: 13px; background: transparent;")
+        dlg.add_content(label)
+
+        choice = ["cancel"]
+
+        def _choose(val: str):
+            choice[0] = val
+            dlg.accept()
+
+        cancel_btn = PushButton(FIF.CANCEL, "取消", dlg._outer)
+        cancel_btn.setFixedWidth(88)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(dlg.reject)
+
+        direct_btn = PushButton(FIF.GLOBE, "直连打开", dlg._outer)
+        direct_btn.setFixedWidth(112)
+        direct_btn.setAutoDefault(False)
+        direct_btn.clicked.connect(lambda: _choose("direct"))
+
+        vpn_btn = PrimaryPushButton(FIF.VPN, "WebVPN 打开", dlg._outer)
+        vpn_btn.setFixedWidth(132)
+        vpn_btn.setDefault(True)
+        vpn_btn.setAutoDefault(True)
+        vpn_btn.clicked.connect(lambda: _choose("webvpn"))
+
+        dlg.add_buttons(cancel_btn, direct_btn, vpn_btn)
+        vpn_btn.setFocus()
+        if dlg.exec() == QDialog.Accepted:
+            return choice[0]
+        return "cancel"
 
 
 class UpdateDialog(FramelessDialog):

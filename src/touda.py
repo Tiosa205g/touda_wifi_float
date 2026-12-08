@@ -671,6 +671,7 @@ class wifi(QObject):
         # 可重入锁：串行化轮询线程/切换账号线程/启动登录线程对 session 的并发访问
         self._lock = threading.RLock()
         self._netms_cred: tuple[str, str] | None = None
+        self.last_error: str = ""
 
         self.session = requests.Session()
         self.session.trust_env = True
@@ -730,18 +731,20 @@ class wifi(QObject):
     def change_account(self, name, password):
         self.name = name
         self.password = password
-        return self.login()
+        return self.login(logout_first=True)
 
-    def login(self) -> bool:
+    def login(self, logout_first: bool = True) -> bool:
         with self._lock:
-            return self._login()
+            return self._login(logout_first=logout_first)
 
-    def _login(self) -> bool:
+    def _login(self, logout_first: bool = True) -> bool:
         if self.name == "" or self.password == "":
+            self.last_error = "尚未配置校园网账号或密码"
             logger.warning("账号或密码为空")
             return False
         try:
-            logger.info(f"校园网注销:{self.logout()}")
+            if logout_first:
+                logger.info(f"校园网注销:{self.logout()}")
             r = self.session.post(
                 self.url,
                 headers=self.header,
@@ -755,6 +758,7 @@ class wifi(QObject):
                 timeout=(3, 7),
             )
         except requests.exceptions.RequestException as e:
+            self.last_error = "无法连接校园网认证服务器，请确认已连接汕大 WiFi"
             logger.exception(f"校园网登录请求异常: {e}")
             return False
 
@@ -765,22 +769,19 @@ class wifi(QObject):
 
         if r.status_code == 200:
             try:
-                msg = r.content.decode()
+                msg = r.content.decode("utf-8", errors="replace")
             except Exception:
+                self.last_error = "认证响应解析失败"
                 return False
-            if "logon success" in msg or "已在线" in msg:
-                # self.state ="登陆成功"
+            if "logon success" in msg or "已在线" in msg or "NOAUTH" in msg:
+                self.last_error = ""
                 return True
-            elif "NOAUTH" in msg:
-                # self.state = "无限流时间"
-                return True
-            elif "冻结" in msg:
-                # self.state = "登陆失败，登录频繁，账户被冻结一分钟"
+            if "冻结" in msg:
+                self.last_error = "登录过于频繁，账户已被临时冻结 1 分钟"
                 return False
-            # else:
-            # self.state = "登陆失败，可能是密码错误"
-        # else:
-        # self.state = "登陆失败，请检查网络连接"
+            self.last_error = "认证未通过，请检查账号或密码是否正确"
+            return False
+        self.last_error = f"认证服务响应异常 (HTTP {r.status_code})"
         return False
 
     def getState(self) -> state:

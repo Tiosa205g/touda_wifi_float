@@ -233,9 +233,9 @@ if __name__ == "__main__":
     # 避免直连 lambda 在工作线程里操作 UI
     win.wifi.flux_update.connect(win.on_flux_update)
 
-    # 后台执行校园网登录和 WebVPN 登录，不阻塞 UI
+    # 后台执行校园网登录和 WebVPN 登录，不阻塞 UI（启动时跳过离线 logout 超时）
     wifi_thread, wifi_worker = start_worker_in_thread(
-        win.wifi.login, "校园网登录"
+        lambda: win.wifi.login(logout_first=False), "校园网登录"
     )
     webvpn_thread, webvpn_worker = start_worker_in_thread(
         win.webvpn.autoLogin, "webvpn登录"
@@ -266,9 +266,7 @@ if __name__ == "__main__":
             finally:
                 conn.disconnectFromServer()
                 conn.deleteLater()
-            win.setHidden(False)
-            win.showNormal()
-            win.raise_()
+            win.reveal_and_raise()
             win.activateWindow()
 
         ipc_server.newConnection.connect(_on_ipc_connection)

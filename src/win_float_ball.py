@@ -1,9 +1,12 @@
 import os
 import re
+import time
 import webbrowser
 import base64
 from functools import partial
 from typing import Optional
+from urllib.parse import urlsplit
+import pyotp
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QSize, QTimer, Slot
 from PySide6.QtGui import QCursor, QGuiApplication, QMouseEvent, Qt
 from PySide6.QtWidgets import QApplication, QWidget
@@ -11,7 +14,7 @@ from qfluentwidgets import RoundMenu, Action, MenuAnimationType
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets.common.screen import getCurrentScreenGeometry
 from ui.float_ball import UI_FloatBall
-from ui.skins import list_skins, reload_custom_skins
+from ui.skins import list_skins, reload_custom_skins, reload_custom_skins_if_changed
 from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
 from src.logging_config import logger
@@ -40,6 +43,57 @@ def _parse_bool(val, default: bool = False) -> bool:
     if isinstance(val, bool):
         return val
     return str(val).strip().lower() in ("true", "1", "yes", "on")
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+", re.I)
+_TRAILING_PUNCT = ".,;:!?，。；：！？"
+_BARE_HOST_RE = re.compile(
+    r"^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:/[^\s]*)?$"
+)
+
+
+def _extract_url_from_text(raw: str) -> Optional[str]:
+    """从剪贴板文本中提取首个有效网址（支持带前后说明文字及无协议头的裸域名）"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = _URL_RE.search(text)
+    if m:
+        candidate = m.group(0).rstrip(_TRAILING_PUNCT)
+        try:
+            if urlsplit(candidate).hostname:
+                return candidate
+        except ValueError:
+            pass
+    first_token = text.split()[0].rstrip(_TRAILING_PUNCT)
+    if _BARE_HOST_RE.match(first_token):
+        return f"http://{first_token}"
+    return None
+
+
+def _convert_text_urls_to_webvpn(text: str) -> tuple[str, int, int]:
+    """将文本中的全部 http(s) 网址批量转换为 WebVPN 地址，返回 (新文本, 识别总数, 实际转换数)"""
+    if not text:
+        return "", 0, 0
+    total = 0
+    converted = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal total, converted
+        raw = match.group(0)
+        core = raw.rstrip(_TRAILING_PUNCT)
+        suffix = raw[len(core):]
+        total += 1
+        if "webvpn.stu.edu.cn:8118" in core:
+            return raw
+        vpn_url = touda.get_vpn_url(core)
+        if vpn_url:
+            converted += 1
+            return vpn_url + suffix
+        return raw
+
+    new_text = _URL_RE.sub(_repl, text)
+    return new_text, total, converted
 
 
 class MyRoundMenu(RoundMenu):
@@ -504,6 +558,25 @@ class FloatBall(QWidget):
         self._dock_watch_timer.setInterval(150)
         self._dock_watch_timer.timeout.connect(self._check_dock_cursor_leave)
 
+        # 拖拽松手后防抖批量保存坐标，避免回弹动画首帧被磁盘 fsync 卡顿
+        self._save_pos_timer = QTimer(self)
+        self._save_pos_timer.setSingleShot(True)
+        self._save_pos_timer.setInterval(400)
+        self._save_pos_timer.timeout.connect(self._flush_save_position)
+
+        # 多显示器热插拔/分辨率变更自愈定时器
+        self._screen_fix_timer = QTimer(self)
+        self._screen_fix_timer.setSingleShot(True)
+        self._screen_fix_timer.setInterval(200)
+        self._screen_fix_timer.timeout.connect(self._ensure_on_valid_screen)
+        for sig_name in ("screenAdded", "screenRemoved", "primaryScreenChanged"):
+            sig = getattr(self.app, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.connect(self._schedule_screen_check)
+                except Exception:
+                    pass
+
         webvpn_name = self.main_cfg.get("webvpn", "name", "")
         webvpn_password = _decode_b64(self.main_cfg.get("webvpn", "password", ""))
         webvpn_key = self.main_cfg.get("webvpn", "key", "")
@@ -626,12 +699,65 @@ class FloatBall(QWidget):
         return self.geometry().x(), self.geometry().y()
 
     def _save_position_now(self):
+        timer = getattr(self, "_save_pos_timer", None)
+        if timer is not None:
+            timer.start()
+        else:
+            self._flush_save_position()
+
+    def _flush_save_position(self):
         try:
             x, y = self.get_save_position()
-            self.main_cfg.write("main", "x", int(x), reload_first=False)
-            self.main_cfg.write("main", "y", int(y), reload_first=False)
+            self.main_cfg.write_many(
+                {"main": {"x": int(x), "y": int(y)}},
+                reload_first=False,
+                fsync=False,
+            )
         except Exception:
             logger.exception("保存悬浮球位置失败")
+
+    def reveal_and_raise(self):
+        """从托盘或重复启动唤醒悬浮球：取消隐藏、展开贴边状态并置顶显示"""
+        self.setHidden(False)
+        self._reveal_from_edge(animate=True)
+        self.showNormal()
+        self.raise_()
+
+    def _schedule_screen_check(self, *_):
+        timer = getattr(self, "_screen_fix_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _ensure_on_valid_screen(self):
+        """多屏拔出或分辨率变化后，确保悬浮球坐标仍处于可见屏幕范围内"""
+        try:
+            screens = QGuiApplication.screens()
+            if not screens:
+                return
+            pos = self._logical_pos if self._docked_edge is not None else self.pos()
+            win_rect = QRect(pos.x(), pos.y(), self._ball_size, self._ball_size)
+            if any(s.availableGeometry().intersects(win_rect) for s in screens):
+                if self._edge_snap_enabled and self._docked_edge is not None and not self._is_tucked:
+                    self._snap_current_position(animate=False)
+                return
+            primary = QGuiApplication.primaryScreen() or screens[0]
+            pg = primary.availableGeometry()
+            nx = pg.x() + (pg.width() - self._ball_size) // 2
+            ny = pg.y() + (pg.height() - self._ball_size) // 2
+            self._hide_timer.stop()
+            self._morph_anim.stop()
+            self._is_tucked = False
+            self._docked_edge = None
+            self.ui.waterBall.set_dock_morph(0.0)
+            self.ui.waterBall.set_dock_state(None, False)
+            self._logical_pos = QPoint(nx, ny)
+            self._set_expanded_geometry(self._logical_pos)
+            if self._edge_snap_enabled:
+                self._snap_current_position(animate=False)
+            self._save_position_now()
+            logger.info(f"检测到屏幕布局变化，悬浮球已自动归位至主屏 ({nx}, {ny})")
+        except Exception:
+            logger.exception("检查悬浮球屏幕位置异常")
 
     # ── 屏幕吸边与贴边隐藏计算 ──
     def _visual_margin(self) -> int:
@@ -963,7 +1089,7 @@ class FloatBall(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.update_timer.update()
+            self.update_timer.update(manual=True)
             event.accept()
 
     def hideEvent(self, event):
@@ -1098,7 +1224,7 @@ class FloatBall(QWidget):
             Action(
                 text="立即更新状态",
                 icon=FIF.SYNC,
-                triggered=self.update_timer.update,
+                triggered=lambda: self.update_timer.update(manual=True),
             )
         )
         menu.addAction(
@@ -1127,7 +1253,7 @@ class FloatBall(QWidget):
             # 菜单正处于展开状态时禁止销毁重建，仅失效指纹待下次打开时刷新
             self._dynamic_spec = None
             return
-        reload_custom_skins()
+        reload_custom_skins_if_changed()
         spec = self._dynamic_menus_spec()
         if not force and spec is not None and spec == self._dynamic_spec:
             return
@@ -1138,28 +1264,30 @@ class FloatBall(QWidget):
         self._repopulate_appearance_menu()
 
     def _dynamic_menus_spec(self):
-        """计算动态菜单区内容指纹（纯 Python 计算，不创建 Qt 对象）。
+        """计算动态菜单区内容指纹（纯 Python O(1) 计算，避免每次右键重建或重解析 TOML）。
 
         任何一项失败返回 None，调用方将强制重建（安全兜底）。
         """
         try:
+            cfg_dir = _cfg_dir()
+            try:
+                cur_acc = int(self.main_cfg.get("main", "current_account", 0) or 0)
+            except Exception:
+                cur_acc = 0
+
             # 账号区：索引 + 名称 + 密码哈希（密码变化也需重建菜单闭包）
             accounts = []
-            for file in sorted(os.listdir("config")):
-                match = re.match(r"account_(\d+)\.toml", file)
+            for file in sorted(os.listdir(cfg_dir)):
+                match = re.match(r"account_(\d+)\.toml$", file)
                 if match:
-                    now = config.CfgParse("config/" + file)
+                    now = config.CfgParse(os.path.join(cfg_dir, file))
                     name = now.get("setting", "name")
                     password = now.get("setting", "password", "")
                     if name and password:
                         accounts.append((int(match.group(1)), name, hash(password)))
 
-            # 链接区：links.toml 全文
-            links = str(
-                config.CfgParse(
-                    os.path.join(os.getcwd(), "config", "links.toml")
-                ).get_all()
-            )
+            # 链接区：直接取 CfgParse 内存修订号，避免 tomlkit.dumps/parse 开销
+            links_rev = config.CfgParse(os.path.join(cfg_dir, "links.toml")).get_revision()
 
             # 插件区：各插件菜单项的功能名列表（内容变化即重建；
             # 调用 get_menu() 产生的临时对象由引用计数立即回收）
@@ -1186,7 +1314,7 @@ class FloatBall(QWidget):
                 tuple(s.metadata.id for s in list_skins()),
             )
 
-            return (tuple(accounts), links, tuple(plugins), appearance)
+            return (cur_acc, tuple(accounts), links_rev, tuple(plugins), appearance)
         except Exception:
             return None
 
@@ -1261,11 +1389,15 @@ class FloatBall(QWidget):
         menu.addAction(auto_hide_act)
 
     def _repopulate_account_menu(self):
-        """重建账号子菜单（读取全部 account_*.toml）"""
+        """重建账号子菜单（读取全部 account_*.toml 并标注当前激活账号）"""
         menu = self._account_menu
         self._clear_menu_for_rebuild(menu)
         try:
             cfg_dir = _cfg_dir()
+            try:
+                cur_acc = int(self.main_cfg.get("main", "current_account", 0) or 0)
+            except Exception:
+                cur_acc = 0
             for file in sorted(os.listdir(cfg_dir)):
                 match = re.match(r"account_(\d+)\.toml$", file)
                 if match:
@@ -1274,9 +1406,10 @@ class FloatBall(QWidget):
                     password = _decode_b64(now.get("setting", "password", ""))
                     if name and password:
                         index = int(match.group(1))
+                        label = f"✓ {name} (当前)" if index == cur_acc else f"   切换为 {name}"
                         menu.addAction(
                             Action(
-                                text="切换为" + name,
+                                text=label,
                                 icon=FIF.CHAT,
                                 triggered=partial(self.change_account, name, password, index),
                             )
@@ -1339,34 +1472,29 @@ class FloatBall(QWidget):
             menu.addAction(placeholder)
 
     def clipboard_convert_webvpn(self):
-        count = 0
-        convert_count = 0
-
         cb = self.app.clipboard()
         site = cb.text()
+        new_site, count, convert_count = _convert_text_urls_to_webvpn(site)
 
-        it = re.finditer("(https?://)([^/]*)(/.*)", site, re.I)
+        if count == 0:
+            show_toast("warning", "未识别到链接", "请先复制包含 http:// 或 https:// 的网址", 2500, logger=logger)
+            return
 
-        for match in it:
-            all_url = match.group()
-            count += 1
+        if convert_count == 0:
+            show_toast("info", "无需转换", f"剪贴板中的 {count} 个链接已是 WebVPN 格式", 2200, logger=logger)
+            return
 
-            if "webvpn.stu.edu.cn:8118" in all_url:
-                continue
-
-            vpn_url = touda.get_vpn_url(all_url)
-            if vpn_url:
-                site = site.replace(all_url, vpn_url, 1)
-                convert_count += 1
-
-        cb.setText(site)
+        cb.setText(new_site)
         logger.info(f"转换结果: 共识别到{count}个链接,成功修改{convert_count}个链接")
+        show_toast("success", "链接转换完成", f"已转换 {convert_count} 个链接并写入剪贴板", 2200, logger=logger)
 
     def open_custom_link(self):
-        """
-        剪辑板链接
-        """
-        link = self.app.clipboard().text()
+        """打开剪贴板中的链接（自动提取文本中的有效 URL）"""
+        raw = self.app.clipboard().text()
+        link = _extract_url_from_text(raw)
+        if not link:
+            show_toast("warning", "剪贴板无有效网址", "请先复制需要打开的网页链接", 2500, logger=logger)
+            return
         self.open_link_window(link, link)
 
     def copy_login_link(self):
@@ -1374,7 +1502,10 @@ class FloatBall(QWidget):
         一键登录webvpn：后台获取登录链接，完成后询问是否在浏览器打开或复制
         """
         if getattr(self, "_webvpn_action_busy", False):
-            logger.info("WebVPN 操作正在进行中，忽略重复请求")
+            show_toast("info", "请稍候", "WebVPN 请求正在进行中…", 1500, logger=logger)
+            return
+        if not self.webvpn.twfid and not (self.webvpn.name and self.webvpn.password):
+            show_toast("warning", "未配置 WebVPN", "请先在「设置 → WebVPN」填写账号信息", 3000, logger=logger)
             return
         self._webvpn_action_busy = True
 
@@ -1385,76 +1516,100 @@ class FloatBall(QWidget):
             self._webvpn_action_busy = False
             if isinstance(result, Exception):
                 logger.error(f"获取登录链接失败: {result}")
+                show_toast("error", "获取一键登录链接失败", str(result), 3500, logger=logger)
                 return
             try:
-                if FramelessDialog.show_confirm("一键登录链接", "是否在浏览器中打开一键登录链接？", self):
+                if FramelessDialog.show_confirm("一键登录链接", "是否在浏览器中打开一键登录链接？\n（点击「取消」将链接复制到剪贴板）", self):
                     webbrowser.open(result)
                 else:
                     self.app.clipboard().setText(result)
+                    show_toast("success", "已复制", "WebVPN 一键登录链接已复制到剪贴板", 2200, logger=logger)
             except Exception:
                 logger.exception("处理登录链接失败")
 
         touda.run_bg(task, "获取WebVPN登录链接", on_done)
 
     def copy_totp(self):
-        """
-        复制6位totp口令
-        """
+        """复制 6 位 TOTP 动态口令并提示剩余有效秒数"""
+        key = str(getattr(self.webvpn, "key", "") or "").strip().replace(" ", "")
+        if not key:
+            show_toast("warning", "未配置动态口令密钥", "请先在「设置 → WebVPN」中填写 TOTP 密钥", 3000, logger=logger)
+            return
         try:
-            key = self.webvpn.key
-            totp = self.webvpn.encrypt.gettotpkey(key)
+            totp = pyotp.TOTP(key).now()
+            remain = 30 - (int(time.time()) % 30)
             self.app.clipboard().setText(totp)
-        except Exception:
+            show_toast("success", "动态口令已复制", f"口令 {totp}（剩余 {remain} 秒有效）", 2500, logger=logger)
+        except Exception as e:
             logger.exception("获取totp失败")
+            show_toast("error", "生成动态口令失败", f"请检查 TOTP 密钥格式：{e}", 3000, logger=logger)
 
     def copy_twfid(self):
         """
         复制用于登录的twfid（后台完成认证，避免阻塞主线程）
         """
         if getattr(self, "_webvpn_action_busy", False):
-            logger.info("WebVPN 操作正在进行中，忽略重复请求")
+            show_toast("info", "请稍候", "WebVPN 请求正在进行中…", 1500, logger=logger)
+            return
+        if not self.webvpn.twfid and not (self.webvpn.name and self.webvpn.password):
+            show_toast("warning", "未配置 WebVPN", "请先在「设置 → WebVPN」填写账号信息", 3000, logger=logger)
             return
         self._webvpn_action_busy = True
 
         def task():
-            self.webvpn.autoLogin()
-            return self.webvpn.twfid
+            ok = self.webvpn.autoLogin()
+            return ok, self.webvpn.twfid
 
         def on_done(result):
             self._webvpn_action_busy = False
             if isinstance(result, Exception):
                 logger.error(f"自动登录webvpn失败，无法获取twfid: {result}")
+                show_toast("error", "获取 TWFID 失败", str(result), 3000, logger=logger)
                 return
-            if result:
-                self.app.clipboard().setText(str(result))
+            _ok, twfid = result
+            if twfid:
+                self.app.clipboard().setText(str(twfid))
+                show_toast("success", "已复制 TWFID", "TWFID 登录凭据已复制到剪贴板", 2200, logger=logger)
+            else:
+                show_toast("warning", "获取 TWFID 失败", "WebVPN 登录未成功，请检查账号或动态口令密钥", 3000, logger=logger)
 
         touda.run_bg(task, "获取twfid", on_done)
 
     def open_link_window(self, name: str, link: str, *args):
-        if FramelessDialog.show_confirm(
-            "选择:",
-            f"是否使用webvpn打开{name[:70] + ('...' if len(name) > 70 else '')}",
+        preview = name[:70] + ("..." if len(name) > 70 else "")
+        choice = FramelessDialog.show_link_choice(
+            "打开链接",
+            f"请选择打开方式：\n{preview}",
             self,
-        ):
-            def task():
-                self.webvpn.autoLogin()
-                return self.webvpn.twfid, touda.get_vpn_url(link)
-
-            def on_done(result):
-                if isinstance(result, Exception):
-                    logger.error(f"webvpn打开链接失败: {result}")
-                    webbrowser.open(link)
-                    return
-                twfid, url = result
-                # 仅在首次使用该 twfid 时带上 twfid 参数，避免重复传递
-                if twfid and twfid != self._used_twfid:
-                    url = f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={twfid}&url={url}"
-                    self._used_twfid = twfid
-                webbrowser.open(url)
-
-            touda.run_bg(task, "WebVPN打开链接", on_done)
-        else:
+        )
+        if choice == "cancel":
+            return
+        if choice == "direct":
             webbrowser.open(link)
+            return
+
+        def task():
+            self.webvpn.autoLogin()
+            return self.webvpn.twfid, touda.get_vpn_url(link)
+
+        def on_done(result):
+            if isinstance(result, Exception):
+                logger.error(f"webvpn打开链接失败: {result}")
+                show_toast("warning", "WebVPN 认证失败", "已改用直连方式打开链接", 2500, logger=logger)
+                webbrowser.open(link)
+                return
+            twfid, url = result
+            if not twfid or not url:
+                show_toast("warning", "WebVPN 未就绪", "未获取到有效登录态，已改用直连打开", 2500, logger=logger)
+                webbrowser.open(link)
+                return
+            # 仅在首次使用该 twfid 时带上 twfid 参数，避免重复传递
+            if twfid != self._used_twfid:
+                url = f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={twfid}&url={url}"
+                self._used_twfid = twfid
+            webbrowser.open(url)
+
+        touda.run_bg(task, "WebVPN打开链接", on_done)
 
     def create_links_menu(self, menu: MyRoundMenu):
         """
@@ -1491,6 +1646,7 @@ class FloatBall(QWidget):
 
         if thread_busy:
             logger.warning("账号切换正在进行中，忽略重复请求")
+            show_toast("info", "请稍候", "正在切换账号，请勿重复点击", 1500, logger=logger)
             return
 
         try:
@@ -1502,6 +1658,8 @@ class FloatBall(QWidget):
             except Exception:
                 pass
 
+            self._dynamic_spec = None
+
             def do_switch():
                 return self.wifi.change_account(name, password)
 
@@ -1511,8 +1669,11 @@ class FloatBall(QWidget):
                 ok = isinstance(result, bool) and result
                 if ok:
                     logger.info("切换账号成功")
+                    show_toast("success", "账号切换成功", f"当前在线账号：{name}", 2200, logger=logger)
                 else:
                     logger.info("切换账号失败，但账号配置已保存，重启后将使用新账号")
+                    reason = getattr(self.wifi, "last_error", "") or f"已设为默认账号 {name}"
+                    show_toast("warning", "账号已切换，但登录未成功", reason, 3200, logger=logger)
 
             # 使用 run_bg 通过主线程 _CallbackRelay 队列化回调，确保主线程安全
             thread, worker = touda.run_bg(do_switch, "切换账号", on_finished)
@@ -1601,7 +1762,7 @@ class Update_timer(QTimer):
         self.timeout.connect(self.update)
         self.start()
 
-    def update(self):
+    def update(self, manual: bool = False):
         """轮询入口：网络请求放入后台线程执行，避免阻塞 UI 主线程"""
         try:
             busy = self._thread is not None and self._thread.isRunning()
@@ -1617,7 +1778,7 @@ class Update_timer(QTimer):
         def do_update():
             state = self.wifi.getState()
             if state.state == "未登录":
-                self.wifi.login()
+                self.wifi.login(logout_first=False)
 
         thread, worker = touda.start_worker_in_thread(do_update, "状态轮询")
         self._thread = thread

@@ -51,17 +51,23 @@ class Tray(QSystemTrayIcon):
     def _toggle_ball_visibility(self):
         parent = self.parent()
         if parent is not None:
-            parent.setHidden(not parent.isHidden())
+            if parent.isHidden():
+                if hasattr(parent, "reveal_and_raise"):
+                    parent.reveal_and_raise()
+                else:
+                    parent.setHidden(False)
+            else:
+                parent.setHidden(True)
 
     def _refresh_wifi(self):
         parent = self.parent()
         timer = getattr(parent, "update_timer", None)
         if timer is not None:
-            timer.update()
+            timer.update(manual=True)
+
     def toggle(self, reason):
-        
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self.parent().setHidden(not self.parent().isHidden())
+            self._toggle_ball_visibility()
     def open_settings(self, initial_tab: str | None = None):
         # 安全地打开设置窗口：处理已删除的 Qt 对象引用
         win = self._settings_win
@@ -106,20 +112,29 @@ class Tray(QSystemTrayIcon):
 
         parent = self.parent()
         if parent is not None:
+            save_timer = getattr(parent, "_save_pos_timer", None)
+            if save_timer is not None:
+                try:
+                    save_timer.stop()
+                except Exception:
+                    pass
             try:
                 if hasattr(parent, 'get_save_position'):
                     x, y = parent.get_save_position()
                 else:
                     x, y = parent.geometry().x(), parent.geometry().y()
                 mainc = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
-                mainc.write('main', 'x', x, reload_first=False)
-                mainc.write('main', 'y', y, reload_first=False)
+                updates = {"main": {"x": int(x), "y": int(y)}}
+                ui_updates = {}
                 if hasattr(parent, 'get_skin_id'):
-                    mainc.write('ui', 'skin', parent.get_skin_id(), reload_first=False)
+                    ui_updates["skin"] = parent.get_skin_id()
                 if hasattr(parent, 'is_edge_snap_enabled'):
-                    mainc.write('ui', 'edge_snap', parent.is_edge_snap_enabled(), reload_first=False)
+                    ui_updates["edge_snap"] = parent.is_edge_snap_enabled()
                 if hasattr(parent, 'is_edge_auto_hide_enabled'):
-                    mainc.write('ui', 'edge_auto_hide', parent.is_edge_auto_hide_enabled(), reload_first=False)
+                    ui_updates["edge_auto_hide"] = parent.is_edge_auto_hide_enabled()
+                if ui_updates:
+                    updates["ui"] = ui_updates
+                mainc.write_many(updates, reload_first=False)
             except Exception:
                 logger.exception("保存悬浮球位置失败")
 

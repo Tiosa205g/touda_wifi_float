@@ -21,6 +21,7 @@ class SkinRegistry:
     def __init__(self):
         self._builtin: dict[str, BaseFloatSkin] = {}
         self._custom: dict[str, BaseFloatSkin] = {}
+        self._last_scan_sig: Optional[tuple] = None
         self._register_builtins()
         self.reload_custom_skins()
 
@@ -36,10 +37,52 @@ class SkinRegistry:
         cwd = Path.cwd()
         return [cwd / "res" / "skins", cwd / "config" / "skins"]
 
+    @staticmethod
+    def _compute_dirs_signature(dirs: list[Path]) -> tuple:
+        """计算皮肤目录轻量级 mtime 签名，用于无变动时跳过磁盘扫描与缓存清理"""
+        sig = []
+        for root in dirs:
+            try:
+                st = root.stat()
+            except OSError:
+                sig.append((str(root), False, 0, ()))
+                continue
+            if not root.is_dir():
+                sig.append((str(root), False, 0, ()))
+                continue
+            items = []
+            try:
+                for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                    try:
+                        est = entry.stat()
+                        meta_mtime = 0
+                        if entry.is_dir():
+                            meta_f = entry / "skin.toml"
+                            if meta_f.is_file():
+                                meta_mtime = meta_f.stat().st_mtime_ns
+                        items.append((entry.name, est.st_mtime_ns, meta_mtime))
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+            sig.append((str(root), True, st.st_mtime_ns, tuple(items)))
+        return tuple(sig)
+
+    def reload_custom_skins_if_changed(self, search_dirs: Optional[Iterable[Path | str]] = None) -> bool:
+        """仅当皮肤目录 mtime 发生变化时重新扫描，避免高频右键清空纹理缓存"""
+        dirs = [Path(d) for d in search_dirs] if search_dirs is not None else self._default_custom_dirs()
+        sig = self._compute_dirs_signature(dirs)
+        if sig == self._last_scan_sig:
+            return False
+        self.reload_custom_skins(dirs)
+        return True
+
     def reload_custom_skins(self, search_dirs: Optional[Iterable[Path | str]] = None):
-        """扫描本地皮肤目录加载自定义图片皮肤"""
+        """扫描本地皮肤目录加载自定义图片皮肤（尽量复用未修改图片的已缓存实例）"""
+        prev_custom = dict(self._custom)
         self._custom.clear()
         dirs = [Path(d) for d in search_dirs] if search_dirs is not None else self._default_custom_dirs()
+        self._last_scan_sig = self._compute_dirs_signature(dirs)
 
         for root in dirs:
             if not root.is_dir():
@@ -52,11 +95,30 @@ class SkinRegistry:
             for entry in entries:
                 if entry.is_file() and entry.suffix.lower() in _IMAGE_EXTS:
                     sid = f"custom:{entry.stem}"
-                    self._custom[sid] = CustomImageSkin(sid, entry.stem, str(entry))
+                    self._register_custom_image(sid, entry.stem, str(entry), "", prev_custom)
                 elif entry.is_dir():
-                    self._load_dir_skin(entry)
+                    self._load_dir_skin(entry, prev_custom)
 
-    def _load_dir_skin(self, folder: Path):
+    def _register_custom_image(
+        self,
+        sid: str,
+        name: str,
+        image_path: str,
+        desc: str,
+        prev_custom: dict[str, BaseFloatSkin],
+    ):
+        old = prev_custom.get(sid)
+        if isinstance(old, CustomImageSkin) and old._image_path == image_path:
+            try:
+                cur_mtime = Path(image_path).stat().st_mtime_ns
+            except OSError:
+                cur_mtime = 0
+            if cur_mtime == getattr(old, "_image_mtime", -1) and old.metadata.name == name:
+                self._custom[sid] = old
+                return
+        self._custom[sid] = CustomImageSkin(sid, name, image_path, desc)
+
+    def _load_dir_skin(self, folder: Path, prev_custom: Optional[dict[str, BaseFloatSkin]] = None):
         meta_file = folder / "skin.toml"
         name = folder.name
         desc = ""
@@ -93,7 +155,7 @@ class SkinRegistry:
 
         if img_path is not None:
             sid = f"custom:{folder.name}"
-            self._custom[sid] = CustomImageSkin(sid, name, str(img_path), desc)
+            self._register_custom_image(sid, name, str(img_path), desc, prev_custom or {})
 
     def list_skins(self) -> list[BaseFloatSkin]:
         """返回全部可用皮肤（内置优先，随后按顺序排列自定义皮肤）"""
@@ -126,3 +188,7 @@ def get_skin(skin_id: Optional[str]) -> BaseFloatSkin:
 
 def reload_custom_skins(search_dirs: Optional[Iterable[Path | str]] = None):
     _registry.reload_custom_skins(search_dirs)
+
+
+def reload_custom_skins_if_changed(search_dirs: Optional[Iterable[Path | str]] = None) -> bool:
+    return _registry.reload_custom_skins_if_changed(search_dirs)

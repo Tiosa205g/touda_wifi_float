@@ -3,12 +3,13 @@ import base64
 import os
 import re
 import sys
+import time
 import winreg
 from typing import Dict, List, Optional
 
 import pyotp
 import shiboken6
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -814,6 +815,9 @@ class WebVpnInterface(_BaseInterface):
         self.editKey.setPlaceholderText("生成动态口令 (TOTP) 的 Base32 密钥")
         self.editKey.setClearButtonEnabled(True)
         self.editKey.textChanged.connect(self._update_totp_preview)
+        self.editName.returnPressed.connect(self.editPwd.setFocus)
+        self.editPwd.returnPressed.connect(self.editKey.setFocus)
+        self.editKey.returnPressed.connect(self.save)
         fl.addWidget(
             FormFieldRow(
                 "TOTP 密钥",
@@ -823,6 +827,11 @@ class WebVpnInterface(_BaseInterface):
                 parent=formCard,
             )
         )
+
+        # 仅在本页可见且密钥有效时运行的 1 秒倒计时刷新器，保证 6 位口令永不过期
+        self._otp_timer = QTimer(self)
+        self._otp_timer.setInterval(1000)
+        self._otp_timer.timeout.connect(self._tick_totp_preview)
 
         # 实时动态口令预览行
         otpRow = QHBoxLayout()
@@ -892,17 +901,40 @@ class WebVpnInterface(_BaseInterface):
         else:
             self.twfidStatusPill.set_state("暂无缓存 TWFID", "muted")
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_totp_preview(self.editKey.text())
+
+    def hideEvent(self, event):
+        if self._otp_timer.isActive():
+            self._otp_timer.stop()
+        super().hideEvent(event)
+
+    def _tick_totp_preview(self):
+        if not self.isVisible():
+            self._otp_timer.stop()
+            return
+        self._update_totp_preview(self.editKey.text())
+
     def _update_totp_preview(self, key_text: str):
         key = (key_text or "").strip().replace(" ", "")
         if not key:
+            if self._otp_timer.isActive():
+                self._otp_timer.stop()
             self.otpPreviewPill.set_state("输入密钥后可实时验证 6 位动态口令", "muted")
             self.btnCopyOtp.setEnabled(False)
             return
         try:
             code = pyotp.TOTP(key).now()
-            self.otpPreviewPill.set_state(f"实时动态口令: {code}", "success")
+            remain = 30 - (int(time.time()) % 30)
+            kind = "warning" if remain <= 5 else "success"
+            self.otpPreviewPill.set_state(f"实时动态口令: {code} ({remain}s)", kind)
             self.btnCopyOtp.setEnabled(True)
+            if self.isVisible() and not self._otp_timer.isActive():
+                self._otp_timer.start()
         except Exception:
+            if self._otp_timer.isActive():
+                self._otp_timer.stop()
             self.otpPreviewPill.set_state("密钥格式无效，请检查 Base32 字符", "warning")
             self.btnCopyOtp.setEnabled(False)
 
@@ -925,9 +957,9 @@ class WebVpnInterface(_BaseInterface):
         if not name or not pwd or not key:
             InfoBar.warning(title="缺少信息", content="请填写完整 用户名 / 密码 / 密钥", duration=2000, parent=self)
             return
-        self.mainCfg.write("webvpn", "name", name)
-        self.mainCfg.write("webvpn", "password", write_b64(pwd))
-        self.mainCfg.write("webvpn", "key", key)
+        self.mainCfg.write_many(
+            {"webvpn": {"name": name, "password": write_b64(pwd), "key": key}}
+        )
         from src.touda import webvpn as WebVpnCls
 
         WebVpnCls.update_config(name, pwd, key)
@@ -1045,6 +1077,8 @@ class AccountsInterface(_BaseInterface):
 
         self.editPwd = PasswordLineEdit(editCard)
         self.editPwd.setPlaceholderText("校园网登录密码")
+        self.editName.returnPressed.connect(self.editPwd.setFocus)
+        self.editPwd.returnPressed.connect(self.saveEdit)
         el.addWidget(FormFieldRow("登录密码", self.editPwd, 88, parent=editCard))
 
         btnRow = QHBoxLayout()
@@ -1132,8 +1166,7 @@ class AccountsInterface(_BaseInterface):
         name = self.editName.text().strip() or "new_user"
         pwd = self.editPwd.text()
         cfg = CfgParse(new_path)
-        cfg.write("setting", "name", name)
-        cfg.write("setting", "password", write_b64(pwd))
+        cfg.write_many({"setting": {"name": name, "password": write_b64(pwd)}})
         InfoBar.success(title="已添加", content=f"已创建 account_{idx}.toml", duration=1500, parent=self)
         self.reload()
 
@@ -1149,8 +1182,7 @@ class AccountsInterface(_BaseInterface):
         cfg = CfgParse(path)
         new_name = self.editName.text().strip()
         new_pwd = self.editPwd.text()
-        cfg.write("setting", "name", new_name)
-        cfg.write("setting", "password", write_b64(new_pwd))
+        cfg.write_many({"setting": {"name": new_name, "password": write_b64(new_pwd)}})
         try:
             if int(self.mainCfg.get("main", "current_account", 0)) == idx:
                 from src.touda import wifi as WifiCls
@@ -1194,7 +1226,29 @@ class AccountsInterface(_BaseInterface):
         if idx is None or idx not in self._account_map:
             return
         self.mainCfg.write("main", "current_account", int(idx))
-        InfoBar.success(title="已更新", content=f"当前账号已切换为 {idx} 号", duration=1200, parent=self)
+        switched_live = False
+        try:
+            acc_cfg = CfgParse(self._account_map[idx])
+            acc_name = str(acc_cfg.get("setting", "name", "") or "").strip()
+            acc_pwd = read_b64(str(acc_cfg.get("setting", "password", "") or ""))
+            if acc_name:
+                from src.touda import wifi as WifiCls
+                WifiCls.update_config(acc_name, acc_pwd)
+                if (
+                    self._host is not None
+                    and acc_pwd
+                    and hasattr(self._host, "change_account")
+                ):
+                    self._host.change_account(acc_name, acc_pwd, int(idx))
+                    switched_live = True
+        except Exception:
+            logger.exception("即时切换校园网账号失败")
+        msg = (
+            f"当前账号已切换为 {idx} 号并正在后台重连"
+            if switched_live
+            else f"当前账号已切换为 {idx} 号"
+        )
+        InfoBar.success(title="已更新", content=msg, duration=1500, parent=self)
         self.reload()
 
 
@@ -1281,6 +1335,7 @@ class LinksInterface(_BaseInterface):
 
         self.editLink = LineEdit(editCard)
         self.editLink.setPlaceholderText("https://example.com")
+        self.editLink.returnPressed.connect(self.add_or_update)
         try:
             self.editLink.setClearButtonEnabled(True)
         except Exception:
@@ -1778,17 +1833,14 @@ class SettingsWindow(FluentWindow):
         self._host = host
         ensure_cfg()
         self.setWindowTitle("设置 - Touda WiFi")
-        self.setFixedSize(1020, 640)
-        self.setResizeEnabled(False)
+        self.setMinimumSize(900, 560)
+        self.setResizeEnabled(True)
         self.setAttribute(Qt.WA_QuitOnClose, False)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         try:
             self.setWindowIcon(QIcon("res/ico/favicon.ico"))
         except Exception:
             pass
-        self.titleBar.minBtn.hide()
-        self.titleBar.maxBtn.hide()
-        self.titleBar.setDoubleClickEnabled(False)
         self.navigationInterface.setReturnButtonVisible(False)
 
         self.setMicaEffectEnabled(False)
@@ -1880,7 +1932,12 @@ class SettingsWindow(FluentWindow):
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is not None:
             sg = screen.availableGeometry()
+            init_w = min(1040, max(900, sg.width() - 48))
+            init_h = min(660, max(560, sg.height() - 48))
+            self.resize(init_w, init_h)
             self.move(sg.center() - self.rect().center())
+        else:
+            self.resize(1020, 640)
 
         logger.info("设置窗口初始化完毕")
 
@@ -1956,6 +2013,12 @@ class SettingsWindow(FluentWindow):
                     ball.stop_animation()
             except Exception:
                 pass
+        try:
+            otp_timer = getattr(getattr(self, "webvpnInterface", None), "_otp_timer", None)
+            if otp_timer is not None and otp_timer.isActive():
+                otp_timer.stop()
+        except Exception:
+            pass
         super().closeEvent(event)
 
     def _onThemeChanged(self, *_):

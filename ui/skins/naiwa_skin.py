@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRect, QRectF
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -41,7 +41,16 @@ def _resolve_gif_path() -> Optional[Path]:
 
 
 class _FrameEntry:
-    __slots__ = ("image", "belly_mask", "belly_rect", "belly_cx", "belly_cy", "delay_sec")
+    __slots__ = (
+        "image",
+        "belly_mask",
+        "belly_rect",
+        "belly_aligned",
+        "cropped_mask",
+        "belly_cx",
+        "belly_cy",
+        "delay_sec",
+    )
 
     def __init__(
         self,
@@ -55,13 +64,18 @@ class _FrameEntry:
         self.image = image
         self.belly_mask = belly_mask
         self.belly_rect = belly_rect
+        aligned = belly_rect.toAlignedRect().intersected(image.rect())
+        if aligned.isEmpty():
+            aligned = QRect(0, 0, min(16, image.width()), min(16, image.height()))
+        self.belly_aligned = aligned
+        self.cropped_mask = belly_mask.copy(aligned)
         self.belly_cx = belly_cx
         self.belly_cy = belly_cy
         self.delay_sec = delay_sec
 
 
 def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, float, float]:
-    """提取下腹浅米色圆肚区域的透明遮罩（保留黄色躯干与深橄榄棕双手遮挡层次）"""
+    """提取下腹浅米色圆肚区域的透明遮罩（直接扫描 ARGB32 字节缓冲，消除逐像素 Qt 封装开销）"""
     mask = QImage(img.size(), QImage.Format_ARGB32)
     mask.fill(Qt.transparent)
 
@@ -82,13 +96,36 @@ def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, floa
     min_bx, min_by = w, h
     max_bx, max_by = 0, 0
 
+    src_stride = img.bytesPerLine()
+    dst_stride = mask.bytesPerLine()
+    src_mv = memoryview(img.constBits())
+    dst_mv = memoryview(mask.bits())
+
     for y in range(y0, y1):
+        row_src = y * src_stride
+        row_dst = y * dst_stride
         for x in range(x0, x1):
-            c = img.pixelColor(x, y)
-            if c.alpha() < 40:
+            off = row_src + (x << 2)
+            a = src_mv[off + 3]
+            if a < 40:
                 continue
-            if c.hsvSaturation() <= max_sat and c.value() >= min_val:
-                mask.setPixelColor(x, y, QColor(255, 255, 255, c.alpha()))
+            b = src_mv[off]
+            g = src_mv[off + 1]
+            r = src_mv[off + 2]
+            max_c = r if r >= g else g
+            if b > max_c:
+                max_c = b
+            if max_c < min_val:
+                continue
+            min_c = r if r <= g else g
+            if b < min_c:
+                min_c = b
+            if (max_c - min_c) * 255 <= max_sat * max_c:
+                doff = row_dst + (x << 2)
+                dst_mv[doff] = 255
+                dst_mv[doff + 1] = 255
+                dst_mv[doff + 2] = 255
+                dst_mv[doff + 3] = a
                 sum_x += x
                 sum_y += y
                 count += 1
@@ -215,18 +252,24 @@ class NaiwaSkin(BaseFloatSkin):
         if frame is None:
             return
 
-        # 2. 在 180x180 帧缓存上将流量波浪叠加至圆肚区域（双手保持在波浪上层）
+        # 2. 仅在圆肚局部区域（约 36x48 px）离屏绘制波浪并裁切遮罩，免去全图 180x180 双缓冲拷贝
         src = frame.image
-        if self._scratch_wave is None or self._scratch_wave.size() != src.size():
-            self._scratch_wave = QImage(src.size(), QImage.Format_ARGB32)
-            self._scratch_comp = QImage(src.size(), QImage.Format_ARGB32)
+        ba = frame.belly_aligned
+        if self._scratch_wave is None or self._scratch_wave.size() != ba.size():
+            self._scratch_wave = QImage(ba.size(), QImage.Format_ARGB32)
 
         wave_buf = self._scratch_wave
         wave_buf.fill(Qt.transparent)
         wp = QPainter(wave_buf)
         wp.setRenderHint(QPainter.Antialiasing, True)
+        local_belly = QRectF(
+            frame.belly_rect.left() - ba.left(),
+            frame.belly_rect.top() - ba.top(),
+            frame.belly_rect.width(),
+            frame.belly_rect.height(),
+        )
         bclip = QPainterPath()
-        bclip.addRect(frame.belly_rect)
+        bclip.addRect(local_belly)
         wl = QColor(light_c)
         wl.setAlpha(155)
         wd = QColor(dark_c)
@@ -236,7 +279,7 @@ class NaiwaSkin(BaseFloatSkin):
         wave_pct = 14.0 if ctx.wifi_state == "未登录" else (100.0 if ctx.wifi_state == "无限流" else ctx.progress)
         paint_dual_waves(
             painter=wp,
-            rect=frame.belly_rect,
+            rect=local_belly,
             clip_path=bclip,
             progress=wave_pct,
             wave_offset=ctx.wave_offset * 1.1,
@@ -247,25 +290,29 @@ class NaiwaSkin(BaseFloatSkin):
             back_alpha=85,
         )
         wp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        wp.drawImage(0, 0, frame.belly_mask)
+        wp.drawImage(0, 0, frame.cropped_mask)
         wp.end()
 
-        comp = self._scratch_comp
-        comp.fill(Qt.transparent)
-        cp = QPainter(comp)
-        cp.drawImage(0, 0, src)
-        cp.setOpacity(0.76)
-        cp.drawImage(0, 0, wave_buf)
-        cp.end()
-
-        # 3. 按原图比例居中绘制完整动图帧
+        # 3. 按原图比例居中绘制动图帧，再将圆肚波浪精准叠加到对应位置
         target_h = max(24.0, h - 8.0)
         target_w = target_h * (_SPRITE_CROP.width() / _SPRITE_CROP.height())
         dst = QRectF(cx - target_w / 2.0, 3.0, target_w, target_h)
+        base_opacity = 0.86 if ctx.wifi_state == "未登录" else 1.0
         painter.save()
-        if ctx.wifi_state == "未登录":
-            painter.setOpacity(0.86)
-        painter.drawImage(dst, comp, _SPRITE_CROP)
+        if base_opacity < 1.0:
+            painter.setOpacity(base_opacity)
+        painter.drawImage(dst, src, _SPRITE_CROP)
+
+        sx = target_w / _SPRITE_CROP.width()
+        sy = target_h / _SPRITE_CROP.height()
+        belly_dst = QRectF(
+            dst.left() + (ba.left() - _SPRITE_CROP.left()) * sx,
+            dst.top() + (ba.top() - _SPRITE_CROP.top()) * sy,
+            ba.width() * sx,
+            ba.height() * sy,
+        )
+        painter.setOpacity(0.76 * base_opacity)
+        painter.drawImage(belly_dst, wave_buf)
         painter.restore()
 
         # 4. 在圆肚皮中心绘制清晰读数

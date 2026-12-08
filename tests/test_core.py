@@ -412,3 +412,85 @@ def test_single_instance_lock_cross_process():
         holder.stdin.write("\n")
         holder.stdin.flush()
         holder.wait(timeout=5)
+
+
+# ── CfgParse.write_many & 修订号 ──
+
+def test_cfg_parse_write_many_and_revision():
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        cfg_file = Path(td) / "batch.toml"
+        cfg_file.write_text("[main]\nx = 1\n", encoding="utf-8")
+
+        c = CfgParse(str(cfg_file))
+        r0 = c.get_revision()
+        c.write_many(
+            {"main": {"x": 10, "y": 20}, "ui": {"skin": "aurora"}},
+            reload_first=False,
+            fsync=False,
+        )
+        r1 = c.get_revision()
+        assert r1 > r0
+        assert (c.get("main", "x"), c.get("main", "y"), c.get("ui", "skin")) == (10, 20, "aurora")
+
+        CfgParse.clear_cache()
+        c2 = CfgParse(str(cfg_file))
+        assert (c2.get("main", "x"), c2.get("main", "y"), c2.get("ui", "skin")) == (10, 20, "aurora")
+
+
+# ── 剪贴板 URL 提取与批量 WebVPN 转换 ──
+
+def test_url_extract_and_clipboard_webvpn_conversion():
+    from src.win_float_ball import _convert_text_urls_to_webvpn, _extract_url_from_text
+
+    assert _extract_url_from_text("教务通知：https://jw.stu.edu.cn/index.html。") == "https://jw.stu.edu.cn/index.html"
+    assert _extract_url_from_text("jw.stu.edu.cn/login") == "http://jw.stu.edu.cn/login"
+    assert _extract_url_from_text("今天中午吃什么") is None
+    assert _extract_url_from_text("") is None
+
+    # 覆盖无末尾斜杠、同行多链接、标点保留及已转换链接跳过
+    sample = (
+        "官网 https://www.stu.edu.cn，教务 https://jw.stu.edu.cn/a，"
+        "已转换 http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/x"
+    )
+    new_text, total, converted = _convert_text_urls_to_webvpn(sample)
+    assert total == 3
+    assert converted == 2
+    assert "http://www-stu-edu-cn-s.webvpn.stu.edu.cn:8118/，" in new_text
+    assert "http://jw-stu-edu-cn-s.webvpn.stu.edu.cn:8118/a，" in new_text
+    assert "http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/x" in new_text
+
+
+# ── wifi.last_error 登录诊断 ──
+
+def test_wifi_login_last_error_diagnostics():
+    import requests as req_mod
+
+    w = wifi("", "")
+    assert w.login() is False
+    assert "未配置" in w.last_error
+
+    w = wifi("24user", "pwd")
+    with patch.object(
+        w.session, "post", return_value=MagicMock(status_code=200, content="账户被冻结".encode("utf-8"))
+    ), patch.object(w, "getState"):
+        assert w.login(logout_first=False) is False
+        assert "冻结" in w.last_error
+
+    with patch.object(
+        w.session, "post", return_value=MagicMock(status_code=200, content="invalid password".encode("utf-8"))
+    ), patch.object(w, "getState"):
+        assert w.login(logout_first=False) is False
+        assert "账号或密码" in w.last_error
+
+    with patch.object(
+        w.session, "post", side_effect=req_mod.exceptions.ConnectionError("net down")
+    ):
+        assert w.login(logout_first=False) is False
+        assert "无法连接" in w.last_error
+
+    with patch.object(
+        w.session, "post", return_value=MagicMock(status_code=200, content=b"logon success")
+    ), patch.object(w, "getState"):
+        assert w.login(logout_first=False) is True
+        assert w.last_error == ""

@@ -807,3 +807,114 @@ def test_frameless_dialog_maximize_and_leave_reset_cursor(qapp):
     dlg.close()
     qapp.processEvents()
 
+
+def test_waterball_stops_timer_when_tucked_or_static_skin_and_wakes_on_activity(qapp):
+    from ui.skins.custom_skin import CustomImageSkin
+
+    wb = WaterBall(108)
+    wb.set_progress(60)
+    wb._display_progress = 60.0
+    assert wb._wave_timer.isActive() is True
+
+    # 1. 完全贴边收起后（dock_morph=1.0），水位稳定时自动停表
+    wb.set_dock_state("right", True)
+    wb.set_dock_morph(1.0)
+    assert wb._wave_timer.isActive() is False
+
+    # 展开后恢复动画
+    wb.set_dock_state("right", False)
+    wb.set_dock_morph(0.0)
+    assert wb._wave_timer.isActive() is True
+
+    # 2. 静态自定义皮肤水位收敛后自动停表，进度变化时唤醒
+    with tempfile.TemporaryDirectory() as td:
+        img_path = Path(td) / "avatar.png"
+        sample = QImage(32, 32, QImage.Format_ARGB32)
+        sample.fill(QColor(80, 140, 220))
+        assert sample.save(str(img_path))
+        wb._skin = CustomImageSkin("custom:avatar", "avatar", str(img_path))
+        wb._skin_id = "custom:avatar"
+        wb._sync_timer_state()
+        assert wb._wave_timer.isActive() is False
+
+        wb.set_progress(80)
+        wb._display_progress = 60.0
+        wb._sync_timer_state()
+        assert wb._wave_timer.isActive() is True
+
+    # 3. hideEvent 停止定时器，showEvent 恢复
+    wb.set_skin("crystal")
+    wb.show()
+    qapp.processEvents()
+    assert wb._wave_timer.isActive() is True
+    wb.hide()
+    qapp.processEvents()
+    assert wb._wave_timer.isActive() is False
+    wb.show()
+    qapp.processEvents()
+    assert wb._wave_timer.isActive() is True
+    wb.stop_animation()
+
+
+def test_skin_registry_if_changed_preserves_custom_skin_instances(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        skin_dir = Path(td)
+        img_path = skin_dir / "keep_me.png"
+        sample = QImage(32, 32, QImage.Format_ARGB32)
+        sample.fill(QColor(100, 200, 150))
+        assert sample.save(str(img_path))
+
+        reg = SkinRegistry()
+        reg.reload_custom_skins([skin_dir])
+        first_inst = reg.get("custom:keep_me")
+        assert first_inst.metadata.id == "custom:keep_me"
+
+        # 目录未变化时直接跳过，复用原皮肤实例（保留内部 pixmap 缓存）
+        changed = reg.reload_custom_skins_if_changed([skin_dir])
+        assert changed is False
+        assert reg.get("custom:keep_me") is first_inst
+
+
+def test_show_link_choice_cancel_does_not_open_browser(qapp):
+    from ui.components.frameless_dialog import FramelessDialog
+
+    fb = FloatBall.__new__(FloatBall)
+    fb._used_twfid = None
+    fb.webvpn = MagicMock()
+
+    with patch.object(FramelessDialog, "show_link_choice", return_value="cancel"), patch(
+        "src.win_float_ball.webbrowser.open"
+    ) as mock_open:
+        fb.open_link_window("教务系统", "https://jw.stu.edu.cn/")
+        mock_open.assert_not_called()
+
+    with patch.object(FramelessDialog, "show_link_choice", return_value="direct"), patch(
+        "src.win_float_ball.webbrowser.open"
+    ) as mock_open:
+        fb.open_link_window("教务系统", "https://jw.stu.edu.cn/")
+        mock_open.assert_called_once_with("https://jw.stu.edu.cn/")
+
+
+def test_accounts_make_current_syncs_host(qapp):
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text(
+            '[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8"
+        )
+        (tmp_path / "account_1.toml").write_text(
+            '[setting]\nname = "u1"\npassword = "ZGVm"\n', encoding="utf-8"
+        )
+
+        fake_host = MagicMock()
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+            win = sw_mod.SettingsWindow(version="v1.4.8.1", pm=None, host=fake_host)
+            ai = win.accountsInterface
+            ai.combo.setCurrentIndex(1)
+            ai.makeCurrent()
+            fake_host.change_account.assert_called_once_with("u1", "def", 1)
+            win.close()
+            qapp.processEvents()
+

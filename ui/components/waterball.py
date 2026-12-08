@@ -1,4 +1,5 @@
 import time
+import weakref
 from typing import Optional
 
 from PySide6.QtCore import Property, QRectF, QSize, Qt, QTimer
@@ -51,6 +52,7 @@ class WaterBall(QWidget):
         self._wave_offset = 0.0
         self._wave_speed = float(speed)
         self._paused = False
+        self._hidden_by_event = False
         self._hovered = False
         self._pressed = False
         self._docked_edge: Optional[str] = None
@@ -60,6 +62,7 @@ class WaterBall(QWidget):
         self._used_mb = 0.0
         self._total_mb = 0.0
         self._start_ts = time.monotonic()
+        self._dark_theme = _is_dark_theme()
 
         # 保留兼容属性（供外部或皮肤参考）
         self._legacy_border_color = border_color
@@ -77,7 +80,40 @@ class WaterBall(QWidget):
         self._wave_timer = QTimer(self)
         self._wave_timer.setInterval(self._FRAME_INTERVAL_MS)
         self._wave_timer.timeout.connect(self._on_wave_tick)
-        self._wave_timer.start()
+        self._sync_timer_state()
+
+        self._connect_theme_watcher()
+
+    def _connect_theme_watcher(self):
+        try:
+            from qfluentwidgets.common.config import qconfig
+
+            weak_self = weakref.ref(self)
+
+            def _on_theme_change(*_):
+                obj = weak_self()
+                if obj is None:
+                    try:
+                        qconfig.themeChanged.disconnect(_on_theme_change)
+                    except Exception:
+                        pass
+                    return
+                obj._dark_theme = _is_dark_theme()
+                obj.update()
+
+            self._theme_cb = _on_theme_change
+            qconfig.themeChanged.connect(_on_theme_change)
+            self.destroyed.connect(lambda *_: self._disconnect_theme_watcher(_on_theme_change))
+        except Exception:
+            self._theme_cb = None
+
+    @staticmethod
+    def _disconnect_theme_watcher(cb):
+        try:
+            from qfluentwidgets.common.config import qconfig
+            qconfig.themeChanged.disconnect(cb)
+        except Exception:
+            pass
 
     def visual_margin(self) -> float:
         """球体主体与展开控件外框之间的留白（用于投影及贴边吸边计算）"""
@@ -104,6 +140,35 @@ class WaterBall(QWidget):
         self.update()
         super().leaveEvent(event)
 
+    def _needs_tick(self) -> bool:
+        """判断当前是否需要持续帧刷新：贴边静态条/静态皮肤水位收敛后自动停表休眠"""
+        if self._paused or self._hidden_by_event:
+            return False
+        if abs(self._progress - self._display_progress) > 0.15:
+            return True
+        if self._dock_morph >= 0.99:
+            return False
+        if not getattr(self._skin, "has_idle_animation", True):
+            return False
+        return True
+
+    def _sync_timer_state(self):
+        if self._needs_tick():
+            if not self._wave_timer.isActive():
+                self._wave_timer.start()
+        elif self._wave_timer.isActive():
+            self._wave_timer.stop()
+
+    def showEvent(self, event):
+        self._hidden_by_event = False
+        self._sync_timer_state()
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._hidden_by_event = True
+        self._sync_timer_state()
+        super().hideEvent(event)
+
     def _on_wave_tick(self):
         if self._paused or not self.isVisible():
             return
@@ -114,6 +179,8 @@ class WaterBall(QWidget):
         else:
             self._display_progress += diff * 0.22
         self.update()
+        if not self._needs_tick() and self._wave_timer.isActive():
+            self._wave_timer.stop()
 
     def pause_animation(self):
         self._paused = True
@@ -122,8 +189,7 @@ class WaterBall(QWidget):
 
     def resume_animation(self):
         self._paused = False
-        if not self._wave_timer.isActive():
-            self._wave_timer.start()
+        self._sync_timer_state()
 
     def stop_animation(self):
         self._paused = True
@@ -134,6 +200,7 @@ class WaterBall(QWidget):
         skin = get_skin(skin_id)
         self._skin = skin
         self._skin_id = skin.metadata.id
+        self._sync_timer_state()
         self.update()
 
     def get_skin_id(self) -> str:
@@ -153,6 +220,7 @@ class WaterBall(QWidget):
         if self._docked_edge != edge or self._is_tucked != is_tucked:
             self._docked_edge = edge
             self._is_tucked = is_tucked
+            self._sync_timer_state()
             self.update()
 
     def get_dock_morph(self) -> float:
@@ -162,6 +230,7 @@ class WaterBall(QWidget):
         clamped = max(0.0, min(1.0, float(value)))
         if clamped != self._dock_morph:
             self._dock_morph = clamped
+            self._sync_timer_state()
             self.update()
 
     dock_morph = Property(float, get_dock_morph, set_dock_morph)
@@ -180,6 +249,7 @@ class WaterBall(QWidget):
         self._progress = clamped
         if self._paused or not self.isVisible():
             self._display_progress = clamped
+        self._sync_timer_state()
         self.update()
 
     progress = Property(float, get_progress, set_progress)
@@ -214,7 +284,7 @@ class WaterBall(QWidget):
             wifi_state=self._wifi_state,
             used_mb=self._used_mb,
             total_mb=self._total_mb,
-            dark_theme=_is_dark_theme(),
+            dark_theme=self._dark_theme,
         )
 
         t = self._dock_morph

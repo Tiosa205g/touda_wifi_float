@@ -353,6 +353,8 @@ def paint_default_docked_bar(
 class BaseFloatSkin:
     """悬浮球皮肤基类"""
 
+    has_idle_animation: bool = True
+
     metadata = SkinMetadata(
         id="base",
         name="基础皮肤",

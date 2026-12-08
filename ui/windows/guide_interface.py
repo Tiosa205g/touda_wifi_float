@@ -377,6 +377,8 @@ class GuideInterface(ScrollArea):
 
         self.editWifiPwd = PasswordLineEdit(page)
         self.editWifiPwd.setPlaceholderText("请输入校园网登录密码")
+        self.editWifiName.returnPressed.connect(self.editWifiPwd.setFocus)
+        self.editWifiPwd.returnPressed.connect(self._on_save_wifi_and_next)
         lay.addWidget(FormFieldRow("校园网密码", self.editWifiPwd, 96, parent=page))
 
         lay.addSpacing(4)
@@ -434,6 +436,9 @@ class GuideInterface(ScrollArea):
         self.editVpnKey.setPlaceholderText("数盾动态口令密钥 (Base32)，如 JBSWY3DPEHPK3PXP")
         self.editVpnKey.setClearButtonEnabled(True)
         self.editVpnKey.textChanged.connect(self._update_totp_preview)
+        self.editVpnName.returnPressed.connect(self.editVpnPwd.setFocus)
+        self.editVpnPwd.returnPressed.connect(self.editVpnKey.setFocus)
+        self.editVpnKey.returnPressed.connect(self._on_save_vpn_and_next)
         lay.addWidget(FormFieldRow("数盾密钥", self.editVpnKey, 96, parent=page))
 
         otpRow = QHBoxLayout()
@@ -799,8 +804,7 @@ class GuideInterface(ScrollArea):
         if not os.path.exists(acc0_path):
             open(acc0_path, "w", encoding="utf-8").close()
         cfg = CfgParse(acc0_path)
-        cfg.write("setting", "name", name)
-        cfg.write("setting", "password", _b64_encode(pwd))
+        cfg.write_many({"setting": {"name": name, "password": _b64_encode(pwd)}})
         main_cfg = self._main_cfg()
         try:
             cur_acc = int(main_cfg.get("main", "current_account", 0))
@@ -810,6 +814,9 @@ class GuideInterface(ScrollArea):
             try:
                 from src.touda import wifi as WifiCls
                 WifiCls.update_config(name, pwd)
+                timer = getattr(self._host, "update_timer", None)
+                if timer is not None and callable(getattr(timer, "update", None)):
+                    timer.update(manual=False)
             except Exception:
                 pass
         InfoBar.success(title="已保存", content=f"校园网账号 {name} 已保存", duration=1500, parent=self)
@@ -848,9 +855,9 @@ class GuideInterface(ScrollArea):
             )
             return
         main_cfg = self._main_cfg()
-        main_cfg.write("webvpn", "name", name)
-        main_cfg.write("webvpn", "password", _b64_encode(pwd))
-        main_cfg.write("webvpn", "key", key)
+        main_cfg.write_many(
+            {"webvpn": {"name": name, "password": _b64_encode(pwd), "key": key}}
+        )
         try:
             from src.touda import webvpn as WebVpnCls
             WebVpnCls.update_config(name, pwd, key)

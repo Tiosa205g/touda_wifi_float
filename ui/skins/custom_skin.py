@@ -1,5 +1,6 @@
 """自定义图片皮肤：支持从 config/skins 或 res/skins 加载用户自定义头像皮肤"""
 
+import os
 from typing import Optional
 
 from PySide6.QtCore import Qt, QRectF
@@ -27,6 +28,8 @@ from .base import (
 class CustomImageSkin(BaseFloatSkin):
     """基于本地图片文件的圆形自定义皮肤"""
 
+    has_idle_animation: bool = False
+
     def __init__(self, skin_id: str, name: str, image_path: str, description: str = ""):
         self.metadata = SkinMetadata(
             id=skin_id,
@@ -36,6 +39,10 @@ class CustomImageSkin(BaseFloatSkin):
             is_custom=True,
         )
         self._image_path = image_path
+        try:
+            self._image_mtime = os.stat(image_path).st_mtime_ns
+        except OSError:
+            self._image_mtime = 0
         self._src_pixmap: Optional[QPixmap] = None
         self._scaled_cache: dict[tuple[int, float], QPixmap] = {}
 
