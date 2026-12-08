@@ -22,6 +22,7 @@ import smtplib
 import ssl
 import threading
 import time
+import weakref
 import webbrowser
 
 import pluggy
@@ -36,7 +37,7 @@ from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QWidget, QLabel, QHBoxLayout, QVBoxLayout, QSplitter,
-    QTableWidget, QTableWidgetItem,
+    QTableWidget, QTableWidgetItem, QSizePolicy,
     QHeaderView, QAbstractItemView, QPlainTextEdit, QFileDialog,
 )
 from qfluentwidgets import (
@@ -406,7 +407,7 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
                 r = s.post(TOKEN_URL, data={
                     'grant_type': 'refresh_token', 'client_id': CLIENT_ID,
                     'refresh_token': refresh, 'scope': scope,
-                }, timeout=20)
+                }, timeout=(8, 15))
                 j = r.json()
                 if 'access_token' in j:
                     _cache_token(cache_key, acct_low, j)
@@ -423,7 +424,7 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
             r = s.post(TOKEN_URL, data={
                 'grant_type': 'password', 'client_id': CLIENT_ID,
                 'username': account, 'password': password, 'scope': scope,
-            }, timeout=20)
+            }, timeout=(8, 15))
         except requests.RequestException as e:
             raise MailError(f'无法连接身份服务器：{e}') from e
 
@@ -492,7 +493,7 @@ class MailClient:
         params: dict | None = None,
         json_body: dict | None = None,
         extra_headers: dict | None = None,
-        timeout: int = 20,
+        timeout: int | tuple[int, int] = (8, 15),
     ) -> requests.Response:
         """Graph 统一请求：遇到 401 自动失效旧令牌并重试一次"""
         for attempt in range(2):
@@ -662,7 +663,7 @@ class MailClient:
                 try:
                     r = s.get(
                         f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}',
-                        timeout=60,
+                        timeout=(8, 20),
                         headers={'Authorization': f'Bearer {self._graph_token()}',
                                  'Accept': 'application/json'},
                     )
@@ -685,7 +686,7 @@ class MailClient:
                     try:
                         r2 = s.get(
                             f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}/$value',
-                            timeout=60,
+                            timeout=(8, 20),
                             headers={'Authorization': f'Bearer {self._graph_token()}'},
                         )
                         if r2.status_code == 200 and r2.content:
@@ -741,7 +742,7 @@ class MailClient:
                 try:
                     r = s.get(
                         f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}',
-                        timeout=60,
+                        timeout=(8, 45),
                         headers={**hdr, 'Accept': 'application/json'},
                     )
                     if r.status_code == 401:
@@ -766,7 +767,7 @@ class MailClient:
                     try:
                         r2 = s.get(
                             f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}/$value',
-                            timeout=60,
+                            timeout=(8, 45),
                             headers=hdr,
                         )
                         if r2.status_code == 200 and r2.content:
@@ -796,7 +797,7 @@ class MailClient:
                 for i, mid in enumerate(chunk)
             ]
         }
-        r = self._graph_request('POST', '/$batch', json_body=payload, timeout=30)
+        r = self._graph_request('POST', '/$batch', json_body=payload, timeout=(8, 25))
         if r.status_code >= 400:
             return 0, list(chunk)
         try:
@@ -925,7 +926,7 @@ class MailClient:
                     r = s.post(
                         f'{REST_BASE}/me/sendmail',
                         json=payload,
-                        timeout=30,
+                        timeout=(8, 25),
                         headers={
                             'Authorization': f'Bearer {self._rest_token()}',
                             'Accept': 'application/json',
@@ -1053,7 +1054,7 @@ def _fetch_remote_mail_image(url: str) -> bytes:
     for trust_env in (False, True):
         try:
             with _borrow_http_session(trust_env=trust_env) as s:
-                r = s.get(url, timeout=6)
+                r = s.get(url, timeout=(3, 6))
             if r.status_code == 200 and r.content and len(r.content) <= 5 * 1024 * 1024:
                 return r.content
         except Exception:
@@ -1069,6 +1070,8 @@ class _ElidedLabel(QLabel):
         self._full_text = ''
         self.setWordWrap(False)
         self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
         self.setFullText(text)
 
     def setFullText(self, text: str):
@@ -1089,13 +1092,18 @@ class _ElidedLabel(QLabel):
 
     def _apply_elide(self):
         if not self._full_text:
-            super().setText('')
-            self.setToolTip('')
+            if self.text():
+                super().setText('')
+            if self.toolTip():
+                self.setToolTip('')
             return
         w = max(self.width() - 2, 12)
         elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, w)
-        super().setText(elided)
-        self.setToolTip(self._full_text if elided != self._full_text else '')
+        if elided != self.text():
+            super().setText(elided)
+        tip = self._full_text if elided != self._full_text else ''
+        if tip != self.toolTip():
+            self.setToolTip(tip)
 
 
 class _MailBodyView(RichHtmlBrowser):
@@ -1407,15 +1415,27 @@ class InboxDialog(FramelessDialog):
             except Exception:
                 pass
 
-    def reject(self):
+    def _mark_closed(self):
+        if self._closed:
+            return
         self._closed = True
         self._persist_geometry()
+        try:
+            self.body_view.cancel_pending()
+        except Exception:
+            pass
+
+    def reject(self):
+        self._mark_closed()
         super().reject()
 
     def accept(self):
-        self._closed = True
-        self._persist_geometry()
+        self._mark_closed()
         super().accept()
+
+    def closeEvent(self, event):
+        self._mark_closed()
+        super().closeEvent(event)
 
     # ── 文件夹与搜索 ──
 
@@ -1770,7 +1790,7 @@ class InboxDialog(FramelessDialog):
     def reply_selected(self):
         msg = self._current_msg
         if not msg:
-            self.plugin.sdk.show_message('提示', '请先选择并等待邮件正文加载完成')
+            self.plugin.sdk.show_message('提示', '请先选择并等待邮件正文加载完成', parent=self)
             return
         to = _extract_email_addr(msg.get('from', ''))
         subj = str(msg.get('subject') or '')
@@ -1782,7 +1802,7 @@ class InboxDialog(FramelessDialog):
     def forward_selected(self):
         msg = self._current_msg
         if not msg:
-            self.plugin.sdk.show_message('提示', '请先选择并等待邮件正文加载完成')
+            self.plugin.sdk.show_message('提示', '请先选择并等待邮件正文加载完成', parent=self)
             return
         subj = str(msg.get('subject') or '')
         if not subj.lower().startswith('fwd:'):
@@ -1819,14 +1839,14 @@ class InboxDialog(FramelessDialog):
     def mark_read(self):
         uid = self._selected_uid()
         if uid is None:
-            self.plugin.sdk.show_message('提示', '请先选中一封邮件')
+            self.plugin.sdk.show_message('提示', '请先选中一封邮件', parent=self)
             return
         self._toggle_seen(str(uid), True)
 
     def mark_unread(self):
         uid = self._selected_uid()
         if uid is None:
-            self.plugin.sdk.show_message('提示', '请先选中一封邮件')
+            self.plugin.sdk.show_message('提示', '请先选中一封邮件', parent=self)
             return
         self._toggle_seen(str(uid), False)
 
@@ -1866,6 +1886,13 @@ class InboxDialog(FramelessDialog):
 
         def done(result):
             if self._closed:
+                if not isinstance(result, Exception) and folder == 'inbox':
+                    try:
+                        n_done = int(result or 0)
+                        if n_done > 0:
+                            plugin.set_unread(max(0, plugin._unread - n_done))
+                    except Exception:
+                        pass
                 return
             try:
                 self.btn_read_all.setEnabled(True)
@@ -1883,7 +1910,7 @@ class InboxDialog(FramelessDialog):
     def delete_selected(self):
         uid = self._selected_uid()
         if uid is None:
-            self.plugin.sdk.show_message('提示', '请先选中一封邮件')
+            self.plugin.sdk.show_message('提示', '请先选中一封邮件', parent=self)
             return
         ok = FramelessDialog.show_confirm(
             '删除邮件', '确定删除这封邮件吗？\n删除后可在「已删除」文件夹或网页版中找回。', self)
@@ -2082,15 +2109,23 @@ class ComposeDialog(FramelessDialog):
         if not self._is_maximized:
             _save_win_size('compose', self.width(), self.height())
 
-    def reject(self):
+    def _mark_closed(self):
+        if self._closed:
+            return
         self._closed = True
         self._persist_geometry()
+
+    def reject(self):
+        self._mark_closed()
         super().reject()
 
     def accept(self):
-        self._closed = True
-        self._persist_geometry()
+        self._mark_closed()
         super().accept()
+
+    def closeEvent(self, event):
+        self._mark_closed()
+        super().closeEvent(event)
 
     def _refresh_att_ui(self):
         if self.attachments:
@@ -2121,7 +2156,7 @@ class ComposeDialog(FramelessDialog):
             return
         to = self.edit_to.text().strip()
         if not to:
-            self.plugin.sdk.show_message('提示', '请填写收件人')
+            self.plugin.sdk.show_message('提示', '请填写收件人', parent=self)
             return
         plugin = self.plugin
         cc = self.edit_cc.text().strip()
@@ -2163,9 +2198,9 @@ class ComposeDialog(FramelessDialog):
                 return
             if isinstance(result, Exception):
                 _restore_btn()
-                self.plugin.sdk.show_message('发送失败', str(result))
+                self.plugin.sdk.show_message('发送失败', str(result), parent=self)
                 return
-            self.plugin.sdk.show_message('已发送', '邮件发送成功。')
+            self.plugin.sdk.show_message('已发送', '邮件发送成功。', parent=self)
             self.accept()
 
         try:
@@ -2249,6 +2284,10 @@ class MailSettingDialog(FramelessDialog):
         self._closed = True
         super().accept()
 
+    def closeEvent(self, event):
+        self._closed = True
+        super().closeEvent(event)
+
     @staticmethod
     def _poll_index(minutes: int) -> int:
         mapping = {0: 0, 1: 1, 3: 2, 5: 3, 10: 4}
@@ -2290,10 +2329,10 @@ class MailSettingDialog(FramelessDialog):
             except RuntimeError:
                 return
             if isinstance(result, Exception):
-                self.plugin.sdk.show_message('测试连接', f'连接失败：\n{result}')
+                self.plugin.sdk.show_message('测试连接', f'连接失败：\n{result}', parent=self)
             else:
                 self.plugin.sdk.show_message(
-                    '测试连接', f'连接成功！\n{result}')
+                    '测试连接', f'连接成功！\n{result}', parent=self)
 
         run_bg(job, 'mail_test', done)
 
@@ -2309,6 +2348,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self.sdk = PluginSDK(api, PLUGIN_NAME)
         self._unread = 0
         self._inbox_dlg = None
+        self._compose_dlgs: list = []
         self._polling = False
 
         self.notifier = get_notifier()
@@ -2323,12 +2363,29 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self.sdk.logger_info('插件已加载')
         return True
 
+    def _close_open_dialogs(self):
+        inbox = getattr(self, '_inbox_dlg', None)
+        self._inbox_dlg = None
+        if inbox is not None:
+            try:
+                inbox.close()
+            except RuntimeError:
+                pass
+        for dlg in list(getattr(self, '_compose_dlgs', ())):
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+        if hasattr(self, '_compose_dlgs'):
+            self._compose_dlgs.clear()
+
     @hook
     def on_disable(self):
         try:
             self._timer.stop()
         except Exception:
             pass
+        self._close_open_dialogs()
         _close_http_sessions()
         self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
 
@@ -2338,6 +2395,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._timer.stop()
         except Exception:
             pass
+        self._close_open_dialogs()
         _close_http_sessions()
 
     @hook
@@ -2588,17 +2646,43 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                     self._inbox_dlg = None
             dlg = InboxDialog(self, open_uid=open_uid)
             self._inbox_dlg = dlg
-            dlg.exec()
-            if self._inbox_dlg is dlg:
-                self._inbox_dlg = None
+            weak_self = weakref.ref(self)
+
+            def _clear_ref(*_a, d=dlg, ws=weak_self):
+                inst = ws()
+                if inst is not None and inst._inbox_dlg is d:
+                    inst._inbox_dlg = None
+
+            dlg.finished.connect(_clear_ref)
+            dlg.destroyed.connect(_clear_ref)
+            # 使用非模态 show()，避免嵌套 exec() 事件循环阻塞悬浮球/托盘/通知，
+            # 也彻底避免菜单项或通知弹窗回调仍在 C++ 栈帧时因菜单重建触发悬垂对象闪退
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
         except Exception as e:
             self.sdk.logger_error(f'打开收件箱失败: {e}')
 
     def show_compose(self, *args, to: str = '', subject: str = '',
                      body: str = '', cc: str = '', parent=None):
         try:
-            ComposeDialog(self, to=to, subject=subject, body=body,
-                          cc=cc, parent=parent).exec()
+            dlg = ComposeDialog(self, to=to, subject=subject, body=body,
+                                cc=cc, parent=parent)
+            if not hasattr(self, '_compose_dlgs'):
+                self._compose_dlgs = []
+            self._compose_dlgs.append(dlg)
+            weak_self = weakref.ref(self)
+
+            def _remove_ref(*_a, d=dlg, ws=weak_self):
+                inst = ws()
+                if inst is not None and d in inst._compose_dlgs:
+                    inst._compose_dlgs.remove(d)
+
+            dlg.finished.connect(_remove_ref)
+            dlg.destroyed.connect(_remove_ref)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
         except Exception as e:
             self.sdk.logger_error(f'打开写邮件失败: {e}')
 

@@ -453,3 +453,110 @@ def test_oa_and_mail_dialogs_never_clip_or_squish_at_init_or_min_size(qapp):
         fake_oa.client.close()
 
 
+def test_rich_html_browser_blocks_unc_sync_io_and_rewrites_protocol_relative(qapp):
+    import time
+
+    raw_html = (
+        '<link rel="stylesheet" href="//10.255.255.1/share/style.css">'
+        '<p>通知内容</p>'
+        '<img src="//10.255.255.1/share/logo.png">'
+        '<img src="\\\\10.255.255.1\\share\\unc.png">'
+    )
+    prepared = prepare_rich_html(raw_html)
+    assert "https://10.255.255.1/share/logo.png" in prepared
+    assert "<link" not in prepared.lower()
+
+    # 绝不能因 UNC / 协议相对路径在 Windows 上同步阻塞主线程
+    b = RichHtmlBrowser()
+    b.resize(500, 300)
+    b.show()
+    t0 = time.perf_counter()
+    b.show_content(raw_html)
+    qapp.processEvents()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, f"RichHtmlBrowser blocked UI thread for {elapsed:.2f}s"
+    placeholder = b.loadResource(QTextDocument.ImageResource, QUrl("//10.255.255.1/share/unc.png"))
+    assert isinstance(placeholder, QImage) and placeholder.width() == 1 and placeholder.height() == 1
+    b.close()
+
+
+def test_mail_mark_read_and_close_non_modal_inbox_clears_ref_without_crash(qapp):
+    from src.win_float_ball import FloatBall, MyRoundMenu
+
+    fb = FloatBall.__new__(FloatBall)
+    fb._cached_menu = None
+    parent_menu = MyRoundMenu("插件")
+    sub = MyRoundMenu("汕大邮箱助手", parent=parent_menu)
+    parent_menu.addMenu(sub)
+
+    plugin = mail_mod.Plugin()
+    plugin.api = MagicMock()
+    plugin.api.parent = MagicMock()
+    plugin.api.parent._refresh_dynamic_menus.side_effect = (
+        lambda force=False: fb._clear_menu_for_rebuild(parent_menu)
+    )
+    plugin.sdk = MagicMock()
+    plugin._unread = 1
+    plugin._inbox_dlg = None
+    plugin._compose_dlgs = []
+
+    with patch.object(mail_mod, "run_bg", lambda *a, **kw: None):
+        plugin.show_inbox()
+        dlg = plugin._inbox_dlg
+        assert dlg is not None
+        assert dlg.isModal() is False
+
+        dlg._on_loaded({
+            "items": [{
+                "uid": "m1",
+                "subject": "未读测试邮件",
+                "from": "Alice <alice@stu.edu.cn>",
+                "to": "me@stu.edu.cn",
+                "date": "2026-12-08 10:00",
+                "seen": False,
+                "has_attachments": False,
+            }],
+            "page": 1,
+            "total_pages": 1,
+            "total": 1,
+            "unseen": 1,
+            "folder": "inbox",
+            "search": "",
+        })
+        qapp.processEvents()
+        dlg.mark_read()
+        assert plugin._unread == 0
+        plugin.api.parent._refresh_dynamic_menus.assert_called()
+
+        dlg.reject()
+        qapp.processEvents()
+        assert dlg._closed is True
+        assert plugin._inbox_dlg is None
+    parent_menu.close()
+
+
+def test_run_bg_never_drops_fast_callbacks(qapp):
+    import time
+    from src.touda import run_bg
+
+    results = []
+    total = 25
+
+    for i in range(total):
+        if i % 2 == 0:
+            run_bg(lambda v=i: v, "fast_ok", lambda r: results.append(r), log_level=None)
+        else:
+            def _boom(v=i):
+                raise RuntimeError(f"err-{v}")
+            run_bg(_boom, "fast_err", lambda r: results.append(r), log_level=None)
+
+    deadline = time.monotonic() + 5.0
+    while len(results) < total and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+
+    assert len(results) == total
+    assert sum(1 for r in results if isinstance(r, int)) == (total + 1) // 2
+    assert sum(1 for r in results if isinstance(r, RuntimeError)) == total // 2
+
+

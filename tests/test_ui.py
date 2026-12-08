@@ -664,6 +664,9 @@ def test_links_list_selection_and_webvpn_otp_preview(qapp):
 
 
 def test_my_round_menu_click_action_rebuilding_menu_does_not_crash(qapp):
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QDialog
     from qfluentwidgets import Action
     from src.win_float_ball import MyRoundMenu
 
@@ -674,17 +677,37 @@ def test_my_round_menu_click_action_rebuilding_menu_does_not_crash(qapp):
 
     def _on_trigger():
         fired.append(True)
-        # 模拟弹窗打开期间触发菜单重建（销毁当前子菜单与 QListWidgetItem）
-        fb._clear_menu_for_rebuild(parent_menu)
-        qapp.processEvents()
+        # 模拟打开模态弹窗期间触发菜单重建（deleteLater 销毁当前子菜单与 view），
+        # 弹窗关闭后返回不得因 C++ QAbstractItemView::mouseReleaseEvent 悬垂指针触发闪退
+        dlg = QDialog()
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+        QTimer.singleShot(10, lambda: fb._clear_menu_for_rebuild(parent_menu))
+        QTimer.singleShot(30, dlg.reject)
+        dlg.exec()
 
     sub.addAction(Action("收件箱", triggered=_on_trigger))
     parent_menu.addMenu(sub)
 
+    sub.show()
+    qapp.processEvents()
     item = sub.view.item(0)
     assert item is not None
-    # 点击后 item 已被 _clear_menu_for_rebuild 销毁，不得抛出 RuntimeError
-    sub._onItemClicked(item)
+    center = sub.view.visualItemRect(item).center()
+    vp = sub.view.viewport()
+    g = vp.mapToGlobal(center)
+    QApplication.sendEvent(
+        vp,
+        QMouseEvent(QMouseEvent.Type.MouseButtonPress, center, g, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+    )
+    QApplication.sendEvent(
+        vp,
+        QMouseEvent(QMouseEvent.Type.MouseButtonRelease, center, g, Qt.LeftButton, Qt.NoButton, Qt.NoModifier),
+    )
+    # 异步触发的 0ms 定时器与弹窗关闭循环
+    for _ in range(20):
+        qapp.processEvents()
+        if fired:
+            break
     assert fired == [True]
     parent_menu.close()
 

@@ -1,6 +1,7 @@
 import logging
 import os
 import threading
+import time
 from urllib.parse import urljoin, urlsplit
 import pyotp
 import requests
@@ -72,7 +73,13 @@ class Worker(QObject):
         self.finished.emit(ret)
 
 
-def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None, log_level=logging.INFO):
+def start_worker_in_thread(
+    callable_func,
+    name_prefix="task",
+    on_finished=None,
+    log_level=logging.INFO,
+    on_finished_conn_type=Qt.AutoConnection,
+):
     """创建并启动后台线程执行 callable_func，自动管理线程/Worker 生命周期。
 
     Args:
@@ -80,6 +87,7 @@ def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None, 
         name_prefix: 线程命名前缀（用于调试）
         on_finished: 可选回调，接收 callable_func 的返回值，在 cleanup 前执行
         log_level: 任务完成时的日志等级（如 logging.INFO / logging.DEBUG）；传 None 则不输出完成日志
+        on_finished_conn_type: on_finished 信号连接类型（默认 AutoConnection）
 
     Returns:
         (thread, worker): 可供调用方按需连接更多信号
@@ -91,7 +99,7 @@ def start_worker_in_thread(callable_func, name_prefix="task", on_finished=None, 
     thread.started.connect(worker.run_task)
 
     if on_finished:
-        worker.finished.connect(on_finished)
+        worker.finished.connect(on_finished, on_finished_conn_type)
 
     if log_level is not None:
         worker.finished.connect(lambda x, lvl=log_level: logger.log(lvl, f"{name_prefix}: {x}"))
@@ -113,18 +121,26 @@ def run_bg(callable_func, name_prefix="task", on_finished=None, log_level=loggin
         return start_worker_in_thread(callable_func, name_prefix, log_level=log_level)
 
     relay = _CallbackRelay(on_finished)
-    thread, worker = start_worker_in_thread(callable_func, name_prefix, log_level=log_level)
-    worker.finished.connect(relay.on_done, Qt.QueuedConnection)
-    return thread, worker
+    # 必须在 thread.start() 之前连接 relay.on_done，避免极快返回/抛异常的任务先发出 finished 信号导致回调丢失
+    return start_worker_in_thread(
+        callable_func,
+        name_prefix,
+        on_finished=relay.on_done,
+        log_level=log_level,
+        on_finished_conn_type=Qt.QueuedConnection,
+    )
 
 
 def wait_bg_tasks(timeout_ms: int = 2000):
-    """程序退出时尝试等待后台 QThread 结束，避免 QThread 析构崩溃"""
+    """程序退出时在总超时预算内等待后台 QThread 结束，避免 QThread 析构崩溃或串行阻塞过久"""
+    deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
     for thread, _worker in list(_ACTIVE_BG_TASKS):
         try:
             if thread.isRunning():
                 thread.quit()
-                thread.wait(timeout_ms)
+                remain_ms = int((deadline - time.monotonic()) * 1000)
+                if remain_ms > 0:
+                    thread.wait(remain_ms)
         except RuntimeError:
             pass
     _ACTIVE_BG_TASKS.clear()

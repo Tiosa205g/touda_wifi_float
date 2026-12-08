@@ -226,21 +226,39 @@ class MyRoundMenu(RoundMenu):
             action = item.data(Qt.UserRole)
         except RuntimeError:
             return
-        is_submenu = action in self._subMenus
-        super()._onItemClicked(item)
-        # 普通 Action 的 triggered 回调可能弹窗或在回调内重建菜单（销毁当前 item/子菜单），
-        # 非子菜单项无需再碰 item 或 self
-        if not is_submenu:
+        if action in self._subMenus:
+            super()._onItemClicked(item)
+            try:
+                if action in self._subMenus and action.isEnabled():
+                    self.timer.stop()
+                    self.lastHoverItem = item
+                    self.lastHoverSubMenuItem = item
+                    if not action.isVisible():
+                        self._popup_submenu(item)
+            except RuntimeError:
+                return
             return
-        try:
-            if action in self._subMenus and action.isEnabled():
-                self.timer.stop()
-                self.lastHoverItem = item
-                self.lastHoverSubMenuItem = item
-                if not action.isVisible():
-                    self._popup_submenu(item)
-        except RuntimeError:
+
+        # 普通 Action：先关闭菜单，再通过单次 0ms 定时器异步触发 action.trigger()，
+        # 让 C++ QAbstractItemView::mouseReleaseEvent 先完整退出调用栈。
+        # 否则若回调内打开弹窗并在弹窗存活期间重建菜单（deleteLater 销毁当前子菜单/view），
+        # 弹窗关闭返回 C++ mouseReleaseEvent 时会因对象已释放触发 Access Violation 闪退。
+        if action not in self._actions or not action.isEnabled():
             return
+        if self.view.itemWidget(item) and not action.property("selectable"):
+            return
+
+        self._hideMenu(False)
+        if self.isSubMenu:
+            self._closeParentMenu()
+
+        def _fire(act=action):
+            try:
+                act.trigger()
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, _fire)
 
     def _onShowMenuTimeOut(self):
         if (
@@ -736,8 +754,13 @@ class FloatBall(QWidget):
         self._snap_anim.start()
 
     def _is_menu_open(self) -> bool:
-        if self._cached_menu is not None and self._cached_menu.isVisible():
-            return True
+        cached = getattr(self, "_cached_menu", None)
+        if cached is not None:
+            try:
+                if cached.isVisible():
+                    return True
+            except RuntimeError:
+                pass
         return QApplication.activePopupWidget() is not None
 
     def _on_menu_closed(self):
@@ -1099,6 +1122,10 @@ class FloatBall(QWidget):
         """
         if self._account_menu is None:
             # 菜单框架尚未构建（首次右键前），无需刷新；构建时会填充最新内容
+            return
+        if self._is_menu_open():
+            # 菜单正处于展开状态时禁止销毁重建，仅失效指纹待下次打开时刷新
+            self._dynamic_spec = None
             return
         reload_custom_skins()
         spec = self._dynamic_menus_spec()

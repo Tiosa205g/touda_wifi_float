@@ -6,10 +6,13 @@ from typing import Optional, Callable
 from urllib.parse import unquote, urljoin
 import base64
 import html as _html
+import queue
 import re
+import threading
+import weakref
 import webbrowser
 
-from PySide6.QtCore import QObject, QEvent, Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QBrush, QImage, QTextDocument, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QWidget, QStyle, QStyledItemDelegate,
@@ -57,19 +60,19 @@ class PluginSDK:
 
     # ── 弹窗接口 ──
 
-    def show_message(self, title: str, content: str):
+    def show_message(self, title: str, content: str, parent=None):
         """显示信息弹窗"""
         try:
             from ui.components.frameless_dialog import FramelessDialog
-            FramelessDialog.show_message(title, content)
+            FramelessDialog.show_message(title, content, parent=parent)
         except Exception as e:
             self.logger_error(f"show_message 失败: {e}")
 
-    def show_confirm(self, title: str, content: str) -> bool:
+    def show_confirm(self, title: str, content: str, parent=None) -> bool:
         """显示确认弹窗，返回 True=确认 / False=取消"""
         try:
             from ui.components.frameless_dialog import FramelessDialog
-            return FramelessDialog.show_confirm(title, content)
+            return FramelessDialog.show_confirm(title, content, parent=parent)
         except Exception as e:
             self.logger_error(f"show_confirm 失败: {e}")
             return False
@@ -420,10 +423,14 @@ class _NotifyPopup(QWidget):
         on_click = self._on_click
         self._dismiss()
         if on_click:
-            try:
-                on_click()
-            except Exception:
-                pass
+            # 延迟到下一事件循环再执行 on_click，确保当前 mousePressEvent/eventFilter
+            # 完整退出调用栈后再打开弹窗，避免 self.deleteLater() 导致 C++ 悬垂指针崩溃
+            def _run(cb=on_click):
+                try:
+                    cb()
+                except Exception:
+                    pass
+            QTimer.singleShot(0, _run)
 
     # ── 提示音 ──
 
@@ -617,8 +624,8 @@ def prepare_rich_html(
     s = html_str or ''
     s = re.sub(r'(?is)<!--\[if.*?<!\[endif\]-->', '', s)
     s = re.sub(r'(?is)<!--.*?-->', '', s)
-    s = re.sub(r'(?is)<(script|xml)[^>]*>.*?</\1>', '', s)
-    s = re.sub(r'(?is)<base[^>]*>', '', s)
+    s = re.sub(r'(?is)<(script|xml|iframe|object)[^>]*>.*?</\1>', '', s)
+    s = re.sub(r'(?is)<(base|link|embed|iframe|object)\b[^>]*>', '', s)
 
     counter = [0]
 
@@ -637,6 +644,9 @@ def prepare_rich_html(
         # 1) 提取并改写 src
         def _handle_src(raw_src: str) -> str:
             src_val = _html.unescape(raw_src or '').strip()
+            # 拦截本地 file:// 或 Windows UNC 路径（\\host\...），防止触发任何本地/SMB 访问
+            if src_val.startswith('\\\\') or src_val.lower().startswith('file:'):
+                return ''
             dm = _DATA_IMG_RE.match(src_val)
             if dm and inline_res is not None:
                 b64 = re.sub(r'\s+', '', dm.group(1))
@@ -651,14 +661,14 @@ def prepare_rich_html(
                             return key
                     except Exception:
                         pass
+            if src_val.startswith('//'):
+                scheme = 'http:' if (base_url and base_url.startswith('http:')) else 'https:'
+                return scheme + src_val
             if base_url and src_val and not src_val.startswith((
                 'http://', 'https://', 'cid:', 'data:',
                 'inline-data://', 'mailto:', '//',
             )):
                 return urljoin(base_url, src_val)
-            if base_url and src_val.startswith('//'):
-                scheme = 'https:' if base_url.startswith('https:') else 'http:'
-                return scheme + src_val
             return src_val
 
         sm = _SRC_QUOTED_RE.search(tag)
@@ -788,6 +798,54 @@ def prepare_rich_html(
     return s
 
 
+# 有界守护线程池（供 RichHtmlBrowser 异步拉取外链图，避免多图邮件并发创建大量 QThread 或阻塞退出）
+_REMOTE_IMG_QUEUE: queue.Queue = queue.Queue()
+_REMOTE_IMG_WORKERS_STARTED = False
+_REMOTE_IMG_WORKERS_LOCK = threading.Lock()
+_REMOTE_IMG_MAX_WORKERS = 4
+
+
+def _remote_img_worker_loop():
+    while True:
+        wref, gen, url, fetcher = _REMOTE_IMG_QUEUE.get()
+        try:
+            browser = wref()
+            if browser is None or browser._closed or browser._render_gen != gen:
+                continue
+            try:
+                data = fetcher(url) or b''
+            except Exception:
+                data = b''
+            browser = wref()
+            if browser is None or browser._closed or browser._render_gen != gen:
+                continue
+            try:
+                browser._remote_img_ready.emit(gen, url, data)
+            except RuntimeError:
+                pass
+        except Exception:
+            pass
+        finally:
+            _REMOTE_IMG_QUEUE.task_done()
+
+
+def _ensure_remote_img_workers():
+    global _REMOTE_IMG_WORKERS_STARTED
+    if _REMOTE_IMG_WORKERS_STARTED:
+        return
+    with _REMOTE_IMG_WORKERS_LOCK:
+        if _REMOTE_IMG_WORKERS_STARTED:
+            return
+        for i in range(_REMOTE_IMG_MAX_WORKERS):
+            t = threading.Thread(
+                target=_remote_img_worker_loop,
+                name=f'rich_img_worker_{i}',
+                daemon=True,
+            )
+            t.start()
+        _REMOTE_IMG_WORKERS_STARTED = True
+
+
 class RichHtmlBrowser(QTextBrowser):
     """通用富文本阅读器（支持内嵌 base64 / cid / 外链图片异步加载与右键保存图片）
 
@@ -797,6 +855,18 @@ class RichHtmlBrowser(QTextBrowser):
     - 超宽图片自动缩放到阅读区宽度，窗口调整大小时自适应重排
     - 右键图片提供「保存图片…」菜单
     """
+
+    _remote_img_ready = Signal(int, str, object)
+    _MAX_PENDING_REMOTE = 48
+    _PLACEHOLDER_IMG: Optional[QImage] = None
+
+    @classmethod
+    def _placeholder_image(cls) -> QImage:
+        if cls._PLACEHOLDER_IMG is None:
+            img = QImage(1, 1, QImage.Format_ARGB32)
+            img.fill(QColor(0, 0, 0, 0))
+            cls._PLACEHOLDER_IMG = img
+        return cls._PLACEHOLDER_IMG
 
     def __init__(
         self,
@@ -813,11 +883,15 @@ class RichHtmlBrowser(QTextBrowser):
         self._link_handler = link_handler
         self._bg_name = bg_name
         self._res: dict[str, bytes] = {}
+        self._res_urls: dict[str, set[str]] = {}
         self._remote_bad: set[str] = set()
         self._remote_pending: set[str] = set()
         self._relayout_timer: Optional[QTimer] = None
         self._render_gen: int = 0
         self._last_viewport_w: int = 0
+        self._closed: bool = False
+
+        self._remote_img_ready.connect(self._on_remote_img_ready, Qt.QueuedConnection)
 
         self.setReadOnly(True)
         self.setOpenLinks(False)
@@ -830,8 +904,10 @@ class RichHtmlBrowser(QTextBrowser):
     # ── 内容入口 ──
 
     def show_message(self, msg: str):
+        self._closed = False
         self._render_gen += 1
         self._res = {}
+        self._res_urls = {}
         self._remote_pending.clear()
         self.setHtml(f'<div style="color:#8a8a8a;">{_html.escape(msg or "")}</div>')
 
@@ -842,8 +918,10 @@ class RichHtmlBrowser(QTextBrowser):
         attachments: Optional[list] = None,
         base_url: Optional[str] = None,
     ):
+        self._closed = False
         self._render_gen += 1
         self._res = {}
+        self._res_urls = {}
         self._remote_pending.clear()
         eff_base = self._base_url if base_url is None else base_url
 
@@ -925,6 +1003,9 @@ class RichHtmlBrowser(QTextBrowser):
         k = self._norm_key(key)
         if k and data:
             self._res[k] = data
+            raw = str(key or '').strip()
+            if raw:
+                self._res_urls.setdefault(k, set()).add(raw)
 
     def _lookup_res(self, name) -> Optional[bytes]:
         cands = []
@@ -950,48 +1031,64 @@ class RichHtmlBrowser(QTextBrowser):
     def loadResource(self, rtype, name):
         try:
             if rtype == QTextDocument.ImageResource:
+                raw_url = name.toString() if isinstance(name, QUrl) else str(name)
+                norm = self._norm_key(raw_url)
+                if norm and raw_url:
+                    self._res_urls.setdefault(norm, set()).add(raw_url)
                 data = self._lookup_res(name)
                 if data:
-                    return self._to_scaled_image(data)
-                url = name.toString() if isinstance(name, QUrl) else str(name)
-                if url.startswith(('http://', 'https://')) and self._image_fetcher is not None:
-                    if url not in self._remote_bad:
-                        self._fetch_remote_async(url)
+                    img = self._to_scaled_image(data)
+                    if img is not None:
+                        return img
+                if raw_url.startswith(('http://', 'https://')) and self._image_fetcher is not None:
+                    if raw_url not in self._remote_bad:
+                        self._fetch_remote_async(raw_url)
+                # 必须返回 1x1 透明占位 QImage 而非 None：
+                # Qt C++ QTextImageHandler 在 loadResource 返回空时会直接把 src 当本地路径调用 QImage(name)，
+                # Windows 下遇到 //host/... 或 \\host\... 会触发同步 SMB 探测冻结主线程数十秒（“未响应”）。
+                return self._placeholder_image()
         except Exception:
-            pass
-        return super().loadResource(rtype, name)
+            if rtype == QTextDocument.ImageResource:
+                return self._placeholder_image()
+        return None
 
     def _fetch_remote_async(self, url: str):
-        if url in self._remote_pending:
+        if self._closed or url in self._remote_pending:
+            return
+        if len(self._remote_pending) >= self._MAX_PENDING_REMOTE:
             return
         self._remote_pending.add(url)
-        gen = self._render_gen
-        fetcher = self._image_fetcher
+        _ensure_remote_img_workers()
+        _REMOTE_IMG_QUEUE.put((weakref.ref(self), self._render_gen, url, self._image_fetcher))
 
-        def job():
-            return url, fetcher(url)
+    def _on_remote_img_ready(self, gen: int, url: str, data):
+        self._remote_pending.discard(url)
+        if self._closed or gen != self._render_gen:
+            return
+        if not data:
+            self._remote_bad.add(url)
+            return
+        self._put_res(url, data)
+        self._schedule_relayout()
 
-        def done(result):
-            self._remote_pending.discard(url)
-            if gen != self._render_gen:
-                return
-            if isinstance(result, Exception):
-                self._remote_bad.add(url)
-                return
+    def cancel_pending(self):
+        """取消挂起的异步图片重排（关闭对话框时调用）"""
+        self._closed = True
+        self._render_gen += 1
+        self._remote_pending.clear()
+        if self._relayout_timer is not None:
             try:
-                _, data = result
-            except Exception:
-                data = b''
-            if not data:
-                self._remote_bad.add(url)
-                return
-            self._put_res(url, data)
-            self._schedule_relayout()
+                self._relayout_timer.stop()
+            except RuntimeError:
+                pass
 
-        from src.touda import run_bg
-        run_bg(job, self._bg_name, done, log_level=None)
+    def closeEvent(self, event):
+        self.cancel_pending()
+        super().closeEvent(event)
 
     def _schedule_relayout(self):
+        if self._closed:
+            return
         try:
             if self._relayout_timer is None:
                 t = QTimer(self)
@@ -1004,8 +1101,17 @@ class RichHtmlBrowser(QTextBrowser):
             pass
 
     def _do_relayout(self):
+        if self._closed:
+            return
         try:
             doc = self.document()
+            # 用真实缩放图覆盖 QTextDocument 缓存中的 1x1 占位图（以及窗口缩放后的旧尺寸图）
+            for k, data in list(self._res.items()):
+                img = self._to_scaled_image(data)
+                if img is None:
+                    continue
+                for raw_url in self._res_urls.get(k, (k,)):
+                    doc.addResource(QTextDocument.ImageResource, QUrl(raw_url), img)
             vsb = self.verticalScrollBar()
             hsb = self.horizontalScrollBar()
             vpos = vsb.value() if vsb is not None else 0
@@ -1014,6 +1120,7 @@ class RichHtmlBrowser(QTextBrowser):
             doc.markContentsDirty(0, max(doc.characterCount(), 0))
             vw = self.viewport().width()
             if vw > 0:
+                self._last_viewport_w = vw
                 doc.setTextWidth(vw)
             else:
                 doc.adjustSize()
