@@ -661,3 +661,126 @@ def test_links_list_selection_and_webvpn_otp_preview(qapp):
             assert "实时动态口令:" in wi.otpPreviewPill.text()
             win.close()
             qapp.processEvents()
+
+
+def test_my_round_menu_click_action_rebuilding_menu_does_not_crash(qapp):
+    from qfluentwidgets import Action
+    from src.win_float_ball import MyRoundMenu
+
+    fb = FloatBall.__new__(FloatBall)
+    parent_menu = MyRoundMenu("插件")
+    sub = MyRoundMenu("邮箱", parent=parent_menu)
+    fired = []
+
+    def _on_trigger():
+        fired.append(True)
+        # 模拟弹窗打开期间触发菜单重建（销毁当前子菜单与 QListWidgetItem）
+        fb._clear_menu_for_rebuild(parent_menu)
+        qapp.processEvents()
+
+    sub.addAction(Action("收件箱", triggered=_on_trigger))
+    parent_menu.addMenu(sub)
+
+    item = sub.view.item(0)
+    assert item is not None
+    # 点击后 item 已被 _clear_menu_for_rebuild 销毁，不得抛出 RuntimeError
+    sub._onItemClicked(item)
+    assert fired == [True]
+    parent_menu.close()
+
+
+def test_frameless_dialog_resize_cursor_does_not_stick(qapp):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QSplitter
+    from ui.components.frameless_dialog import FramelessDialog
+
+    dlg = FramelessDialog(resizable=True)
+    spl = QSplitter(Qt.Horizontal, dlg._outer)
+    lbl = QLabel("正文提示", spl)
+    edit = QLineEdit(spl)
+    spl.addWidget(lbl)
+    spl.addWidget(edit)
+    btn = QPushButton("确定", dlg._outer)
+    dlg.add_content(spl, 1)
+    dlg.add_buttons(btn)
+    dlg.fit_initial_size(520, 420)
+    dlg.show()
+    qapp.processEvents()
+
+    r = dlg._outer.geometry()
+    checks = [
+        ("left_outer", QPoint(r.left() - 2, r.center().y()), Qt.SizeHorCursor),
+        ("left_inner", QPoint(r.left() + 2, r.center().y()), Qt.SizeHorCursor),
+        ("title_bar", dlg._outer.mapTo(dlg, dlg._title_bar.geometry().center()), Qt.ArrowCursor),
+        ("top_inner", QPoint(r.center().x(), r.top() + 2), Qt.SizeVerCursor),
+        ("label_interior", lbl.mapTo(dlg, lbl.rect().center()), Qt.ArrowCursor),
+        ("top_left", QPoint(r.left() + 2, r.top() + 2), Qt.SizeFDiagCursor),
+        ("button_interior", btn.mapTo(dlg, btn.rect().center()), Qt.ArrowCursor),
+        ("top_right", QPoint(r.right() - 2, r.top() + 2), Qt.SizeBDiagCursor),
+        ("close_btn_edge", dlg._close_btn.mapTo(dlg, QPoint(dlg._close_btn.width() - 1, 0)), Qt.PointingHandCursor),
+        ("max_btn_center", dlg._max_btn.mapTo(dlg, dlg._max_btn.rect().center()), Qt.PointingHandCursor),
+        ("line_edit", edit.mapTo(dlg, edit.rect().center()), Qt.IBeamCursor),
+        ("bottom_right_out", QPoint(r.right() + 2, r.bottom() + 2), Qt.SizeFDiagCursor),
+    ]
+
+    for name, pos, expected in checks:
+        QTest.mouseMove(dlg, pos)
+        qapp.processEvents()
+        child = dlg.childAt(pos)
+        eff = child if child is not None else dlg
+        assert eff.cursor().shape() == expected, f"{name}: got {eff.cursor().shape()} != {expected}"
+        if expected in (Qt.ArrowCursor, Qt.PointingHandCursor, Qt.IBeamCursor):
+            assert dlg.cursor().shape() == Qt.ArrowCursor, f"{name}: dialog cursor leaked {dlg.cursor().shape()}"
+
+    dlg.close()
+    qapp.processEvents()
+
+
+def test_frameless_dialog_maximize_and_leave_reset_cursor(qapp):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QHoverEvent
+    from PySide6.QtTest import QTest
+    from ui.components.frameless_dialog import FramelessDialog
+
+    dlg = FramelessDialog(resizable=True)
+    dlg.fit_initial_size(520, 420)
+    dlg.show()
+    qapp.processEvents()
+
+    r = dlg._outer.geometry()
+    edge_pos = QPoint(r.left() - 2, r.center().y())
+
+    # 离开窗口边界或失焦时必须复位光标
+    QTest.mouseMove(dlg, edge_pos)
+    qapp.processEvents()
+    assert dlg.cursor().shape() == Qt.SizeHorCursor
+    QApplication.sendEvent(dlg, QHoverEvent(QEvent.HoverLeave, QPointF(-5, -5), QPointF(-5, -5), QPointF(edge_pos)))
+    assert dlg.cursor().shape() == Qt.ArrowCursor
+
+    # 失焦也复位光标
+    QTest.mouseMove(dlg, QPoint(r.center().x(), r.center().y()))
+    qapp.processEvents()
+    QTest.mouseMove(dlg, edge_pos)
+    qapp.processEvents()
+    assert dlg.cursor().shape() == Qt.SizeHorCursor
+    QApplication.sendEvent(dlg, QEvent(QEvent.WindowDeactivate))
+    assert dlg.cursor().shape() == Qt.ArrowCursor
+
+    # 最大化清除缩放状态与光标；双击最大化按钮只切换一次状态
+    QTest.mouseMove(dlg, edge_pos)
+    qapp.processEvents()
+    dlg.toggle_maximize()
+    assert dlg._is_maximized is True
+    assert dlg.cursor().shape() == Qt.ArrowCursor
+
+    dlg.toggle_maximize()
+    assert dlg._is_maximized is False
+    QTest.mouseClick(dlg._max_btn, Qt.LeftButton)
+    QTest.mouseDClick(dlg._max_btn, Qt.LeftButton)
+    qapp.processEvents()
+    assert dlg._is_maximized is True
+
+    dlg.close()
+    qapp.processEvents()
+

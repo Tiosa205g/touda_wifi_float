@@ -1,26 +1,32 @@
 # 汕大协同办公系统(OA)通知公告查看插件
 # 数据来源: http://oa.stu.edu.cn/csweb/list.jsp （公开通知栏，无需登录）
-import re
+from collections import OrderedDict
+from contextlib import contextmanager
 import html
+import queue
+import re
+import threading
 import time
+from urllib.parse import urlsplit, urlunsplit
 import webbrowser
-import requests
+
 import pluggy
+import requests
 from pathlib import Path
 
 from plugin_sdk import (
-    PluginSDK, PluginMenu, get_notifier,
-    install_row_hover, install_widget_row_hover,
+    PluginSDK, PluginMenu, RichHtmlBrowser, get_notifier,
+    install_row_hover, install_widget_row_hover, sanitize_filename,
 )
 
-from PySide6.QtCore import Qt, QObject, QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QBrush
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView, QPlainTextEdit,
+    QHeaderView, QAbstractItemView, QScrollArea, QFrame,
 )
 from qfluentwidgets import (
-    PushButton, PrimaryPushButton, ToolButton, ComboBox,
+    PushButton, PrimaryPushButton, ToolButton, ComboBox, LineEdit,
     BodyLabel, CaptionLabel, StrongBodyLabel, FluentIcon as FIF,
 )
 
@@ -31,7 +37,7 @@ from src.config import CfgParse
 from src.touda import run_bg, get_vpn_url
 
 PLUGIN_NAME = 'OA通知查看'
-PLUGIN_VERSION = '1.0.0'
+PLUGIN_VERSION = '1.1.0'
 PLUGIN_AUTHOR = 'tiosa'
 PLUGIN_PATH = Path(__file__).parent
 PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
@@ -39,11 +45,17 @@ PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
 # 使用与主程序一致的标识
 hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
 
-OA_BASE = 'http://oa.stu.edu.cn'
+OA_HOST = 'oa.stu.edu.cn'
+OA_BASE = f'http://{OA_HOST}'
+OA_HTTPS_BASE = f'https://{OA_HOST}'
 OA_LIST_URL = OA_BASE + '/csweb/list.jsp'
-# 详情页路径（docid 可变），最终展示用直连地址
-OA_DETAIL_FMT = (OA_BASE + '/page/maint/template/news/'
-                 'newstemplateprotal.jsp?templatetype=1&templateid=3&docid={}')
+OA_DETAIL_PATH_FMT = (
+    '/page/maint/template/news/'
+    'newstemplateprotal.jsp?templatetype=1&templateid=3&docid={}'
+)
+# 详情页路径（docid 可变）
+OA_DETAIL_FMT = OA_BASE + OA_DETAIL_PATH_FMT
+OA_DETAIL_HTTPS_FMT = OA_HTTPS_BASE + OA_DETAIL_PATH_FMT
 # 附件下载地址（泛微 e-cology FileDownload）
 OA_FILE_DL_FMT = (OA_BASE + '/weaver/weaver.file.FileDownload'
                   '?fileid={}&download=1&requestid=0')
@@ -51,7 +63,10 @@ OA_FILE_DL_FMT = (OA_BASE + '/weaver/weaver.file.FileDownload'
 DEFAULT_PAGESIZE = 20
 DEFAULT_POLL_MINUTES = 10
 NOTIFY_LOG_MAX = 20
-READ_SET_MAX = 500  # 逐条已读记录上限（按 docid 保留最新）
+READ_SET_MAX = 500      # 逐条已读记录上限（按 docid 保留最新）
+DETAIL_CACHE_MAX = 20   # 通知详情内存缓存上限（含正文 HTML 与附件列表）
+ROUTE_CACHE_TTL = 300   # 首选访问通道记忆时长（秒）
+IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
 # 行解析：标题(完整内容在 title 属性) + 发布单位 + 发布日期
 # 兼容 WebVPN 重写后的绝对 URL，只依赖 docid 还原详情链接
@@ -69,7 +84,17 @@ _OPT_RE = re.compile(r'<option\s+value="([^"]*)"[^>]*>([^<]*)</option>')
 _ATT_RE = re.compile(
     r"<img[^>]*>\s*(?P<name>[^<>]+?)\s*"
     r"<input[^>]*name\s*=\s*accessory\d+[^>]*value\s*=\s*'(?P<fid>\d+)'",
-    re.I | re.S)
+    re.I | re.S,
+)
+# WebVPN 重写后的 OA 域名（抓自 WebVPN 时还原为标准地址，便于统一走三级回退）
+_WEBVPN_OA_RE = re.compile(
+    r'https?://oa-stu-edu-cn(?:-s)?\.webvpn\.stu\.edu\.cn:8118',
+    re.I,
+)
+# 详情正文末尾自带的“相关附件”区块（无论有无附件都会输出，统一剔除）
+_ATT_BLOCK_RE = re.compile(
+    r'(?is)<p[^>]*>\s*相关附件\s*[：:].*?</table\s*>\s*</p>',
+)
 
 
 # =========================================================================
@@ -140,15 +165,17 @@ def _save_read_set(s):
     _set_cfg('notice', 'read_docids', items)
 
 
-def _add_read_docid(v: int):
+def _add_read_docid(v: int) -> bool:
+    """记录单条已读；若实际发生状态变化返回 True"""
     v = int(v)
     if v <= _get_watermark():
-        return
+        return False
     s = _load_read_set()
     if v in s:
-        return
+        return False
     s.add(v)
     _save_read_set(s)
+    return True
 
 
 def _is_read(docid: int) -> bool:
@@ -170,6 +197,27 @@ def _get_poll_minutes() -> int:
         return v if v >= 0 else DEFAULT_POLL_MINUTES
     except Exception:
         return DEFAULT_POLL_MINUTES
+
+
+def _get_win_size(key: str, default_w: int, default_h: int,
+                  min_w: int = 400, min_h: int = 320) -> tuple[int, int]:
+    try:
+        w = int(_get_cfg('window', f'{key}_w', default_w) or default_w)
+        h = int(_get_cfg('window', f'{key}_h', default_h) or default_h)
+        if w >= min_w and h >= min_h:
+            return w, h
+    except Exception:
+        pass
+    return default_w, default_h
+
+
+def _save_win_size(key: str, w: int, h: int):
+    try:
+        if w >= 400 and h >= 320:
+            _set_cfg('window', f'{key}_w', int(w))
+            _set_cfg('window', f'{key}_h', int(h))
+    except Exception:
+        pass
 
 
 def _get_notified() -> int:
@@ -201,10 +249,11 @@ def _append_notify_log(entries: list):
 
 
 def _html_to_text(html_str: str) -> str:
-    """HTML 转纯文本（详情正文展示用）"""
+    """HTML 转纯文本（兜底展示用）"""
     s = html_str or ''
     s = re.sub(r'(?s)<!--.*?-->', '', s)              # Word 条件注释等
     s = re.sub(r'(?is)<(script|style|xml)[^>]*>.*?</\1>', '', s)
+    s = re.sub(r'(?i)<img[^>]*>', ' [图片] ', s)
     s = re.sub(r'(?i)<br\s*/?>', '\n', s)
     s = re.sub(r'(?i)</(p|div|tr|li|h[1-6]|table)>', '\n', s)
     s = re.sub(r'(?i)</t[dh]>', '\t', s)
@@ -215,8 +264,31 @@ def _html_to_text(html_str: str) -> str:
     return s.strip()
 
 
+def _to_https_and_http(url: str) -> tuple[str, str]:
+    """将 http/https URL 拆为 (https_url, http_url) 一对"""
+    parts = urlsplit((url or '').strip())
+    if parts.scheme.lower() not in ('http', 'https') or not parts.netloc:
+        return url, url
+    https_u = urlunsplit(('https', parts.netloc, parts.path, parts.query, parts.fragment))
+    http_u = urlunsplit(('http', parts.netloc, parts.path, parts.query, parts.fragment))
+    return https_u, http_u
+
+
+def _normalize_oa_url(url: str) -> str:
+    """把 WebVPN 改写过的 OA 地址还原为标准 http://oa.stu.edu.cn/..."""
+    return _WEBVPN_OA_RE.sub(OA_BASE, str(url or '').strip())
+
+
+def _is_oa_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or '').lower()
+    except Exception:
+        return False
+    return host == OA_HOST or host.startswith('oa-stu-edu-cn')
+
+
 # =========================================================================
-# OA 数据层：列表抓取与解析
+# OA 数据层：列表抓取、详情解析、图片加载与 HTTPS→HTTP 探测
 # =========================================================================
 class OAFetchError(Exception):
     pass
@@ -225,22 +297,81 @@ class OAFetchError(Exception):
 class OAClient:
     """OA 公开通知栏客户端
 
-    访问策略（三级回退）：
+    访问策略（三级回退 + 首选通道记忆）：
       1. 直连（绕过系统代理，校园网直连最快最稳）
       2. 系统代理（部分代理环境下内网走代理可达）
       3. WebVPN 代理（校外访问兜底，需要 webvpn 已登录）
+    成功通道记忆 ROUTE_CACHE_TTL 秒，避免校外每次请求/图片都空等 6 秒超时。
     """
 
     def __init__(self, webvpn=None):
         self.webvpn = webvpn
+        self._pools: dict[str, queue.LifoQueue] = {
+            'direct': queue.LifoQueue(maxsize=4),
+            'proxy': queue.LifoQueue(maxsize=4),
+            'webvpn': queue.LifoQueue(maxsize=4),
+        }
+        self._route_lock = threading.Lock()
+        self._preferred_route: str | None = None
+        self._preferred_ts: float = 0.0
+
+    # ---- 连接池 ----
+
+    @contextmanager
+    def _borrow_session(self, mode: str):
+        pool = self._pools[mode]
+        try:
+            s = pool.get_nowait()
+        except queue.Empty:
+            s = requests.Session()
+            s.trust_env = (mode == 'proxy')
+            s.verify = False
+        try:
+            yield s
+        finally:
+            try:
+                if mode != 'webvpn':
+                    s.cookies.clear()
+                pool.put_nowait(s)
+            except queue.Full:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    def close(self):
+        """释放连接池中的所有 HTTP 会话"""
+        for pool in self._pools.values():
+            while True:
+                try:
+                    s = pool.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    def _ordered_routes(self) -> list[str]:
+        base = ['direct', 'proxy', 'webvpn']
+        with self._route_lock:
+            pref = self._preferred_route
+            ts = self._preferred_ts
+        if pref in base and (time.monotonic() - ts) < ROUTE_CACHE_TTL:
+            return [pref] + [r for r in base if r != pref]
+        return base
+
+    def _remember_route(self, route: str):
+        with self._route_lock:
+            self._preferred_route = route
+            self._preferred_ts = time.monotonic()
 
     # ---- 请求 ----
 
     def _post_direct(self, data, trust_env: bool, timeout) -> str:
-        s = requests.Session()
-        s.trust_env = trust_env
-        s.verify = False
-        r = s.post(OA_LIST_URL, data=data, timeout=timeout)
+        mode = 'proxy' if trust_env else 'direct'
+        with self._borrow_session(mode) as s:
+            r = s.post(OA_LIST_URL, data=data, timeout=timeout)
         if r.status_code != 200:
             raise OAFetchError(f'HTTP {r.status_code}')
         return r.content.decode('gbk', errors='replace')
@@ -251,33 +382,34 @@ class OAClient:
         self.webvpn.autoLogin()
         if not self.webvpn.twfid:
             raise OAFetchError('WebVPN 未登录')
-        s = requests.Session()
-        s.trust_env = False
-        s.verify = False
-        s.cookies.update({'TWFID': self.webvpn.twfid})
-        r = s.post(get_vpn_url(OA_LIST_URL), data=data, timeout=timeout)
+        with self._borrow_session('webvpn') as s:
+            s.cookies.set('TWFID', self.webvpn.twfid)
+            r = s.post(get_vpn_url(OA_LIST_URL), data=data, timeout=timeout)
         if r.status_code != 200:
             raise OAFetchError(f'WebVPN HTTP {r.status_code}')
         return r.content.decode('gbk', errors='replace')
 
     def _post(self, data) -> str:
+        route_map = {
+            'direct': ('直连', lambda: self._post_direct(data, False, (3, 10))),
+            'proxy': ('代理', lambda: self._post_direct(data, True, (3, 10))),
+            'webvpn': ('WebVPN', lambda: self._post_webvpn(data, (3, 15))),
+        }
         errors = []
-        for label, fn in (
-            ('直连', lambda: self._post_direct(data, False, (3, 10))),
-            ('代理', lambda: self._post_direct(data, True, (3, 10))),
-            ('WebVPN', lambda: self._post_webvpn(data, (3, 15))),
-        ):
+        for route in self._ordered_routes():
+            label, fn = route_map[route]
             try:
-                return fn()
+                res = fn()
+                self._remember_route(route)
+                return res
             except Exception as e:
                 errors.append(f'{label}: {e}')
         raise OAFetchError('; '.join(errors))
 
     def _get_direct(self, url, trust_env: bool, timeout) -> bytes:
-        s = requests.Session()
-        s.trust_env = trust_env
-        s.verify = False
-        r = s.get(url, timeout=timeout)
+        mode = 'proxy' if trust_env else 'direct'
+        with self._borrow_session(mode) as s:
+            r = s.get(url, timeout=timeout)
         if r.status_code != 200:
             raise OAFetchError(f'HTTP {r.status_code}')
         return r.content
@@ -288,27 +420,126 @@ class OAClient:
         self.webvpn.autoLogin()
         if not self.webvpn.twfid:
             raise OAFetchError('WebVPN 未登录')
-        s = requests.Session()
-        s.trust_env = False
-        s.verify = False
-        s.cookies.update({'TWFID': self.webvpn.twfid})
-        r = s.get(get_vpn_url(url), timeout=timeout)
+        with self._borrow_session('webvpn') as s:
+            s.cookies.set('TWFID', self.webvpn.twfid)
+            r = s.get(get_vpn_url(url), timeout=timeout)
         if r.status_code != 200:
             raise OAFetchError(f'WebVPN HTTP {r.status_code}')
         return r.content
 
     def _get(self, url: str) -> bytes:
+        url = _normalize_oa_url(url)
+        route_map = {
+            'direct': ('直连', lambda: self._get_direct(url, False, (3, 15))),
+            'proxy': ('代理', lambda: self._get_direct(url, True, (3, 15))),
+            'webvpn': ('WebVPN', lambda: self._get_webvpn(url, (3, 20))),
+        }
         errors = []
-        for label, fn in (
-            ('直连', lambda: self._get_direct(url, False, (3, 15))),
-            ('代理', lambda: self._get_direct(url, True, (3, 15))),
-            ('WebVPN', lambda: self._get_webvpn(url, (3, 20))),
-        ):
+        for route in self._ordered_routes():
+            label, fn = route_map[route]
             try:
-                return fn()
+                res = fn()
+                self._remember_route(route)
+                return res
             except Exception as e:
                 errors.append(f'{label}: {e}')
         raise OAFetchError('; '.join(errors))
+
+    def fetch_image(self, url: str) -> bytes:
+        """下载通知正文里的图片（OA 内链走三级回退，外链直连→代理）"""
+        url = _normalize_oa_url(url)
+        try:
+            if _is_oa_url(url):
+                data = self._get(url)
+                return data if data and len(data) <= IMAGE_MAX_BYTES else b''
+            for mode in ('direct', 'proxy'):
+                try:
+                    with self._borrow_session(mode) as s:
+                        r = s.get(url, timeout=(3, 8))
+                    if r.status_code == 200 and r.content and len(r.content) <= IMAGE_MAX_BYTES:
+                        return r.content
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return b''
+
+    # ---- 打开原页面前的 HTTPS 可达性探测 ----
+
+    def probe_https_accessible(self, https_url: str, use_vpn: bool = False) -> bool:
+        """探测 HTTPS 地址是否可正常访问（2xx/3xx 且无证书或网关错误）"""
+        if not https_url or not https_url.lower().startswith('https://'):
+            return False
+        if use_vpn:
+            if self.webvpn is None or not self.webvpn.twfid:
+                return False
+            vpn_url = get_vpn_url(https_url)
+            if not vpn_url:
+                return False
+            try:
+                with self._borrow_session('webvpn') as s:
+                    s.cookies.set('TWFID', self.webvpn.twfid)
+                    r = s.head(vpn_url, timeout=(2, 4), allow_redirects=True)
+                    if r.status_code in (405, 501):
+                        r.close()
+                        r = s.get(vpn_url, timeout=(2, 4), allow_redirects=True, stream=True)
+                    ok = 200 <= r.status_code < 400
+                    r.close()
+                    return ok
+            except Exception:
+                return False
+
+        # 直连模式：开启证书校验，避免浏览器打开后落入证书告警或 502 网关页
+        for trust_env in (False, True):
+            s = requests.Session()
+            s.trust_env = trust_env
+            try:
+                r = s.head(https_url, timeout=(2, 3), verify=True, allow_redirects=True)
+                if r.status_code in (405, 501):
+                    r.close()
+                    r = s.get(https_url, timeout=(2, 3), verify=True,
+                              allow_redirects=True, stream=True)
+                ok = (200 <= r.status_code < 400
+                      and str(r.url or '').lower().startswith('https://'))
+                r.close()
+                return ok
+            except requests.exceptions.SSLError:
+                # 证书错误在直连与代理下均不可用，直接回退 HTTP
+                return False
+            except requests.exceptions.RequestException:
+                continue
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        return False
+
+    def resolve_open_url(self, target, use_vpn: bool = False) -> tuple[str, str]:
+        """解析待打开的原页面 URL：优先检测 HTTPS，不可访问则自动切换 HTTP。
+
+        Returns:
+            (final_url, scheme) 其中 scheme 为 'https' 或 'http'
+        """
+        if isinstance(target, int):
+            base_url = OA_DETAIL_HTTPS_FMT.format(int(target))
+        else:
+            base_url = _normalize_oa_url(str(target or ''))
+        https_url, http_url = _to_https_and_http(base_url)
+
+        if use_vpn:
+            if self.webvpn is None:
+                raise OAFetchError('未初始化 WebVPN')
+            self.webvpn.autoLogin()
+            if not self.webvpn.twfid:
+                raise OAFetchError('WebVPN 登录失败')
+            if self.probe_https_accessible(https_url, use_vpn=True):
+                return self.webvpn.create_url(https_url), 'https'
+            return self.webvpn.create_url(http_url), 'http'
+
+        if self.probe_https_accessible(https_url, use_vpn=False):
+            return https_url, 'https'
+        return http_url, 'http'
 
     # ---- 解析 ----
 
@@ -368,8 +599,22 @@ class OAClient:
         return self._parse_page(self._post(data))
 
     @staticmethod
+    def _strip_attachment_block(body_html: str) -> str:
+        """剔除正文末尾的「相关附件」表（无论附件数为 0 还是多个，附件另行展示）"""
+        cleaned = _ATT_BLOCK_RE.sub('', body_html)
+        if cleaned == body_html and '相关附件' in body_html:
+            # 兜底：若结构略有差异，截掉最后的“相关附件”区块
+            idx = body_html.rfind('相关附件')
+            tail = body_html[idx:]
+            if 'accessory' in tail.lower() or '<table' in tail.lower():
+                cleaned = body_html[:idx]
+        # 去掉末尾多余 <hr /> 与纯空白占位段落
+        cleaned = re.sub(r'(?is)<hr\s*/?>\s*$', '', cleaned).strip()
+        return cleaned
+
+    @staticmethod
     def _parse_detail(text: str, docid: int) -> dict:
-        """解析详情页：标题 / 正文纯文本 / 附件清单"""
+        """解析详情页：标题 / 正文富文本 HTML / 纯文本兜底 / 附件清单"""
         inner = text
         m = re.search(r'id\s*=\s*"spanContent"[^>]*>(.*)', text, re.S | re.I)
         if m:
@@ -380,12 +625,8 @@ class OAClient:
         if tm:
             title = html.unescape(re.sub(r'\s+', ' ', tm.group(1))).strip()
 
-        body_html = ''
         bm = re.search(r'<body[^>]*>(.*)</body>', inner, re.S | re.I)
-        if bm:
-            body_html = bm.group(1)
-        else:
-            body_html = inner
+        body_html = bm.group(1) if bm else inner
 
         attachments = []
         seen = set()
@@ -401,19 +642,20 @@ class OAClient:
                 'url': OA_FILE_DL_FMT.format(fid),
             })
 
-        # 正文里剔除附件表（附件单独列表展示）
-        if attachments and '相关附件' in body_html:
-            body_html = body_html.split('相关附件')[0]
+        # 正文剔除附件区并还原可能被 WebVPN 改写过的 OA 资源地址
+        body_html = OAClient._strip_attachment_block(body_html)
+        body_html = _WEBVPN_OA_RE.sub(OA_BASE, body_html)
 
         return {
             'docid': int(docid),
             'title': title,
+            'html': body_html,
             'text': _html_to_text(body_html),
             'attachments': attachments,
         }
 
     def fetch_detail(self, docid: int) -> dict:
-        """抓取并解析通知详情（正文 + 附件清单）"""
+        """抓取并解析通知详情（正文 HTML + 纯文本 + 附件清单）"""
         raw = self._get(OA_DETAIL_FMT.format(int(docid)))
         return self._parse_detail(raw.decode('gbk', errors='replace'), int(docid))
 
@@ -422,15 +664,12 @@ class OAClient:
         return self._get(OA_FILE_DL_FMT.format(int(fileid)))
 
 
-# 后台任务统一使用主程序 src.touda.run_bg（内置 QObject 中继与引用保持）
-
-
 # =========================================================================
 # 通知列表对话框
 # =========================================================================
 class NoticeViewerDialog(FramelessDialog):
     def __init__(self, plugin, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, resizable=True)
         self.plugin = plugin
         self._closed = False
         self._loading = False
@@ -443,15 +682,14 @@ class NoticeViewerDialog(FramelessDialog):
         self._pagesize = _get_pagesize()
         self._depts = [('-1', '全部')]
         self._watermark = _get_watermark()
+        self._all_rows: list[dict] = []
 
         self.setWindowTitle(PLUGIN_NAME)
         self._title_label.setText('汕大OA通知公告')
-        self.resize(680, 560)
-        _position_dialog(self, parent)
 
         bg, text, sec, border = _theme_colors()
 
-        # ── 工具行：发布单位筛选 + 刷新 ──
+        # ── 工具行：发布单位筛选 + 页内筛选 + 刷新 ──
         bar = QWidget(self._outer)
         bar.setStyleSheet('background: transparent;')
         bl = QHBoxLayout(bar)
@@ -467,10 +705,14 @@ class NoticeViewerDialog(FramelessDialog):
         self.combo_dept.currentIndexChanged.connect(self._on_dept_changed)
         bl.addWidget(self.combo_dept)
 
-        bl.addStretch(1)
+        self.edit_filter = LineEdit(bar)
+        self.edit_filter.setPlaceholderText('筛选当前页标题或单位…')
+        self.edit_filter.setClearButtonEnabled(True)
+        self.edit_filter.textChanged.connect(self._apply_filter)
+        bl.addWidget(self.edit_filter, 1)
 
         self.btn_refresh = ToolButton(FIF.SYNC, bar)
-        self.btn_refresh.setToolTip('刷新')
+        self.btn_refresh.setToolTip('刷新 (F5)')
         self.btn_refresh.clicked.connect(lambda *_: self.reload())
         bl.addWidget(self.btn_refresh)
         self.add_content(bar, 0)
@@ -493,7 +735,7 @@ class NoticeViewerDialog(FramelessDialog):
         self.table.itemDoubleClicked.connect(lambda *_: self.open_selected())
         self.add_content(self.table, 1)
 
-        hint = CaptionLabel('💡 双击行打开通知详情；红色为未读新通知', self._outer)
+        hint = CaptionLabel('💡 双击或按回车查看通知详情（支持二维码与图片显示）；红色为未读新通知', self._outer)
         hint.setStyleSheet(f'color: {sec}; background: transparent;')
         self.add_content(hint, 0)
 
@@ -515,6 +757,9 @@ class NoticeViewerDialog(FramelessDialog):
         self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
         self.add_content(self.status_label, 0)
 
+        w, h = _get_win_size('viewer', 820, 620, min_w=640, min_h=460)
+        self.fit_initial_size(w, h, min_w=640, min_h=460, parent=parent)
+        self.disable_auto_default()
         self.reload()
 
     # ── 主题 ──
@@ -530,6 +775,7 @@ class NoticeViewerDialog(FramelessDialog):
             return f"""
                 QTableWidget {{
                     background: #252525; color: {text};
+                    alternate-background-color: #2d2d2d;
                     border: 1px solid {border}; border-radius: 6px;
                     gridline-color: #333;
                 }}
@@ -542,6 +788,7 @@ class NoticeViewerDialog(FramelessDialog):
         return f"""
             QTableWidget {{
                 background: #ffffff; color: {text};
+                alternate-background-color: #f5f8fd;
                 border: 1px solid {border}; border-radius: 6px;
                 gridline-color: #e8f0fe;
             }}
@@ -552,19 +799,38 @@ class NoticeViewerDialog(FramelessDialog):
             }}
         """
 
-    # ── 关闭保护 ──
+    # ── 快捷键与关闭保护 ──
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_F5:
+            self.reload()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            if self.table.hasFocus():
+                self.open_selected()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _persist_geometry(self):
+        if not self._is_maximized:
+            _save_win_size('viewer', self.width(), self.height())
 
     def reject(self):
         self._closed = True
+        self._persist_geometry()
         super().reject()
 
     def accept(self):
         self._closed = True
+        self._persist_geometry()
         super().accept()
 
-    # ── 数据加载 ─-
+    # ── 数据加载 ──
 
     def reload(self):
+        self._pagesize = _get_pagesize()
         self.goto(self._page)
 
     def goto(self, page: int):
@@ -588,7 +854,7 @@ class NoticeViewerDialog(FramelessDialog):
         def job():
             return plugin.client.fetch_page(page, fwdw, pagesize)
 
-        run_bg(job, 'oa_notice', self._on_loaded)
+        run_bg(job, 'oa_notice', self._on_loaded, log_level=None)
 
     def _on_loaded(self, result):
         if self._closed:
@@ -601,6 +867,7 @@ class NoticeViewerDialog(FramelessDialog):
             return
 
         rows = result.get('rows', [])
+        self._all_rows = list(rows)
         self._total_pages = max(int(result.get('total_pages') or 1), 1)
         self._total_count = int(result.get('total_count') or 0)
 
@@ -616,11 +883,13 @@ class NoticeViewerDialog(FramelessDialog):
             self._watermark = max(r['docid'] for r in rows)
             _set_watermark(self._watermark)
 
-        self._fill_table(rows)
         self._page = self._requested_page
-        self._set_status(
-            f'第 {self._page} / {self._total_pages} 页 · 共 {self._total_count} 条')
+        self._apply_filter()
         self._set_paging_enabled(True)
+
+        # 若在第 1 页「全部」视图，同步菜单中的新通知计数
+        if self._page == 1 and self._fwdw == '-1':
+            self._sync_unread_badge()
 
         # 处理加载期间积累的翻页/筛选请求
         pending = self._pending_goto
@@ -628,6 +897,37 @@ class NoticeViewerDialog(FramelessDialog):
         if pending:
             self._fwdw = pending[1]
             self.goto(pending[0])
+
+    def _filtered_rows(self) -> list[dict]:
+        kw = self.edit_filter.text().strip().lower()
+        if not kw:
+            return self._all_rows
+        return [
+            r for r in self._all_rows
+            if kw in str(r.get('title', '')).lower()
+            or kw in str(r.get('dept', '')).lower()
+            or kw in str(r.get('date', '')).lower()
+        ]
+
+    def _apply_filter(self, *_):
+        rows = self._filtered_rows()
+        self._fill_table(rows)
+        kw = self.edit_filter.text().strip()
+        if kw:
+            self._set_status(
+                f'第 {self._page} / {self._total_pages} 页 · 筛选命中 {len(rows)} / {len(self._all_rows)} 条')
+        elif self._total_count or self._all_rows:
+            self._set_status(
+                f'第 {self._page} / {self._total_pages} 页 · 共 {self._total_count} 条')
+
+    def _sync_unread_badge(self):
+        wm = self._watermark
+        read_set = _load_read_set()
+        unread = sum(
+            1 for r in self._all_rows
+            if int(r['docid']) > wm and int(r['docid']) not in read_set
+        )
+        self.plugin.set_new_count(unread)
 
     def _fill_depts(self):
         current = self._fwdw
@@ -645,7 +945,6 @@ class NoticeViewerDialog(FramelessDialog):
         self.table.setRowCount(0)
         wm = self._watermark
         read_set = _load_read_set()
-        # 新通知红色随主题（深色用亮红，与邮箱插件一致）
         try:
             from qfluentwidgets import isDarkTheme
             new_color = QColor('#ff7d7d' if isDarkTheme() else '#e05252')
@@ -661,7 +960,7 @@ class NoticeViewerDialog(FramelessDialog):
             title_item.setData(Qt.UserRole, row['docid'])
             if is_new:
                 title_item.setForeground(new_color)
-                f = QFont()
+                f = QFont(self.table.font())
                 f.setBold(True)
                 title_item.setFont(f)
             self.table.setItem(r, 0, title_item)
@@ -714,32 +1013,28 @@ class NoticeViewerDialog(FramelessDialog):
             v = item.data(Qt.UserRole)
             if v and int(v) == docid:
                 item.setForeground(QBrush())
-                item.setFont(QFont())
+                item.setFont(QFont(self.table.font()))
                 break
+        if self._page == 1 and self._fwdw == '-1':
+            self._sync_unread_badge()
 
     def mark_read(self):
-        docids = []
-        for r in range(self.table.rowCount()):
-            item = self.table.item(r, 0)
-            if item is not None:
-                v = item.data(Qt.UserRole)
-                if v:
-                    docids.append(int(v))
+        docids = [int(r['docid']) for r in self._all_rows if r.get('docid')]
+        if not docids:
+            for r in range(self.table.rowCount()):
+                item = self.table.item(r, 0)
+                if item is not None:
+                    v = item.data(Qt.UserRole)
+                    if v:
+                        docids.append(int(v))
         if docids:
             self._watermark = max(self._watermark, max(docids))
             _set_watermark(self._watermark)
             # 水位已覆盖全部可见通知，清掉冗余的逐条已读记录
             _save_read_set(_load_read_set())
-            self._fill_table([
-                {
-                    'docid': self.table.item(r, 0).data(Qt.UserRole),
-                    'title': self.table.item(r, 0).text(),
-                    'dept': self.table.item(r, 1).text(),
-                    'date': self.table.item(r, 2).text(),
-                }
-                for r in range(self.table.rowCount())
-            ])
-        self._set_status(f'已标记已读（水位 docid={self._watermark}）')
+            self._apply_filter()
+            self.plugin.set_new_count(0)
+        self._set_status(f'已全部标为已读（水位 docid={self._watermark}）')
 
     def open_selected(self):
         docid = self._selected_docid()
@@ -761,22 +1056,21 @@ class NoticeViewerDialog(FramelessDialog):
 
 
 # =========================================================================
-# 通知详情对话框（正文 + 附件列表下载 + 跳转原页面）
+# 通知详情对话框（富文本图文正文 + 二维码显示 + 附件下载 + 智能原页面跳转）
 # =========================================================================
 class NoticeDetailDialog(FramelessDialog):
     def __init__(self, plugin, item: dict, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, resizable=True)
         self.plugin = plugin
         self.item = dict(item or {})
         self.docid = int(self.item.get('docid') or 0)
         self._closed = False
         self._detail = None
         self._dl_state = {}  # fileid -> {'btn': btn, 'path': path}
+        self._opening_url = False
 
         self.setWindowTitle(PLUGIN_NAME)
         self._title_label.setText('通知详情')
-        self.resize(680, 580)
-        _position_dialog(self, parent)
 
         bg, text, sec, border = _theme_colors()
 
@@ -793,78 +1087,120 @@ class NoticeDetailDialog(FramelessDialog):
         self.meta_label.setStyleSheet(f'color: {sec}; background: transparent;')
         self.add_content(self.meta_label, 0)
 
-        # ── 正文 ──
-        self.body_view = QPlainTextEdit(self._outer)
-        self.body_view.setReadOnly(True)
-        self.body_view.setPlaceholderText('正文加载中…')
+        # ── 正文（富文本：支持二维码 base64 / OA 内链图片 / 原排版 / 右键保存图片） ──
+        self.body_view = RichHtmlBrowser(
+            self._outer,
+            base_url=OA_BASE + '/',
+            image_fetcher=plugin.client.fetch_image,
+            link_handler=self._open_body_link,
+            bg_name='oa_img',
+        )
         self.body_view.setStyleSheet(
-            f'QPlainTextEdit {{ background: {bg}; color: {text};'
-            f' border: 1px solid {border}; border-radius: 6px; padding: 8px;'
-            f' font-size: 13px; }}')
+            f'QTextBrowser {{ background: #ffffff; color: #1f1f1f;'
+            f' border: 1px solid {border}; border-radius: 6px; padding: 10px;'
+            f' selection-background-color: #2B88D8; }}')
+        self.body_view.setMinimumHeight(180)
+        self.body_view.show_message('正文加载中…')
         self.add_content(self.body_view, 3)
 
-        # ── 附件区 ──
+        # ── 附件区（多附件可滚动，无附件时折叠节省空间） ──
         self.att_label = CaptionLabel('附件加载中…', self._outer)
         self.att_label.setStyleSheet(f'color: {sec}; background: transparent;')
         self.add_content(self.att_label, 0)
 
-        self.att_box = QWidget(self._outer)
+        self.att_scroll = QScrollArea(self._outer)
+        self.att_scroll.setWidgetResizable(True)
+        self.att_scroll.setFrameShape(QFrame.NoFrame)
+        self.att_scroll.setMaximumHeight(124)
+        self.att_scroll.setStyleSheet('QScrollArea { background: transparent; }')
+        self.att_box = QWidget()
         self.att_box.setStyleSheet('background: transparent;')
         self.att_layout = QVBoxLayout(self.att_box)
         self.att_layout.setContentsMargins(0, 0, 0, 0)
         self.att_layout.setSpacing(4)
-        self.add_content(self.att_box, 0)
+        self.att_scroll.setWidget(self.att_box)
+        self.att_scroll.setVisible(False)
+        self.add_content(self.att_scroll, 0)
 
         self.status_label = CaptionLabel('', self._outer)
         self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
         self.add_content(self.status_label, 0)
 
         # ── 按钮 ──
-        self.btn_open = PushButton(FIF.GLOBE, '打开原页面', self._outer)
-        self.btn_open.clicked.connect(self.open_original)
+        self.btn_refresh = ToolButton(FIF.SYNC, self._outer)
+        self.btn_refresh.setToolTip('重新加载通知详情')
+        self.btn_refresh.clicked.connect(lambda *_: self._load(force=True))
+        self.btn_open_vpn = PushButton(FIF.VPN, 'WebVPN 打开', self._outer)
+        self.btn_open_vpn.setToolTip('通过 WebVPN 在浏览器中打开原页面（优先 HTTPS，不可用自动换 HTTP）')
+        self.btn_open_vpn.clicked.connect(lambda *_: self.open_original(use_vpn=True))
+        self.btn_open = PrimaryPushButton(FIF.GLOBE, '打开原页面', self._outer)
+        self.btn_open.setToolTip('在浏览器中打开原页面（先检测 HTTPS 是否可访问，不可用自动切换 HTTP）')
+        self.btn_open.clicked.connect(lambda *_: self.open_original(use_vpn=False))
         btn_close = PushButton('关闭', self._outer)
         btn_close.clicked.connect(self.reject)
-        self.add_buttons(btn_close, self.btn_open)
+        self.add_buttons(self.btn_refresh, btn_close, self.btn_open_vpn, self.btn_open)
 
-        self._load()
+        w, h = _get_win_size('detail', 840, 680, min_w=580, min_h=480)
+        self.fit_initial_size(w, h, min_w=580, min_h=480, parent=parent)
+        self.disable_auto_default()
+        self._load(force=False)
 
     # ── 关闭保护 ──
 
+    def _persist_geometry(self):
+        if not self._is_maximized:
+            _save_win_size('detail', self.width(), self.height())
+
     def reject(self):
         self._closed = True
+        self._persist_geometry()
         super().reject()
 
     def accept(self):
         self._closed = True
+        self._persist_geometry()
         super().accept()
 
     # ── 数据加载 ──
 
-    def _load(self):
+    def _load(self, force: bool = False):
+        if not force:
+            cached = self.plugin.get_cached_detail(self.docid)
+            if cached is not None:
+                self._on_loaded(cached)
+                return
+
+        self.body_view.show_message('正文加载中…')
+        self.att_label.setText('附件加载中…')
+        self.att_scroll.setVisible(False)
         plugin = self.plugin
         docid = self.docid
 
         def job():
             return plugin.client.fetch_detail(docid)
 
-        run_bg(job, 'oa_detail', self._on_loaded)
+        run_bg(job, 'oa_detail', self._on_loaded, log_level=None)
 
     def _on_loaded(self, result):
         if self._closed:
             return
         if isinstance(result, Exception):
-            self.body_view.setPlainText(f'加载失败：{result}')
+            self.body_view.show_message(f'加载失败：{result}')
             self.meta_label.setText('加载失败')
             self.att_label.setText('附件不可用')
+            self.att_scroll.setVisible(False)
             return
 
         self._detail = result
+        self.plugin.put_cached_detail(self.docid, result)
         if result.get('title'):
             self.head_label.setText(result['title'])
         if not self.meta_label.text() or self.meta_label.text() == '加载中…':
             self.meta_label.setText(f'通知 #{self.docid}')
 
-        self.body_view.setPlainText(result.get('text') or '（正文为空）')
+        body_html = result.get('html') or ''
+        body_text = result.get('text') or '（正文为空）'
+        self.body_view.show_content(body_html, body_text)
         self._fill_attachments(result.get('attachments') or [])
 
     def _fill_attachments(self, atts: list):
@@ -877,8 +1213,10 @@ class NoticeDetailDialog(FramelessDialog):
 
         if not atts:
             self.att_label.setText('无附件')
+            self.att_scroll.setVisible(False)
             return
         self.att_label.setText(f'附件（{len(atts)}）：')
+        self.att_scroll.setVisible(True)
 
         bg, text, sec, border = _theme_colors()
         for att in atts:
@@ -899,15 +1237,19 @@ class NoticeDetailDialog(FramelessDialog):
                 lambda _=False, a=att, b=btn: self.download_att(a, b))
             hl.addWidget(btn)
             self.att_layout.addWidget(row)
-            # 整行悬停（悬停行内任意位置含按钮都高亮）
             install_widget_row_hover(row)
+
+        # 按条目数量紧贴高度，最多 124px（超过出现滚动条）
+        self.att_scroll.setFixedHeight(min(len(atts) * 38 + 4, 124))
 
     # ── 附件下载 ──
 
     def download_att(self, att: dict, btn):
         from PySide6.QtWidgets import QFileDialog
-        fname = re.sub(r'[\\/:*?"<>|]', '_', str(
-            att.get('filename') or f"attachment_{att['fileid']}"))
+        fname = sanitize_filename(
+            att.get('filename') or '',
+            fallback=f"attachment_{att['fileid']}",
+        )
         path, _ = QFileDialog.getSaveFileName(self, '保存附件', fname)
         if not path:
             return
@@ -925,22 +1267,21 @@ class NoticeDetailDialog(FramelessDialog):
                 f.write(data)
             return {'fileid': fid, 'path': path}
 
-        run_bg(job, 'oa_dl', self._on_dl_done)
+        run_bg(job, 'oa_dl', lambda res, _fid=fid: self._on_dl_done(_fid, res), log_level=None)
 
-    def _on_dl_done(self, result):
+    def _on_dl_done(self, fid: int, result):
         if self._closed:
             return
-        if isinstance(result, Exception):
-            self._set_status(f'下载失败: {result}')
-        else:
-            self._set_status(f"已保存到 {result.get('path', '')}")
-        fid = None if isinstance(result, Exception) else result.get('fileid')
-        st = self._dl_state.pop(fid, None) if fid is not None else None
+        st = self._dl_state.pop(fid, None)
         if st and st.get('btn') is not None:
             try:
                 st['btn'].setEnabled(True)
             except RuntimeError:
                 pass
+        if isinstance(result, Exception):
+            self._set_status(f'下载失败: {result}')
+        else:
+            self._set_status(f"已保存到 {result.get('path', '')}")
 
     def _set_status(self, msg: str):
         try:
@@ -948,42 +1289,62 @@ class NoticeDetailDialog(FramelessDialog):
         except RuntimeError:
             pass
 
-    # ── 跳转原页面 ──
+    # ── 跳转原页面 / 正文内链（先测 HTTPS，不可用换 HTTP） ──
 
-    def open_original(self):
-        use_vpn = FramelessDialog.show_confirm(
-            '打开原页面',
-            '是否使用 WebVPN 打开原页面？\n校内直连选「取消」，校外访问选「确定」',
-            self,
-        )
-        url = OA_DETAIL_FMT.format(self.docid)
-        if not use_vpn:
-            webbrowser.open(url)
+    def _open_body_link(self, url: str):
+        if not url.startswith(('http://', 'https://', 'mailto:')):
             return
+        if _is_oa_url(url):
+            self._open_resolved_url(url, use_vpn=False)
+        else:
+            webbrowser.open(url)
 
-        self.btn_open.setEnabled(False)
-        self._set_status('正在登录 WebVPN…')
+    def open_original(self, use_vpn: bool = False):
+        self._open_resolved_url(self.docid, use_vpn=use_vpn)
+
+    def _open_resolved_url(self, target, use_vpn: bool = False):
+        if self._opening_url:
+            return
+        self._opening_url = True
+        self._set_open_buttons_enabled(False)
+        self._set_status('正在登录 WebVPN 并检测链接…' if use_vpn else '正在检测 HTTPS 可用性…')
         plugin = self.plugin
+        fallback_http = (
+            OA_DETAIL_FMT.format(int(target))
+            if isinstance(target, int)
+            else _to_https_and_http(_normalize_oa_url(str(target)))[1]
+        )
 
         def job():
-            plugin.api.webvpn.autoLogin()
-            return plugin.api.webvpn.create_url(url)
+            return plugin.client.resolve_open_url(target, use_vpn=use_vpn)
 
         def done(result):
+            self._opening_url = False
             if self._closed:
                 return
+            self._set_open_buttons_enabled(True)
+            if isinstance(result, Exception):
+                plugin.sdk.logger_error(f'解析原页面链接失败，回退 HTTP 直连: {result}')
+                self._set_status('连接检测失败，已回退 HTTP 打开')
+                webbrowser.open(fallback_http)
+                return
+            final_url, scheme = result
+            if use_vpn:
+                self._set_status(f'已通过 WebVPN（{scheme.upper()}）打开原页面')
+            elif scheme == 'https':
+                self._set_status('HTTPS 可用，已打开原页面')
+            else:
+                self._set_status('HTTPS 不可访问，已自动切换 HTTP 打开')
+            webbrowser.open(final_url)
+
+        run_bg(job, 'oa_open_url', done)
+
+    def _set_open_buttons_enabled(self, enabled: bool):
+        for btn in (self.btn_open, self.btn_open_vpn):
             try:
-                self.btn_open.setEnabled(True)
+                btn.setEnabled(enabled)
             except RuntimeError:
                 pass
-            self._set_status('')
-            if isinstance(result, Exception):
-                plugin.sdk.logger_error(f'WebVPN 打开失败，改用直连: {result}')
-                webbrowser.open(url)
-            else:
-                webbrowser.open(result)
-
-        plugin._run_bg(job, 'oa_open_webvpn', done)
 
 
 # =========================================================================
@@ -995,8 +1356,6 @@ class SettingDialog(FramelessDialog):
         self.plugin = plugin
         self.setWindowTitle('OA通知查看 设置')
         self._title_label.setText('OA通知查看 设置')
-        self.resize(452, 360)
-        _position_dialog(self, parent)
 
         bg, text, sec, border = _theme_colors()
 
@@ -1054,12 +1413,14 @@ class SettingDialog(FramelessDialog):
         btn_cancel = PushButton('取消', self._outer)
         btn_cancel.clicked.connect(self.reject)
         self.add_buttons(btn_cancel, btn_save)
+        self.fit_initial_size(460, 360, min_w=400, min_h=340, parent=parent)
 
     def _reset_watermark(self):
         _set_watermark(0)
         # 同时清掉逐条已读记录，保证重置后所有通知都恢复“新”状态
         _set_cfg('notice', 'read_docids', [])
         self.plugin.sdk.logger_info('新通知水位已重置')
+        self.plugin.sdk.show_message('提示', '已重置“新通知”标记，重新打开列表即可生效。')
 
     @staticmethod
     def _poll_index(minutes: int) -> int:
@@ -1094,6 +1455,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self.client = OAClient(api.webvpn)
         self._polling = False
         self._new_count = 0
+        self._viewer_dlg = None
+        self._detail_cache: OrderedDict[int, dict] = OrderedDict()
 
         # Windows 通知中枢（点击通知可追溯到内容）
         self.notifier = get_notifier()
@@ -1117,7 +1480,22 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._timer.stop()
         except Exception:
             pass
+        try:
+            self.client.close()
+        except Exception:
+            pass
         self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
+
+    @hook
+    def on_exit(self):
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        try:
+            self.client.close()
+        except Exception:
+            pass
 
     @hook
     def get_name(self) -> str:
@@ -1154,10 +1532,42 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         except Exception as e:
             self.sdk.logger_error(f'打开设置失败: {e}')
 
+    # ── 详情缓存 & 未读数同步 ──
+
+    def get_cached_detail(self, docid: int) -> dict | None:
+        key = int(docid)
+        val = self._detail_cache.get(key)
+        if val is not None:
+            self._detail_cache.move_to_end(key)
+        return val
+
+    def put_cached_detail(self, docid: int, detail: dict):
+        key = int(docid)
+        self._detail_cache[key] = detail
+        self._detail_cache.move_to_end(key)
+        while len(self._detail_cache) > DETAIL_CACHE_MAX:
+            self._detail_cache.popitem(last=False)
+
+    def set_new_count(self, n: int):
+        n = max(int(n), 0)
+        if n == self._new_count:
+            return
+        self._new_count = n
+        self._refresh_host_menu()
+
+    def _refresh_host_menu(self):
+        parent = getattr(self.api, 'parent', None)
+        fn = getattr(parent, '_refresh_dynamic_menus', None)
+        if callable(fn):
+            try:
+                fn(force=True)
+            except Exception:
+                pass
+
     # ── 后台任务（统一复用主程序 run_bg 排队回主线程） ──
 
     def _run_bg(self, fn, name: str, callback):
-        run_bg(fn, name, callback)
+        run_bg(fn, name, callback, log_level=None)
 
     # ── 定时检查新通知 ──
 
@@ -1195,11 +1605,16 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 return
 
             new_rows = [r for r in rows if int(r['docid']) > notified]
+            wm = _get_watermark()
+            read_set = _load_read_set()
+            unread_cnt = sum(
+                1 for r in rows
+                if int(r['docid']) > wm and int(r['docid']) not in read_set
+            )
+            self.set_new_count(unread_cnt)
             if not new_rows:
-                self._new_count = 0
                 return
             _set_notified(latest)
-            self._new_count = len(new_rows)
             self._show_notify(new_rows)
 
         self._run_bg(job, 'oa_poll', done)
@@ -1230,13 +1645,12 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             body = '\n'.join(lines)
             if len(new_rows) > 3:
                 body += f'\n… 等共 {len(new_rows)} 条'
-        # 点击直达 OA 通知列表（不标记已读，新通知保持红色标记；不再弹中间可点选列表）
+        # 点击直达 OA 通知列表（不标记已读，新通知保持红色标记）
         self.notifier.notify(title, body, on_click=self.show_viewer)
 
     def open_notice_detail(self, docid: int, parent=None, meta: dict = None):
-        """应用内打开通知详情（正文 + 附件下载 + 跳转原页面），自动标记该条已读"""
+        """应用内打开通知详情（图文正文 + 附件下载 + 跳转原页面），自动标记该条已读"""
         try:
-            # 自动标记已读：仅记录该条（不推进水位，避免连带其他未读变已读）
             _add_read_docid(int(docid))
             item = dict(meta or {})
             item['docid'] = int(docid)
@@ -1248,6 +1662,20 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def show_viewer(self, *args):
         try:
-            NoticeViewerDialog(self).exec()
+            existing = self._viewer_dlg
+            if existing is not None:
+                try:
+                    if not existing._closed and existing.isVisible():
+                        existing.raise_()
+                        existing.activateWindow()
+                        existing.reload()
+                        return
+                except RuntimeError:
+                    self._viewer_dlg = None
+            dlg = NoticeViewerDialog(self)
+            self._viewer_dlg = dlg
+            dlg.exec()
+            if self._viewer_dlg is dlg:
+                self._viewer_dlg = None
         except Exception as e:
             self.sdk.logger_error(f'打开通知列表失败: {e}')

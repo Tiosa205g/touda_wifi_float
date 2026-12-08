@@ -1,11 +1,11 @@
 """通用无边框弹窗基类 — 支持深浅主题、拖拽、按钮自定义"""
 
 from html import escape as html_escape
-from PySide6.QtCore import Qt, QPoint, QEasingCurve, QPropertyAnimation
+from PySide6.QtCore import Qt, QPoint, QRect, QEvent, QEasingCurve, QPropertyAnimation
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QWidget, QTextBrowser, QGraphicsDropShadowEffect,
+    QWidget, QTextBrowser, QGraphicsDropShadowEffect, QAbstractButton,
 )
 from qfluentwidgets import (
     PrimaryPushButton, PushButton, InfoBar,
@@ -129,10 +129,22 @@ class FramelessDialog(QDialog):
     show_confirm(title, content)  → 确认弹窗，返回 bool
     """
 
-    def __init__(self, parent=None):
+    _RESIZE_MARGIN = 6
+    _OUTER_RESIZE_MARGIN = 6
+    _NORMAL_MARGINS = (16, 10, 16, 16)
+
+    def __init__(self, parent=None, resizable: bool = False):
         super().__init__(parent)
+        self._resizable = bool(resizable)
         self._is_dragging = False
         self._drag_pos = QPoint()
+        self._resize_edges = ""
+        self._resize_start_global = QPoint()
+        self._resize_start_geo = QRect()
+        self._is_maximized = False
+        self._normal_geo: Optional[QRect] = None
+        self._max_btn: Optional[QLabel] = None
+        self._close_btn: Optional[QLabel] = None
         self._result_value = False
         self._title_bar: Optional[QWidget] = None
         self._fade_anim: Optional[QPropertyAnimation] = None
@@ -147,7 +159,7 @@ class FramelessDialog(QDialog):
 
         # 主布局：四周留出阴影绘制空间
         self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(16, 10, 16, 16)
+        self._layout.setContentsMargins(*self._NORMAL_MARGINS)
         self._layout.setSpacing(0)
 
         # ── outer 容器：真正 clip 圆角 ──
@@ -169,13 +181,18 @@ class FramelessDialog(QDialog):
         self._setup_theme()
         self._build_title_bar()
 
-    def _setup_theme(self):
+        if self._resizable:
+            # WA_Hover 可确保鼠标在子控件上移动时也通知顶层弹窗，避免边缘缩放指针卡死
+            self.setAttribute(Qt.WA_Hover, True)
+            self.setMouseTracking(True)
+
+    def _setup_theme(self, radius: int = 12):
         bg, text, sec, border = _theme_colors()
         self._outer.setStyleSheet(f"""
             #fdOuter {{
                 background: {bg};
                 border: 1px solid {border};
-                border-radius: 12px;
+                border-radius: {radius}px;
             }}
         """)
 
@@ -188,7 +205,8 @@ class FramelessDialog(QDialog):
         bar.setFixedHeight(44)
         bar.setStyleSheet("background: transparent;")
         tb = QHBoxLayout(bar)
-        tb.setContentsMargins(16, 0, 8, 0)
+        tb.setContentsMargins(16, 2, 12, 0)
+        tb.setSpacing(4)
 
         self._title_label = QLabel("提示", bar)
         self._title_label.setStyleSheet(
@@ -197,11 +215,7 @@ class FramelessDialog(QDialog):
         tb.addWidget(self._title_label)
         tb.addStretch(1)
 
-        close_btn = QLabel("✕", bar)
-        close_btn.setFixedSize(28, 28)
-        close_btn.setAlignment(Qt.AlignCenter)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setStyleSheet(f"""
+        btn_style = f"""
             QLabel {{
                 color: {sec}; background: transparent;
                 border-radius: 14px; font-size: 14px;
@@ -210,11 +224,125 @@ class FramelessDialog(QDialog):
                 background: {"#3a3a3a" if dark else "#e0e0e0"};
                 color: {text};
             }}
-        """)
-        close_btn.mousePressEvent = lambda e: self.reject()
+        """
+
+        if self._resizable:
+            max_btn = QLabel("□", bar)
+            max_btn.setFixedSize(28, 28)
+            max_btn.setAlignment(Qt.AlignCenter)
+            max_btn.setCursor(Qt.PointingHandCursor)
+            max_btn.setToolTip("最大化 / 还原")
+            max_btn.setStyleSheet(btn_style)
+            max_btn.mousePressEvent = self._on_max_btn_press
+            max_btn.mouseDoubleClickEvent = lambda e: e.accept()
+            tb.addWidget(max_btn)
+            self._max_btn = max_btn
+
+        close_btn = QLabel("✕", bar)
+        close_btn.setFixedSize(28, 28)
+        close_btn.setAlignment(Qt.AlignCenter)
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setToolTip("关闭")
+        close_btn.setStyleSheet(btn_style)
+        close_btn.mousePressEvent = self._on_close_btn_press
+        close_btn.mouseDoubleClickEvent = lambda e: e.accept()
         tb.addWidget(close_btn)
+        self._close_btn = close_btn
         self._outerLayout.addWidget(bar)
         self._title_bar = bar
+
+    def fit_initial_size(
+        self,
+        width: int,
+        height: int,
+        min_w: int = 480,
+        min_h: int = 360,
+        parent: Optional[QWidget] = None,
+    ):
+        """按布局真实最小尺寸与屏幕可用区域计算初始与最小尺寸（应在所有子控件添加完成后调用）"""
+        anchor = None
+        if isinstance(parent, QWidget):
+            top = parent.window()
+            if top is not self and top.isVisible():
+                anchor = top.geometry().center()
+        if anchor is None:
+            anchor = QCursor.pos()
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+
+        # 先激活布局以获取所有子控件真实的 minimumSizeHint，确保最小尺寸绝不挤压任何组件
+        if self._layout is not None:
+            self._layout.activate()
+        layout_min = self.minimumSizeHint()
+        eff_min_w = max(int(min_w), layout_min.width())
+        eff_min_h = max(int(min_h), layout_min.height())
+
+        w = max(int(width), eff_min_w)
+        h = max(int(height), eff_min_h)
+        if screen is not None:
+            sg = screen.availableGeometry()
+            eff_min_w = min(eff_min_w, sg.width())
+            eff_min_h = min(eff_min_h, sg.height())
+            max_init_w = max(eff_min_w, int(sg.width() * 0.92))
+            max_init_h = max(eff_min_h, int(sg.height() * 0.90))
+            w = max(eff_min_w, min(w, max_init_w, sg.width()))
+            h = max(eff_min_h, min(h, max_init_h, sg.height()))
+
+        self.setMinimumSize(eff_min_w, eff_min_h)
+        self.resize(w, h)
+        _position_dialog(self, parent)
+
+    def disable_auto_default(self):
+        """取消弹窗内所有按钮的 autoDefault/default，防止输入框按回车误触工具栏按钮"""
+        for btn in self.findChildren(QAbstractButton):
+            if hasattr(btn, "setAutoDefault"):
+                btn.setAutoDefault(False)
+            if hasattr(btn, "setDefault"):
+                btn.setDefault(False)
+
+    def toggle_maximize(self):
+        """最大化与还原切换（仅 resizable=True 弹窗有效）"""
+        if not self._resizable:
+            return
+        if self._is_maximized:
+            self._is_maximized = False
+            self._layout.setContentsMargins(*self._NORMAL_MARGINS)
+            self._setup_theme(radius=12)
+            if self._normal_geo is not None:
+                self.setGeometry(self._normal_geo)
+            if self._max_btn is not None:
+                self._max_btn.setText("□")
+                self._max_btn.setToolTip("最大化")
+        else:
+            self._normal_geo = self.geometry()
+            self._is_maximized = True
+            self._layout.setContentsMargins(0, 0, 0, 0)
+            self._setup_theme(radius=0)
+            screen = (
+                QGuiApplication.screenAt(self.geometry().center())
+                or QGuiApplication.primaryScreen()
+            )
+            if screen is not None:
+                self.setGeometry(screen.availableGeometry())
+            if self._max_btn is not None:
+                self._max_btn.setText("❐")
+                self._max_btn.setToolTip("还原")
+        self._resize_edges = ""
+        if self._is_maximized:
+            self.unsetCursor()
+        else:
+            self._update_resize_cursor(self.mapFromGlobal(QCursor.pos()))
+
+    def _on_max_btn_press(self, event):
+        if event is None or event.button() == Qt.LeftButton:
+            if event is not None:
+                event.accept()
+            self.toggle_maximize()
+
+    def _on_close_btn_press(self, event):
+        if event is None or event.button() == Qt.LeftButton:
+            if event is not None:
+                event.accept()
+            self.reject()
 
     def add_content(self, widget: QWidget, stretch: int = 1):
         """向内容区添加控件"""
@@ -230,39 +358,210 @@ class FramelessDialog(QDialog):
         self._content_layout.addWidget(widget, stretch)
 
     def add_buttons(self, *buttons: QWidget):
-        """添加按钮行（右对齐）"""
+        """添加按钮行（右对齐，复用 fdContent 外边距避免双倍缩进）"""
         row = QWidget(self._outer)
         row.setObjectName("fdBtnRow")
         row.setStyleSheet("background: transparent;")
         br = QHBoxLayout(row)
-        br.setContentsMargins(24, 0, 24, 20)
+        br.setContentsMargins(0, 4, 0, 0)
         br.setSpacing(12)
         br.addStretch(1)
         for b in buttons:
             br.addWidget(b)
         self.add_content(row, 0)
 
-    # ── 拖拽 ──
-    def mousePressEvent(self, event: QMouseEvent):
-        # 按下点落在标题栏内才开始拖拽（需换算到 _outer 坐标，主布局有阴影留白）
-        if event.button() == Qt.LeftButton and self._title_bar is not None:
+    # ── 边缘拖拽缩放 & 标题栏拖拽 ──
+
+    def _hit_resize_edges(self, pos_in_self: QPoint) -> str:
+        """判断鼠标相对 _outer 边缘命中的缩放方向（组合 n/s/w/e）"""
+        if not self._resizable or self._is_maximized:
+            return ""
+        child = self.childAt(pos_in_self)
+        if child is not None and child in (self._max_btn, self._close_btn):
+            return ""
+        r = self._outer.geometry()
+        m_in = self._RESIZE_MARGIN
+        m_out = self._OUTER_RESIZE_MARGIN
+        # 允许命中 _outer 外扩阴影边缘及内缩 _RESIZE_MARGIN 像素
+        if not r.adjusted(-m_out, -m_out, m_out, m_out).contains(pos_in_self):
+            return ""
+        edges = ""
+        if pos_in_self.y() <= r.top() + m_in:
+            edges += "n"
+        elif pos_in_self.y() >= r.bottom() - m_in:
+            edges += "s"
+        if pos_in_self.x() <= r.left() + m_in:
+            edges += "w"
+        elif pos_in_self.x() >= r.right() - m_in:
+            edges += "e"
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges: str):
+        if edges in ("n", "s"):
+            return Qt.SizeVerCursor
+        if edges in ("w", "e"):
+            return Qt.SizeHorCursor
+        if edges in ("nw", "se"):
+            return Qt.SizeFDiagCursor
+        if edges in ("ne", "sw"):
+            return Qt.SizeBDiagCursor
+        return None
+
+    def _update_resize_cursor(self, pos_in_self: QPoint):
+        cur = self._cursor_for_edges(self._hit_resize_edges(pos_in_self))
+        if cur is not None:
+            if self.cursor().shape() != cur:
+                self.setCursor(cur)
+        elif self.cursor().shape() != Qt.ArrowCursor:
+            self.unsetCursor()
+
+    def _apply_resize(self, global_pos: QPoint):
+        dx = global_pos.x() - self._resize_start_global.x()
+        dy = global_pos.y() - self._resize_start_global.y()
+        geo = QRect(self._resize_start_geo)
+        layout_min = self.minimumSizeHint()
+        min_w = max(self.minimumWidth(), layout_min.width(), 320)
+        min_h = max(self.minimumHeight(), layout_min.height(), 240)
+
+        if "e" in self._resize_edges:
+            geo.setRight(max(geo.left() + min_w - 1, geo.right() + dx))
+        if "s" in self._resize_edges:
+            geo.setBottom(max(geo.top() + min_h - 1, geo.bottom() + dy))
+        if "w" in self._resize_edges:
+            new_left = min(geo.right() - min_w + 1, geo.left() + dx)
+            geo.setLeft(new_left)
+        if "n" in self._resize_edges:
+            new_top = min(geo.bottom() - min_h + 1, geo.top() + dy)
+            geo.setTop(new_top)
+        self.setGeometry(geo)
+
+    def event(self, event):
+        if self._resizable:
+            t = event.type()
+            if t == QEvent.HoverMove:
+                if (
+                    not self._resize_edges
+                    and not self._is_dragging
+                    and QApplication.mouseButtons() == Qt.NoButton
+                ):
+                    self._update_resize_cursor(event.position().toPoint())
+            elif t in (QEvent.HoverLeave, QEvent.WindowDeactivate):
+                if not self._resize_edges:
+                    self._is_dragging = False
+                    self.unsetCursor()
+        return super().event(event)
+
+    def leaveEvent(self, event):
+        if self._resizable and not self._resize_edges:
+            self.unsetCursor()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._resize_edges = ""
+        self._is_dragging = False
+        if self._resizable:
+            self.unsetCursor()
+        super().hideEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if (
+            self._resizable
+            and event.button() == Qt.LeftButton
+            and self._title_bar is not None
+        ):
             pos_in_outer = self._outer.mapFrom(self, event.position().toPoint())
             if self._title_bar.geometry().contains(pos_in_outer):
-                self._is_dragging = True
-                self._drag_pos = event.globalPosition().toPoint() - self.pos()
+                self._is_dragging = False
+                self._resize_edges = ""
+                self.toggle_maximize()
                 event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.LeftButton:
+            pos = event.position().toPoint()
+            edges = self._hit_resize_edges(pos)
+            if edges:
+                self._resize_edges = edges
+                self._resize_start_global = event.globalPosition().toPoint()
+                self._resize_start_geo = self.geometry()
+                event.accept()
+                return
+            # 按下点落在标题栏内才开始拖拽（需换算到 _outer 坐标，主布局有阴影留白）
+            if self._title_bar is not None:
+                pos_in_outer = self._outer.mapFrom(self, pos)
+                if self._title_bar.geometry().contains(pos_in_outer):
+                    self._is_dragging = True
+                    self._drag_pos = event.globalPosition().toPoint() - self.pos()
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent):
-        if self._is_dragging:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
+        if not (event.buttons() & Qt.LeftButton):
+            if self._resize_edges or self._is_dragging:
+                self._resize_edges = ""
+                self._is_dragging = False
+                if self._resizable:
+                    self._update_resize_cursor(event.position().toPoint())
+        if self._resize_edges:
+            self._apply_resize(event.globalPosition().toPoint())
             event.accept()
+            return
+        if self._is_dragging:
+            gpos = event.globalPosition().toPoint()
+            if self._is_maximized:
+                # 最大化状态拖拽标题栏：先还原并让鼠标落在新标题栏比例位置
+                ratio = event.position().x() / max(self.width(), 1)
+                self.toggle_maximize()
+                new_x = int(gpos.x() - self.width() * ratio)
+                new_y = gpos.y() - 24
+                self.move(new_x, new_y)
+                self._drag_pos = gpos - self.pos()
+            else:
+                self.move(gpos - self._drag_pos)
+            event.accept()
+            return
+        if self._resizable and event.buttons() == Qt.NoButton:
+            self._update_resize_cursor(event.position().toPoint())
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
+        if self._resize_edges:
+            self._resize_edges = ""
+            self._update_resize_cursor(event.position().toPoint())
+            event.accept()
+            return
         if self._is_dragging:
             self._is_dragging = False
+            if self._resizable:
+                self._update_resize_cursor(event.position().toPoint())
             event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def showEvent(self, event):
+        # 兜底确保非固定尺寸弹窗展示前不小于自身布局最小尺寸，防止部分控件被裁切
+        if not self._is_maximized and self.minimumWidth() != self.maximumWidth():
+            if self._layout is not None:
+                self._layout.activate()
+            lm = self.minimumSizeHint()
+            req_min_w = max(self.minimumWidth(), lm.width())
+            req_min_h = max(self.minimumHeight(), lm.height())
+            screen = (
+                QGuiApplication.screenAt(self.geometry().center())
+                or QGuiApplication.primaryScreen()
+            )
+            if screen is not None:
+                sg = screen.availableGeometry()
+                req_min_w = min(req_min_w, sg.width())
+                req_min_h = min(req_min_h, sg.height())
+            if req_min_w > self.minimumWidth() or req_min_h > self.minimumHeight():
+                self.setMinimumSize(req_min_w, req_min_h)
+            if self.width() < req_min_w or self.height() < req_min_h:
+                self.resize(max(self.width(), req_min_w), max(self.height(), req_min_h))
         super().showEvent(event)
         _remove_native_border(self)
         # 置顶窗之间后显者在上：确保弹窗盖住悬浮球等既有顶层窗

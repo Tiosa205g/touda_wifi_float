@@ -1,0 +1,455 @@
+"""OA 与 邮箱插件单元测试：富文本二维码渲染、HTTPS→HTTP 回退、令牌按账号隔离、401 重试与批量操作"""
+
+import base64
+import importlib.util
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+import requests
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QColor, QImage, QTextDocument
+from PySide6.QtWidgets import QApplication
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGINS_DIR = REPO_ROOT / "plugins"
+if str(PLUGINS_DIR) not in sys.path:
+    sys.path.insert(0, str(PLUGINS_DIR))
+
+from plugin_sdk import (
+    RichHtmlBrowser,
+    prepare_rich_html,
+    sanitize_filename,
+    unique_path,
+)
+
+
+def _load_plugin_module(mod_name: str, rel_path: str):
+    path = PLUGINS_DIR / rel_path
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+oa_mod = _load_plugin_module("test_oa_plugin", "OA查看/main.py")
+mail_mod = _load_plugin_module("test_mail_plugin", "邮箱/main.py")
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _make_png_bytes(w: int = 130, h: int = 130) -> bytes:
+    from PySide6.QtCore import QBuffer, QIODevice
+
+    img = QImage(w, h, QImage.Format_ARGB32)
+    img.fill(QColor(20, 20, 20))
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    assert img.save(buf, "PNG")
+    return bytes(buf.data())
+
+
+# ── plugin_sdk: 文件名清理 & 富文本 HTML / 二维码 ──
+
+def test_sanitize_filename_and_unique_path():
+    assert sanitize_filename('a/b\\c:d*e?f"g<h>i|j.pdf') == "c_d_e_f_g_h_i_j.pdf"
+    assert sanitize_filename("   ...  ", fallback="att.bin") == "att.bin"
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        p1 = unique_path(base, "image001.png")
+        assert p1.name == "image001.png"
+        p1.write_bytes(b"1")
+        p2 = unique_path(base, "image001.png")
+        assert p2.name == "image001 (1).png"
+        p2.write_bytes(b"2")
+        p3 = unique_path(base, "image001.png")
+        assert p3.name == "image001 (2).png"
+
+
+def test_prepare_rich_html_extracts_qr_base64_and_clamps_wide_elements(qapp):
+    png_bytes = _make_png_bytes(130, 130)
+    b64 = base64.b64encode(png_bytes).decode()
+    # 模拟 OA docid=48643 的真实结构：980px 外层表格 + 130x130 base64 二维码 + 800px 超宽图片
+    raw_html = (
+        '<table align="center" width="980"><tr><td width="950">'
+        f'<p><img height="130" src="data:image/png;base64,{b64[:40]}\n{b64[40:]}" width="130" /></p>'
+        '<p><img src="/weaver/weaver.homepage.HomepageCreateImage?fileid=54793" '
+        'style="height: 533px; width: 800px" /></p>'
+        "</td></tr></table>"
+    )
+    res_map = {}
+    prepared = prepare_rich_html(raw_html, base_url="http://oa.stu.edu.cn/", inline_res=res_map)
+
+    # 1) base64 二维码被提取到 res_map 且保留 130px 原尺寸
+    assert "inline-data://img-0" in prepared
+    assert res_map["inline-data://img-0"] == png_bytes
+    assert 'width="130"' in prepared
+
+    # 2) 相对路径已补全为完整 OA URL，且 800px 超宽样式被剥离
+    assert "http://oa.stu.edu.cn/weaver/weaver.homepage.HomepageCreateImage?fileid=54793" in prepared
+    assert "800px" not in prepared
+
+    # 3) 980px 外层表格转为 100%，950px td 固定宽度被清理
+    assert 'width="980"' not in prepared
+    assert 'width="950"' not in prepared
+    assert 'width="100%"' in prepared
+
+
+def test_rich_html_browser_renders_qr_and_keeps_query_keys_distinct(qapp):
+    qr_bytes = _make_png_bytes(130, 130)
+    b64 = base64.b64encode(qr_bytes).decode()
+    browser = RichHtmlBrowser(base_url="http://oa.stu.edu.cn/")
+    browser.resize(620, 420)
+    browser.show_content(
+        f'<p>扫码报名</p><p><img width="130" height="130" src="data:image/png;base64,{b64}" /></p>'
+    )
+
+    loaded = browser.loadResource(QTextDocument.ImageResource, QUrl("inline-data://img-0"))
+    assert isinstance(loaded, QImage)
+    assert not loaded.isNull()
+    assert loaded.width() == 130 and loaded.height() == 130
+
+    # 不同 query 的 OA 图片链接不能在缓存键中互相覆盖
+    k1 = browser._norm_key("http://oa.stu.edu.cn/weaver/img?fileid=1")
+    k2 = browser._norm_key("http://oa.stu.edu.cn/weaver/img?fileid=2")
+    assert k1 != k2
+    browser.close()
+
+
+# ── OA 插件：详情解析、HTTPS→HTTP 探测与下载失败恢复 ──
+
+def test_oa_parse_detail_preserves_qr_and_strips_empty_attachments():
+    raw_doc = """
+    <html><body><span id="spanContent">
+    <html><head><title>测试通知标题</title></head><body>
+    <table width="980"><tr><td>
+    <p>活动通知正文</p>
+    <p><img width="130" height="130" src="data:image/png;base64,iVBORw0KGgo=" /></p>
+    <p><img src="http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/weaver/weaver.homepage.HomepageCreateImage?fileid=99" /></p>
+    <p>相关附件：<Table width='100%' class='viewform'>
+    <input type=hidden name=accessorynum value='0'>
+    </Table></p>
+    </td></tr></table><hr />
+    </body></html></span></body></html>
+    """
+    detail = oa_mod.OAClient._parse_detail(raw_doc, 48643)
+    assert detail["docid"] == 48643
+    assert detail["title"] == "测试通知标题"
+    assert detail["attachments"] == []
+    assert "data:image/png;base64,iVBORw0KGgo=" in detail["html"]
+    # WebVPN 改写过的图片域名必须还原为标准 OA 地址
+    assert "http://oa.stu.edu.cn/weaver/weaver.homepage.HomepageCreateImage?fileid=99" in detail["html"]
+    assert "webvpn.stu.edu.cn" not in detail["html"]
+    # 无附件时也要把空“相关附件”块剔除干净
+    assert "相关附件" not in detail["html"]
+    assert "相关附件" not in detail["text"]
+
+
+def test_oa_resolve_open_url_https_fallback_to_http():
+    client = oa_mod.OAClient(webvpn=None)
+
+    # 1) HTTPS 返回 502 → 回退 HTTP
+    fake_502 = MagicMock(status_code=502, url="https://oa.stu.edu.cn/page")
+    with patch("requests.Session.head", return_value=fake_502):
+        url, scheme = client.resolve_open_url(48643, use_vpn=False)
+    assert scheme == "http"
+    assert url == oa_mod.OA_DETAIL_FMT.format(48643)
+
+    # 2) HTTPS 抛出 SSLError → 回退 HTTP
+    with patch("requests.Session.head", side_effect=requests.exceptions.SSLError("bad cert")):
+        url, scheme = client.resolve_open_url(48643, use_vpn=False)
+    assert scheme == "http"
+    assert url.startswith("http://oa.stu.edu.cn/")
+
+    # 3) HTTPS 返回 200 → 使用 HTTPS
+    https_target = oa_mod.OA_DETAIL_HTTPS_FMT.format(48643)
+    fake_200 = MagicMock(status_code=200, url=https_target)
+    with patch("requests.Session.head", return_value=fake_200):
+        url, scheme = client.resolve_open_url(48643, use_vpn=False)
+    assert scheme == "https"
+    assert url == https_target
+
+    # 4) WebVPN 模式：HTTPS -s 返回 502 → 回退 HTTP 的 WebVPN 地址
+    fake_vpn = MagicMock()
+    fake_vpn.twfid = "fake_twfid"
+    fake_vpn.create_url.side_effect = lambda u: f"https://webvpn.stu.edu.cn/go?u={u}"
+    vpn_client = oa_mod.OAClient(webvpn=fake_vpn)
+    with patch.object(vpn_client, "probe_https_accessible", return_value=False):
+        url, scheme = vpn_client.resolve_open_url(48643, use_vpn=True)
+    assert scheme == "http"
+    assert oa_mod.OA_DETAIL_FMT.format(48643) in url
+    vpn_client.close()
+    client.close()
+
+
+def test_oa_detail_dialog_reenables_download_button_on_error(qapp):
+    fake_plugin = MagicMock()
+    fake_plugin.get_cached_detail.return_value = {
+        "docid": 48643,
+        "title": "测试标题",
+        "html": "<p>正文</p>",
+        "text": "正文",
+        "attachments": [{"fileid": 77, "filename": "a.pdf", "url": "http://oa.stu.edu.cn/f"}],
+    }
+    fake_plugin.client = oa_mod.OAClient()
+    dlg = oa_mod.NoticeDetailDialog(fake_plugin, {"docid": 48643})
+    btn = MagicMock()
+    dlg._dl_state[77] = {"btn": btn, "path": "C:/tmp/a.pdf"}
+    dlg._on_dl_done(77, RuntimeError("network down"))
+    btn.setEnabled.assert_called_once_with(True)
+    assert 77 not in dlg._dl_state
+    dlg.close()
+    fake_plugin.client.close()
+
+
+# ── 邮箱插件：按账号隔离令牌、401 重试、$batch 全部已读与 UI 状态 ──
+
+def test_mail_token_cache_isolated_by_account():
+    mail_mod._TOKEN_CACHE.clear()
+    exp_future = 4102444800.0  # 2100-01-01
+    with mail_mod._TOKEN_LOCK:
+        mail_mod._TOKEN_CACHE[("graph", "a@stu.edu.cn")] = ("tok_a", exp_future)
+        mail_mod._TOKEN_CACHE[("graph", "b@stu.edu.cn")] = ("tok_b", exp_future)
+
+    tok_a = mail_mod._acquire_token("graph", mail_mod.SCOPE_GRAPH, "A@stu.edu.cn", "p1")
+    tok_b = mail_mod._acquire_token("graph", mail_mod.SCOPE_GRAPH, "b@stu.edu.cn", "p2")
+    assert tok_a == "tok_a"
+    assert tok_b == "tok_b"
+    assert mail_mod._refresh_cfg_key("rest", "a@stu.edu.cn") != mail_mod._refresh_cfg_key("rest", "b@stu.edu.cn")
+    mail_mod._TOKEN_CACHE.clear()
+
+
+def test_mail_graph_401_invalidates_and_retries_once():
+    mail_mod._TOKEN_CACHE.clear()
+    client = mail_mod.MailClient("24sanzhang@stu.edu.cn", "secret")
+    tokens = iter(["expired_tok", "fresh_tok"])
+    calls = []
+
+    def fake_request(self_sess, method, url, **kwargs):
+        auth = kwargs["headers"]["Authorization"]
+        calls.append(auth)
+        if auth == "Bearer expired_tok":
+            return MagicMock(status_code=401, text="Unauthorized")
+        return MagicMock(status_code=200, json=lambda: {"unreadItemCount": 5})
+
+    with patch.object(client, "_graph_token", side_effect=lambda: next(tokens)), patch(
+        "requests.Session.request", new=fake_request
+    ):
+        assert client.count_unseen() == 5
+
+    assert calls == ["Bearer expired_tok", "Bearer fresh_tok"]
+    mail_mod._close_http_sessions()
+
+
+def test_mail_mark_all_read_uses_batch_and_falls_back():
+    client = mail_mod.MailClient("24sanzhang@stu.edu.cn", "secret")
+    patched_fallback = []
+
+    with patch.object(
+        client,
+        "_graph_get",
+        return_value={"value": [{"id": "m1"}, {"id": "m2"}, {"id": "m3"}]},
+    ), patch.object(
+        client,
+        "_batch_mark_read",
+        return_value=(2, ["m3"]),
+    ), patch.object(
+        client,
+        "_graph_patch",
+        side_effect=lambda path, payload: patched_fallback.append((path, payload)),
+    ):
+        count = client.mark_all_read(folder="inbox")
+
+    assert count == 3
+    assert patched_fallback == [("/me/messages/m3", {"isRead": True})]
+
+
+def test_mail_compose_attachments_clear_and_reply_quote(qapp):
+    fake_plugin = MagicMock()
+    fake_plugin.list_accounts.return_value = [
+        {"idx": 0, "name": "24sanzhang", "email": "24sanzhang@stu.edu.cn"}
+    ]
+    fake_plugin.get_email_address.return_value = "24sanzhang@stu.edu.cn"
+
+    dlg = mail_mod.ComposeDialog(
+        fake_plugin,
+        to="23sili@stu.edu.cn",
+        cc="22wangwu@stu.edu.cn",
+        subject="Re: 测试主题",
+        body="正文",
+    )
+    assert dlg.edit_to.text() == "23sili@stu.edu.cn"
+    assert dlg.edit_cc.text() == "22wangwu@stu.edu.cn"
+    assert dlg.btn_clear_att.isEnabled() is False
+
+    dlg.attachments.append("C:/tmp/a.txt")
+    dlg._refresh_att_ui()
+    assert dlg.btn_clear_att.isEnabled() is True
+    dlg._clear_attachments()
+    assert dlg.attachments == []
+    assert dlg.btn_clear_att.isEnabled() is False
+    dlg.close()
+
+    quoted = mail_mod.InboxDialog._quote_body({
+        "from": "Alice <alice@stu.edu.cn>",
+        "date": "2026-12-07 10:00",
+        "subject": "会议通知",
+        "text": "请准时参会",
+    })
+    assert "Alice <alice@stu.edu.cn>" in quoted
+    assert "请准时参会" in quoted
+
+
+def test_prepare_rich_html_promotes_css_img_size_and_drops_tracking_pixel(qapp):
+    raw_html = (
+        '<p><img src="https://example.com/logo.png" style="width:143px; height:40px; display:block"></p>'
+        '<p><img src="https://example.com/icon.png" style="width:24px; height:24px">'
+        '<img src="https://example.com/maxw.png" style="width:100%; max-width:32px"></p>'
+        '<img src="https://example.com/track.gif" style="width:1px; height:1px; display:none">'
+    )
+    prepared = prepare_rich_html(raw_html)
+    assert 'width="143" height="40"' in prepared
+    assert 'width="24" height="24"' in prepared
+    assert 'width="32"' in prepared
+    assert "track.gif" not in prepared
+
+    # 验证异步图片到达后 _do_relayout 不会抛 AttributeError 且正确更新文档布局
+    b = RichHtmlBrowser()
+    b.resize(500, 300)
+    b.show()
+    b.show_content('<p>A</p><p><img src="https://example.com/icon.png" style="width:24px; height:24px"></p><p>B</p>')
+    b._put_res("https://example.com/icon.png", _make_png_bytes(140, 140))
+    b._do_relayout()
+    qapp.processEvents()
+    # 按 24px 渲染而非 140px 原图，总文档高度应远小于 140px + 文字高度
+    assert b.document().size().height() < 120
+    b.close()
+
+
+def test_frameless_dialog_resizable_maximize_and_edge_hit(qapp):
+    from PySide6.QtCore import QPoint
+    from ui.components.frameless_dialog import FramelessDialog
+
+    dlg = FramelessDialog(resizable=True)
+    dlg.fit_initial_size(700, 500, min_w=480, min_h=360)
+    dlg.show()
+    qapp.processEvents()
+
+    assert dlg._max_btn is not None
+    assert dlg._is_maximized is False
+
+    # 命中右下角边缘应识别为 se 缩放方向
+    outer_br = dlg._outer.geometry().bottomRight()
+    assert dlg._hit_resize_edges(QPoint(outer_br.x() - 2, outer_br.y() - 2)) == "se"
+
+    # 切换最大化与还原
+    dlg.toggle_maximize()
+    assert dlg._is_maximized is True
+    assert dlg._max_btn.text() == "❐"
+    dlg.toggle_maximize()
+    assert dlg._is_maximized is False
+    assert dlg._max_btn.text() == "□"
+    dlg.close()
+
+
+def test_inbox_search_enter_does_not_trigger_compose(qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+
+    fake_plugin = MagicMock()
+    with patch.object(mail_mod, "run_bg", lambda *a, **kw: None):
+        dlg = mail_mod.InboxDialog(fake_plugin)
+        dlg.show()
+        qapp.processEvents()
+
+        # 所有工具栏按钮不应是 default / autoDefault
+        assert dlg.btn_compose.isDefault() is False
+        assert dlg.btn_compose.autoDefault() is False
+
+        dlg.edit_search.setFocus()
+        dlg.edit_search.setText("期末")
+        ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key_Return, Qt.NoModifier)
+        qapp.sendEvent(dlg.edit_search, ev)
+        qapp.processEvents()
+
+        assert dlg._search_query == "期末"
+        fake_plugin.show_compose.assert_not_called()
+        dlg.close()
+
+
+def test_oa_and_mail_dialogs_never_clip_or_squish_at_init_or_min_size(qapp):
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLineEdit, QWidget
+    from qfluentwidgets import ComboBox
+
+    with tempfile.TemporaryDirectory() as td:
+        oa_cfg = Path(td) / "oa.toml"
+        mail_cfg = Path(td) / "mail.toml"
+        fake_oa = MagicMock()
+        fake_oa.client = oa_mod.OAClient()
+        fake_oa.get_cached_detail.return_value = {
+            "docid": 48643,
+            "title": "测试通知标题",
+            "html": "<p>正文内容</p>",
+            "text": "正文内容",
+            "attachments": [{"fileid": 1, "filename": "附件.pdf", "url": "http://oa.stu.edu.cn/1"}],
+        }
+        fake_mail = MagicMock()
+        fake_mail.list_accounts.return_value = [
+            {"idx": 0, "name": "24sanzhang", "email": "24sanzhang@stu.edu.cn"}
+        ]
+        fake_mail.get_email_address.return_value = "24sanzhang@stu.edu.cn"
+
+        def _assert_no_clip_or_squish(dlg):
+            dlg.show()
+            qapp.processEvents()
+            outer_r = dlg._outer.rect()
+            for w in dlg._outer.findChildren(QWidget):
+                if not w.isVisible() or w is dlg._outer:
+                    continue
+                if isinstance(w, (QAbstractButton, QComboBox, QLineEdit)):
+                    pos = w.mapTo(dlg._outer, w.rect().topLeft())
+                    br = w.mapTo(dlg._outer, w.rect().bottomRight())
+                    assert pos.x() >= -1 and pos.y() >= -1
+                    assert br.x() <= outer_r.right() + 1 and br.y() <= outer_r.bottom() + 1
+                    mh = w.minimumSizeHint()
+                    assert w.height() >= mh.height() - 2
+                    if isinstance(w, QAbstractButton) and not isinstance(w, ComboBox):
+                        assert w.width() >= mh.width() - 2
+                    else:
+                        assert w.width() >= max(w.minimumWidth(), 60)
+
+        with patch.object(oa_mod, "PLUGIN_CFG", oa_cfg), patch.object(
+            mail_mod, "PLUGIN_CFG", mail_cfg
+        ), patch.object(oa_mod, "run_bg", lambda *a, **kw: None), patch.object(
+            mail_mod, "run_bg", lambda *a, **kw: None
+        ):
+            for dlg in (
+                oa_mod.NoticeViewerDialog(fake_oa),
+                oa_mod.NoticeDetailDialog(fake_oa, {"docid": 48643, "title": "标题"}),
+                oa_mod.SettingDialog(fake_oa),
+                mail_mod.InboxDialog(fake_mail),
+                mail_mod.ComposeDialog(fake_mail),
+                mail_mod.MailSettingDialog(fake_mail),
+            ):
+                _assert_no_clip_or_squish(dlg)
+                if getattr(dlg, "_resizable", False):
+                    dlg.resize(dlg.minimumWidth(), dlg.minimumHeight())
+                    _assert_no_clip_or_squish(dlg)
+                dlg.close()
+
+        fake_oa.client.close()
+
+

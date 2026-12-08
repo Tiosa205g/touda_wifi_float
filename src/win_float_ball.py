@@ -222,14 +222,25 @@ class MyRoundMenu(RoundMenu):
         sub_menu.exec(pos, ani=ani)
 
     def _onItemClicked(self, item):
+        try:
+            action = item.data(Qt.UserRole)
+        except RuntimeError:
+            return
+        is_submenu = action in self._subMenus
         super()._onItemClicked(item)
-        action = item.data(Qt.UserRole)
-        if action in self._subMenus and action.isEnabled():
-            self.timer.stop()
-            self.lastHoverItem = item
-            self.lastHoverSubMenuItem = item
-            if not action.isVisible():
-                self._popup_submenu(item)
+        # 普通 Action 的 triggered 回调可能弹窗或在回调内重建菜单（销毁当前 item/子菜单），
+        # 非子菜单项无需再碰 item 或 self
+        if not is_submenu:
+            return
+        try:
+            if action in self._subMenus and action.isEnabled():
+                self.timer.stop()
+                self.lastHoverItem = item
+                self.lastHoverSubMenuItem = item
+                if not action.isVisible():
+                    self._popup_submenu(item)
+        except RuntimeError:
+            return
 
     def _onShowMenuTimeOut(self):
         if (
@@ -238,11 +249,15 @@ class MyRoundMenu(RoundMenu):
         ):
             return
         item = self.lastHoverSubMenuItem
-        w = self.view.itemWidget(item)
-        if w is None or w.menu.parentMenu is None or w.menu.parentMenu.isHidden():
-            return
-        if not w.menu.isVisible():
-            self._popup_submenu(item)
+        try:
+            w = self.view.itemWidget(item)
+            if w is None or w.menu.parentMenu is None or w.menu.parentMenu.isHidden():
+                return
+            if not w.menu.isVisible():
+                self._popup_submenu(item)
+        except RuntimeError:
+            self.lastHoverItem = None
+            self.lastHoverSubMenuItem = None
 
     def _contains_in_ancestors(self, global_pos: QPoint) -> bool:
         menu = self.parentMenu
@@ -274,7 +289,10 @@ class MyRoundMenu(RoundMenu):
 
     def _onItemEntered(self, item):
         super()._onItemEntered(item)
-        if not isinstance(item.data(Qt.UserRole), RoundMenu):
+        try:
+            if not isinstance(item.data(Qt.UserRole), RoundMenu):
+                self.timer.stop()
+        except RuntimeError:
             self.timer.stop()
 
     def _is_in_safe_triangle(
@@ -304,9 +322,15 @@ class MyRoundMenu(RoundMenu):
         self_view_rect = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size())
         if self_view_rect.contains(cursor):
             return
-        if self.menuItem is not None and self._trigger_item_rect().contains(cursor):
-            return
-        self.parentMenu.view.clearSelection()
+        try:
+            if self.menuItem is not None and self._trigger_item_rect().contains(cursor):
+                return
+        except RuntimeError:
+            pass
+        try:
+            self.parentMenu.view.clearSelection()
+        except RuntimeError:
+            pass
         self._hideMenu(False)
 
     def enterEvent(self, e):
@@ -1148,6 +1172,13 @@ class FloatBall(QWidget):
         因此先收集旧子菜单引用，clear 后逐个 deleteLater 显式释放。
         """
         old_submenus = list(menu._subMenus)
+        # 重建前停止悬停计时并清空悬停项引用，防止定时器触发时访问已销毁的 QListWidgetItem
+        try:
+            menu.timer.stop()
+            menu.lastHoverItem = None
+            menu.lastHoverSubMenuItem = None
+        except Exception:
+            pass
         menu.clear()
         # RoundMenu.clear() 只移除 action 与 submenu，不会清理 QListWidget 里的分隔线项，
         # 必须显式清空 view，否则每次重建都会在菜单顶部累积空白分割线。
@@ -1155,6 +1186,12 @@ class FloatBall(QWidget):
         menu.adjustSize()
         for sub in old_submenus:
             try:
+                if hasattr(sub, "timer"):
+                    sub.timer.stop()
+                if hasattr(sub, "_leave_timer"):
+                    sub._leave_timer.stop()
+                sub.lastHoverItem = None
+                sub.lastHoverSubMenuItem = None
                 sub.hide()
             except RuntimeError:
                 pass  # C++ 对象已销毁，无需处理

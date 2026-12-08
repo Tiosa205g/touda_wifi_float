@@ -1,14 +1,20 @@
 """Plugin SDK - 为插件提供通用工具类，消除各插件间的重复代码"""
 
 from ui.components.frameless_dialog import FramelessDialog, show_toast
+from pathlib import Path
 from typing import Optional, Callable
+from urllib.parse import unquote, urljoin
+import base64
+import html as _html
+import re
+import webbrowser
 
-from PySide6.QtCore import QObject, QEvent, Qt, QTimer
-from PySide6.QtGui import QColor, QBrush
+from PySide6.QtCore import QObject, QEvent, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QBrush, QImage, QTextDocument, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QWidget, QStyle, QStyledItemDelegate,
     QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
-    QGraphicsDropShadowEffect,
+    QGraphicsDropShadowEffect, QTextBrowser, QFileDialog,
 )
 
 
@@ -494,3 +500,603 @@ _hub = _NotifyHub()
 def get_notifier() -> _NotifyHub:
     """获取共享通知中枢（各插件共用同一个实例）"""
     return _hub
+
+
+# =========================================================================
+# 文件名清理与防覆盖工具（全插件共享）
+# =========================================================================
+
+_ILLEGAL_FNAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def sanitize_filename(name: str, fallback: str = 'attachment') -> str:
+    """清理 Windows 非法文件名字符，保留纯文件名部分"""
+    raw = str(name or '').strip()
+    # 兼容正反斜杠路径，只取末端文件名
+    raw = raw.replace('\\', '/').rsplit('/', 1)[-1]
+    cleaned = _ILLEGAL_FNAME_RE.sub('_', raw).strip(' .')
+    return cleaned or fallback
+
+
+def unique_path(base_dir: Path, filename: str) -> Path:
+    """在 base_dir 下生成不覆盖已有文件的唯一路径"""
+    safe = sanitize_filename(filename)
+    target = base_dir / safe
+    if not target.exists():
+        return target
+    stem = target.stem
+    suffix = target.suffix
+    idx = 1
+    while True:
+        cand = base_dir / f'{stem} ({idx}){suffix}'
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _guess_image_ext(data: bytes) -> str:
+    """根据魔数推断常见图片扩展名"""
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return '.jpg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return '.gif'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return '.webp'
+    if data.startswith(b'BM'):
+        return '.bmp'
+    return '.png'
+
+
+# =========================================================================
+# 富文本 HTML 渲染器（OA 通知 / 邮箱正文共用）
+# =========================================================================
+
+_IMG_TAG_RE = re.compile(r'(?is)<img\b[^>]*>')
+_SRC_QUOTED_RE = re.compile(r'(?is)(\bsrc\s*=\s*)(["\'])(.*?)\2')
+_SRC_UNQUOTED_RE = re.compile(r'(?is)(\bsrc\s*=\s*)([^\s"\'>]+)')
+_DATA_IMG_RE = re.compile(
+    r'(?is)^data:image/[^;\s]+(?:;[^;\s]+)*;base64,(.*)$')
+_STYLE_ATTR_RE = re.compile(r'(?is)(\bstyle\s*=\s*)(["\'])(.*?)\2')
+_DIM_ATTR_RE = re.compile(
+    r'(?i)\b(width|height)\s*=\s*(?:["\']([^"\']*)["\']|([^\s"\'>]+))')
+_TABLE_TAG_RE = re.compile(r'(?is)<(table|td|th)\b[^>]*>')
+
+
+def _parse_px_value(val: str) -> Optional[float]:
+    s = str(val or '').strip().lower()
+    if not s or s.endswith('%'):
+        return None
+    m = re.match(r'^(\d+(?:\.\d+)?)\s*(px)?$', s)
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _strip_css_props(style_str: str, props: set[str]) -> str:
+    parts = []
+    for seg in (style_str or '').split(';'):
+        s = seg.strip()
+        if not s:
+            continue
+        k = s.split(':', 1)[0].strip().lower()
+        if k in props:
+            continue
+        parts.append(s)
+    return '; '.join(parts)
+
+
+def _extract_css_px(style_str: str, prop: str) -> Optional[float]:
+    for seg in (style_str or '').split(';'):
+        if ':' not in seg:
+            continue
+        k, v = seg.split(':', 1)
+        if k.strip().lower() == prop:
+            return _parse_px_value(v)
+    return None
+
+
+def prepare_rich_html(
+    html_str: str,
+    base_url: str = '',
+    inline_res: Optional[dict] = None,
+    max_img_attr_width: int = 360,
+    max_table_width: int = 480,
+) -> str:
+    """清洗并规范化富文本 HTML（适配 Qt QTextBrowser）：
+
+    - 去除脚本、Word 条件注释、普通注释、<xml>、<base>
+    - 将 <img src="data:image/...;base64,..."> 解码存入 inline_res（替换为
+      inline-data://img-N），避开 QTextDocument 对超长/换行/缺 padding
+      base64 的解析缺陷，并支持自动缩放与右键保存
+    - 可选按 base_url 补全相对路径图片链接
+    - 裁掉超宽 <img> / <table> / <td> 固定像素宽度，防止撑出横向滚动条，
+      同时保留小尺寸图片（如 130x130 二维码）的原始尺寸
+    """
+    s = html_str or ''
+    s = re.sub(r'(?is)<!--\[if.*?<!\[endif\]-->', '', s)
+    s = re.sub(r'(?is)<!--.*?-->', '', s)
+    s = re.sub(r'(?is)<(script|xml)[^>]*>.*?</\1>', '', s)
+    s = re.sub(r'(?is)<base[^>]*>', '', s)
+
+    counter = [0]
+
+    def _rewrite_img(match: re.Match) -> str:
+        tag = match.group(0)
+
+        stm = _STYLE_ATTR_RE.search(tag)
+        style_raw = stm.group(3) if stm else ''
+        # 隐藏的跟踪像素（display:none / visibility:hidden）直接剔除，避免显示占位图标或发无用请求
+        if style_raw and re.search(
+            r'(?i)(?:\bdisplay\s*:\s*none\b|\bvisibility\s*:\s*hidden\b)',
+            style_raw,
+        ):
+            return ''
+
+        # 1) 提取并改写 src
+        def _handle_src(raw_src: str) -> str:
+            src_val = _html.unescape(raw_src or '').strip()
+            dm = _DATA_IMG_RE.match(src_val)
+            if dm and inline_res is not None:
+                b64 = re.sub(r'\s+', '', dm.group(1))
+                if b64:
+                    try:
+                        raw_bytes = base64.b64decode(
+                            b64 + '=' * (-len(b64) % 4))
+                        if raw_bytes:
+                            key = f'inline-data://img-{counter[0]}'
+                            counter[0] += 1
+                            inline_res[key] = raw_bytes
+                            return key
+                    except Exception:
+                        pass
+            if base_url and src_val and not src_val.startswith((
+                'http://', 'https://', 'cid:', 'data:',
+                'inline-data://', 'mailto:', '//',
+            )):
+                return urljoin(base_url, src_val)
+            if base_url and src_val.startswith('//'):
+                scheme = 'https:' if base_url.startswith('https:') else 'http:'
+                return scheme + src_val
+            return src_val
+
+        sm = _SRC_QUOTED_RE.search(tag)
+        if sm:
+            new_src = _handle_src(sm.group(3))
+            tag = (tag[:sm.start()]
+                   + f'{sm.group(1)}"{_html.escape(new_src, quote=True)}"'
+                   + tag[sm.end():])
+        else:
+            sm2 = _SRC_UNQUOTED_RE.search(tag)
+            if sm2:
+                new_src = _handle_src(sm2.group(2))
+                tag = (tag[:sm2.start()]
+                       + f'{sm2.group(1)}"{_html.escape(new_src, quote=True)}"'
+                       + tag[sm2.end():])
+
+        # 2) 解析 HTML 属性与内联 CSS 尺寸：
+        #    Qt QTextBrowser 会忽略 <img> 的 style="width:24px; height:24px"，
+        #    导致高分屏小图标（如 140x140 的 24px 图标、572x160 的 143px Logo）按原图巨大渲染。
+        #    因此：小/中尺寸 CSS 宽高需提升为 HTML width/height 属性；超宽或无上限百分比宽高则剥离，
+        #    交由 loadResource 按视口宽度等比缩放。
+        attr_w: Optional[float] = None
+        attr_h: Optional[float] = None
+        has_pct_w = False
+        for dm in _DIM_ATTR_RE.finditer(tag):
+            dim_name = dm.group(1).lower()
+            dim_raw = (dm.group(2) if dm.group(2) is not None else dm.group(3) or '').strip()
+            if dim_name == 'width':
+                if dim_raw.endswith('%'):
+                    has_pct_w = True
+                else:
+                    attr_w = _parse_px_value(dim_raw)
+            elif dim_name == 'height':
+                if not dim_raw.endswith('%'):
+                    attr_h = _parse_px_value(dim_raw)
+
+        stm = _STYLE_ATTR_RE.search(tag)
+        style_raw = stm.group(3) if stm else ''
+        css_w = _extract_css_px(style_raw, 'width') if style_raw else None
+        css_h = _extract_css_px(style_raw, 'height') if style_raw else None
+        css_max_w = _extract_css_px(style_raw, 'max-width') if style_raw else None
+        css_max_h = _extract_css_px(style_raw, 'max-height') if style_raw else None
+        if style_raw and re.search(r'(?i)\bwidth\s*:\s*[^;]*%', style_raw):
+            has_pct_w = True
+
+        # 确定有效目标像素尺寸（优先具体 px，其次 max-width/max-height 约束）
+        eff_w = css_w if css_w is not None else attr_w
+        if eff_w is None and css_max_w is not None:
+            eff_w = css_max_w
+        elif eff_w is not None and css_max_w is not None:
+            eff_w = min(eff_w, css_max_w)
+
+        eff_h = css_h if css_h is not None else attr_h
+        if eff_h is None and css_max_h is not None:
+            eff_h = css_max_h
+        elif eff_h is not None and css_max_h is not None:
+            eff_h = min(eff_h, css_max_h)
+
+        # 极小 1-2px 跟踪像素直接跳过，避免渲染异常占位
+        if (eff_w is not None and eff_w <= 2) and (eff_h is not None and eff_h <= 2):
+            return ''
+
+        oversized = (
+            (eff_w is not None and eff_w > max_img_attr_width)
+            or (has_pct_w and eff_w is None)
+        )
+
+        # 统一清理旧的 width/height 属性及 style 中的尺寸声明，按决策重写
+        need_rewrite_dims = oversized or css_w is not None or css_h is not None or css_max_w is not None or has_pct_w
+        if need_rewrite_dims:
+            tag = _DIM_ATTR_RE.sub('', tag)
+            if stm:
+                def _clean_img_style(m2: re.Match) -> str:
+                    cleaned = _strip_css_props(
+                        m2.group(3), {'width', 'height', 'max-width', 'max-height'}
+                    )
+                    return f'{m2.group(1)}"{cleaned}"' if cleaned else ''
+                tag = _STYLE_ATTR_RE.sub(_clean_img_style, tag, count=1)
+
+            if not oversized:
+                inject = []
+                if eff_w is not None and eff_w > 0:
+                    inject.append(f'width="{max(1, int(round(eff_w)))}"')
+                if eff_h is not None and 0 < eff_h <= 800:
+                    inject.append(f'height="{max(1, int(round(eff_h)))}"')
+                if inject:
+                    attr_str = ' ' + ' '.join(inject)
+                    if tag.endswith('/>'):
+                        tag = tag[:-2].rstrip() + attr_str + ' />'
+                    else:
+                        tag = tag[:-1].rstrip() + attr_str + '>'
+
+        return tag
+
+    s = _IMG_TAG_RE.sub(_rewrite_img, s)
+
+    # 3) 规范化超宽 <table> / <td> / <th> 固定像素宽度，避免 OA/邮件外层 980px 表格撑爆视图
+    def _rewrite_table(match: re.Match) -> str:
+        tag = match.group(0)
+        tag_name = match.group(1).lower()
+
+        def _fix_dim(dm: re.Match) -> str:
+            attr = dm.group(1).lower()
+            raw = (dm.group(2) if dm.group(2) is not None else dm.group(3) or '').strip()
+            if attr != 'width':
+                return dm.group(0)
+            px = _parse_px_value(raw)
+            if px is not None and px > max_table_width:
+                return 'width="100%"' if tag_name == 'table' else ''
+            return dm.group(0)
+
+        tag = _DIM_ATTR_RE.sub(_fix_dim, tag)
+
+        def _fix_style(sm: re.Match) -> str:
+            w_css = _extract_css_px(sm.group(3), 'width')
+            if w_css is not None and w_css > max_table_width:
+                cleaned = _strip_css_props(sm.group(3), {'width', 'min-width'})
+                if tag_name == 'table':
+                    cleaned = (cleaned + '; width: 100%') if cleaned else 'width: 100%'
+                return f'{sm.group(1)}"{cleaned}"' if cleaned else ''
+            return sm.group(0)
+
+        tag = _STYLE_ATTR_RE.sub(_fix_style, tag, count=1)
+        return tag
+
+    s = _TABLE_TAG_RE.sub(_rewrite_table, s)
+    return s
+
+
+class RichHtmlBrowser(QTextBrowser):
+    """通用富文本阅读器（支持内嵌 base64 / cid / 外链图片异步加载与右键保存图片）
+
+    - 白底深字阅读画布：确保黑字排版与黑底透明二维码在深/浅主题下都清晰可扫
+    - 支持 data:image base64 内嵌图、cid:/文件名附件图、http(s) 外链图后台异步拉取
+    - 代际号 (_render_gen) 隔离：切换内容时晚到的旧外链图回调自动丢弃，不串图
+    - 超宽图片自动缩放到阅读区宽度，窗口调整大小时自适应重排
+    - 右键图片提供「保存图片…」菜单
+    """
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        base_url: str = '',
+        image_fetcher: Optional[Callable[[str], bytes]] = None,
+        link_handler: Optional[Callable[[str], None]] = None,
+        bg_name: str = 'rich_img',
+    ):
+        super().__init__(parent)
+        self._base_url = base_url
+        self._image_fetcher = image_fetcher
+        self._link_handler = link_handler
+        self._bg_name = bg_name
+        self._res: dict[str, bytes] = {}
+        self._remote_bad: set[str] = set()
+        self._remote_pending: set[str] = set()
+        self._relayout_timer: Optional[QTimer] = None
+        self._render_gen: int = 0
+        self._last_viewport_w: int = 0
+
+        self.setReadOnly(True)
+        self.setOpenLinks(False)
+        self.setOpenExternalLinks(False)
+        self.anchorClicked.connect(self._on_anchor_clicked)
+        f = self.font()
+        f.setPointSize(10)
+        self.setFont(f)
+
+    # ── 内容入口 ──
+
+    def show_message(self, msg: str):
+        self._render_gen += 1
+        self._res = {}
+        self._remote_pending.clear()
+        self.setHtml(f'<div style="color:#8a8a8a;">{_html.escape(msg or "")}</div>')
+
+    def show_content(
+        self,
+        html_str: str,
+        text: str = '',
+        attachments: Optional[list] = None,
+        base_url: Optional[str] = None,
+    ):
+        self._render_gen += 1
+        self._res = {}
+        self._remote_pending.clear()
+        eff_base = self._base_url if base_url is None else base_url
+
+        img_datas = []
+        for a in attachments or []:
+            data = a.get('data') or b''
+            if not data:
+                continue
+            self._put_res(a.get('content_id'), data)
+            self._put_res(a.get('filename'), data)
+            if a.get('inline') or a.get('content_id'):
+                if not QImage.fromData(data).isNull():
+                    img_datas.append(data)
+
+        if html_str:
+            inline_data_map: dict[str, bytes] = {}
+            prepared = prepare_rich_html(
+                html_str,
+                base_url=eff_base,
+                inline_res=inline_data_map,
+            )
+            for k, raw in inline_data_map.items():
+                self._put_res(k, raw)
+            self._map_orphan_cids(prepared, img_datas)
+            self.setHtml(prepared)
+        else:
+            body = _html.escape(text or '').replace('\n', '<br>')
+            self.setHtml(f'<div>{body}</div>')
+
+    @staticmethod
+    def _cid_refs(html_str: str) -> list[str]:
+        return re.findall(
+            r'(?is)<img[^>]+?src\s*=\s*["\']?cid:([^"\'>\s]+)',
+            html_str or '',
+        )
+
+    def _map_orphan_cids(self, html_str: str, img_datas: list):
+        if not img_datas:
+            return
+        orphans = []
+        seen = set()
+        for ref in self._cid_refs(html_str):
+            k = self._norm_key(ref)
+            if k and k not in self._res and k not in seen:
+                seen.add(k)
+                orphans.append(k)
+        if not orphans:
+            return
+        uniq = []
+        for d in img_datas:
+            if all(d is not u for u in uniq):
+                uniq.append(d)
+        if len(orphans) == 1 and uniq:
+            self._res[orphans[0]] = uniq[0]
+        elif len(orphans) == len(uniq):
+            for k, d in zip(orphans, uniq):
+                self._res[k] = d
+
+    # ── 资源解析 ──
+
+    @staticmethod
+    def _norm_key(key) -> str:
+        k = str(key or '').strip()
+        for _ in range(2):
+            ku = unquote(k)
+            if ku == k:
+                break
+            k = ku
+        k = k.strip().strip('<>').lower()
+        if k.startswith('inline-data://'):
+            return k
+        if ':' in k and not k.startswith(('http://', 'https://')):
+            k = k.split(':', 1)[1]
+        if k.startswith(('http://', 'https://')):
+            return k.split('#', 1)[0]
+        return k.split('?', 1)[0].split('#', 1)[0]
+
+    def _put_res(self, key, data: bytes):
+        k = self._norm_key(key)
+        if k and data:
+            self._res[k] = data
+
+    def _lookup_res(self, name) -> Optional[bytes]:
+        cands = []
+        if isinstance(name, QUrl):
+            for getter in (
+                lambda: name.toString(),
+                lambda: unquote(name.toString()),
+                lambda: bytes(name.toEncoded()).decode('utf-8', 'ignore'),
+                lambda: name.path(),
+            ):
+                try:
+                    cands.append(getter())
+                except Exception:
+                    pass
+        else:
+            cands.append(str(name))
+        for c in cands:
+            data = self._res.get(self._norm_key(c))
+            if data:
+                return data
+        return None
+
+    def loadResource(self, rtype, name):
+        try:
+            if rtype == QTextDocument.ImageResource:
+                data = self._lookup_res(name)
+                if data:
+                    return self._to_scaled_image(data)
+                url = name.toString() if isinstance(name, QUrl) else str(name)
+                if url.startswith(('http://', 'https://')) and self._image_fetcher is not None:
+                    if url not in self._remote_bad:
+                        self._fetch_remote_async(url)
+        except Exception:
+            pass
+        return super().loadResource(rtype, name)
+
+    def _fetch_remote_async(self, url: str):
+        if url in self._remote_pending:
+            return
+        self._remote_pending.add(url)
+        gen = self._render_gen
+        fetcher = self._image_fetcher
+
+        def job():
+            return url, fetcher(url)
+
+        def done(result):
+            self._remote_pending.discard(url)
+            if gen != self._render_gen:
+                return
+            if isinstance(result, Exception):
+                self._remote_bad.add(url)
+                return
+            try:
+                _, data = result
+            except Exception:
+                data = b''
+            if not data:
+                self._remote_bad.add(url)
+                return
+            self._put_res(url, data)
+            self._schedule_relayout()
+
+        from src.touda import run_bg
+        run_bg(job, self._bg_name, done, log_level=None)
+
+    def _schedule_relayout(self):
+        try:
+            if self._relayout_timer is None:
+                t = QTimer(self)
+                t.setSingleShot(True)
+                t.setInterval(180)
+                t.timeout.connect(self._do_relayout)
+                self._relayout_timer = t
+            self._relayout_timer.start()
+        except RuntimeError:
+            pass
+
+    def _do_relayout(self):
+        try:
+            doc = self.document()
+            vsb = self.verticalScrollBar()
+            hsb = self.horizontalScrollBar()
+            vpos = vsb.value() if vsb is not None else 0
+            hpos = hsb.value() if hsb is not None else 0
+            # QTextDocument 无 markDirty()；需 markContentsDirty + 重算文档宽度才会刷新图片占位框，防止异步图片重叠
+            doc.markContentsDirty(0, max(doc.characterCount(), 0))
+            vw = self.viewport().width()
+            if vw > 0:
+                doc.setTextWidth(vw)
+            else:
+                doc.adjustSize()
+            if vsb is not None:
+                vsb.setValue(min(vpos, vsb.maximum()))
+            if hsb is not None:
+                hsb.setValue(min(hpos, hsb.maximum()))
+            self.viewport().update()
+        except RuntimeError:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        w = self.viewport().width()
+        if self._res and abs(w - self._last_viewport_w) >= 24:
+            self._last_viewport_w = w
+            self._schedule_relayout()
+
+    def _to_scaled_image(self, data: bytes):
+        img = QImage.fromData(data)
+        if img.isNull():
+            return None
+        limit = max(self.viewport().width() - 28, 240)
+        if img.width() > limit:
+            img = img.scaledToWidth(limit, Qt.SmoothTransformation)
+        return img
+
+    def _on_anchor_clicked(self, url: QUrl):
+        u = url.toString()
+        if not u:
+            return
+        if self._link_handler is not None:
+            try:
+                self._link_handler(u)
+                return
+            except Exception:
+                pass
+        if u.startswith(('http://', 'https://', 'mailto:')):
+            webbrowser.open(u)
+
+    # ── 右键保存图片 ──
+
+    def _image_at_pos(self, pos) -> Optional[bytes]:
+        cursor = self.cursorForPosition(pos)
+        for cur in (cursor,):
+            fmt = cur.charFormat()
+            if fmt.isImageFormat():
+                data = self._lookup_res(fmt.toImageFormat().name())
+                if data:
+                    return data
+        # 光标常落在图片字符的左/右边界，两侧各探一步
+        for move in (QTextCursor.Right, QTextCursor.Left):
+            c2 = QTextCursor(cursor)
+            if c2.movePosition(move, QTextCursor.KeepAnchor, 1):
+                fmt = c2.charFormat()
+                if fmt.isImageFormat():
+                    data = self._lookup_res(fmt.toImageFormat().name())
+                    if data:
+                        return data
+        return None
+
+    def contextMenuEvent(self, event):
+        menu = self.createStandardContextMenu(event.pos())
+        img_data = self._image_at_pos(event.pos())
+        if img_data is None and len(self._res) == 1:
+            only_bytes = next(iter(self._res.values()))
+            if not QImage.fromData(only_bytes).isNull():
+                img_data = only_bytes
+        if img_data:
+            menu.addSeparator()
+            act = menu.addAction('保存图片…')
+            act.triggered.connect(lambda _=False, d=img_data: self._save_image_bytes(d))
+        menu.exec(event.globalPos())
+
+    def _save_image_bytes(self, data: bytes):
+        ext = _guess_image_ext(data)
+        path, _ = QFileDialog.getSaveFileName(
+            self, '保存图片', f'image{ext}',
+            '图片文件 (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;所有文件 (*)',
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_bytes(data)
+        except Exception:
+            pass

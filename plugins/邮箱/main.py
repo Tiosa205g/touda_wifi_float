@@ -5,38 +5,43 @@
 #   · 读信：Microsoft Graph 中国云（microsoftgraph.chinacloudapi.cn），ROPC 密码换令牌
 #   · 发信：Outlook REST v2.0（partner.outlook.cn/api/v2.0）sendmail，
 #     失败时回退 SMTP 密码登录（587 STARTTLS，实测可用）
-import os
-import re
-import ssl
-import time
-import json
-import queue
-import smtplib
-import requests
-import webbrowser
-import pluggy
-import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from pathlib import Path
-from urllib.parse import unquote
 from datetime import datetime, timezone
 from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+from pathlib import Path
+import queue
+import re
+import smtplib
+import ssl
+import threading
+import time
+import webbrowser
+
+import pluggy
+import requests
 
 from plugin_sdk import (
-    PluginSDK, PluginMenu, get_notifier, install_row_hover,
+    PluginSDK, PluginMenu, RichHtmlBrowser, get_notifier,
+    install_row_hover, unique_path,
 )
 
-from PySide6.QtCore import Qt, QObject, QTimer, QEvent, QUrl
-from PySide6.QtGui import QColor, QFont, QImage, QTextDocument
+from PySide6.QtCore import Qt, QTimer, QEvent
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QSplitter, QTextBrowser,
+    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QSplitter,
     QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QPlainTextEdit, QFileDialog,
 )
 from qfluentwidgets import (
     PushButton, PrimaryPushButton, ToolButton, ComboBox, LineEdit,
-    BodyLabel, CaptionLabel, StrongBodyLabel, FluentIcon as FIF,
+    BodyLabel, CaptionLabel, FluentIcon as FIF,
 )
 
 from ui.components.frameless_dialog import (
@@ -46,7 +51,7 @@ from src.config import CfgParse
 from src.touda import run_bg
 
 PLUGIN_NAME = '汕大邮箱助手'
-PLUGIN_VERSION = '2.3.2'
+PLUGIN_VERSION = '2.4.0'
 PLUGIN_AUTHOR = 'tiosa'
 PLUGIN_PATH = Path(__file__).parent
 PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
@@ -55,6 +60,7 @@ PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
 hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
 
 DEFAULT_SUFFIX = 'stu.edu.cn'
+WEBMAIL_URL = 'https://m.stu.edu.cn'
 
 # 发信 SMTP（Outlook REST 不可用时的兜底通道）
 SMTP_HOST = 'partner.outlook.cn'
@@ -74,8 +80,18 @@ DEFAULT_PAGESIZE = 20
 DEFAULT_POLL_MINUTES = 3
 NOTIFY_LOG_MAX = 20
 
-# 令牌缓存：key -> (access_token, expiry_epoch)
-_TOKEN_CACHE = {}
+# 支持切换的邮件文件夹
+MAIL_FOLDERS = [
+    ('inbox', '收件箱'),
+    ('sentitems', '已发送'),
+    ('drafts', '草稿箱'),
+    ('deleteditems', '已删除'),
+]
+
+# 令牌缓存：(cache_key, account_lower) -> (access_token, expiry_epoch)
+# 必须按账号隔离，避免切换账号或在写邮件里更换发件账号时串用旧账号令牌
+_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_TOKEN_LOCK = threading.Lock()
 
 
 # =========================================================================
@@ -126,6 +142,43 @@ def _get_pagesize() -> int:
         return DEFAULT_PAGESIZE
 
 
+def _get_win_size(key: str, default_w: int, default_h: int,
+                  min_w: int = 460, min_h: int = 360) -> tuple[int, int]:
+    try:
+        w = int(_get_cfg('window', f'{key}_w', default_w) or default_w)
+        h = int(_get_cfg('window', f'{key}_h', default_h) or default_h)
+        if w >= min_w and h >= min_h:
+            return w, h
+    except Exception:
+        pass
+    return default_w, default_h
+
+
+def _save_win_size(key: str, w: int, h: int):
+    try:
+        if w >= 460 and h >= 360:
+            _set_cfg('window', f'{key}_w', int(w))
+            _set_cfg('window', f'{key}_h', int(h))
+    except Exception:
+        pass
+
+
+def _get_splitter_left(default_w: int = 400) -> int:
+    try:
+        v = int(_get_cfg('window', 'inbox_split_left', default_w) or default_w)
+        return max(300, min(v, 700))
+    except Exception:
+        return default_w
+
+
+def _save_splitter_left(w: int):
+    try:
+        if w >= 280:
+            _set_cfg('window', 'inbox_split_left', int(w))
+    except Exception:
+        pass
+
+
 def _get_last_dt() -> str:
     """已提醒过的最新邮件时间（ISO UTC），作为新邮件水位"""
     return str(_get_cfg('mail', 'last_dt', '') or '')
@@ -135,17 +188,26 @@ def _set_last_dt(v: str):
     _set_cfg('mail', 'last_dt', v)
 
 
+def _get_last_account() -> str:
+    return str(_get_cfg('mail', 'last_account', '') or '').strip().lower()
+
+
+def _set_last_account(account: str):
+    _set_cfg('mail', 'last_account', (account or '').strip().lower())
+
+
 # 已提醒（含首次基线）的邮件标识：ge 秒级过滤会重复取到水位同秒的旧邮件，
 # 靠这个集合去重；集合里同时存 uid 与 InternetMessageId（见 _item_keys），
 # 拦住同一封信跨文件夹/跨轮次的副本（实测曾每分钟重复提醒、一封信弹两封）。
 NOTIFIED_UIDS_MAX = 100
 
-# 全部已读单次处理上限：Graph 无「全部已读」接口，需逐封 PATCH，
+# 全部已读单次处理上限：Graph 无「全部已读」接口，需批量 PATCH，
 # 封顶防误触时长时间跑飞（超出部分提示用户可再点一次）
 MARK_ALL_READ_MAX = 500
+BATCH_CHUNK_SIZE = 20
 
 # 收件箱预览缓存的邮件数上限（含内嵌图字节，来回切换秒开）
-MSG_CACHE_MAX = 6
+MSG_CACHE_MAX = 12
 
 # 懒加载下仍取字节的附件阈值：
 # - 图片 ≤ IMAGE_FETCH_MAX：内嵌图渲染必需；cid 图常被客户端误标 isInline=False
@@ -164,6 +226,13 @@ def _get_notified_uids() -> list:
         return []
 
 
+def _reset_poll_state(account: str):
+    """切换账号时重置轮询水位与去重集合，避免跨账号串状态"""
+    _set_last_account(account)
+    _set_last_dt('')
+    _set_cfg('mail', 'notified_uids', '[]')
+
+
 def _register_notified(uids) -> None:
     """登记已提醒/基线 uid，超出上限丢弃最旧的"""
     cur = _get_notified_uids()
@@ -179,12 +248,7 @@ def _register_notified(uids) -> None:
 
 
 def _item_keys(it: dict) -> list:
-    """一条消息的去重键：Graph uid + internetMessageId
-
-    同一封信在邮箱里可能有多个副本（自发自收：收件箱/已发送各一份；
-    邮件在文件夹间移动后 uid 也会变），副本 uid 不同但 internetMessageId
-    相同——两个键都进已提醒集合才能拦住重复提醒。
-    """
+    """一条消息的去重键：Graph uid + internetMessageId"""
     keys = [str(it.get('uid') or ''), str(it.get('msgid') or '')]
     return [k for k in keys if k]
 
@@ -197,7 +261,7 @@ def _filter_fresh(items: list) -> list:
         keys = _item_keys(it)
         if any(k in seen for k in keys):
             continue
-        seen.update(keys)  # 同批次内两副本互斥
+        seen.update(keys)
         out.append(it)
     return out
 
@@ -217,7 +281,7 @@ def _append_notify_log(entries: list):
 
 
 # =========================================================================
-# OAuth 令牌获取（ROPC 密码流 + 刷新令牌缓存）
+# OAuth 令牌获取（按账号隔离的 ROPC 密码流 + 刷新令牌缓存 + 401 自动失效）
 # =========================================================================
 class MailError(Exception):
     pass
@@ -237,28 +301,30 @@ def _friendly_aad_err(desc: str) -> str:
 
 
 # 线程安全 HTTP Session 复用池（避免每次请求重建连接池与 TLS 握手）
-_SESSION_POOL: queue.LifoQueue = queue.LifoQueue(maxsize=4)
+_SESSION_POOL: queue.LifoQueue = queue.LifoQueue(maxsize=6)
+_PROXY_SESSION_POOL: queue.LifoQueue = queue.LifoQueue(maxsize=4)
 
 
-def _new_http_session() -> requests.Session:
+def _new_http_session(trust_env: bool = False) -> requests.Session:
     s = requests.Session()
-    s.trust_env = False   # 校园网/代理环境下直连身份服务器最稳
+    s.trust_env = trust_env   # 校园网/代理环境下直连身份服务器最稳
     s.verify = False
     return s
 
 
 @contextmanager
-def _borrow_http_session():
+def _borrow_http_session(trust_env: bool = False):
+    pool = _PROXY_SESSION_POOL if trust_env else _SESSION_POOL
     try:
-        s = _SESSION_POOL.get_nowait()
+        s = pool.get_nowait()
     except queue.Empty:
-        s = _new_http_session()
+        s = _new_http_session(trust_env=trust_env)
     try:
         yield s
     finally:
         try:
             s.cookies.clear()
-            _SESSION_POOL.put_nowait(s)
+            pool.put_nowait(s)
         except queue.Full:
             try:
                 s.close()
@@ -267,15 +333,16 @@ def _borrow_http_session():
 
 
 def _close_http_sessions():
-    while True:
-        try:
-            s = _SESSION_POOL.get_nowait()
-        except queue.Empty:
-            break
-        try:
-            s.close()
-        except Exception:
-            pass
+    for pool in (_SESSION_POOL, _PROXY_SESSION_POOL):
+        while True:
+            try:
+                s = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 def _jwt_exp(token: str) -> float:
@@ -287,15 +354,53 @@ def _jwt_exp(token: str) -> float:
         return 0.0
 
 
+def _acct_hash(account: str) -> str:
+    norm = (account or '').strip().lower()
+    return hashlib.sha1(norm.encode('utf-8')).hexdigest()[:12]
+
+
+def _refresh_cfg_key(cache_key: str, account: str) -> str:
+    return f'{cache_key}_refresh_{_acct_hash(account)}'
+
+
+def _invalidate_token(cache_key: str, account: str, clear_refresh: bool = False):
+    acct_low = (account or '').strip().lower()
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE.pop((cache_key, acct_low), None)
+    if clear_refresh and acct_low:
+        try:
+            _set_cfg('mail', _refresh_cfg_key(cache_key, acct_low), '')
+        except Exception:
+            pass
+
+
+def _cache_token(cache_key: str, account: str, token_resp: dict):
+    acct_low = (account or '').strip().lower()
+    tok = token_resp['access_token']
+    exp = _jwt_exp(tok) or (time.time() + 3000)
+    with _TOKEN_LOCK:
+        _TOKEN_CACHE[(cache_key, acct_low)] = (tok, exp)
+    rt = token_resp.get('refresh_token')
+    if rt and acct_low:
+        try:
+            _set_cfg('mail', _refresh_cfg_key(cache_key, acct_low), rt)
+        except Exception:
+            pass
+
+
 def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> str:
-    """获取访问令牌：内存缓存 → 刷新令牌 → ROPC 密码流"""
+    """获取访问令牌：按账号隔离的内存缓存 → 按账号隔离的刷新令牌 → ROPC 密码流"""
+    acct_low = (account or '').strip().lower()
     now = time.time()
-    cached = _TOKEN_CACHE.get(cache_key)
+    with _TOKEN_LOCK:
+        cached = _TOKEN_CACHE.get((cache_key, acct_low))
     if cached and cached[1] > now + 60:
         return cached[0]
 
     with _borrow_http_session() as s:
-        refresh = str(_get_cfg('mail', f'{cache_key}_refresh', '') or '')
+        refresh = ''
+        if acct_low:
+            refresh = str(_get_cfg('mail', _refresh_cfg_key(cache_key, acct_low), '') or '')
         if refresh:
             try:
                 r = s.post(TOKEN_URL, data={
@@ -304,8 +409,10 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
                 }, timeout=20)
                 j = r.json()
                 if 'access_token' in j:
-                    _cache_token(cache_key, j)
+                    _cache_token(cache_key, acct_low, j)
                     return j['access_token']
+                # refresh_token 失效时清理，避免每次都多一次无用请求
+                _invalidate_token(cache_key, acct_low, clear_refresh=True)
             except Exception:
                 pass
 
@@ -320,24 +427,15 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
         except requests.RequestException as e:
             raise MailError(f'无法连接身份服务器：{e}') from e
 
-        j = r.json()
+        try:
+            j = r.json()
+        except Exception as e:
+            raise MailError(f'身份服务器返回异常 HTTP {r.status_code}') from e
         if 'access_token' not in j:
             desc = j.get('error_description') or j.get('error') or str(r.status_code)
             raise MailError(_friendly_aad_err(desc))
-        _cache_token(cache_key, j)
+        _cache_token(cache_key, acct_low, j)
         return j['access_token']
-
-
-def _cache_token(cache_key: str, token_resp: dict):
-    tok = token_resp['access_token']
-    exp = _jwt_exp(tok) or (time.time() + 3000)
-    _TOKEN_CACHE[cache_key] = (tok, exp)
-    rt = token_resp.get('refresh_token')
-    if rt:
-        try:
-            _set_cfg('mail', f'{cache_key}_refresh', rt)
-        except Exception:
-            pass
 
 
 def _fmt_dt(iso: str) -> str:
@@ -353,12 +451,7 @@ def _fmt_dt(iso: str) -> str:
 
 
 def _iso_utc(iso: str) -> str:
-    """归一化为 UTC ISO 8601（保留亚秒精度，水位比较用）
-
-    必须保留小数秒：Graph 的 receivedDateTime 带亚秒，水位一旦截断到秒，
-    同一封邮件永远满足时间条件，会被反复识别为新邮件（实测卡住反复弹窗）。
-    统一输出定长 `YYYY-MM-DDTHH:MM:SS.ffffffZ`，保证字符串比较 == 时间比较。
-    """
+    """归一化为 UTC ISO 8601（保留亚秒精度，水位比较用）"""
     try:
         v = (iso or '').replace('Z', '+00:00')
         dt = datetime.fromisoformat(v)
@@ -392,24 +485,50 @@ class MailClient:
     def _rest_token(self) -> str:
         return _acquire_token('rest', SCOPE_REST, self.account, self.password)
 
-    def _graph_get(self, path: str, params: dict | None = None) -> dict:
-        with _borrow_http_session() as s:
-            r = s.get(f'{GRAPH_BASE}{path}', params=params or {}, timeout=20, headers={
+    def _graph_request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        json_body: dict | None = None,
+        extra_headers: dict | None = None,
+        timeout: int = 20,
+    ) -> requests.Response:
+        """Graph 统一请求：遇到 401 自动失效旧令牌并重试一次"""
+        for attempt in range(2):
+            hdr = {
                 'Authorization': f'Bearer {self._graph_token()}',
                 'Accept': 'application/json',
-            })
-        if r.status_code == 401:
-            raise MailError('登录已过期，请重新打开收件箱')
+            }
+            if extra_headers:
+                hdr.update(extra_headers)
+            with _borrow_http_session() as s:
+                r = s.request(
+                    method,
+                    f'{GRAPH_BASE}{path}',
+                    params=params,
+                    json=json_body,
+                    timeout=timeout,
+                    headers=hdr,
+                )
+            if r.status_code == 401 and attempt == 0:
+                _invalidate_token('graph', self.account, clear_refresh=False)
+                continue
+            if r.status_code == 401:
+                _invalidate_token('graph', self.account, clear_refresh=True)
+                raise MailError('登录已过期，请重新打开收件箱')
+            return r
+        raise MailError('登录已过期，请重新打开收件箱')
+
+    def _graph_get(self, path: str, params: dict | None = None,
+                   extra_headers: dict | None = None) -> dict:
+        r = self._graph_request('GET', path, params=params or {}, extra_headers=extra_headers)
         if r.status_code >= 400:
             raise MailError(f'接口错误 HTTP {r.status_code}: {r.text[:160]}')
         return r.json()
 
     def _graph_patch(self, path: str, payload: dict):
-        with _borrow_http_session() as s:
-            r = s.patch(f'{GRAPH_BASE}{path}', json=payload, timeout=20, headers={
-                'Authorization': f'Bearer {self._graph_token()}',
-                'Accept': 'application/json',
-            })
+        r = self._graph_request('PATCH', path, json_body=payload)
         if r.status_code >= 400:
             raise MailError(f'操作失败 HTTP {r.status_code}: {r.text[:160]}')
 
@@ -420,41 +539,69 @@ class MailClient:
                             {'$select': 'unreadItemCount'})
         return int(j.get('unreadItemCount') or 0)
 
-    def list_messages(self, page: int = 1, pagesize: int = DEFAULT_PAGESIZE) -> dict:
-        folder = self._graph_get('/me/mailFolders/inbox',
-                                 {'$select': 'totalItemCount,unreadItemCount'})
-        total = int(folder.get('totalItemCount') or 0)
-        unseen = int(folder.get('unreadItemCount') or 0)
+    def list_messages(
+        self,
+        page: int = 1,
+        pagesize: int = DEFAULT_PAGESIZE,
+        folder: str = 'inbox',
+        search: str = '',
+    ) -> dict:
+        folder = folder or 'inbox'
+        kw = (search or '').strip()
+        select_fields = (
+            'id,subject,from,toRecipients,receivedDateTime,'
+            'sentDateTime,isRead,hasAttachments,bodyPreview'
+        )
+        if kw:
+            # Graph $search 不能与 $orderby/$skip 同时使用，单页返回最新匹配结果
+            safe_kw = kw.replace('"', ' ').strip()
+            j = self._graph_get(
+                f'/me/mailFolders/{folder}/messages',
+                {
+                    '$search': f'"{safe_kw}"',
+                    '$top': str(max(pagesize, 30)),
+                    '$select': select_fields,
+                },
+                extra_headers={'ConsistencyLevel': 'eventual'},
+            )
+            items = [self._to_item(m, folder=folder) for m in j.get('value', [])]
+            return {
+                'items': items,
+                'page': 1,
+                'total_pages': 1,
+                'total': len(items),
+                'unseen': sum(1 for it in items if not it.get('seen')),
+                'folder': folder,
+                'search': kw,
+            }
+
+        folder_info = self._graph_get(
+            f'/me/mailFolders/{folder}',
+            {'$select': 'totalItemCount,unreadItemCount'},
+        )
+        total = int(folder_info.get('totalItemCount') or 0)
+        unseen = int(folder_info.get('unreadItemCount') or 0)
         total_pages = max(1, (total + pagesize - 1) // pagesize)
         page_ = min(max(1, int(page)), total_pages)
 
         items = []
         if total:
-            j = self._graph_get('/me/mailFolders/inbox/messages', {
+            j = self._graph_get(f'/me/mailFolders/{folder}/messages', {
                 '$top': str(pagesize),
                 '$skip': str((page_ - 1) * pagesize),
-                '$select': 'id,subject,from,receivedDateTime,isRead,hasAttachments,bodyPreview',
+                '$select': select_fields,
                 '$orderby': 'receivedDateTime desc',
             })
             for m in j.get('value', []):
-                items.append(self._to_item(m))
+                items.append(self._to_item(m, folder=folder))
         return {
             'items': items, 'page': page_,
             'total_pages': total_pages, 'total': total, 'unseen': unseen,
+            'folder': folder, 'search': '',
         }
 
     def fetch_new_headers(self, since_iso: str, limit: int = 8) -> list:
-        """取指定时间之后的新邮件（新通知用）
-
-        只查收件箱（`/me/mailFolders/inbox/messages`，与收件箱列表/未读数
-        同一范围）：`/me/messages` 是全邮箱，自发自收的信在「已发送」还有
-        一个副本，会被当成第二封新邮件（实测一封信弹“2 封新邮件”）。
-        外发邮件的「已发送」副本也不该算收进的新件。
-
-        用 `ge` + 秒级字面量（宁多取不漏）：水位带亚秒精度，而 OData 字面量
-        只能到秒，`gt` 反而会漏掉同秒内更早的邮件；多取到的重复件由调用方
-        的 uid/InternetMessageId 已提醒集合去重。
-        """
+        """取指定时间之后的新邮件（仅查收件箱，用 ge + uid/msgid 去重）"""
         wm = _iso_sec(since_iso)
         j = self._graph_get('/me/mailFolders/inbox/messages', {
             '$filter': f'receivedDateTime ge {wm}',
@@ -465,15 +612,7 @@ class MailClient:
         return [self._to_item(m) for m in j.get('value', [])]
 
     def fetch_message(self, msg_id: str, lazy_atts: bool = True) -> dict:
-        """读取整封邮件（正文 + 附件），只读不改已读状态
-
-        浏览 ≠ 已读：这里不 PATCH isRead，避免用户翻阅邮件就被标成已读
-        （已读状态只由「标为已读/标为未读/全部已读」显式操作改变）。
-
-        lazy_atts=True（预览默认）：大体积非图片附件只取元数据（名称/大小），
-        字节留给「保存附件」按需下载——大附件完整下载会让预览卡几十秒。
-        内嵌图 / 小图片 / 小附件仍取字节（cid 渲染必需）。
-        """
+        """读取整封邮件（正文 + 附件），只读不改已读状态"""
         j = self._graph_get(f'/me/messages/{msg_id}', {
             '$select': ('id,subject,from,toRecipients,ccRecipients,'
                         'receivedDateTime,body,hasAttachments'),
@@ -496,37 +635,78 @@ class MailClient:
             'text': text,
             'html': content if is_html else '',
             'attachments': atts,
-            # hasAttachments 对「仅内嵌图」邮件经常谎报 false（实测 200 封里 20 封），
-            # 不能只信它：列表真拿到附件也算有附件
             'has_attachments': bool(j.get('hasAttachments')) or bool(atts),
             'atts_ok': atts_ok,
         }
 
+    def _fetch_single_attachment(self, msg_id: str, a: dict, inline_only: bool) -> dict:
+        name = str(a.get('name') or 'attachment')
+        typ = str(a.get('@odata.type') or '')
+        ct = str(a.get('contentType') or '').lower()
+        try:
+            asize = int(a.get('size') or 0)
+        except Exception:
+            asize = 0
+        data = b''
+        content_id = ''
+        jj = {}
+        is_ref = 'referenceAttachment' in typ
+        want_data = not is_ref and (
+            (not inline_only)
+            or bool(a.get('isInline'))
+            or (ct.startswith('image/') and asize <= IMAGE_FETCH_MAX)
+            or (0 < asize <= SMALL_FETCH_MAX)
+        )
+        if want_data and a.get('id'):
+            with _borrow_http_session() as s:
+                try:
+                    r = s.get(
+                        f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}',
+                        timeout=60,
+                        headers={'Authorization': f'Bearer {self._graph_token()}',
+                                 'Accept': 'application/json'},
+                    )
+                    if r.status_code == 200:
+                        try:
+                            jj = r.json() or {}
+                        except Exception:
+                            jj = {}
+                    typ = str(jj.get('@odata.type') or typ)
+                    content_id = str(jj.get('contentId') or '').strip().strip('<>')
+                    b64 = str(jj.get('contentBytes') or '')
+                    if b64:
+                        try:
+                            data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
+                        except Exception:
+                            data = b''
+                except Exception:
+                    data = b''
+                if not data:
+                    try:
+                        r2 = s.get(
+                            f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}/$value',
+                            timeout=60,
+                            headers={'Authorization': f'Bearer {self._graph_token()}'},
+                        )
+                        if r2.status_code == 200 and r2.content:
+                            data = r2.content
+                    except Exception:
+                        pass
+        if 'itemAttachment' in typ and not name.lower().endswith('.eml'):
+            name += '.eml'
+        return {
+            'id': str(a.get('id') or ''),
+            'filename': name,
+            'data': data,
+            'inline': bool(a.get('isInline')),
+            'link': 'referenceAttachment' in typ,
+            'size': int(a.get('size') or len(data) or 0),
+            'content_id': content_id,
+        }
+
     def _fetch_attachments(self, msg_id: str,
                            inline_only: bool = False) -> tuple:
-        """收集附件（含内嵌图片，带 content_id 供 cid 映射），返回 (附件列表, 列表请求是否成功)。
-
-        刻意不用 $expand=attachments($select=...)：
-        - contentId/contentBytes 是 fileAttachment 派生属性，$select 按基类
-          microsoft.graph.attachment 校验直接 400（实测：Parsing OData
-          Select and Expand failed: Could not find a property named 'contentId'）
-        - 世纪互联网关对 $expand 也不稳
-        统一走独立 /attachments 列表（只选基类属性）+ 逐个完整实体下载。
-
-        注意：不要拿消息的 hasAttachments 短路——Exchange 对「只有内嵌图」的
-        邮件经常报 hasAttachments=false（实测 200 封里 20 封，全是这类），
-        短路会让内嵌图全部丢失且附件区显示「无附件」。这里总是查列表。
-
-        inline_only=True（预览）：只对「内嵌图 / 图片≤IMAGE_FETCH_MAX /
-        小附件≤SMALL_FETCH_MAX / 云链接除外」下载字节（cid 渲染必需），
-        其余大附件仅返回元数据，字节由 download_attachment 保存时按需拉取。
-
-        逐个下载的取法：
-        - 完整实体 GET（不带 $select）→ contentId + contentBytes 一次拿全
-        - 拿不到内容再 /$value：fileAttachment=原始字节；itemAttachment=MIME
-          （即 .eml 原文）；referenceAttachment=405（仅显示名字）
-        """
-        raw = []
+        """收集附件（多附件并发拉取，提速 3-4 倍），返回 (附件列表, 列表请求是否成功)"""
         try:
             ja = self._graph_get(f'/me/messages/{msg_id}/attachments', {
                 '$select': 'id,name,contentType,size,isInline',
@@ -535,111 +715,66 @@ class MailClient:
         except Exception:
             return [], False
 
-        atts = []
         if not raw:
-            return atts, True
+            return [], True
 
-        with _borrow_http_session() as s:
-            for a in raw:
-                name = str(a.get('name') or 'attachment')
-                typ = str(a.get('@odata.type') or '')
-                ct = str(a.get('contentType') or '').lower()
-                try:
-                    asize = int(a.get('size') or 0)
-                except Exception:
-                    asize = 0
-                data = b''
-                content_id = ''
-                jj = {}
-                is_ref = 'referenceAttachment' in typ
-                want_data = not is_ref and (
-                    (not inline_only)
-                    or bool(a.get('isInline'))                      # 内嵌图：渲染必需
-                    or (ct.startswith('image/') and asize <= IMAGE_FETCH_MAX)
-                    or (asize <= SMALL_FETCH_MAX and asize > 0)     # 小附件顺手取
-                )
-                if want_data:
-                    try:
-                        r = s.get(
-                            f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}',
-                            timeout=60,
-                            headers={'Authorization': f'Bearer {self._graph_token()}',
-                                     'Accept': 'application/json'})
-                        if r.status_code == 200:
-                            try:
-                                jj = r.json() or {}
-                            except Exception:
-                                jj = {}
-                        typ = str(jj.get('@odata.type') or typ)
-                        content_id = str(jj.get('contentId') or '').strip().strip('<>')
-                        b64 = str(jj.get('contentBytes') or '')
-                        if b64:
-                            try:
-                                # 服务端偶发返回无 padding 的 base64，补齐再解
-                                data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
-                            except Exception:
-                                data = b''
-                    except Exception:
-                        data = b''
-                    if not data:
-                        # contentBytes 缺失/解码失败 → /$value 兜底取原始字节
-                        try:
-                            r2 = s.get(
-                                f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{a["id"]}/$value',
-                                timeout=60,
-                                headers={'Authorization': f'Bearer {self._graph_token()}'})
-                            if r2.status_code == 200 and r2.content:
-                                data = r2.content
-                        except Exception:
-                            pass
-                if 'itemAttachment' in typ and not name.lower().endswith('.eml'):
-                    name += '.eml'
-                atts.append({
-                    'id': str(a.get('id') or ''),
-                    'filename': name,
-                    'data': data,
-                    'inline': bool(a.get('isInline')),
-                    # 实体 GET 可能给出更准的 @odata.type，故在此重判（预取 is_ref 只用于懒加载决策）
-                    'link': 'referenceAttachment' in typ,
-                    'size': int(a.get('size') or len(data) or 0),
-                    # cid 图片映射：<img src="cid:xxx"> ↔ contentId（尖括号剥掉）
-                    'content_id': content_id,
-                })
+        if len(raw) == 1:
+            return [self._fetch_single_attachment(msg_id, raw[0], inline_only)], True
+
+        # 预热一次令牌，避免并发线程同时触发令牌刷新
+        self._graph_token()
+        workers = min(4, len(raw))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            atts = list(ex.map(
+                lambda item: self._fetch_single_attachment(msg_id, item, inline_only),
+                raw,
+            ))
         return atts, True
 
     def download_attachment(self, msg_id: str, att_id: str) -> bytes:
-        """按需下载单个附件字节（预览不带普通附件数据，保存时才拉）"""
-        hdr = {'Authorization': f'Bearer {self._graph_token()}'}
-        data = b''
-        with _borrow_http_session() as s:
-            try:
-                r = s.get(
-                    f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}',
-                    timeout=60,
-                    headers={**hdr, 'Accept': 'application/json'})
-                if r.status_code == 200:
-                    try:
-                        jj = r.json() or {}
-                    except Exception:
-                        jj = {}
-                    b64 = str(jj.get('contentBytes') or '')
-                    if b64:
-                        try:
-                            data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
-                        except Exception:
-                            data = b''
-            except Exception:
-                data = b''
-            if not data:
+        """按需下载单个附件字节（含 401 重试）"""
+        for attempt in range(2):
+            hdr = {'Authorization': f'Bearer {self._graph_token()}'}
+            data = b''
+            got_401 = False
+            with _borrow_http_session() as s:
                 try:
-                    r2 = s.get(
-                        f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}/$value',
-                        timeout=60, headers=hdr)
-                    if r2.status_code == 200 and r2.content:
-                        data = r2.content
+                    r = s.get(
+                        f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}',
+                        timeout=60,
+                        headers={**hdr, 'Accept': 'application/json'},
+                    )
+                    if r.status_code == 401:
+                        got_401 = True
+                    elif r.status_code == 200:
+                        try:
+                            jj = r.json() or {}
+                        except Exception:
+                            jj = {}
+                        b64 = str(jj.get('contentBytes') or '')
+                        if b64:
+                            try:
+                                data = base64.b64decode(b64 + '=' * (-len(b64) % 4))
+                            except Exception:
+                                data = b''
                 except Exception:
-                    pass
-        return data
+                    data = b''
+                if got_401 and attempt == 0:
+                    _invalidate_token('graph', self.account, clear_refresh=False)
+                    continue
+                if not data:
+                    try:
+                        r2 = s.get(
+                            f'{GRAPH_BASE}/me/messages/{msg_id}/attachments/{att_id}/$value',
+                            timeout=60,
+                            headers=hdr,
+                        )
+                        if r2.status_code == 200 and r2.content:
+                            data = r2.content
+                    except Exception:
+                        pass
+            return data
+        return b''
 
     def set_seen(self, msg_id: str, seen: bool = True):
         self._graph_patch(f'/me/messages/{msg_id}', {'isRead': bool(seen)})
@@ -647,17 +782,47 @@ class MailClient:
     def mark_unseen(self, msg_id: str):
         self._graph_patch(f'/me/messages/{msg_id}', {'isRead': False})
 
-    def mark_all_read(self) -> int:
-        """把收件箱未读邮件全部标为已读，返回成功标记的封数。
+    def _batch_mark_read(self, chunk: list[str]) -> tuple[int, list[str]]:
+        """通过 Graph /$batch 一次最多标记 20 封已读，返回 (成功数, 失败 id 列表)"""
+        payload = {
+            'requests': [
+                {
+                    'id': str(i),
+                    'method': 'PATCH',
+                    'url': f'/me/messages/{mid}',
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': {'isRead': True},
+                }
+                for i, mid in enumerate(chunk)
+            ]
+        }
+        r = self._graph_request('POST', '/$batch', json_body=payload, timeout=30)
+        if r.status_code >= 400:
+            return 0, list(chunk)
+        try:
+            resps = r.json().get('responses') or []
+        except Exception:
+            return 0, list(chunk)
 
-        Graph 没有「全部已读」接口，只能逐封 PATCH：先收集未读 id
-        （只翻页不改动，$skip 分页才安全），再逐封标记；单次封顶
-        MARK_ALL_READ_MAX，未处理完的可再次点击继续。
-        """
-        ids: list = []
+        ok_ids = set()
+        for item in resps:
+            try:
+                st = int(item.get('status') or 0)
+                idx = int(item.get('id'))
+                if 200 <= st < 300 and 0 <= idx < len(chunk):
+                    ok_ids.add(idx)
+            except Exception:
+                continue
+        failed = [mid for i, mid in enumerate(chunk) if i not in ok_ids]
+        return len(ok_ids), failed
+
+    def mark_all_read(self, folder: str = 'inbox') -> int:
+        """把指定文件夹未读邮件全部标为已读（优先 Graph $batch，失败回退并发 PATCH）"""
+        folder = folder or 'inbox'
+        ids: list[str] = []
         skip = 0
         while len(ids) < MARK_ALL_READ_MAX:
-            j = self._graph_get('/me/mailFolders/inbox/messages', {
+            j = self._graph_get(f'/me/mailFolders/{folder}/messages', {
                 '$filter': 'isRead eq false',
                 '$select': 'id',
                 '$top': '50',
@@ -670,20 +835,36 @@ class MailClient:
                 break
             skip += len(vals)
 
-        n = 0
-        for mid in ids[:MARK_ALL_READ_MAX]:
+        ids = ids[:MARK_ALL_READ_MAX]
+        if not ids:
+            return 0
+
+        total_ok = 0
+        fallback_ids: list[str] = []
+        for i in range(0, len(ids), BATCH_CHUNK_SIZE):
+            chunk = ids[i:i + BATCH_CHUNK_SIZE]
             try:
-                self._graph_patch(f'/me/messages/{mid}', {'isRead': True})
-                n += 1
+                ok_cnt, failed = self._batch_mark_read(chunk)
+                total_ok += ok_cnt
+                fallback_ids.extend(failed)
             except Exception:
-                continue  # 单封失败不中断，其余照常标记
-        return n
+                fallback_ids.extend(chunk)
+
+        if fallback_ids:
+            def _patch_one(mid: str) -> int:
+                try:
+                    self._graph_patch(f'/me/messages/{mid}', {'isRead': True})
+                    return 1
+                except Exception:
+                    return 0
+
+            with ThreadPoolExecutor(max_workers=min(4, len(fallback_ids))) as ex:
+                total_ok += sum(ex.map(_patch_one, fallback_ids))
+
+        return total_ok
 
     def delete(self, msg_id: str):
-        with _borrow_http_session() as s:
-            r = s.delete(f'{GRAPH_BASE}/me/messages/{msg_id}', timeout=20, headers={
-                'Authorization': f'Bearer {self._graph_token()}',
-            })
+        r = self._graph_request('DELETE', f'/me/messages/{msg_id}')
         if r.status_code >= 400:
             raise MailError(f'删除失败 HTTP {r.status_code}: {r.text[:160]}')
 
@@ -716,10 +897,11 @@ class MailClient:
                 continue
             if p.stat().st_size > 8 * 1024 * 1024:
                 raise MailError(f'附件过大（>8MB）：{p.name}')
+            ctype, _ = mimetypes.guess_type(str(p))
             att_json.append({
                 '@odata.type': '#Microsoft.OutlookServices.FileAttachment',
                 'Name': p.name,
-                'ContentType': 'application/octet-stream',
+                'ContentType': ctype or 'application/octet-stream',
                 'ContentBytes': base64.b64encode(p.read_bytes()).decode(),
             })
 
@@ -735,18 +917,30 @@ class MailClient:
         if (cc or '').strip():
             payload['Message']['CcRecipients'] = _recipients(cc)
 
-        # 优先 Outlook REST v2.0 sendmail，失败回退 SMTP 密码发送
+        # 优先 Outlook REST v2.0 sendmail（401 自动刷新令牌重试一次），失败回退 SMTP
         rest_err = None
         try:
-            with _borrow_http_session() as s:
-                r = s.post(f'{REST_BASE}/me/sendmail', json=payload, timeout=30, headers={
-                    'Authorization': f'Bearer {self._rest_token()}',
-                    'Accept': 'application/json',
-                    'X-AnchorMailbox': self.account,
-                })
-            if r.status_code in (200, 201, 202):
-                return
-            rest_err = MailError(f'HTTP {r.status_code}: {r.text[:160]}')
+            for attempt in range(2):
+                with _borrow_http_session() as s:
+                    r = s.post(
+                        f'{REST_BASE}/me/sendmail',
+                        json=payload,
+                        timeout=30,
+                        headers={
+                            'Authorization': f'Bearer {self._rest_token()}',
+                            'Accept': 'application/json',
+                            'X-AnchorMailbox': self.account,
+                        },
+                    )
+                if r.status_code in (200, 201, 202):
+                    return
+                if r.status_code == 401 and attempt == 0:
+                    _invalidate_token('rest', self.account, clear_refresh=False)
+                    continue
+                if r.status_code == 401:
+                    _invalidate_token('rest', self.account, clear_refresh=True)
+                rest_err = MailError(f'HTTP {r.status_code}: {r.text[:160]}')
+                break
         except Exception as e:
             rest_err = e
         try:
@@ -768,7 +962,6 @@ class MailClient:
             p = Path(path)
             if not p.is_file():
                 continue
-            import mimetypes
             ctype, _ = mimetypes.guess_type(str(p))
             maintype, subtype = (ctype or 'application/octet-stream').split('/', 1)
             msg.add_attachment(p.read_bytes(), maintype, subtype, filename=p.name)
@@ -796,7 +989,6 @@ class MailClient:
     def _addr_str(entry) -> str:
         if not entry:
             return ''
-        # Graph 为小写驼峰（emailAddress），REST v2.0 为帕斯卡（EmailAddress）
         ea = entry.get('emailAddress') or entry.get('EmailAddress')
         if not ea or not isinstance(ea, dict):
             return ''
@@ -805,23 +997,28 @@ class MailClient:
         return f'{name} <{addr}>' if name and name != addr else addr
 
     @classmethod
-    def _to_item(cls, m: dict) -> dict:
+    def _to_item(cls, m: dict, folder: str = 'inbox') -> dict:
+        dt_raw = m.get('receivedDateTime') or m.get('sentDateTime') or ''
+        to_list = [cls._addr_str(x) for x in (m.get('toRecipients') or [])]
+        to_str = ', '.join(x for x in to_list if x)
         return {
             'uid': str(m.get('id') or ''),
             'msgid': str(m.get('internetMessageId') or ''),
             'subject': str(m.get('subject') or '(无主题)'),
             'from': cls._addr_str(m.get('from')),
-            'date': _fmt_dt(m.get('receivedDateTime')),
-            'iso': _iso_utc(str(m.get('receivedDateTime') or '')),
+            'to': to_str,
+            'date': _fmt_dt(dt_raw),
+            'iso': _iso_utc(str(dt_raw)),
             'seen': bool(m.get('isRead')),
+            'has_attachments': bool(m.get('hasAttachments')),
+            'folder': folder,
         }
 
 
 def _html_to_text(html_str: str) -> str:
-    """HTML 简易转文本（阅读兜底）"""
+    """HTML 简易转文本（阅读兜底与回复/转发引用）"""
     import html as _html
     s = re.sub(r'(?is)<(script|style)[^>]*>.*?</\1>', '', html_str or '')
-    # 内嵌图片在纯文本正文里不可见，留占位符提示（附件区会列出可保存）
     s = re.sub(r'(?i)<img[^>]*>', ' [图片] ', s)
     s = re.sub(r'(?i)<br\s*/?>', '\n', s)
     s = re.sub(r'(?i)</(p|div|tr|li|h[1-6])>', '\n', s)
@@ -846,11 +1043,26 @@ def _fmt_size(n) -> str:
     return f'{n / 1024 / 1024:.1f} MB'
 
 
-class _ElidedLabel(QLabel):
-    """单行省略标签：超长文本尾部显示 … ，全文放 tooltip（悬停可见）。
+def _extract_email_addr(raw: str) -> str:
+    m = re.search(r'<([^>]+)>', raw or '')
+    return (m.group(1) if m else (raw or '')).strip()
 
-    主题/信头再长也只占一行，不换行、不挤压正文区域。
-    """
+
+def _fetch_remote_mail_image(url: str) -> bytes:
+    """下载邮件外链图（直连优先，失败自动回退系统代理）"""
+    for trust_env in (False, True):
+        try:
+            with _borrow_http_session(trust_env=trust_env) as s:
+                r = s.get(url, timeout=6)
+            if r.status_code == 200 and r.content and len(r.content) <= 5 * 1024 * 1024:
+                return r.content
+        except Exception:
+            continue
+    return b''
+
+
+class _ElidedLabel(QLabel):
+    """单行省略标签：超长文本尾部显示 … ，全文放 tooltip（悬停可见）。"""
 
     def __init__(self, text='', parent=None):
         super().__init__(parent)
@@ -883,277 +1095,50 @@ class _ElidedLabel(QLabel):
         w = max(self.width() - 2, 12)
         elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, w)
         super().setText(elided)
-        # 只在真被截断时给 tooltip，避免短文本也弹提示
         self.setToolTip(self._full_text if elided != self._full_text else '')
 
 
-def _esc(s: str) -> str:
-    import html as _html
-    return _html.escape(s or '')
-
-
-def _prepare_html(html_str: str) -> str:
-    """渲染前清洗：去脚本/Word 条件注释/注释，保留排版与 <img> 引用"""
-    s = html_str or ''
-    s = re.sub(r'(?is)<!--\[if.*?<!\[endif\]-->', '', s)  # Word 条件注释
-    s = re.sub(r'(?is)<!--.*?-->', '', s)                 # 普通注释
-    s = re.sub(r'(?is)<script[^>]*>.*?</script>', '', s)
-    s = re.sub(r'(?is)<base[^>]*>', '', s)
-    return s
-
-
-class _MailBodyView(QTextBrowser):
-    """邮件正文渲染区：HTML 按原排版渲染，内嵌图片正常显示。
-
-    - cid:/文件名引用的图片从附件字节解出（loadResource 注入），超宽自动缩到阅读区宽度
-    - 外链图片走网络加载；白底阅读区（邮件按浅底设计，深色主题下同样白底最稳）
-    - 点击 http/https/mailto 链接交给系统浏览器
-    """
+class _MailBodyView(RichHtmlBrowser):
+    """邮件正文渲染区（基于共享 RichHtmlBrowser，支持 cid / data:base64 / 外链图 / 右键保存图片）"""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self._res = {}
-        self._remote_bad = set()     # 外链图下载失败缓存，避免布局时反复重试
-        self._remote_pending = set()  # 在下载中的外链图（去重，防同图多请求）
-        self._relayout_timer = None   # 回填后的重排合并定时器
-        self.setReadOnly(True)
-        self.setOpenLinks(False)
-        self.setOpenExternalLinks(False)
-        self.anchorClicked.connect(self._open_link)
-        f = self.font()
-        f.setPointSize(10)
-        self.setFont(f)
-
-    # ── 内容入口 ──
-
-    def show_message(self, msg: str):
-        self._res = {}
-        self.setHtml(f'<div style="color:#8a8a8a;">{_esc(msg)}</div>')
-
-    def show_content(self, html: str, text: str, attachments: list):
-        self._res = {}
-        img_datas = []          # 可解码为图片的附件字节（供兜底映射）
-        for a in attachments or []:
-            data = a.get('data') or b''
-            if not data:
-                continue
-            self._put_res(a.get('content_id'), data)
-            self._put_res(a.get('filename'), data)
-            if a.get('inline') or a.get('content_id'):
-                if not QImage.fromData(data).isNull():
-                    img_datas.append(data)
-        if html:
-            html = _prepare_html(html)
-            self._map_orphan_cids(html, img_datas)
-            self.setHtml(html)
-        else:
-            body = _esc(text or '').replace('\n', '<br>')
-            self.setHtml(f'<div>{body}</div>')
-
-    @staticmethod
-    def _cid_refs(html: str) -> list:
-        """提取正文里 <img src="cid:xxx"> 的引用名（按出现顺序）"""
-        return re.findall(r'(?is)<img[^>]+?src\s*=\s*["\']?cid:([^"\'>\s]+)',
-                          html or '')
-
-    def _map_orphan_cids(self, html: str, img_datas: list):
-        """兜底：cid 引用对不上 contentId/文件名时仍让图片显示。
-
-        实测两类真实场景会走到这里：
-        - 附件完整实体没回 contentId（只剩文件名，而正文引用 cid:part1.xxx）
-        - 正文 cid 引用与 contentId 各写各的（个别客户端）
-        规则：未匹配引用 == 1 张内嵌图 → 直接映射；数量相等 → 按顺序映射。
-        """
-        if not img_datas:
-            return
-        orphans = []
-        seen = set()
-        for ref in self._cid_refs(html):
-            k = self._norm_key(ref)
-            if k and k not in self._res and k not in seen:
-                seen.add(k)
-                orphans.append(k)
-        if not orphans:
-            return
-        uniq = []
-        for d in img_datas:
-            if all(d is not u for u in uniq):
-                uniq.append(d)
-        if len(orphans) == 1 and uniq:
-            self._res[orphans[0]] = uniq[0]
-        elif len(orphans) == len(uniq):
-            for k, d in zip(orphans, uniq):
-                self._res[k] = d
-
-    # ── 资源解析（cid:/文件名 → 附件字节） ──
-
-    @staticmethod
-    def _norm_key(key) -> str:
-        # 先做 URL 解码：HTML 里 cid 的 @ 常被写成 %40（Outlook 系典型），
-        # 不解码就和 contentId 的字面 @ 对不上 → 图片显示成空白文件图标
-        k = str(key or '').strip()
-        for _ in range(2):
-            ku = unquote(k)
-            if ku == k:
-                break
-            k = ku
-        k = k.strip().strip('<>').lower()
-        if ':' in k and not k.startswith('http'):
-            k = k.split(':', 1)[1]
-        return k.split('?')[0].split('#')[0]
-
-    def _put_res(self, key, data: bytes):
-        k = self._norm_key(key)
-        if k:
-            self._res[k] = data
-
-    def _lookup_res(self, name):
-        """按多种 URL 形态查资源字节（编码差异容错）"""
-        cands = []
-        if isinstance(name, QUrl):
-            for get in (lambda: name.toString(),
-                        # 全解码形态用 Python unquote 得到：QUrl.toString() 重建
-                        # 整条 URL 时禁止传 FullyDecoded（Qt 直接 qWarning
-                        # 「FullyDecoded is not permitted when reconstructing
-                        # the full URL」并退化成 PrettyDecoded，与上一条重复）
-                        lambda: unquote(name.toString()),
-                        lambda: bytes(name.toEncoded()).decode('utf-8', 'ignore'),
-                        lambda: name.path()):
-                try:
-                    cands.append(get())
-                except Exception:
-                    pass
-        else:
-            cands.append(str(name))
-        for c in cands:
-            data = self._res.get(self._norm_key(c))
-            if data:
-                return data
-        return None
-
-    def loadResource(self, rtype, name):
-        try:
-            if rtype == QTextDocument.ImageResource:
-                data = self._lookup_res(name)
-                if data:
-                    return self._to_scaled_image(data)
-                # 外链图：Qt 自带网络走系统代理（校园网/代理下常被拦），
-                # 用直连会话下载。必须异步——loadResource 在 GUI 线程布局期
-                # 被逐图调用，同步下载每张最多阻塞界面数秒（选邮件就卡死）
-                url = name.toString() if isinstance(name, QUrl) else str(name)
-                if url.startswith(('http://', 'https://')):
-                    if url not in self._remote_bad:
-                        self._fetch_remote_async(url)
-        except Exception:
-            pass
-        return super().loadResource(rtype, name)
-
-    def _fetch_remote_async(self, url: str):
-        """后台下载外链图；完成后回填缓存并合并重排，全程不在 GUI 线程碰网络"""
-        if url in self._remote_pending:
-            return
-        self._remote_pending.add(url)
-
-        def job():
-            return url, self._fetch_remote(url)
-
-        def done(result):
-            self._remote_pending.discard(url)
-            if isinstance(result, Exception):
-                self._remote_bad.add(url)
-                return
-            try:
-                _, data = result
-            except Exception:
-                data = b''
-            if not data:
-                self._remote_bad.add(url)
-                return
-            self._put_res(url, data)
-            self._schedule_relayout()
-
-        run_bg(job, 'mail_img', done)
-
-    def _schedule_relayout(self):
-        """合并多张图的回填触发（200ms 去抖），避免逐图全量重排抖动"""
-        try:
-            if self._relayout_timer is None:
-                t = QTimer(self)
-                t.setSingleShot(True)
-                t.setInterval(200)
-                t.timeout.connect(self._do_relayout)
-                self._relayout_timer = t
-            self._relayout_timer.start()
-        except RuntimeError:
-            pass  # 视图已销毁
-
-    def _do_relayout(self):
-        try:
-            self.document().markDirty()
-            self.viewport().update()
-        except RuntimeError:
-            pass
-
-    def _to_scaled_image(self, data: bytes):
-        img = QImage.fromData(data)
-        if img.isNull():
-            return None
-        # 超宽图片缩放到阅读区宽度，避免横向滚动
-        limit = max(self.viewport().width() - 24, 240)
-        if img.width() > limit:
-            img = img.scaledToWidth(limit, Qt.SmoothTransformation)
-        return img
-
-    def _fetch_remote(self, url: str) -> bytes:
-        """下载外链图字节（工作线程调用；成败缓存由主线程回调统一记）"""
-        try:
-            with _borrow_http_session() as s:
-                r = s.get(url, timeout=6)
-            if r.status_code != 200 or not r.content:
-                return b''
-            if len(r.content) > 5 * 1024 * 1024:
-                return b''
-            return r.content
-        except Exception:
-            return b''
-
-    def _open_link(self, url: QUrl):
-        u = url.toString()
-        if u.startswith(('http://', 'https://', 'mailto:')):
-            webbrowser.open(u)
+        super().__init__(
+            parent,
+            image_fetcher=_fetch_remote_mail_image,
+            bg_name='mail_img',
+        )
 
 
 # =========================================================================
-# 收件箱对话框（列表 + 正文 + 附件）
+# 收件箱对话框（多文件夹 + 搜索 + 列表 + 正文 + 回复/转发 + 附件）
 # =========================================================================
 class InboxDialog(FramelessDialog):
     def __init__(self, plugin, open_uid=None, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, resizable=True)
         self.plugin = plugin
         self._closed = False
         self._loading = False
-        # 正在拉取详情的邮件 uid 集合：同一封不重复请求；
-        # 渲染时以「当前选中行」为准丢弃过期响应，防止快速切换时内容串页
-        self._inflight_uids = set()
-        # 已看过的邮件缓存（uid → 消息 dict）：来回切换秒开、不闪「加载中」
-        self._msg_cache = {}
+        self._pending_goto = None
+        self._inflight_uids: set[str] = set()
+        # 已看过的邮件缓存（uid → 消息 dict，LRU）：来回切换秒开
+        self._msg_cache: OrderedDict[str, dict] = OrderedDict()
         self._page = 1
         self._total_pages = 1
         self._total = 0
+        self._unseen = 0
         self._pagesize = _get_pagesize()
-        self._items = []
+        self._folder = 'inbox'
+        self._search_query = ''
+        self._items: list[dict] = []
         self._current_msg = None
-        # 通知点击追溯：加载后自动打开指定邮件
         self._open_uid_target = str(open_uid) if open_uid else None
 
         self.setWindowTitle(PLUGIN_NAME)
-        self._title_label.setText('收件箱')
-        self.resize(1080, 660)
-        _position_dialog(self, parent)
+        self._title_label.setText('汕大邮箱')
 
         bg, text, sec, border = _theme_colors()
 
-        # ── 工具行 ──
+        # ── 顶部主工具行（精简为 5 项，宽/窄屏均不拥挤） ──
         bar = QWidget(self._outer)
         bar.setStyleSheet('background: transparent;')
         bl = QHBoxLayout(bar)
@@ -1161,48 +1146,77 @@ class InboxDialog(FramelessDialog):
         bl.setSpacing(8)
 
         self.btn_compose = PrimaryPushButton(FIF.SEND, '写邮件', bar)
-        self.btn_compose.clicked.connect(lambda *_: self.plugin.show_compose())
+        self.btn_compose.clicked.connect(lambda *_: self.plugin.show_compose(parent=self))
         bl.addWidget(self.btn_compose)
 
+        self.combo_folder = ComboBox(bar)
+        self.combo_folder.setFixedWidth(108)
+        for _fid, flabel in MAIL_FOLDERS:
+            self.combo_folder.addItem(flabel)
+        self.combo_folder.currentIndexChanged.connect(self._on_folder_changed)
+        bl.addWidget(self.combo_folder)
+
+        self.edit_search = LineEdit(bar)
+        self.edit_search.setPlaceholderText('搜索主题或发件人（回车搜索）…')
+        self.edit_search.setClearButtonEnabled(True)
+        self.edit_search.setMinimumWidth(180)
+        self.edit_search.returnPressed.connect(self._on_search)
+        self.edit_search.textChanged.connect(self._on_search_text_changed)
+        bl.addWidget(self.edit_search, 1)
+
         self.btn_refresh = ToolButton(FIF.SYNC, bar)
-        self.btn_refresh.setToolTip('刷新')
+        self.btn_refresh.setToolTip('刷新 (F5)')
         self.btn_refresh.clicked.connect(lambda *_: self.reload())
         bl.addWidget(self.btn_refresh)
 
-        self.btn_read = PushButton(FIF.ACCEPT, '标为已读', bar)
-        self.btn_read.clicked.connect(lambda *_: self.mark_read())
-        bl.addWidget(self.btn_read)
+        self.btn_web = ToolButton(FIF.GLOBE, bar)
+        self.btn_web.setToolTip('打开网页版邮箱 (m.stu.edu.cn)')
+        self.btn_web.clicked.connect(lambda *_: webbrowser.open(WEBMAIL_URL))
+        bl.addWidget(self.btn_web)
 
-        self.btn_unread = PushButton(FIF.CANCEL, '标为未读', bar)
-        self.btn_unread.clicked.connect(lambda *_: self.mark_unread())
-        bl.addWidget(self.btn_unread)
-
-        self.btn_read_all = PushButton(FIF.COMPLETED, '全部已读', bar)
-        self.btn_read_all.setToolTip('把收件箱所有未读邮件标为已读')
-        self.btn_read_all.clicked.connect(lambda *_: self.mark_all_read())
-        bl.addWidget(self.btn_read_all)
-
-        self.btn_del = PushButton(FIF.DELETE, '删除', bar)
-        self.btn_del.clicked.connect(lambda *_: self.delete_selected())
-        bl.addWidget(self.btn_del)
-
-        bl.addStretch(1)
         self.add_content(bar, 0)
 
         # ── 左右分栏：左侧邮件列表，右侧正文阅读区（可拖动分隔条调整比例） ──
         self.splitter = QSplitter(Qt.Horizontal, self._outer)
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(3)
+        self.splitter.setHandleWidth(4)
         self.splitter.setStyleSheet(
             f'QSplitter::handle {{ background: {border}; margin: 8px 1px; }}')
 
-        # 左：邮件列表
+        # 左：列表操作条 + 邮件列表
         left_pane = QWidget(self.splitter)
         left_pane.setStyleSheet('background: transparent;')
-        left_pane.setMinimumWidth(320)
+        left_pane.setMinimumWidth(372)
         left_l = QVBoxLayout(left_pane)
-        left_l.setContentsMargins(0, 0, 0, 0)
-        left_l.setSpacing(0)
+        left_l.setContentsMargins(0, 0, 4, 0)
+        left_l.setSpacing(6)
+
+        list_ops = QWidget(left_pane)
+        list_ops.setStyleSheet('background: transparent;')
+        lol = QHBoxLayout(list_ops)
+        lol.setContentsMargins(0, 0, 0, 0)
+        lol.setSpacing(6)
+
+        self.btn_read = PushButton(FIF.ACCEPT, '已读', list_ops)
+        self.btn_read.setToolTip('将选中邮件标为已读')
+        self.btn_read.clicked.connect(lambda *_: self.mark_read())
+        lol.addWidget(self.btn_read)
+
+        self.btn_unread = PushButton(FIF.CANCEL, '未读', list_ops)
+        self.btn_unread.setToolTip('将选中邮件标为未读')
+        self.btn_unread.clicked.connect(lambda *_: self.mark_unread())
+        lol.addWidget(self.btn_unread)
+
+        self.btn_read_all = PushButton(FIF.COMPLETED, '全部已读', list_ops)
+        self.btn_read_all.setToolTip('把当前文件夹所有未读邮件标为已读')
+        self.btn_read_all.clicked.connect(lambda *_: self.mark_all_read())
+        lol.addWidget(self.btn_read_all)
+
+        self.btn_del = PushButton(FIF.DELETE, '删除', list_ops)
+        self.btn_del.clicked.connect(lambda *_: self.delete_selected())
+        lol.addWidget(self.btn_del)
+        lol.addStretch(1)
+        left_l.addWidget(list_ops, 0)
 
         self.table = QTableWidget(0, 3, left_pane)
         self.table.setHorizontalHeaderLabels(['发件人', '主题', '时间'])
@@ -1216,27 +1230,42 @@ class InboxDialog(FramelessDialog):
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setStyleSheet(self._table_style())
-        # 整行悬停高亮（替代 QSS 单格 ::item:hover）
         install_row_hover(self.table)
         self.table.itemSelectionChanged.connect(self._on_select)
-        left_l.addWidget(self.table)
+        left_l.addWidget(self.table, 1)
 
-        # 右：主题 / 信头 / 正文 / 附件
+        # 右：主题 + 回复/转发 / 信头 / 正文 / 附件
         right_pane = QWidget(self.splitter)
         right_pane.setStyleSheet('background: transparent;')
-        right_pane.setMinimumWidth(360)
+        right_pane.setMinimumWidth(380)
         right_l = QVBoxLayout(right_pane)
-        right_l.setContentsMargins(0, 0, 0, 0)
-        right_l.setSpacing(10)
+        right_l.setContentsMargins(6, 0, 0, 0)
+        right_l.setSpacing(8)
 
-        # 主题：单行省略（全文 tooltip），长主题不换行、不挤压正文
-        self.subject_label = _ElidedLabel('（选择一封邮件查看正文）', right_pane)
+        subj_row = QWidget(right_pane)
+        subj_row.setStyleSheet('background: transparent;')
+        srl = QHBoxLayout(subj_row)
+        srl.setContentsMargins(0, 0, 0, 0)
+        srl.setSpacing(6)
+        self.subject_label = _ElidedLabel('（选择一封邮件查看正文）', subj_row)
         self.subject_label.setStyleSheet(
             f'color: {text}; background: transparent;'
             f' font-size: 15px; font-weight: bold;')
-        right_l.addWidget(self.subject_label, 0)
+        srl.addWidget(self.subject_label, 1)
 
-        # 信头：发件人 + 时间一行；收件人 / 抄送 各一行，单行省略、全文 tooltip
+        self.btn_reply = PushButton(FIF.RETURN, '回复', subj_row)
+        self.btn_reply.setToolTip('回复当前邮件')
+        self.btn_reply.setEnabled(False)
+        self.btn_reply.clicked.connect(lambda *_: self.reply_selected())
+        srl.addWidget(self.btn_reply, 0)
+
+        self.btn_forward = PushButton(FIF.SHARE, '转发', subj_row)
+        self.btn_forward.setToolTip('转发当前邮件')
+        self.btn_forward.setEnabled(False)
+        self.btn_forward.clicked.connect(lambda *_: self.forward_selected())
+        srl.addWidget(self.btn_forward, 0)
+        right_l.addWidget(subj_row, 0)
+
         head_row = QWidget(right_pane)
         head_row.setStyleSheet('background: transparent;')
         hl = QHBoxLayout(head_row)
@@ -1261,7 +1290,6 @@ class InboxDialog(FramelessDialog):
             f'color: {sec}; background: transparent; font-size: 12px;')
         right_l.addWidget(self.cc_label, 0)
 
-        # 正文：HTML 原排版渲染 + 内嵌图片正常显示（白底阅读区，图片按邮件原设计呈现）
         self.body_view = _MailBodyView(right_pane)
         self.body_view.setStyleSheet(
             f'QTextBrowser {{ background: #ffffff; color: #1f1f1f;'
@@ -1290,7 +1318,6 @@ class InboxDialog(FramelessDialog):
         self.splitter.addWidget(right_pane)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([400, 600])
         self.add_content(self.splitter, 1)
 
         # ── 翻页 + 状态 ──
@@ -1313,6 +1340,13 @@ class InboxDialog(FramelessDialog):
         pl.addWidget(btn_close)
         self.add_content(page_bar, 0)
 
+        w, h = _get_win_size('inbox', 1160, 720, min_w=860, min_h=540)
+        self.fit_initial_size(w, h, min_w=860, min_h=540, parent=parent)
+        left_w = max(372, _get_splitter_left(410))
+        self.splitter.setSizes([left_w, max(380, self.width() - left_w - 80)])
+
+        # 禁止 QDialog 默认按钮抢占回车键（避免搜索框回车误触「写邮件」）
+        self.disable_auto_default()
         self.reload()
 
     # ── 主题 ──
@@ -1352,35 +1386,104 @@ class InboxDialog(FramelessDialog):
             }}
         """
 
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_F5:
+            self.reload()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            # 拦截回车避免 QDialog 触发默认按钮（如「写邮件」）；搜索框由 returnPressed 单独处理
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _persist_geometry(self):
+        if not self._is_maximized:
+            _save_win_size('inbox', self.width(), self.height())
+            try:
+                sizes = self.splitter.sizes()
+                if sizes and sizes[0] >= 280:
+                    _save_splitter_left(sizes[0])
+            except Exception:
+                pass
+
     def reject(self):
         self._closed = True
+        self._persist_geometry()
         super().reject()
 
     def accept(self):
         self._closed = True
+        self._persist_geometry()
         super().accept()
+
+    # ── 文件夹与搜索 ──
+
+    def _folder_label(self) -> str:
+        for fid, label in MAIL_FOLDERS:
+            if fid == self._folder:
+                return label
+        return '收件箱'
+
+    def _on_folder_changed(self, index: int):
+        if 0 <= index < len(MAIL_FOLDERS):
+            self._folder = MAIL_FOLDERS[index][0]
+        is_outbound = self._folder in ('sentitems', 'drafts')
+        self.table.setHorizontalHeaderLabels(
+            ['收件人' if is_outbound else '发件人', '主题', '时间'])
+        self._page = 1
+        self.goto(1)
+
+    def _on_search(self):
+        self._search_query = self.edit_search.text().strip()
+        self._page = 1
+        self.goto(1)
+
+    def _on_search_text_changed(self, text: str):
+        if not text.strip() and self._search_query:
+            self._search_query = ''
+            self._page = 1
+            self.goto(1)
+
+    def focus_and_open(self, open_uid: str | None = None):
+        """已有收件箱窗口存活时激活并跳转到目标邮件"""
+        if open_uid:
+            self._open_uid_target = str(open_uid)
+            if self._folder != 'inbox':
+                self.combo_folder.setCurrentIndex(0)
+        self.raise_()
+        self.activateWindow()
+        self.reload()
 
     # ── 数据加载 ──
 
     def reload(self):
+        self._pagesize = _get_pagesize()
         self.goto(self._page)
 
     def goto(self, page: int):
+        page_ = max(int(page), 1)
         if self._loading:
+            self._pending_goto = (page_, self._folder, self._search_query)
             return
         self._loading = True
-        self._requested_page = max(int(page), 1)
-        self._set_status(f'加载第 {self._requested_page} 页…')
+        self._requested_page = page_
+        folder = self._folder
+        search = self._search_query
+        if search:
+            self._set_status(f'正在搜索“{search}”…')
+        else:
+            self._set_status(f'正在加载{self._folder_label()}第 {page_} 页…')
         self._set_paging_enabled(False)
 
         plugin = self.plugin
         pagesize = self._pagesize
-        page_ = self._requested_page
 
         def job():
-            return plugin.make_client().list_messages(page_, pagesize)
+            return plugin.make_client().list_messages(
+                page_, pagesize, folder=folder, search=search)
 
-        run_bg(job, 'mail_list', self._on_loaded)
+        run_bg(job, 'mail_list', self._on_loaded, log_level=None)
 
     def _on_loaded(self, result):
         if self._closed:
@@ -1390,28 +1493,46 @@ class InboxDialog(FramelessDialog):
         if isinstance(result, Exception):
             self._set_paging_enabled(True)
             self._set_status(f'加载失败: {result}')
+            self._drain_pending_goto()
             return
 
         self._items = result.get('items', [])
-        # 先更新页码再同步按钮状态——顺序反了会导致按钮按旧页码判断
-        # （第 1 页时"下一页"灰、翻到第 2 页时"上一页"灰）
         self._page = int(result.get('page') or 1)
         self._total_pages = max(int(result.get('total_pages') or 1), 1)
         self._total = int(result.get('total') or 0)
-        self.plugin.set_unread(int(result.get('unseen') or 0))
+        self._unseen = int(result.get('unseen') or 0)
+        if result.get('folder') == 'inbox' and not result.get('search'):
+            self.plugin.set_unread(self._unseen)
         self._set_paging_enabled(True)
 
         self._fill_table(self._items)
-        self._set_status(
-            f'第 {self._page} / {self._total_pages} 页 · 共 {self._total} 封'
-            f' · 未读 {result.get("unseen", 0)}')
+        self._refresh_status_text()
 
-        # 通知点击追溯：自动打开目标邮件
         if self._open_uid_target:
             uid = self._open_uid_target
             self._open_uid_target = None
             self._select_uid_row(uid)
             self._open_uid(uid)
+
+        self._drain_pending_goto()
+
+    def _drain_pending_goto(self):
+        pending = self._pending_goto
+        self._pending_goto = None
+        if pending:
+            page_, folder, search = pending
+            self._folder = folder
+            self._search_query = search
+            self.goto(page_)
+
+    def _refresh_status_text(self):
+        if self._search_query:
+            self._set_status(
+                f'{self._folder_label()}搜索“{self._search_query}” · 找到 {self._total} 封')
+        else:
+            self._set_status(
+                f'{self._folder_label()} · 第 {self._page} / {self._total_pages} 页'
+                f' · 共 {self._total} 封 · 未读 {self._unseen}')
 
     # 行内未读标记：● 前缀 + 加粗 + 主题红字（三保险，防 QSS/选中态吞色）
     _RAW_SUBJ_ROLE = Qt.UserRole + 1
@@ -1434,35 +1555,39 @@ class InboxDialog(FramelessDialog):
         raw = str(subj_it.data(self._RAW_SUBJ_ROLE) or '')
         _, text_color, _, _ = _theme_colors()
         if seen:
-            plain = QFont()
+            plain = QFont(self.table.font())
             for it in (from_it, subj_it, date_it):
                 it.setFont(plain)
                 it.setForeground(QColor(text_color))
             subj_it.setText(raw)
         else:
-            bold = QFont()
+            bold = QFont(self.table.font())
             bold.setBold(True)
             for it in (from_it, subj_it, date_it):
                 it.setFont(bold)
-            # 主题红字只加在主题列；● 前缀在任何配色/选中态下都可辨认
             subj_it.setText(f'\u25cf {raw}')
             subj_it.setForeground(QColor(self._unread_color()))
 
     def _fill_table(self, items):
         self.table.setRowCount(0)
+        is_outbound = self._folder in ('sentitems', 'drafts')
         for it in items:
             r = self.table.rowCount()
             self.table.insertRow(r)
 
-            from_item = QTableWidgetItem(self._short_addr(it.get('from', '')))
+            peer_raw = it.get('to', '') if is_outbound else it.get('from', '')
+            from_item = QTableWidgetItem(self._short_addr(peer_raw))
             subject_raw = str(it.get('subject', ''))
-            subj_item = QTableWidgetItem(subject_raw)
-            # 左侧窄栏用紧凑时间（MM-DD HH:MM），完整时间在右侧详情信头展示
+            if it.get('has_attachments'):
+                subject_display = f'📎 {subject_raw}'
+            else:
+                subject_display = subject_raw
+            subj_item = QTableWidgetItem(subject_display)
             date_str = str(it.get('date') or '')
             date_item = QTableWidgetItem(date_str[5:] if len(date_str) >= 16 else date_str)
             for item in (from_item, subj_item, date_item):
                 item.setData(Qt.UserRole, it.get('uid'))
-            subj_item.setData(self._RAW_SUBJ_ROLE, subject_raw)
+            subj_item.setData(self._RAW_SUBJ_ROLE, subject_display)
             self.table.setItem(r, 0, from_item)
             self.table.setItem(r, 1, subj_item)
             self.table.setItem(r, 2, date_item)
@@ -1471,8 +1596,13 @@ class InboxDialog(FramelessDialog):
         if items and not self._open_uid_target:
             self.table.selectRow(0)
         elif not items:
-            self._set_header('（收件箱为空）')
-            self.body_view.show_message('（收件箱为空）')
+            self._current_msg = None
+            self.btn_reply.setEnabled(False)
+            self.btn_forward.setEnabled(False)
+            empty_msg = (f'（未找到匹配“{self._search_query}”的邮件）'
+                         if self._search_query else f'（{self._folder_label()}为空）')
+            self._set_header(empty_msg)
+            self.body_view.show_message(empty_msg)
             self.att_label.setFullText('无附件')
             self.btn_save_att.setEnabled(False)
 
@@ -1490,14 +1620,14 @@ class InboxDialog(FramelessDialog):
 
     @staticmethod
     def _short_addr(addr: str) -> str:
-        m = re.search(r'<([^>]+)>', addr or '')
+        first = (addr or '').split(',')[0].strip()
+        m = re.search(r'<([^>]+)>', first)
         if m:
             return m.group(1)
-        return (addr or '').strip()
+        return first
 
     def _set_header(self, subject: str, from_: str = '', date: str = '',
                     to: str = '', cc: str = ''):
-        """设置右侧信头（各字段单行省略，全文 tooltip）"""
         self.subject_label.setFullText(subject or '')
         self.from_label.setFullText(f'发件人：{from_}' if from_ else '')
         self.date_label.setText(date or '')
@@ -1521,12 +1651,16 @@ class InboxDialog(FramelessDialog):
 
     # ── 打开邮件 ──
 
-    def _selected_uid(self):
+    def _selected_row(self) -> int:
         rows = (self.table.selectionModel().selectedRows()
                 if self.table.selectionModel() else [])
-        if not rows:
+        return rows[0].row() if rows else -1
+
+    def _selected_uid(self):
+        r = self._selected_row()
+        if r < 0:
             return None
-        item = self.table.item(rows[0].row(), 0)
+        item = self.table.item(r, 0)
         return item.data(Qt.UserRole) if item else None
 
     def _on_select(self):
@@ -1537,14 +1671,17 @@ class InboxDialog(FramelessDialog):
 
     def _open_uid(self, uid: str):
         uid = str(uid)
-        # 缓存命中：直接渲染（不闪「加载中」，来回切换秒开）
         cached = self._msg_cache.get(uid)
         if cached is not None:
+            self._msg_cache.move_to_end(uid)
             self._on_fetched(uid, cached)
             return
         if uid in self._inflight_uids:
-            return  # 同一封已在加载中，不重复请求
+            return
         self._inflight_uids.add(uid)
+        self._current_msg = None
+        self.btn_reply.setEnabled(False)
+        self.btn_forward.setEnabled(False)
         self._set_header('加载中…')
         self.body_view.show_message('加载中…')
         self.att_label.setFullText('无附件')
@@ -1558,28 +1695,29 @@ class InboxDialog(FramelessDialog):
         def done(result):
             self._on_fetched(uid, result)
 
-        run_bg(job, 'mail_read', done)
+        run_bg(job, 'mail_read', done, log_level=None)
 
     def _on_fetched(self, uid: str, result):
         self._inflight_uids.discard(uid)
         if self._closed:
             return
         if not isinstance(result, Exception):
-            # 即使本次因切走而丢弃，也缓存下来（下次切回秒开）
             self._msg_cache[uid] = result
-            if len(self._msg_cache) > MSG_CACHE_MAX:
-                self._msg_cache.pop(next(iter(self._msg_cache)))
-        # 快速切换邮件时以「当前选中行」为准：晚到的过期响应直接丢弃，
-        # 保证右侧内容永远与选中行一致（此前互斥锁会丢新请求、留旧内容，导致串页）
+            self._msg_cache.move_to_end(uid)
+            while len(self._msg_cache) > MSG_CACHE_MAX:
+                self._msg_cache.popitem(last=False)
         sel = self._selected_uid()
         if sel is not None and str(sel) != str(uid):
             return
         if isinstance(result, Exception):
             self._set_header('加载失败')
+            self.body_view.show_message(f'读取邮件失败：{result}')
             self._set_status(f'读取邮件失败: {result}')
             return
 
         self._current_msg = result
+        self.btn_reply.setEnabled(True)
+        self.btn_forward.setEnabled(True)
         self._set_header(
             result.get('subject', ''),
             result.get('from', ''), result.get('date', ''),
@@ -1589,7 +1727,6 @@ class InboxDialog(FramelessDialog):
         html = result.get('html') or ''
         if not text and html:
             text = _html_to_text(html)
-        # HTML 正文按原排版渲染（内嵌图片正常显示）；纯文本走转义兜底
         self.body_view.show_content(html, text or '（正文为空）',
                                     result.get('attachments') or [])
 
@@ -1609,41 +1746,123 @@ class InboxDialog(FramelessDialog):
             self.att_label.setFullText(f'附件（{len(atts)}）：' + '、'.join(parts))
             self.btn_save_att.setEnabled(True)
         elif not result.get('atts_ok', True) or result.get('has_attachments'):
-            # 附件列表请求失败，或 hasAttachments 为真却没解析出内容（如 S/MIME）：
-            # 如实告知，而不是显示「无附件」
             self.att_label.setFullText('附件内容获取失败（可到网页版查看）')
             self.btn_save_att.setEnabled(False)
         else:
             self.att_label.setFullText('无附件')
             self.btn_save_att.setEnabled(False)
-        # 注意：浏览不改已读状态，行样式（●/加粗）保持原样，
-        # 仅「标为已读/标为未读/全部已读」才改变
 
-    # ── 操作 ──
+    # ── 回复 / 转发 ──
+
+    @staticmethod
+    def _quote_body(msg: dict) -> str:
+        sep = '\n' + '-' * 36 + '\n'
+        meta_lines = [
+            f"发件人: {msg.get('from', '')}",
+            f"时间: {msg.get('date', '')}",
+            f"主题: {msg.get('subject', '')}",
+        ]
+        if msg.get('to'):
+            meta_lines.append(f"收件人: {msg.get('to', '')}")
+        orig = (msg.get('text') or '').strip()
+        return f"\n\n{sep}" + '\n'.join(meta_lines) + f"\n\n{orig}"
+
+    def reply_selected(self):
+        msg = self._current_msg
+        if not msg:
+            self.plugin.sdk.show_message('提示', '请先选择并等待邮件正文加载完成')
+            return
+        to = _extract_email_addr(msg.get('from', ''))
+        subj = str(msg.get('subject') or '')
+        if not subj.lower().startswith('re:'):
+            subj = f'Re: {subj}'
+        self.plugin.show_compose(
+            to=to, subject=subj, body=self._quote_body(msg), parent=self)
+
+    def forward_selected(self):
+        msg = self._current_msg
+        if not msg:
+            self.plugin.sdk.show_message('提示', '请先选择并等待邮件正文加载完成')
+            return
+        subj = str(msg.get('subject') or '')
+        if not subj.lower().startswith('fwd:'):
+            subj = f'Fwd: {subj}'
+        self.plugin.show_compose(
+            to='', subject=subj, body=self._quote_body(msg), parent=self)
+
+    # ── 已读 / 未读 / 删除（乐观原地更新） ──
+
+    def _find_row_by_uid(self, uid: str) -> int:
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it is not None and str(it.data(Qt.UserRole)) == str(uid):
+                return r
+        return -1
+
+    def _apply_seen_local(self, uid: str, seen: bool) -> bool | None:
+        """原地切换单行已读/未读状态并返回旧状态（无变化返回 None）"""
+        r = self._find_row_by_uid(uid)
+        if r < 0 or r >= len(self._items):
+            return None
+        old_seen = bool(self._items[r].get('seen', True))
+        if old_seen == seen:
+            return None
+        self._items[r]['seen'] = seen
+        self._set_row_seen_style(r, seen)
+        delta = -1 if seen else 1
+        self._unseen = max(0, self._unseen + delta)
+        if self._folder == 'inbox' and not self._search_query:
+            self.plugin.set_unread(self._unseen)
+        self._refresh_status_text()
+        return old_seen
 
     def mark_read(self):
         uid = self._selected_uid()
         if uid is None:
             self.plugin.sdk.show_message('提示', '请先选中一封邮件')
             return
-        self._run_flag_job(lambda c: c.set_seen(str(uid), True), '已标为已读')
+        self._toggle_seen(str(uid), True)
 
     def mark_unread(self):
         uid = self._selected_uid()
         if uid is None:
             self.plugin.sdk.show_message('提示', '请先选中一封邮件')
             return
-        self._run_flag_job(lambda c: c.mark_unseen(str(uid)), '已标为未读')
+        self._toggle_seen(str(uid), False)
 
-    def mark_all_read(self):
-        if not self.btn_read_all.isEnabled():
-            return  # 上一批还在处理中
-        self.btn_read_all.setEnabled(False)
-        self._set_status('正在全部标为已读…')
+    def _toggle_seen(self, uid: str, seen: bool):
+        old_seen = self._apply_seen_local(uid, seen)
+        if old_seen is None:
+            self._set_status('已是已读状态' if seen else '已是未读状态')
+            return
         plugin = self.plugin
 
         def job():
-            return plugin.make_client().mark_all_read()
+            plugin.make_client().set_seen(uid, seen)
+            return True
+
+        def done(result):
+            if self._closed:
+                return
+            if isinstance(result, Exception):
+                # 失败回滚原地状态
+                self._apply_seen_local(uid, old_seen)
+                self._set_status(f'操作失败: {result}')
+                return
+            self._set_status('已标为已读' if seen else '已标为未读')
+
+        run_bg(job, 'mail_flag', done)
+
+    def mark_all_read(self):
+        if not self.btn_read_all.isEnabled():
+            return
+        self.btn_read_all.setEnabled(False)
+        self._set_status('正在批量标为已读…')
+        plugin = self.plugin
+        folder = self._folder
+
+        def job():
+            return plugin.make_client().mark_all_read(folder=folder)
 
         def done(result):
             if self._closed:
@@ -1651,13 +1870,11 @@ class InboxDialog(FramelessDialog):
             try:
                 self.btn_read_all.setEnabled(True)
             except RuntimeError:
-                return  # 控件已销毁
+                return
             if isinstance(result, Exception):
                 self._set_status(f'操作失败: {result}')
                 return
             n = int(result or 0)
-            # 先刷新再提示：reload 的「加载中」会覆盖前一条状态，
-            # 反过来提示能在刷新期间保持可见
             self.reload()
             self._set_status(f'已全部标为已读（{n} 封）')
 
@@ -1669,10 +1886,10 @@ class InboxDialog(FramelessDialog):
             self.plugin.sdk.show_message('提示', '请先选中一封邮件')
             return
         ok = FramelessDialog.show_confirm(
-            '删除邮件', '确定删除这封邮件吗？\n删除后可在网页版「已删除邮件」中找回。', self)
+            '删除邮件', '确定删除这封邮件吗？\n删除后可在「已删除」文件夹或网页版中找回。', self)
         if not ok:
             return
-        self._msg_cache.pop(str(uid), None)  # 删除后不能再从缓存翻出旧内容
+        self._msg_cache.pop(str(uid), None)
         self._run_flag_job(lambda c: c.delete(str(uid)), '已删除')
 
     def _run_flag_job(self, op, done_msg: str):
@@ -1683,6 +1900,8 @@ class InboxDialog(FramelessDialog):
             return True
 
         def done(result):
+            if self._closed:
+                return
             if isinstance(result, Exception):
                 self._set_status(f'操作失败: {result}')
                 return
@@ -1704,13 +1923,12 @@ class InboxDialog(FramelessDialog):
         base = Path(dir_)
 
         def job():
-            # 预览时普通附件只带元数据，这里按需补下字节（后台线程，不卡界面）
             client = plugin.make_client()
             saved, skipped = [], []
             for a in atts:
-                name = Path(str(a.get('filename') or 'attachment')).name
+                raw_name = str(a.get('filename') or 'attachment')
                 if a.get('link'):
-                    skipped.append(name)
+                    skipped.append(raw_name)
                     continue
                 data = a.get('data') or b''
                 if not data and a.get('id'):
@@ -1719,14 +1937,15 @@ class InboxDialog(FramelessDialog):
                     except Exception:
                         data = b''
                 if not data:
-                    skipped.append(name)
+                    skipped.append(raw_name)
                     continue
                 try:
-                    (base / name).write_bytes(data)
-                    saved.append(name)
+                    target = unique_path(base, raw_name)
+                    target.write_bytes(data)
+                    saved.append(target.name)
                 except Exception as e:
                     plugin.sdk.logger_error(f'保存附件失败: {e}')
-                    skipped.append(name)
+                    skipped.append(raw_name)
             return saved, skipped
 
         def done(result):
@@ -1747,7 +1966,7 @@ class InboxDialog(FramelessDialog):
 
         self.btn_save_att.setEnabled(False)
         self._set_status('正在保存附件…')
-        run_bg(job, 'mail_save_att', done)
+        run_bg(job, 'mail_save_att', done, log_level=None)
 
 
 # =========================================================================
@@ -1755,40 +1974,40 @@ class InboxDialog(FramelessDialog):
 # =========================================================================
 class ComposeDialog(FramelessDialog):
     def __init__(self, plugin, to: str = '', subject: str = '',
-                 body: str = '', parent=None):
-        super().__init__(parent)
+                 body: str = '', cc: str = '', parent=None):
+        super().__init__(parent, resizable=True)
         self.plugin = plugin
-        self.attachments = []
+        self.attachments: list[str] = []
+        self._closed = False
         self.setWindowTitle('写邮件')
         self._title_label.setText('写邮件')
-        self.resize(560, 520)
-        _position_dialog(self, parent)
 
         bg, text, sec, border = _theme_colors()
 
-        def _row(label: str, placeholder: str = ''):
-            lbl = BodyLabel(label, self._outer)
+        # ── 紧凑单行信头表单（标签与输入框同行，节省纵向空间且最小尺寸不挤压） ──
+        header_box = QWidget(self._outer)
+        header_box.setStyleSheet('background: transparent;')
+        hl_box = QVBoxLayout(header_box)
+        hl_box.setContentsMargins(0, 0, 0, 0)
+        hl_box.setSpacing(8)
+
+        def _make_field_row(label: str, widget: QWidget):
+            row = QWidget(header_box)
+            row.setStyleSheet('background: transparent;')
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(8)
+            lbl = BodyLabel(label, row)
+            lbl.setFixedWidth(68)
             lbl.setStyleSheet(f'color: {text}; background: transparent;')
-            self.add_content(lbl, 0)
-            edit = LineEdit(self._outer)
-            edit.setPlaceholderText(placeholder)
-            self.add_content(edit, 0)
-            return edit
+            rl.addWidget(lbl, 0)
+            rl.addWidget(widget, 1)
+            hl_box.addWidget(row)
 
-        # ── 发件账号选择 ──
         self._accounts = plugin.list_accounts()
-        acc_row = QWidget(self._outer)
-        acc_row.setStyleSheet('background: transparent;')
-        acc_lay = QHBoxLayout(acc_row)
-        acc_lay.setContentsMargins(0, 0, 0, 0)
-        acc_lay.setSpacing(8)
-        acc_lbl = BodyLabel('发件账号:', acc_row)
-        acc_lbl.setStyleSheet(f'color: {text}; background: transparent;')
-        acc_lay.addWidget(acc_lbl)
-        self.combo_account = ComboBox(acc_row)
-        self.combo_account.setMinimumWidth(260)
+        self.combo_account = ComboBox(header_box)
+        self.combo_account.setMinimumWidth(220)
 
-        # 默认选中当前使用的账号；不在列表里的补一个「当前」选项
         cur_email = plugin.get_email_address()
         cur_idx_in_list = -1
         for i, a in enumerate(self._accounts):
@@ -1802,21 +2021,29 @@ class ComposeDialog(FramelessDialog):
             cur_idx_in_list = len(self._accounts) - 1
         if cur_idx_in_list >= 0:
             self.combo_account.setCurrentIndex(cur_idx_in_list)
-        acc_lay.addWidget(self.combo_account, 1)
-        self.add_content(acc_row, 0)
+        _make_field_row('发件账号:', self.combo_account)
 
-        self.edit_to = _row('收件人:', '如 24sanzhang@stu.edu.cn，多个地址用逗号分隔')
+        self.edit_to = LineEdit(header_box)
+        self.edit_to.setPlaceholderText('如 24sanzhang@stu.edu.cn，多个地址用逗号分隔')
         self.edit_to.setText(to)
-        self.edit_cc = _row('抄送:', '可留空')
-        self.edit_subject = _row('主题:', '')
-        self.edit_subject.setText(subject)
+        _make_field_row('收件人:', self.edit_to)
 
-        lbl = BodyLabel('正文:', self._outer)
-        lbl.setStyleSheet(f'color: {text}; background: transparent;')
-        self.add_content(lbl, 0)
+        self.edit_cc = LineEdit(header_box)
+        self.edit_cc.setPlaceholderText('可留空')
+        self.edit_cc.setText(cc)
+        _make_field_row('抄送:', self.edit_cc)
+
+        self.edit_subject = LineEdit(header_box)
+        self.edit_subject.setPlaceholderText('邮件主题')
+        self.edit_subject.setText(subject)
+        _make_field_row('主题:', self.edit_subject)
+
+        self.add_content(header_box, 0)
 
         self.edit_body = QPlainTextEdit(self._outer)
+        self.edit_body.setPlaceholderText('在此输入邮件正文…')
         self.edit_body.setPlainText(body)
+        self.edit_body.setMinimumHeight(140)
         self.edit_body.setStyleSheet(
             f'QPlainTextEdit {{ background: {bg}; color: {text};'
             f' border: 1px solid {border}; border-radius: 6px; padding: 8px;'
@@ -1827,15 +2054,19 @@ class ComposeDialog(FramelessDialog):
         att_bar.setStyleSheet('background: transparent;')
         al = QHBoxLayout(att_bar)
         al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(6)
         btn_att = PushButton(FIF.ADD, '添加附件', att_bar)
         btn_att.clicked.connect(self._add_attachments)
         al.addWidget(btn_att)
+        self.btn_clear_att = PushButton(FIF.DELETE, '清空', att_bar)
+        self.btn_clear_att.setEnabled(False)
+        self.btn_clear_att.clicked.connect(self._clear_attachments)
+        al.addWidget(self.btn_clear_att)
         self.att_label = CaptionLabel('未选择附件', att_bar)
         self.att_label.setStyleSheet(f'color: {sec}; background: transparent;')
         al.addWidget(self.att_label, 1)
         self.add_content(att_bar, 0)
 
-        # 发送状态：置位期间禁止再点（无反馈双击会把同一封发两遍）
         self._sending = False
         self.btn_send = PrimaryPushButton(FIF.SEND, '发送', self._outer)
         self.btn_send.clicked.connect(self._send)
@@ -1843,12 +2074,47 @@ class ComposeDialog(FramelessDialog):
         btn_cancel.clicked.connect(self.reject)
         self.add_buttons(btn_cancel, self.btn_send)
 
+        w, h = _get_win_size('compose', 680, 580, min_w=540, min_h=460)
+        self.fit_initial_size(w, h, min_w=540, min_h=460, parent=parent)
+        self.disable_auto_default()
+
+    def _persist_geometry(self):
+        if not self._is_maximized:
+            _save_win_size('compose', self.width(), self.height())
+
+    def reject(self):
+        self._closed = True
+        self._persist_geometry()
+        super().reject()
+
+    def accept(self):
+        self._closed = True
+        self._persist_geometry()
+        super().accept()
+
+    def _refresh_att_ui(self):
+        if self.attachments:
+            names = '、'.join(Path(p).name for p in self.attachments)
+            self.att_label.setText(f'已选 {len(self.attachments)} 个：{names}')
+            self.att_label.setToolTip(names)
+            self.btn_clear_att.setEnabled(True)
+        else:
+            self.att_label.setText('未选择附件')
+            self.att_label.setToolTip('')
+            self.btn_clear_att.setEnabled(False)
+
     def _add_attachments(self):
         paths, _ = QFileDialog.getOpenFileNames(self, '选择附件')
         if not paths:
             return
-        self.attachments.extend(paths)
-        self.att_label.setText('、'.join(Path(p).name for p in self.attachments))
+        for p in paths:
+            if p not in self.attachments:
+                self.attachments.append(p)
+        self._refresh_att_ui()
+
+    def _clear_attachments(self):
+        self.attachments.clear()
+        self._refresh_att_ui()
 
     def _send(self):
         if self._sending:
@@ -1863,22 +2129,23 @@ class ComposeDialog(FramelessDialog):
         body = self.edit_body.toPlainText()
         atts = list(self.attachments)
 
-        # 读取选中的发件账号凭据
         sel_idx = self.combo_account.currentIndex()
         if 0 <= sel_idx < len(self._accounts):
             acc_idx = self._accounts[sel_idx]['idx']
         else:
             acc_idx = None
 
-        # 立即进入发送状态：按钮禁用 + 文案反馈，杜绝双击重复发送
         self._sending = True
         self.btn_send.setEnabled(False)
         self.btn_send.setText('发送中…')
 
         def _restore_btn():
             self._sending = False
-            self.btn_send.setEnabled(True)
-            self.btn_send.setText('发送')
+            try:
+                self.btn_send.setEnabled(True)
+                self.btn_send.setText('发送')
+            except RuntimeError:
+                pass
 
         def job():
             if acc_idx is not None:
@@ -1892,6 +2159,8 @@ class ComposeDialog(FramelessDialog):
             return True
 
         def done(result):
+            if self._closed:
+                return
             if isinstance(result, Exception):
                 _restore_btn()
                 self.plugin.sdk.show_message('发送失败', str(result))
@@ -1913,39 +2182,72 @@ class MailSettingDialog(FramelessDialog):
     def __init__(self, plugin, parent=None):
         super().__init__(parent)
         self.plugin = plugin
+        self._closed = False
+        self._testing = False
         self.setWindowTitle(f'{PLUGIN_NAME} 设置')
         self._title_label.setText(f'{PLUGIN_NAME} 设置')
-        self.resize(420, 280)
-        _position_dialog(self, parent)
 
         bg, text, sec, border = _theme_colors()
 
-        lbl_poll = BodyLabel('新邮件自动检查间隔:', self._outer)
+        row1 = QWidget(self._outer)
+        row1.setStyleSheet('background: transparent;')
+        hl1 = QHBoxLayout(row1)
+        hl1.setContentsMargins(0, 0, 0, 0)
+        lbl_poll = BodyLabel('新邮件自动检查间隔:', row1)
         lbl_poll.setStyleSheet(f'color: {text}; background: transparent;')
-        self.add_content(lbl_poll, 0)
-
-        self.combo_poll = ComboBox(self._outer)
+        hl1.addWidget(lbl_poll)
+        self.combo_poll = ComboBox(row1)
         for label in ('关闭', '1 分钟', '3 分钟', '5 分钟', '10 分钟'):
             self.combo_poll.addItem(label)
         self.combo_poll.setCurrentIndex(self._poll_index(_get_poll_minutes()))
-        self.add_content(self.combo_poll, 0)
+        hl1.addWidget(self.combo_poll)
+        hl1.addStretch(1)
+        self.add_content(row1, 0)
+
+        row2 = QWidget(self._outer)
+        row2.setStyleSheet('background: transparent;')
+        hl2 = QHBoxLayout(row2)
+        hl2.setContentsMargins(0, 0, 0, 0)
+        lbl_ps = BodyLabel('每页显示封数:', row2)
+        lbl_ps.setStyleSheet(f'color: {text}; background: transparent;')
+        hl2.addWidget(lbl_ps)
+        self.combo_pagesize = ComboBox(row2)
+        for n in (10, 20, 50):
+            self.combo_pagesize.addItem(str(n))
+        idx = self.combo_pagesize.findText(str(_get_pagesize()))
+        self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 1)
+        hl2.addWidget(self.combo_pagesize)
+        hl2.addStretch(1)
+        self.add_content(row2, 0)
 
         tip = CaptionLabel(
             '· 邮箱账号即「校园网账号@stu.edu.cn」，与当前校园网账号一致\n'
-            '· 发件可在「写邮件」里选择账号列表中的任意账号\n'
-            '· 密码仅保存在本机 config.toml 中，请勿共享配置目录',
+            '· 发件可在「写邮件」里选择账号列表中的任意账号（令牌按账号隔离）\n'
+            '· 密码与令牌仅保存在本机 config 目录中，请勿共享配置目录',
             self._outer)
         tip.setWordWrap(True)
+        tip.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        tip.setMinimumHeight(72)
         tip.setStyleSheet(f'color: {sec}; background: transparent;')
         self.add_content(tip, 1)
 
-        btn_test = PushButton(FIF.LINK, '测试连接', self._outer)
-        btn_test.clicked.connect(self._test)
+        self.btn_test = PushButton(FIF.LINK, '测试连接', self._outer)
+        self.btn_test.clicked.connect(self._test)
         btn_save = PrimaryPushButton(FIF.SAVE, '保存', self._outer)
         btn_save.clicked.connect(self._save)
         btn_cancel = PushButton('取消', self._outer)
         btn_cancel.clicked.connect(self.reject)
-        self.add_buttons(btn_test, btn_cancel, btn_save)
+        self.add_buttons(self.btn_test, btn_cancel, btn_save)
+        self.fit_initial_size(480, 360, min_w=440, min_h=340, parent=parent)
+        self.disable_auto_default()
+
+    def reject(self):
+        self._closed = True
+        super().reject()
+
+    def accept(self):
+        self._closed = True
+        super().accept()
 
     @staticmethod
     def _poll_index(minutes: int) -> int:
@@ -1958,18 +2260,35 @@ class MailSettingDialog(FramelessDialog):
         return mapping.get(index, 3)
 
     def _save(self):
-        _set_cfg('mail', 'poll_minutes', self._poll_minutes(
-            self.combo_poll.currentIndex()))
+        try:
+            _set_cfg('mail', 'poll_minutes', self._poll_minutes(
+                self.combo_poll.currentIndex()))
+            _set_cfg('mail', 'pagesize', int(self.combo_pagesize.currentText()))
+        except Exception as e:
+            self.plugin.sdk.logger_error(f'保存邮箱设置失败: {e}')
         self.plugin.apply_settings()
         self.accept()
 
     def _test(self):
+        if self._testing:
+            return
+        self._testing = True
+        self.btn_test.setEnabled(False)
+        self.btn_test.setText('测试中…')
         plugin = self.plugin
 
         def job():
             return plugin.make_client().test_connection()
 
         def done(result):
+            self._testing = False
+            if self._closed:
+                return
+            try:
+                self.btn_test.setEnabled(True)
+                self.btn_test.setText('测试连接')
+            except RuntimeError:
+                return
             if isinstance(result, Exception):
                 self.plugin.sdk.show_message('测试连接', f'连接失败：\n{result}')
             else:
@@ -1992,21 +2311,17 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._inbox_dlg = None
         self._polling = False
 
-        # Windows 通知中枢（点击通知可追溯到邮件）
         self.notifier = get_notifier()
         self.notifier.bind(api)
 
-        # 新邮件定时检查
         self._timer = QTimer()
         self._timer.timeout.connect(self._poll_tick)
         self.apply_settings()
-        # 软件打开时立即检查一次（自动检查开启时），不等首个轮询周期；
-        # 延迟 3 秒让界面与校园网登录先起步
         if _get_poll_minutes() > 0:
             QTimer.singleShot(3000, self._poll_tick)
 
         self.sdk.logger_info('插件已加载')
-        return True  # 返回true才会视为有效插件
+        return True
 
     @hook
     def on_disable(self):
@@ -2049,6 +2364,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         menu.add_funcs([
             {'function': title, 'object': self.show_inbox},
             {'function': '✉️ 写邮件', 'object': self.show_compose},
+            {'function': '🌐 网页版邮箱', 'object': self.open_webmail},
             {'function': '⚙️ 设置', 'object': self.on_setting},
         ])
         return menu.get_all()
@@ -2089,11 +2405,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def list_accounts(self) -> list:
         """列出所有校园网账号：[{'idx', 'name', 'email'}]"""
-        import re as _re
         accounts = []
         try:
             for fname in sorted(os.listdir(self.api.CFG_DIR)):
-                m = _re.match(r'account_(\d+)\.toml$', fname)
+                m = re.match(r'account_(\d+)\.toml$', fname)
                 if not m:
                     continue
                 idx = int(m.group(1))
@@ -2150,12 +2465,22 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         return MailClient(account, password)
 
     def set_unread(self, n: int):
-        self._unread = max(int(n), 0)
+        n = max(int(n), 0)
+        if n == self._unread:
+            return
+        self._unread = n
+        parent = getattr(self.api, 'parent', None)
+        fn = getattr(parent, '_refresh_dynamic_menus', None)
+        if callable(fn):
+            try:
+                fn(force=True)
+            except Exception:
+                pass
 
-    # ── 后台任务（统一复用主程序 run_bg 排队回主线程） ──
+    # ── 后台任务 ──
 
     def _run_bg(self, fn, name: str, callback):
-        run_bg(fn, name, callback)
+        run_bg(fn, name, callback, log_level=None)
 
     # ── 定时检查新邮件 ──
 
@@ -2167,6 +2492,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             return
         self._polling = True
 
+        # 账号切换时重置轮询水位与去重集合，防止跨账号误报或漏报
+        if _get_last_account() != account.lower():
+            _reset_poll_state(account)
         wm = _get_last_dt()
 
         def job():
@@ -2175,8 +2503,6 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             if wm:
                 new_items = client.fetch_new_headers(wm, limit=8)
                 return {'unseen': unseen, 'new': new_items, 'baseline': None}
-            # 首次：取最新几封建立水位并登记 uid（防止 ge 边界被当成新邮件），
-            # 不打扰用户
             latest = client.fetch_new_headers('1970-01-01T00:00:00Z', limit=8)
             return {'unseen': unseen, 'new': [],
                     'baseline': (latest[0]['iso'] if latest else ''),
@@ -2198,9 +2524,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             new_items = result.get('new') or []
             if not new_items:
                 return
-            # ge 秒级过滤会重复取到水位同秒的旧邮件 → uid/msgid 去重，只提醒 fresh
             fresh = _filter_fresh(new_items)
-            # 水位推进到全部取到的最新一封（含已提醒的边界件），带亚秒精度
             _set_last_dt(self._newest_iso(None, {'new': new_items}))
             for it in new_items:
                 _register_notified(_item_keys(it))
@@ -2211,15 +2535,13 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     @staticmethod
     def _newest_iso(baseline_iso, result) -> str:
-        """从结果里取最新邮件的 ISO 时间作为水位"""
         items = (result or {}).get('new') or []
         if items:
-            # fetch_new_headers 已按时间倒序
             return _iso_utc(items[0].get('iso') or '')
         return _iso_utc(baseline_iso or datetime.now(timezone.utc).isoformat())
 
     def _show_notify(self, new_items: list):
-        """新邮件 → 自绘置顶通知（点击直达收件箱，不再弹中间可点选列表）"""
+        """新邮件 → 自绘置顶通知（点击直达收件箱）"""
         log_entries = []
         for it in new_items[:8]:
             uid = str(it.get('uid') or '')
@@ -2239,7 +2561,6 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             title = '新邮件'
             body = (f"{(it.get('subject') or '')[:60]}\n"
                     f"来自 {it.get('from', '')}")
-            # 单封：直达该邮件（收件箱内自动展开详情）
             on_click = lambda u=uid: self.show_inbox(open_uid=u)
         else:
             title = f'{len(new_items)} 封新邮件'
@@ -2247,7 +2568,6 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             body = '\n'.join(lines)
             if len(new_items) > 3:
                 body += f'\n… 等共 {len(new_items)} 封'
-            # 多封：直达收件箱列表
             on_click = lambda: self.show_inbox()
         try:
             self.notifier.notify(title, body, on_click=on_click)
@@ -2258,15 +2578,32 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def show_inbox(self, *args, open_uid=None):
         try:
+            existing = self._inbox_dlg
+            if existing is not None:
+                try:
+                    if not existing._closed and existing.isVisible():
+                        existing.focus_and_open(open_uid=open_uid)
+                        return
+                except RuntimeError:
+                    self._inbox_dlg = None
             dlg = InboxDialog(self, open_uid=open_uid)
             self._inbox_dlg = dlg
             dlg.exec()
-            self._inbox_dlg = None
+            if self._inbox_dlg is dlg:
+                self._inbox_dlg = None
         except Exception as e:
             self.sdk.logger_error(f'打开收件箱失败: {e}')
 
-    def show_compose(self, *args):
+    def show_compose(self, *args, to: str = '', subject: str = '',
+                     body: str = '', cc: str = '', parent=None):
         try:
-            ComposeDialog(self).exec()
+            ComposeDialog(self, to=to, subject=subject, body=body,
+                          cc=cc, parent=parent).exec()
         except Exception as e:
             self.sdk.logger_error(f'打开写邮件失败: {e}')
+
+    def open_webmail(self, *args):
+        try:
+            webbrowser.open(WEBMAIL_URL)
+        except Exception as e:
+            self.sdk.logger_error(f'打开网页版邮箱失败: {e}')

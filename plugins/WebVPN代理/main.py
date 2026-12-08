@@ -189,15 +189,13 @@ class WebVPNProxyDialog(FramelessDialog):
     """原生 Fluent 风格 WebVPN 全局代理控制面板"""
 
     def __init__(self, plugin: 'Plugin', parent=None):
-        super().__init__(parent)
+        super().__init__(parent, resizable=True)
         self.plugin = plugin
         self._syncing_ui = False
         self._busy = False
 
         self.setWindowTitle(f'{PLUGIN_NAME} - 控制台')
-        self.setFixedSize(720, 680)
         self._title_label.setText(f'{PLUGIN_NAME} 控制台')
-        _position_dialog(self, parent)
 
         _, text, sec, border = _theme_colors()
 
@@ -232,6 +230,8 @@ class WebVPNProxyDialog(FramelessDialog):
         btn_close.setFixedWidth(96)
         btn_close.clicked.connect(self.accept)
         self.add_buttons(btn_web, btn_cfg, btn_close)
+        self.fit_initial_size(740, 680, min_w=600, min_h=480, parent=parent)
+        self.disable_auto_default()
 
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
