@@ -363,7 +363,7 @@ class WebVPNProxyDialog(FramelessDialog):
         )
         self.swDirectPass = self._make_switch_row(
             lay, card, '直连规则允许直连透传',
-            '开启时游戏 UDP、非 Web 协议及非校内网关超时请求经物理网卡直连透传；关闭时统一阻断防消耗流量',
+            '开启时游戏 UDP、非 Web 协议、非校内网关超时及 TLS 不兼容客户端自动经物理网卡直连透传；关闭时统一阻断防消耗流量',
             sec_color, lambda v: self._post_setting({'direct_passthrough': v}),
         )
         self.swAcademic = self._make_switch_row(

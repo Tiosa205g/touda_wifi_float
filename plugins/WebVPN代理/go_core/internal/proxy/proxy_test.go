@@ -317,6 +317,7 @@ func TestProxyNonTLSSniffAndTLSAutoBypass(t *testing.T) {
 	_, _ = store.SetTWFID("test_twfid_sniff")
 	_ = store.Update(func(c *config.Config) {
 		c.Mode = config.ModeAll
+		c.DirectPassthrough = false
 		c.ProxyPort = 0
 		c.KeepaliveInterval = 0
 		c.AutoLoginPopup = false
@@ -343,7 +344,7 @@ func TestProxyNonTLSSniffAndTLSAutoBypass(t *testing.T) {
 		t.Fatalf("expected NO bypass on initial TLS1.3 downgrade")
 	}
 
-	// 2) 降级 TLS1.2 后默认 AutoBypassTLSError=false 时，仍不静默切直连；开启后才切直连
+	// 2) 降级 TLS1.2 后，DirectPassthrough=false 时绝不静默切直连；开启直连规则透传后才自动切直连
 	obs12 := &tlsHandshakeObserver{
 		srv:             srv,
 		origHost:        "relay.example.com",
@@ -352,13 +353,13 @@ func TestProxyNonTLSSniffAndTLSAutoBypass(t *testing.T) {
 	}
 	_, _ = obs12.Write([]byte("http: TLS handshake error from 127.0.0.1:52591: local error: tls: bad record MAC\n"))
 	if _, ok := srv.isAutoBypassed("relay.example.com"); ok {
-		t.Fatalf("expected NO silent auto-bypass when AutoBypassTLSError=false")
+		t.Fatalf("expected NO silent auto-bypass when DirectPassthrough=false")
 	}
 
-	_ = store.Update(func(c *config.Config) { c.AutoBypassTLSError = true })
+	_ = store.Update(func(c *config.Config) { c.DirectPassthrough = true })
 	_, _ = obs12.Write([]byte("http: TLS handshake error from 127.0.0.1:52592: local error: tls: bad record MAC\n"))
 	if reason, ok := srv.isAutoBypassed("relay.example.com"); !ok || !strings.Contains(reason, "bad record MAC") {
-		t.Fatalf("expected relay.example.com to be auto-bypassed when opted-in, got ok=%v reason=%q", ok, reason)
+		t.Fatalf("expected relay.example.com to be auto-bypassed when DirectPassthrough=true, got ok=%v reason=%q", ok, reason)
 	}
 	if list := srv.ListAutoBypassHosts(); len(list) != 2 {
 		t.Fatalf("unexpected ListAutoBypassHosts: %+v", list)
@@ -451,7 +452,7 @@ func TestTLSEOFTrackingAndAutoBypassFromTUN(t *testing.T) {
 	store := config.NewStore(tmpDir)
 	_ = store.Update(func(c *config.Config) {
 		c.Mode = config.ModeAll
-		c.AutoBypassTLSError = false
+		c.DirectPassthrough = false
 		c.KeepaliveInterval = 0
 		c.AutoLoginPopup = false
 	})
@@ -470,11 +471,11 @@ func TestTLSEOFTrackingAndAutoBypassFromTUN(t *testing.T) {
 		t.Fatalf("expected www.workbuddy.cn in ListTLSFailedHosts, got %+v", failed)
 	}
 	if _, ok := srv.isAutoBypassed("www.workbuddy.cn"); ok {
-		t.Fatalf("expected NO auto-bypass when AutoBypassTLSError=false")
+		t.Fatalf("expected NO auto-bypass when DirectPassthrough=false")
 	}
 
-	// 开启 AutoBypassTLSError 后，再次 EOF 触发自动直连（测试环境 CA 未安装到系统时仅验证列表追踪，若已安装则直接切直连）
-	_ = store.Update(func(c *config.Config) { c.AutoBypassTLSError = true })
+	// 开启 DirectPassthrough 后，再次 EOF 触发自动直连（测试环境 CA 未安装到系统时仅验证列表追踪，若已安装则直接切直连）
+	_ = store.Update(func(c *config.Config) { c.DirectPassthrough = true })
 	_, _ = obs.Write([]byte("http: TLS handshake error from 198.19.254.1:5121: EOF\n"))
 	failed = srv.ListTLSFailedHosts()
 	if len(failed) != 1 || failed[0].Count != 2 {
@@ -658,7 +659,7 @@ func TestProxyTLSStateClosedRecordsFailure(t *testing.T) {
 	store := config.NewStore(tmpDir)
 	_ = store.Update(func(c *config.Config) {
 		c.Mode = config.ModeAll
-		c.AutoBypassTLSError = false
+		c.DirectPassthrough = false
 		c.ProxyPort = 0
 		c.KeepaliveInterval = 0
 		c.AutoLoginPopup = false
@@ -875,7 +876,6 @@ func TestProxyWebVPNGatewayFallbackReplay(t *testing.T) {
 		c.BaseDomain = "127.0.0.1"
 		c.WebVPNPort = mockPort
 		c.DirectPassthrough = true
-		c.AutoBypassTLSError = false // 验证非TLS的网关失败回退不依赖此开关
 		c.ProxyPort = 0
 		c.KeepaliveInterval = 0
 		c.AutoLoginPopup = false

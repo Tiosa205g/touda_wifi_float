@@ -335,7 +335,7 @@ const dashboardHTML = `<!doctype html>
       <div class="switch-row">
         <div>
           <div class="label" data-i18n="lblDirectPass">直连规则：允许直连流量透传</div>
-          <div class="sub" data-i18n="subDirectPass">开启时非 WebVPN 站点、游戏 UDP、SSH 或非校内网关超时请求经物理网卡直接透传；关闭时统一阻断，防止意外消耗校园网流量</div>
+          <div class="sub" data-i18n="subDirectPass">开启时非 WebVPN 站点、游戏 UDP、SSH、非校内网关超时及 TLS 不兼容客户端自动经物理网卡直连透传；关闭时统一阻断，防止意外消耗校园网流量</div>
         </div>
         <label class="toggle">
           <input type="checkbox" id="chkDirectPass" onchange="saveSetting({direct_passthrough: this.checked})">
@@ -523,16 +523,6 @@ const dashboardHTML = `<!doctype html>
         </div>
         <div class="switch-row">
           <div>
-            <div class="label" data-i18n="lblAutoBypassTLS">TLS 不兼容时自动回退直连（默认关闭）</div>
-            <div class="sub" data-i18n="subAutoBypassTLS">仅当需要放行非标 TLS / 证书锁定客户端时手动开启（注：非校内域名的 WebVPN 网关超时/502 在开启直连透传时会自动回退重放）</div>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" id="chkAutoBypassTLS" onchange="saveSetting({auto_bypass_tls_error: this.checked})">
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="switch-row">
-          <div>
             <div class="label" data-i18n="lblKeepaliveSec">后台保活心跳间隔（秒，0 为关闭）</div>
             <div class="sub" data-i18n="subKeepaliveSec">建议保持 180 秒（3 分钟），防止会话闲置过期</div>
           </div>
@@ -619,7 +609,7 @@ const I18N = {
     modeAll: '全局规则',
     modeAllDesc: '除网关与认证外所有 Web 站点走 WebVPN，非 Web 协议按直连规则',
     lblDirectPass: '直连规则：允许直连流量透传',
-    subDirectPass: '开启时非 WebVPN 站点、游戏 UDP、SSH 或非校内网关超时请求经物理网卡直接透传；关闭时统一阻断，防止意外消耗校园网流量',
+    subDirectPass: '开启时非 WebVPN 站点、游戏 UDP、SSH、非校内网关超时及 TLS 不兼容客户端自动经物理网卡直连透传；关闭时统一阻断，防止意外消耗校园网流量',
     secAccess: '工作模式与系统接入',
     lblProxyMode: '代理模式（HTTP / SOCKS5 本地混合代理）',
     subProxyMode: '开启后在同一端口同时监听 HTTP/HTTPS 与 SOCKS5 (TCP+UDP)，供系统代理、局域网共享及 Clash 分流节点使用',
@@ -682,8 +672,6 @@ const I18N = {
     secAdvanced: '高级设置与运行目录',
     lblAutoPopup: 'TWFID 失效时自动联动主程序重登',
     subAutoPopup: '检测到登录态过期时，自动调用 Touda WiFi 使用已保存账号与 TOTP 重新获取 TWFID',
-    lblAutoBypassTLS: 'TLS 不兼容时自动回退直连（默认关闭）',
-    subAutoBypassTLS: '仅当需要放行非标 TLS / 证书锁定客户端时手动开启（注：非校内域名的 WebVPN 网关超时/502 在开启直连透传时会自动回退重放）',
     lblKeepaliveSec: '后台保活心跳间隔（秒，0 为关闭）',
     subKeepaliveSec: '建议保持 180 秒（3 分钟），防止会话闲置过期',
     kDataDir: '数据与证书目录',
@@ -775,7 +763,7 @@ const I18N = {
     modeAll: 'Global Rule',
     modeAllDesc: 'All web sites via WebVPN (except portals & auth); non-Web protocols follow direct rule',
     lblDirectPass: 'Direct Rule: Allow Direct Passthrough',
-    subDirectPass: 'When ON, non-WebVPN domains, game UDP, SSH, and timed-out non-campus gateway APIs pass through via physical NIC; when OFF, block them to save campus quota',
+    subDirectPass: 'When ON, non-WebVPN domains, game UDP, SSH, timed-out non-campus gateway APIs, and TLS-incompatible clients auto-fallback via physical NIC; when OFF, block them to save campus quota',
     secAccess: 'Work Modes & System Access',
     lblProxyMode: 'Proxy Mode (Local HTTP / SOCKS5 Mixed Proxy)',
     subProxyMode: 'Listens on the local mixed HTTP/HTTPS + SOCKS5 (TCP & UDP) port for browsers, system proxy, LAN sharing, and Clash upstream node',
@@ -838,8 +826,6 @@ const I18N = {
     secAdvanced: 'Advanced Settings & Data Directory',
     lblAutoPopup: 'Auto-Relogin via Touda WiFi on TWFID Expiry',
     subAutoPopup: 'Automatically asks Touda WiFi to re-login with saved credentials & TOTP when session expires',
-    lblAutoBypassTLS: 'Auto-Fallback to Direct on TLS Error (Default Off)',
-    subAutoBypassTLS: 'Enable to allow non-standard TLS / SSL-pinned apps (non-campus WebVPN gateway timeouts/502 auto-fallback directly when Direct Passthrough is ON)',
     lblKeepaliveSec: 'Keepalive Heartbeat Interval (sec, 0 = off)',
     subKeepaliveSec: '180 seconds (3 min) recommended to prevent idle session expiry',
     kDataDir: 'Data & CA Directory',
@@ -1196,8 +1182,6 @@ function renderStatus(s) {
   if (document.activeElement !== kaInput) kaInput.value = s.config.keepalive_interval;
   document.getElementById('chkAutoPopup').checked = !!s.config.auto_login_popup;
   document.getElementById('chkAutoPopup').disabled = !isLocal;
-  document.getElementById('chkAutoBypassTLS').checked = !!s.config.auto_bypass_tls_error;
-  document.getElementById('chkAutoBypassTLS').disabled = !isLocal;
   document.getElementById('dataDir').textContent = s.data_dir || '-';
 
   const bypassInput = document.getElementById('bypassInput');

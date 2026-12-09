@@ -70,14 +70,13 @@ type Config struct {
 	Mode               string   `json:"mode"`               // 分流规则: direct | campus | all
 	ProxyEnabled       bool     `json:"proxy_enabled"`      // 代理模式开关（HTTP/HTTPS 本地代理）
 	TunEnabled         bool     `json:"tun_enabled"`        // TUN 模式开关（虚拟网卡全局接管）
-	DirectPassthrough  bool     `json:"direct_passthrough"` // 直连规则开关：true=透传，false=阻断直连/非WebVPN协议以防消耗校园网流量
+	DirectPassthrough  bool     `json:"direct_passthrough"` // 直连规则开关：true=允许直连、非WebVPN协议、网关超时及TLS不兼容自动回退直连透传；false=统一阻断以防消耗校园网流量
 	BaseDomain         string   `json:"base_domain"`
 	WebVPNPort         int      `json:"webvpn_port"`
 	ProxyPort          int      `json:"proxy_port"`
 	ControlPort        int      `json:"control_port"`
 	SystemProxy        bool     `json:"system_proxy"`
 	AllowLAN           bool     `json:"allow_lan"`
-	AutoBypassTLSError bool     `json:"auto_bypass_tls_error"` // 默认关闭：绝不静默把不兼容 TLS 的流量切直连，防止消耗校园网流量
 	UseUpstreamProxy   bool     `json:"use_upstream_proxy"`    // 是否通过 upstream_proxy（如 Clash）中转访问 WebVPN 网关
 	UpstreamProxy      string   `json:"upstream_proxy"`        // 上游代理地址，如 http://127.0.0.1:7890
 	TunName            string   `json:"tun_name"`
@@ -106,7 +105,6 @@ func Default() Config {
 		ControlPort:        DefaultControlPort,
 		SystemProxy:        false,
 		AllowLAN:           false,
-		AutoBypassTLSError: false,
 		UseUpstreamProxy:   false,
 		UpstreamProxy:      "",
 		TunName:            DefaultTunName,

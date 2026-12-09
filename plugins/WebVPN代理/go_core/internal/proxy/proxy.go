@@ -102,7 +102,6 @@ type Server struct {
 type autoBypassEntry struct {
 	Host      string    `json:"host"`
 	Reason    string    `json:"reason"`
-	TLSOnly   bool      `json:"-"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
@@ -252,14 +251,6 @@ func (s *Server) isAutoBypassed(host string) (string, bool) {
 }
 
 func (s *Server) markAutoBypass(host, reason string) bool {
-	return s.markAutoBypassWithMode(host, reason, true)
-}
-
-func (s *Server) markGatewayBypass(host, reason string) bool {
-	return s.markAutoBypassWithMode(host, reason, false)
-}
-
-func (s *Server) markAutoBypassWithMode(host, reason string, tlsOnly bool) bool {
 	key := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
 	if key == "" {
 		return false
@@ -280,41 +271,26 @@ func (s *Server) markAutoBypassWithMode(host, reason string, tlsOnly bool) bool 
 	s.autoBypassHosts[key] = autoBypassEntry{
 		Host:      key,
 		Reason:    reason,
-		TLSOnly:   tlsOnly,
 		ExpiresAt: now.Add(autoBypassTTL),
 	}
 	s.autoBypassMu.Unlock()
 	return !existed
 }
 
-func (s *Server) shouldAutoBypass(host string, cfg config.Config) (string, bool) {
-	key := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
-	if key == "" {
-		return "", false
+func (s *Server) handleAutoBypassHTTP(w http.ResponseWriter, r *http.Request, cfg config.Config, scheme, host string, port int) bool {
+	reason, bypassed := s.isAutoBypassed(host)
+	if !bypassed {
+		return false
 	}
-	now := time.Now()
-	s.autoBypassMu.RLock()
-	e, ok := s.autoBypassHosts[key]
-	s.autoBypassMu.RUnlock()
-	if !ok {
-		return "", false
+	if cfg.DirectPassthrough {
+		s.directCount.Add(1)
+		s.forwardDirect(w, r, scheme, host, port)
+		return true
 	}
-	if now.After(e.ExpiresAt) {
-		s.autoBypassMu.Lock()
-		delete(s.autoBypassHosts, key)
-		s.autoBypassMu.Unlock()
-		return "", false
-	}
-	if e.TLSOnly {
-		if !cfg.AutoBypassTLSError {
-			return "", false
-		}
-		return e.Reason, true
-	}
-	if !cfg.DirectPassthrough {
-		return "", false
-	}
-	return e.Reason, true
+	s.blockedCount.Add(1)
+	s.emitLog("BLOCK", "warn", "%s %s:%d (%s) -> 直连透传已关闭，已阻断", strings.ToUpper(scheme), host, port, reason)
+	http.Error(w, "Blocked by STU WebVPN direct rule", http.StatusForbidden)
+	return true
 }
 
 // ListAutoBypassHosts 返回当前处于自动直连透传状态的主机列表。
@@ -645,9 +621,7 @@ func (s *Server) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 		s.forwardDirectHTTP(w, r, host, port)
 		return
 	default:
-		if _, bypassed := s.shouldAutoBypass(host, cfg); bypassed {
-			s.directCount.Add(1)
-			s.forwardDirectHTTP(w, r, host, port)
+		if s.handleAutoBypassHTTP(w, r, cfg, "http", host, port) {
 			return
 		}
 		s.forwardViaWebVPN(w, r, cfg, "http", host, port)
@@ -694,12 +668,12 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 // routeTunnelConn 统一处理来自 HTTP CONNECT 与 SOCKS5 CONNECT 的 TCP 隧道分流与协议嗅探。
 func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort int, cfg config.Config, decision router.RouteDecision, protoLabel string) {
-	// 1. 非 WebVPN 流量或（仅在用户显式开启自动回退时）已自动识别为不兼容 MITM 的主机：按直连规则处理
+	// 1. 非 WebVPN 流量或已自动识别为不兼容 MITM / 网关失败的主机：按直连规则处理
 	if decision == router.RouteBypass || decision == router.RouteDirect {
 		s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
 		return
 	}
-	if reason, bypassed := s.shouldAutoBypass(origHost, cfg); bypassed {
+	if reason, bypassed := s.isAutoBypassed(origHost); bypassed {
 		if cfg.DirectPassthrough {
 			s.passthroughRawTCP(clientConn, origHost, origPort, "自动直连:"+reason)
 		} else {
@@ -785,9 +759,7 @@ func (s *Server) servePlainHTTPConn(clientConn net.Conn, origHost string, origPo
 				s.directCount.Add(1)
 				s.forwardDirectHTTP(mw, mr, reqHost, reqPort)
 			default:
-				if _, bypassed := s.shouldAutoBypass(reqHost, curCfg); bypassed {
-					s.directCount.Add(1)
-					s.forwardDirectHTTP(mw, mr, reqHost, reqPort)
+				if s.handleAutoBypassHTTP(mw, mr, curCfg, "http", reqHost, reqPort) {
 					return
 				}
 				s.forwardViaWebVPN(mw, mr, curCfg, "http", reqHost, reqPort)
@@ -899,7 +871,7 @@ func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int
 				if sni != "" && !strings.EqualFold(sni, origHost) {
 					s.recordTLSFailure(sni, "TLS后未发HTTP即断开")
 				}
-				if curCfg.AutoBypassTLSError && count >= 2 && !campusRt.ShouldProxy(origHost) && s.caMgr.IsInstalledInWindows() {
+				if curCfg.DirectPassthrough && count >= 2 && !campusRt.ShouldProxy(origHost) && s.caMgr.IsInstalledInWindows() {
 					reason := "非HTTP/TLS拒连"
 					added := s.markAutoBypass(origHost, reason)
 					if sni != "" && !strings.EqualFold(sni, origHost) {
@@ -927,9 +899,7 @@ func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int
 				s.directCount.Add(1)
 				s.forwardDirectHTTPS(mw, mr, reqHost, reqPort)
 			default:
-				if _, bypassed := s.shouldAutoBypass(reqHost, curCfg); bypassed {
-					s.directCount.Add(1)
-					s.forwardDirectHTTPS(mw, mr, reqHost, reqPort)
+				if s.handleAutoBypassHTTP(mw, mr, curCfg, "https", reqHost, reqPort) {
 					return
 				}
 				s.forwardViaWebVPN(mw, mr, curCfg, "https", reqHost, reqPort)
@@ -1002,7 +972,7 @@ func formatTLSVersion(v uint16) string {
 }
 
 // tlsHandshakeObserver 捕获单个 MITM 连接的 TLS 握手错误（精准输出目标主机、SNI、TLS 版本与 ALPN），
-// 仅在用户显式启用 AutoBypassTLSError 时才自动切入直连透传，默认绝不静默走直连。
+// 纳入直连规则管理：开启直连透传时，TLS 1.2 降级仍不兼容或证书锁定客户端自动切入直连透传；关闭直连透传时绝不走直连。
 type tlsHandshakeObserver struct {
 	srv             *Server
 	origHost        string
@@ -1055,7 +1025,7 @@ func (o *tlsHandshakeObserver) Write(p []byte) (int, error) {
 		if sni != "" && !strings.EqualFold(sni, o.origHost) {
 			o.srv.recordTLSFailure(sni, "客户端中断TLS("+errPart+")")
 		}
-		if cfg.AutoBypassTLSError && count >= 2 && !campusRt.ShouldProxy(o.origHost) && o.srv.caMgr.IsInstalledInWindows() {
+		if cfg.DirectPassthrough && count >= 2 && !campusRt.ShouldProxy(o.origHost) && o.srv.caMgr.IsInstalledInWindows() {
 			reason := "客户端拒连/自带证书库(EOF)"
 			added := o.srv.markAutoBypass(o.origHost, reason)
 			if sni != "" && !strings.EqualFold(sni, o.origHost) {
@@ -1066,7 +1036,7 @@ func (o *tlsHandshakeObserver) Write(p []byte) (int, error) {
 			}
 			return len(p), nil
 		}
-		o.srv.emitLog("SYS", "warn", "TLS 握手被客户端中断 %s (%s): %s（若为 Electron/Node.js 等客户端不认系统证书，可在控制面板点击「+永久直连」或开启 TLS 自动回退）", target, detail, errPart)
+		o.srv.emitLog("SYS", "warn", "TLS 握手被客户端中断 %s (%s): %s（若为 Electron/Node.js 等客户端不认系统证书，可在控制面板点击「+永久直连」或开启直连规则透传）", target, detail, errPart)
 		return len(p), nil
 	}
 
@@ -1106,7 +1076,7 @@ func (o *tlsHandshakeObserver) Write(p []byte) (int, error) {
 		o.srv.recordTLSFailure(sni, failLabel)
 	}
 
-	if reason != "" && cfg.AutoBypassTLSError {
+	if reason != "" && cfg.DirectPassthrough && !campusRt.ShouldProxy(o.origHost) {
 		added := o.srv.markAutoBypass(o.origHost, reason)
 		if sni != "" && !strings.EqualFold(sni, o.origHost) {
 			o.srv.markAutoBypass(sni, reason)
@@ -1259,7 +1229,7 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		failReason = fmt.Sprintf("HTTP %d (Sangine)", resp.StatusCode)
 	}
 	if failReason != "" && canFallbackDirect {
-		added := s.markGatewayBypass(origHost, "WebVPN网关超时/不可达")
+		added := s.markAutoBypass(origHost, "WebVPN网关超时/不可达")
 		if canReplay {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()

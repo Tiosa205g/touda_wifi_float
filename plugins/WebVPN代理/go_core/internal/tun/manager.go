@@ -784,17 +784,15 @@ func (m *Manager) processTCPConn(clientConn net.Conn, dstIP netip.Addr, dstPort 
 		m.passthroughTUNDirect(prefixed, targetHost, dstIP, dstPort, "规则直连")
 		return
 	case router.RouteWebVPN:
-		if cfg.AutoBypassTLSError {
-			if reason, bypassed := m.proxySrv.IsAutoBypassed(targetHost); bypassed {
-				if cfg.DirectPassthrough {
-					m.passthroughTUNDirect(prefixed, targetHost, dstIP, dstPort, "自动直连:"+reason)
-				} else {
-					m.proxySrv.AddBlocked()
-					m.emitBlockRateLimited("ab:"+targetHost, "TUN TCP %s:%d (%s) -> 直连透传已关闭已阻断", targetHost, dstPort, reason)
-					_ = prefixed.Close()
-				}
-				return
+		if reason, bypassed := m.proxySrv.IsAutoBypassed(targetHost); bypassed {
+			if cfg.DirectPassthrough {
+				m.passthroughTUNDirect(prefixed, targetHost, dstIP, dstPort, "自动直连:"+reason)
+			} else {
+				m.proxySrv.AddBlocked()
+				m.emitBlockRateLimited("ab:"+targetHost, "TUN TCP %s:%d (%s) -> 直连透传已关闭已阻断", targetHost, dstPort, reason)
+				_ = prefixed.Close()
 			}
+			return
 		}
 		m.tcpWebVPNCount.Add(1)
 		m.proxySrv.HandleTUNConn(prefixed, targetHost, dstPort, isTLS, isHTTP)

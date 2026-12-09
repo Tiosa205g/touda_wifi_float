@@ -351,7 +351,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		UpstreamProxy      *string   `json:"upstream_proxy"`
 		KeepaliveInterval  *int      `json:"keepalive_interval"`
 		AutoLoginPopup     *bool     `json:"auto_login_popup"`
-		AutoBypassTLSError *bool     `json:"auto_bypass_tls_error"`
 		BypassDomains      *[]string `json:"bypass_domains"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -401,7 +400,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 	needSimpleUpdate := req.DirectPassthrough != nil || req.UseUpstreamProxy != nil ||
 		req.IncludeAcademic != nil || req.UpstreamProxy != nil || req.KeepaliveInterval != nil ||
-		req.AutoLoginPopup != nil || req.AutoBypassTLSError != nil || req.BypassDomains != nil
+		req.AutoLoginPopup != nil || req.BypassDomains != nil
 	if needSimpleUpdate {
 		err := s.store.Update(func(c *config.Config) {
 			if req.DirectPassthrough != nil {
@@ -422,9 +421,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			if req.AutoLoginPopup != nil {
 				c.AutoLoginPopup = *req.AutoLoginPopup
 			}
-			if req.AutoBypassTLSError != nil {
-				c.AutoBypassTLSError = *req.AutoBypassTLSError
-			}
 			if req.BypassDomains != nil {
 				c.BypassDomains = cleanDomainList(*req.BypassDomains)
 			}
@@ -432,6 +428,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
+		}
+		if req.DirectPassthrough != nil && !*req.DirectPassthrough && s.proxySrv != nil {
+			s.proxySrv.ClearAutoBypassHosts()
 		}
 		if (req.DirectPassthrough != nil || req.IncludeAcademic != nil || req.BypassDomains != nil) && s.hooks.OnRuleChanged != nil {
 			s.hooks.OnRuleChanged()
