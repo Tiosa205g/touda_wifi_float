@@ -17,6 +17,7 @@ from pathlib import Path
 from plugin_sdk import (
     PluginSDK, PluginMenu, RichHtmlBrowser, get_notifier,
     install_row_hover, install_widget_row_hover, sanitize_filename,
+    calc_table_pagesize,
 )
 
 from PySide6.QtCore import Qt, QTimer
@@ -61,6 +62,8 @@ OA_FILE_DL_FMT = (OA_BASE + '/weaver/weaver.file.FileDownload'
                   '?fileid={}&download=1&requestid=0')
 
 DEFAULT_PAGESIZE = 20
+MIN_PAGESIZE = 5
+MAX_PAGESIZE = 100
 DEFAULT_POLL_MINUTES = 10
 NOTIFY_LOG_MAX = 20
 READ_SET_MAX = 500      # 逐条已读记录上限（按 docid 保留最新）
@@ -181,6 +184,16 @@ def _add_read_docid(v: int) -> bool:
 def _is_read(docid: int) -> bool:
     docid = int(docid)
     return docid <= _get_watermark() or docid in _load_read_set()
+
+
+def _is_auto_pagesize() -> bool:
+    try:
+        val = _get_cfg('notice', 'auto_pagesize', True)
+        if isinstance(val, str):
+            return val.strip().lower() not in ('0', 'false', 'no', 'off')
+        return bool(val)
+    except Exception:
+        return True
 
 
 def _get_pagesize() -> int:
@@ -672,6 +685,7 @@ class NoticeViewerDialog(FramelessDialog):
         super().__init__(parent, resizable=True)
         self.plugin = plugin
         self._closed = False
+        self._initial_loaded = False
         self._loading = False
         self._requested_page = 1
         self._pending_goto = None
@@ -680,9 +694,15 @@ class NoticeViewerDialog(FramelessDialog):
         self._total_count = 0
         self._fwdw = '-1'
         self._pagesize = _get_pagesize()
+        self._keep_docid: int | None = None
         self._depts = [('-1', '全部')]
         self._watermark = _get_watermark()
         self._all_rows: list[dict] = []
+
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(200)
+        self._resize_timer.timeout.connect(self._on_resize_settled)
 
         self.setWindowTitle(PLUGIN_NAME)
         self._title_label.setText('汕大OA通知公告')
@@ -760,7 +780,6 @@ class NoticeViewerDialog(FramelessDialog):
         w, h = _get_win_size('viewer', 820, 620, min_w=640, min_h=460)
         self.fit_initial_size(w, h, min_w=640, min_h=460, parent=parent)
         self.disable_auto_default()
-        self.reload()
 
     # ── 主题 ──
 
@@ -817,20 +836,94 @@ class NoticeViewerDialog(FramelessDialog):
         if not self._is_maximized:
             _save_win_size('viewer', self.width(), self.height())
 
-    def reject(self):
+    def _mark_closed(self):
+        if self._closed:
+            return
         self._closed = True
+        self._resize_timer.stop()
         self._persist_geometry()
+
+    def reject(self):
+        self._mark_closed()
         super().reject()
 
     def accept(self):
-        self._closed = True
-        self._persist_geometry()
+        self._mark_closed()
         super().accept()
+
+    def closeEvent(self, event):
+        self._mark_closed()
+        super().closeEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_loaded:
+            self._initial_loaded = True
+            self.reload()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._initial_loaded and not self._closed and _is_auto_pagesize():
+            self._resize_timer.start(200)
+
+    def mouseReleaseEvent(self, event):
+        was_resizing = bool(getattr(self, '_resize_edges', ''))
+        super().mouseReleaseEvent(event)
+        if was_resizing and self._initial_loaded and not self._closed and _is_auto_pagesize():
+            self._resize_timer.start(50)
+
+    def toggle_maximize(self):
+        super().toggle_maximize()
+        if self._initial_loaded and not self._closed and _is_auto_pagesize():
+            self._resize_timer.start(50)
 
     # ── 数据加载 ──
 
+    def _calc_pagesize(self) -> int:
+        if not _is_auto_pagesize():
+            return _get_pagesize()
+        return calc_table_pagesize(
+            self.table,
+            min_rows=MIN_PAGESIZE,
+            max_rows=MAX_PAGESIZE,
+            fallback=_get_pagesize(),
+        )
+
+    def _on_resize_settled(self):
+        if self._closed or not self._initial_loaded or not _is_auto_pagesize():
+            return
+        if getattr(self, '_resize_edges', ''):
+            return
+        new_ps = self._calc_pagesize()
+        old_ps = self._pagesize
+        if new_ps == old_ps:
+            return
+        if (
+            self._page == 1
+            and self._total_count > 0
+            and len(self._all_rows) >= self._total_count
+            and self._total_count <= min(old_ps, new_ps)
+        ):
+            self._pagesize = new_ps
+            self._total_pages = 1
+            return
+        first_idx = max(0, (self._page - 1) * old_ps)
+        new_page = first_idx // new_ps + 1
+        self._pagesize = new_ps
+        if self._total_count > 0:
+            self._total_pages = max(1, (self._total_count + new_ps - 1) // new_ps)
+            new_page = min(new_page, self._total_pages)
+        else:
+            self._total_pages = max(self._total_pages, new_page)
+        self._keep_docid = self._selected_docid()
+        self.goto(new_page)
+
     def reload(self):
-        self._pagesize = _get_pagesize()
+        self._resize_timer.stop()
+        new_ps = self._calc_pagesize()
+        if new_ps != self._pagesize and self._total_count > 0:
+            self._total_pages = max(1, (self._total_count + new_ps - 1) // new_ps)
+        self._pagesize = new_ps
         self.goto(self._page)
 
     def goto(self, page: int):
@@ -862,6 +955,7 @@ class NoticeViewerDialog(FramelessDialog):
         self._loading = False
 
         if isinstance(result, Exception):
+            self._keep_docid = None
             self._set_paging_enabled(True)
             self._set_status(f'加载失败: {result}')
             return
@@ -945,6 +1039,9 @@ class NoticeViewerDialog(FramelessDialog):
         self.table.setRowCount(0)
         wm = self._watermark
         read_set = _load_read_set()
+        keep_docid = self._keep_docid
+        self._keep_docid = None
+        selected_row = 0
         try:
             from qfluentwidgets import isDarkTheme
             new_color = QColor('#ff7d7d' if isDarkTheme() else '#e05252')
@@ -954,6 +1051,8 @@ class NoticeViewerDialog(FramelessDialog):
             r = self.table.rowCount()
             self.table.insertRow(r)
             docid = int(row['docid'])
+            if keep_docid is not None and docid == int(keep_docid):
+                selected_row = r
             is_new = docid > wm and docid not in read_set
 
             title_item = QTableWidgetItem(row['title'])
@@ -968,7 +1067,7 @@ class NoticeViewerDialog(FramelessDialog):
             self.table.setItem(r, 2, QTableWidgetItem(row['date']))
 
         if rows:
-            self.table.selectRow(0)
+            self.table.selectRow(selected_row)
 
     def _set_status(self, msg: str):
         try:
@@ -1373,11 +1472,15 @@ class SettingDialog(FramelessDialog):
         lbl.setStyleSheet(f'color: {text}; background: transparent;')
         hl.addWidget(lbl)
         self.combo_pagesize = ComboBox(row)
+        self.combo_pagesize.addItem('自动（随窗口）')
         for n in (10, 20, 50):
             self.combo_pagesize.addItem(str(n))
-        cur = str(_get_pagesize())
-        idx = self.combo_pagesize.findText(cur)
-        self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 1)
+        if _is_auto_pagesize():
+            self.combo_pagesize.setCurrentIndex(0)
+        else:
+            cur = str(_get_pagesize())
+            idx = self.combo_pagesize.findText(cur)
+            self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 0)
         hl.addWidget(self.combo_pagesize)
         hl.addStretch(1)
         vl.addWidget(row)
@@ -1434,7 +1537,11 @@ class SettingDialog(FramelessDialog):
 
     def _save(self):
         try:
-            _set_cfg('notice', 'pagesize', int(self.combo_pagesize.currentText()))
+            if self.combo_pagesize.currentIndex() == 0:
+                _set_cfg('notice', 'auto_pagesize', True)
+            else:
+                _set_cfg('notice', 'auto_pagesize', False)
+                _set_cfg('notice', 'pagesize', int(self.combo_pagesize.currentText()))
             _set_cfg('notice', 'poll_minutes',
                      self._poll_minutes(self.combo_poll.currentIndex()))
         except Exception as e:
@@ -1572,11 +1679,18 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     # ── 定时检查新通知 ──
 
     def apply_settings(self):
-        """应用配置（重启检查定时器）"""
+        """应用配置（重启检查定时器，并同步已打开列表的每页条数）"""
         minutes = _get_poll_minutes()
         self._timer.stop()
         if minutes > 0:
             self._timer.start(minutes * 60 * 1000)
+        dlg = getattr(self, '_viewer_dlg', None)
+        if dlg is not None:
+            try:
+                if not dlg._closed and dlg.isVisible():
+                    dlg.reload()
+            except RuntimeError:
+                pass
 
     def _poll_tick(self):
         if self._polling:

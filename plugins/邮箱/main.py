@@ -30,7 +30,7 @@ import requests
 
 from plugin_sdk import (
     PluginSDK, PluginMenu, RichHtmlBrowser, get_notifier,
-    install_row_hover, unique_path,
+    install_row_hover, unique_path, calc_table_pagesize,
 )
 
 from PySide6.QtCore import Qt, QTimer, QEvent
@@ -78,6 +78,8 @@ SCOPE_GRAPH = 'https://microsoftgraph.chinacloudapi.cn/.default offline_access'
 SCOPE_REST = 'https://partner.outlook.cn/.default offline_access'
 
 DEFAULT_PAGESIZE = 20
+MIN_PAGESIZE = 5
+MAX_PAGESIZE = 100
 DEFAULT_POLL_MINUTES = 3
 NOTIFY_LOG_MAX = 20
 
@@ -133,6 +135,16 @@ def _get_poll_minutes() -> int:
         return v if v >= 0 else DEFAULT_POLL_MINUTES
     except Exception:
         return DEFAULT_POLL_MINUTES
+
+
+def _is_auto_pagesize() -> bool:
+    try:
+        val = _get_cfg('mail', 'auto_pagesize', True)
+        if isinstance(val, str):
+            return val.strip().lower() not in ('0', 'false', 'no', 'off')
+        return bool(val)
+    except Exception:
+        return True
 
 
 def _get_pagesize() -> int:
@@ -1125,6 +1137,7 @@ class InboxDialog(FramelessDialog):
         super().__init__(parent, resizable=True)
         self.plugin = plugin
         self._closed = False
+        self._initial_loaded = False
         self._loading = False
         self._pending_goto = None
         self._inflight_uids: set[str] = set()
@@ -1135,11 +1148,17 @@ class InboxDialog(FramelessDialog):
         self._total = 0
         self._unseen = 0
         self._pagesize = _get_pagesize()
+        self._preserve_uid: str | None = None
         self._folder = 'inbox'
         self._search_query = ''
         self._items: list[dict] = []
         self._current_msg = None
         self._open_uid_target = str(open_uid) if open_uid else None
+
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(200)
+        self._resize_timer.timeout.connect(self._on_resize_settled)
 
         self.setWindowTitle(PLUGIN_NAME)
         self._title_label.setText('汕大邮箱')
@@ -1355,7 +1374,6 @@ class InboxDialog(FramelessDialog):
 
         # 禁止 QDialog 默认按钮抢占回车键（避免搜索框回车误触「写邮件」）
         self.disable_auto_default()
-        self.reload()
 
     # ── 主题 ──
 
@@ -1419,6 +1437,7 @@ class InboxDialog(FramelessDialog):
         if self._closed:
             return
         self._closed = True
+        self._resize_timer.stop()
         self._persist_geometry()
         try:
             self.body_view.cancel_pending()
@@ -1436,6 +1455,28 @@ class InboxDialog(FramelessDialog):
     def closeEvent(self, event):
         self._mark_closed()
         super().closeEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_loaded:
+            self._initial_loaded = True
+            self.reload()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._initial_loaded and not self._closed and _is_auto_pagesize():
+            self._resize_timer.start(200)
+
+    def mouseReleaseEvent(self, event):
+        was_resizing = bool(getattr(self, '_resize_edges', ''))
+        super().mouseReleaseEvent(event)
+        if was_resizing and self._initial_loaded and not self._closed and _is_auto_pagesize():
+            self._resize_timer.start(50)
+
+    def toggle_maximize(self):
+        super().toggle_maximize()
+        if self._initial_loaded and not self._closed and _is_auto_pagesize():
+            self._resize_timer.start(50)
 
     # ── 文件夹与搜索 ──
 
@@ -1477,8 +1518,55 @@ class InboxDialog(FramelessDialog):
 
     # ── 数据加载 ──
 
+    def _calc_pagesize(self) -> int:
+        if not _is_auto_pagesize():
+            return _get_pagesize()
+        return calc_table_pagesize(
+            self.table,
+            min_rows=MIN_PAGESIZE,
+            max_rows=MAX_PAGESIZE,
+            fallback=_get_pagesize(),
+        )
+
+    def _on_resize_settled(self):
+        if self._closed or not self._initial_loaded or not _is_auto_pagesize():
+            return
+        if getattr(self, '_resize_edges', ''):
+            return
+        new_ps = self._calc_pagesize()
+        old_ps = self._pagesize
+        if new_ps == old_ps:
+            return
+        if self._search_query:
+            self._pagesize = new_ps
+            if max(new_ps, 30) == max(old_ps, 30):
+                return
+            uid = self._selected_uid()
+            self._preserve_uid = str(uid) if uid else None
+            self.goto(1)
+            return
+        if (
+            self._page == 1
+            and self._total > 0
+            and len(self._items) >= self._total
+            and self._total <= min(old_ps, new_ps)
+        ):
+            self._pagesize = new_ps
+            self._total_pages = 1
+            return
+        first_idx = max(0, (self._page - 1) * old_ps)
+        new_page = first_idx // new_ps + 1
+        self._pagesize = new_ps
+        if self._total > 0:
+            self._total_pages = max(1, (self._total + new_ps - 1) // new_ps)
+            new_page = min(new_page, self._total_pages)
+        uid = self._selected_uid()
+        self._preserve_uid = str(uid) if uid else None
+        self.goto(new_page)
+
     def reload(self):
-        self._pagesize = _get_pagesize()
+        self._resize_timer.stop()
+        self._pagesize = self._calc_pagesize()
         self.goto(self._page)
 
     def goto(self, page: int):
@@ -1511,6 +1599,7 @@ class InboxDialog(FramelessDialog):
         self._loading = False
 
         if isinstance(result, Exception):
+            self._preserve_uid = None
             self._set_paging_enabled(True)
             self._set_status(f'加载失败: {result}')
             self._drain_pending_goto()
@@ -1589,6 +1678,8 @@ class InboxDialog(FramelessDialog):
             subj_it.setForeground(QColor(self._unread_color()))
 
     def _fill_table(self, items):
+        preserve_uid = self._preserve_uid
+        self._preserve_uid = None
         self.table.setRowCount(0)
         is_outbound = self._folder in ('sentitems', 'drafts')
         for it in items:
@@ -1614,7 +1705,10 @@ class InboxDialog(FramelessDialog):
             self._set_row_seen_style(r, bool(it.get('seen', True)))
 
         if items and not self._open_uid_target:
-            self.table.selectRow(0)
+            if preserve_uid and any(str(it.get('uid')) == preserve_uid for it in items):
+                self._select_uid_row(preserve_uid)
+            else:
+                self.table.selectRow(0)
         elif not items:
             self._current_msg = None
             self.btn_reply.setEnabled(False)
@@ -2247,10 +2341,14 @@ class MailSettingDialog(FramelessDialog):
         lbl_ps.setStyleSheet(f'color: {text}; background: transparent;')
         hl2.addWidget(lbl_ps)
         self.combo_pagesize = ComboBox(row2)
+        self.combo_pagesize.addItem('自动（随窗口）')
         for n in (10, 20, 50):
             self.combo_pagesize.addItem(str(n))
-        idx = self.combo_pagesize.findText(str(_get_pagesize()))
-        self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 1)
+        if _is_auto_pagesize():
+            self.combo_pagesize.setCurrentIndex(0)
+        else:
+            idx = self.combo_pagesize.findText(str(_get_pagesize()))
+            self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 0)
         hl2.addWidget(self.combo_pagesize)
         hl2.addStretch(1)
         self.add_content(row2, 0)
@@ -2302,7 +2400,11 @@ class MailSettingDialog(FramelessDialog):
         try:
             _set_cfg('mail', 'poll_minutes', self._poll_minutes(
                 self.combo_poll.currentIndex()))
-            _set_cfg('mail', 'pagesize', int(self.combo_pagesize.currentText()))
+            if self.combo_pagesize.currentIndex() == 0:
+                _set_cfg('mail', 'auto_pagesize', True)
+            else:
+                _set_cfg('mail', 'auto_pagesize', False)
+                _set_cfg('mail', 'pagesize', int(self.combo_pagesize.currentText()))
         except Exception as e:
             self.plugin.sdk.logger_error(f'保存邮箱设置失败: {e}')
         self.plugin.apply_settings()
@@ -2438,11 +2540,18 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     # ── 账号与客户端 ──
 
     def apply_settings(self):
-        """应用配置（重启检查定时器）"""
+        """应用配置（重启检查定时器，并同步已打开收件箱的每页封数）"""
         minutes = _get_poll_minutes()
         self._timer.stop()
         if minutes > 0:
             self._timer.start(minutes * 60 * 1000)
+        dlg = getattr(self, '_inbox_dlg', None)
+        if dlg is not None:
+            try:
+                if not dlg._closed and dlg.isVisible():
+                    dlg.reload()
+            except RuntimeError:
+                pass
 
     def get_current_account(self) -> dict:
         """读取主程序当前校园网账号（{'name':xxx,'pwd':xxx}）"""

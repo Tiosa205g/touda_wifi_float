@@ -217,6 +217,32 @@ def install_row_hover(view, hover_color: Optional[QColor] = None) -> RowHoverTra
     return RowHoverTracker(view, hover_color)
 
 
+def calc_table_pagesize(
+    table,
+    min_rows: int = 5,
+    max_rows: int = 100,
+    fallback: int = 20,
+) -> int:
+    """根据表格当前可视高度与行高计算恰好铺满一页的条数（无多余空白且不溢出滚动条）"""
+    try:
+        row_h = max(int(table.verticalHeader().defaultSectionSize()), 1)
+        vp = table.viewport()
+        vp_h = int(vp.height()) if vp is not None else 0
+        if vp_h <= 0:
+            header = table.horizontalHeader()
+            header_h = (
+                int(header.height() or header.sizeHint().height())
+                if header is not None else 0
+            )
+            frame = int(table.frameWidth()) * 2
+            vp_h = int(table.height()) - header_h - frame
+        if vp_h < row_h:
+            return max(min_rows, min(max_rows, int(fallback)))
+        return max(min_rows, min(max_rows, vp_h // row_h))
+    except Exception:
+        return max(min_rows, min(max_rows, int(fallback)))
+
+
 class RowHoverStyler(QObject):
     """普通 QWidget 行的整行悬停（附件行这类非 item 视图用）
 

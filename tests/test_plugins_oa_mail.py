@@ -560,3 +560,203 @@ def test_run_bg_never_drops_fast_callbacks(qapp):
     assert sum(1 for r in results if isinstance(r, RuntimeError)) == total // 2
 
 
+def test_oa_viewer_auto_pagesize_follows_window_resize_and_keeps_anchor(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        oa_cfg = Path(td) / "oa.toml"
+        # 模拟旧版配置：已存 pagesize = 20 但无 auto_pagesize 键，仍应默认启用随窗口自适应
+        oa_cfg.write_text("[notice]\npagesize = 20\n", encoding="utf-8")
+
+        fetch_calls = []
+
+        def fake_run_bg(job, name, callback, **kwargs):
+            res = job()
+            callback(res)
+
+        def fake_fetch_page(page, fwdw, pagesize):
+            fetch_calls.append((page, fwdw, pagesize))
+            total = 200
+            start = (page - 1) * pagesize
+            rows = [
+                {
+                    "docid": 50000 - (start + i),
+                    "title": f"通知 {start + i}",
+                    "dept": "教务处",
+                    "date": "2026-12-09",
+                }
+                for i in range(min(pagesize, max(0, total - start)))
+            ]
+            return {
+                "rows": rows,
+                "total_count": total,
+                "total_pages": max(1, (total + pagesize - 1) // pagesize),
+                "depts": [],
+            }
+
+        fake_oa = MagicMock()
+        fake_oa.client = MagicMock()
+        fake_oa.client.fetch_page.side_effect = fake_fetch_page
+
+        with patch.object(oa_mod, "PLUGIN_CFG", oa_cfg), patch.object(
+            oa_mod, "run_bg", fake_run_bg
+        ):
+            dlg = oa_mod.NoticeViewerDialog(fake_oa)
+            # show 前尚未发起请求，避免按未布局高度重复拉取
+            assert fetch_calls == []
+
+            dlg.resize(820, 620)
+            dlg.show()
+            qapp.processEvents()
+            assert len(fetch_calls) == 1
+            ps_small = fetch_calls[0][2]
+            assert ps_small == oa_mod.calc_table_pagesize(dlg.table)
+            assert dlg.table.rowCount() == ps_small
+
+            # 选中第 3 条通知并拉高窗口：应自动按新高度重拉且保持当前选中项
+            dlg.table.selectRow(2)
+            kept_docid = dlg._selected_docid()
+            dlg.resize(820, 980)
+            qapp.processEvents()
+            dlg._resize_timer.stop()
+            dlg._on_resize_settled()
+            qapp.processEvents()
+
+            assert len(fetch_calls) == 2
+            ps_large = fetch_calls[1][2]
+            assert ps_large > ps_small
+            assert dlg.table.rowCount() == ps_large
+            assert dlg._selected_docid() == kept_docid
+
+            # 仅调整宽度（高度不变）不应触发额外请求
+            dlg.resize(1020, 980)
+            qapp.processEvents()
+            dlg._resize_timer.stop()
+            dlg._on_resize_settled()
+            assert len(fetch_calls) == 2
+
+            # 翻到第 2 页后缩小窗口：页码应按首条索引平滑重算，不跳回第 1 页也不越界
+            dlg.goto(2)
+            qapp.processEvents()
+            assert len(fetch_calls) == 3
+            expected_first = ps_large
+            dlg.resize(820, 560)
+            qapp.processEvents()
+            dlg._resize_timer.stop()
+            dlg._on_resize_settled()
+            qapp.processEvents()
+
+            assert len(fetch_calls) == 4
+            page_after, _, ps_shrunk = fetch_calls[3]
+            assert ps_shrunk < ps_large
+            assert page_after == expected_first // ps_shrunk + 1
+
+            # 设置页默认选中「自动（随窗口）」，切为固定条数后不再随缩放重载
+            sdlg = oa_mod.SettingDialog(fake_oa)
+            assert sdlg.combo_pagesize.currentIndex() == 0
+            sdlg.combo_pagesize.setCurrentIndex(sdlg.combo_pagesize.findText("50"))
+            sdlg._save()
+            sdlg.close()
+            assert oa_mod._is_auto_pagesize() is False
+            assert oa_mod._get_pagesize() == 50
+
+            count_before = len(fetch_calls)
+            dlg.resize(820, 920)
+            qapp.processEvents()
+            dlg._on_resize_settled()
+            assert len(fetch_calls) == count_before
+
+            dlg.close()
+
+
+def test_mail_inbox_auto_pagesize_follows_window_resize_and_preserves_reading_item(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        mail_cfg = Path(td) / "mail.toml"
+        mail_cfg.write_text("[mail]\npagesize = 20\n", encoding="utf-8")
+
+        list_calls = []
+
+        def fake_run_bg(job, name, callback, **kwargs):
+            if name == "mail_list":
+                callback(job())
+
+        def fake_list_messages(page, pagesize, folder="inbox", search=""):
+            list_calls.append((page, pagesize, folder, search))
+            total = 120
+            start = (page - 1) * pagesize
+            items = [
+                {
+                    "uid": f"m{start + i}",
+                    "subject": f"邮件主题 {start + i}",
+                    "from": f"user{i}@stu.edu.cn",
+                    "to": "me@stu.edu.cn",
+                    "date": "2026-12-09 10:00",
+                    "seen": True,
+                    "has_attachments": False,
+                }
+                for i in range(min(pagesize, max(0, total - start)))
+            ]
+            return {
+                "items": items,
+                "page": page,
+                "total_pages": max(1, (total + pagesize - 1) // pagesize),
+                "total": total,
+                "unseen": 0,
+                "folder": folder,
+                "search": search,
+            }
+
+        fake_client = MagicMock()
+        fake_client.list_messages.side_effect = fake_list_messages
+        fake_mail = MagicMock()
+        fake_mail.make_client.return_value = fake_client
+
+        with patch.object(mail_mod, "PLUGIN_CFG", mail_cfg), patch.object(
+            mail_mod, "run_bg", fake_run_bg
+        ):
+            dlg = mail_mod.InboxDialog(fake_mail)
+            assert list_calls == []
+
+            dlg.resize(1100, 620)
+            dlg.show()
+            qapp.processEvents()
+            assert len(list_calls) == 1
+            ps_small = list_calls[0][1]
+            assert ps_small == mail_mod.calc_table_pagesize(dlg.table)
+            assert dlg.table.rowCount() == ps_small
+
+            # 选中第 4 封邮件后放大窗口：重载后应继续高亮该邮件，不重新拉正文也不跳回第 1 行
+            dlg.table.selectRow(3)
+            assert dlg._selected_uid() == "m3"
+            with patch.object(dlg, "_open_uid") as mock_open:
+                dlg.resize(1100, 960)
+                qapp.processEvents()
+                dlg._resize_timer.stop()
+                dlg._on_resize_settled()
+                qapp.processEvents()
+
+            assert len(list_calls) == 2
+            ps_large = list_calls[1][1]
+            assert ps_large > ps_small
+            assert dlg.table.rowCount() == ps_large
+            assert dlg._selected_uid() == "m3"
+            mock_open.assert_not_called()
+
+            # 仅改宽度不触发重载
+            dlg.resize(1280, 960)
+            qapp.processEvents()
+            dlg._resize_timer.stop()
+            dlg._on_resize_settled()
+            assert len(list_calls) == 2
+
+            # 设置页默认「自动（随窗口）」，可切换固定封数
+            sdlg = mail_mod.MailSettingDialog(fake_mail)
+            assert sdlg.combo_pagesize.currentIndex() == 0
+            sdlg.combo_pagesize.setCurrentIndex(sdlg.combo_pagesize.findText("10"))
+            sdlg._save()
+            sdlg.close()
+            assert mail_mod._is_auto_pagesize() is False
+            assert mail_mod._get_pagesize() == 10
+
+            dlg.close()
+
+
+
