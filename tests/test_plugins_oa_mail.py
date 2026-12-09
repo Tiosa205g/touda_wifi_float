@@ -759,4 +759,331 @@ def test_mail_inbox_auto_pagesize_follows_window_resize_and_preserves_reading_it
             dlg.close()
 
 
+def test_oa_match_notice_rows_multi_keyword_and_date_span():
+    rows = [
+        {"docid": 50001, "title": "关于2026年寒假放假安排的通知", "dept": "党政办公室", "date": "2026-12-09"},
+        {"docid": 49500, "title": "2026年秋季奖学金评审公示", "dept": "学生处", "date": "2026-10-15"},
+        {"docid": 48200, "title": "关于CET四六级考试报名的通知", "dept": "教务处", "date": "2026-06-08"},
+    ]
+    # 跨字段空格多关键词 AND 匹配 + 大小写不敏感 + docid 匹配
+    assert [r["docid"] for r in oa_mod._match_notice_rows(rows, "学生处 奖学金")] == [49500]
+    assert [r["docid"] for r in oa_mod._match_notice_rows(rows, "cet 教务处")] == [48200]
+    assert [r["docid"] for r in oa_mod._match_notice_rows(rows, "48200")] == [48200]
+    assert oa_mod._match_notice_rows(rows, "教务处 奖学金") == []
+    assert oa_mod._rows_date_span(rows) == "2026-06-08 ~ 2026-12-09"
+    assert oa_mod._rows_date_span([rows[0]]) == "2026-12-09"
+
+
+def test_oa_cross_page_search_cache_expand_pagination_and_mark_read(qapp):
+    from collections import OrderedDict
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLineEdit, QWidget
+    from qfluentwidgets import ComboBox
+
+    with tempfile.TemporaryDirectory() as td:
+        oa_cfg = Path(td) / "oa.toml"
+        # 构造 4500 条历史通知，跨页搜索目标分布在第 1800 条、第 2600 条等远超第 1 页的位置
+        all_rows = []
+        for i in range(4500):
+            docid = 60000 - i
+            dept = "教务处" if i % 3 == 0 else "学生处"
+            if i in (5, 1800, 1805, 1810, 1815, 1820, 1825, 1830, 1835, 1840, 1845, 1850, 1855, 1860, 1865, 1870, 1875, 1880, 1885, 1890, 1895):
+                title = f"奖学金专项通知 #{i}"
+            elif i == 2600:
+                title = "更早年度奖学金补充通知"
+            else:
+                title = f"日常公告 #{i}"
+            day = f"2026-{12 - min(i // 400, 11):02d}-{(28 - (i % 28)):02d}"
+            all_rows.append({"docid": docid, "title": title, "dept": dept, "date": day})
+
+        dept_rows = [r for r in all_rows if r["dept"] == "教务处"]
+        fetch_calls = []
+
+        def fake_run_bg(job, name, callback, **kwargs):
+            callback(job())
+
+        def fake_fetch_page(page, fwdw, pagesize):
+            fetch_calls.append((page, fwdw, pagesize))
+            src = dept_rows if fwdw == "10" else all_rows
+            start = (page - 1) * pagesize
+            chunk = src[start:start + pagesize]
+            return {
+                "rows": chunk,
+                "total_count": len(src),
+                "total_pages": max(1, (len(src) + pagesize - 1) // pagesize),
+                "depts": [("-1", "全部"), ("10", "教务处")],
+            }
+
+        fake_oa = MagicMock()
+        fake_oa.client = MagicMock()
+        fake_oa.client.fetch_page.side_effect = fake_fetch_page
+        fake_oa._search_cache = OrderedDict()
+
+        with patch.object(oa_mod, "PLUGIN_CFG", oa_cfg), patch.object(
+            oa_mod, "run_bg", fake_run_bg
+        ):
+            dlg = oa_mod.NoticeViewerDialog(fake_oa)
+            dlg.resize(820, 620)
+            dlg.show()
+            qapp.processEvents()
+            assert len(fetch_calls) == 1  # 初始加载第 1 页
+
+            # 1) 输入「奖学金」触发跨页搜索（默认近 2000 条 = 2 批 × 1000）
+            dlg.edit_filter.setText("奖学金")
+            dlg._on_search_trigger()
+            qapp.processEvents()
+
+            assert dlg.search_bar.isVisible() is True
+            assert dlg.btn_expand.isVisible() is True
+            assert dlg.btn_stop.isVisible() is False
+            # 命中 21 条（含第 1800..1895 条），不含第 2600 条
+            assert len(dlg._search_matches) == 21
+            assert any(r["docid"] == 60000 - 1800 for r in dlg._search_matches)
+            assert not any(r["docid"] == 60000 - 2600 for r in dlg._search_matches)
+            search_calls_after_first = len(fetch_calls)
+            assert search_calls_after_first == 3  # 1 初始页 + 2 批搜索
+
+            # 2) 搜索结果内本地翻页（第 2 页）与改查同一缓存内其他词均不应触发网络请求
+            assert dlg.btn_next.isEnabled() is True
+            dlg.goto(2)
+            qapp.processEvents()
+            assert dlg._search_page == 2
+            assert len(fetch_calls) == search_calls_after_first
+
+            dlg.edit_filter.setText("教务处 奖学金")
+            qapp.processEvents()
+            assert len(fetch_calls) == search_calls_after_first
+            assert all(r["dept"] == "教务处" for r in dlg._search_matches)
+
+            # 3) 点「搜更早 +2000」扩展到 4000 条，命中第 2600 条
+            dlg.edit_filter.setText("奖学金")
+            qapp.processEvents()
+            dlg._on_expand_search()
+            qapp.processEvents()
+            assert len(dlg._search_matches) == 22
+            assert any(r["docid"] == 60000 - 2600 for r in dlg._search_matches)
+            assert len(fetch_calls) == search_calls_after_first + 2  # 第 3、4 批
+
+            # 4) 窗口最小尺寸（640x460）下展开搜索控制条不得裁剪或挤压控件
+            dlg.resize(dlg.minimumWidth(), dlg.minimumHeight())
+            qapp.processEvents()
+            outer_r = dlg._outer.rect()
+            for w in dlg._outer.findChildren(QWidget):
+                if not w.isVisible() or w is dlg._outer:
+                    continue
+                if isinstance(w, (QAbstractButton, QComboBox, QLineEdit)):
+                    pos = w.mapTo(dlg._outer, w.rect().topLeft())
+                    br = w.mapTo(dlg._outer, w.rect().bottomRight())
+                    assert pos.x() >= -1 and pos.y() >= -1
+                    assert br.x() <= outer_r.right() + 1 and br.y() <= outer_r.bottom() + 1
+                    if isinstance(w, QAbstractButton) and not isinstance(w, ComboBox):
+                        assert w.width() >= w.minimumSizeHint().width() - 2
+
+            # 5) 搜索模式下「全部标为已读」只标中命中的未读，不推进水位误标其他未读通知
+            oa_mod._set_watermark(60000 - 10)  # docid 59991..60000 为未读，其中仅 i=5 (59995) 命中「奖学金」
+            dlg._watermark = 60000 - 10
+            dlg.mark_read()
+            assert oa_mod._get_watermark() == 60000 - 10  # 水位未推进
+            assert oa_mod._is_read(60000 - 5) is True     # 命中的未读已标已读
+            assert oa_mod._is_read(60000 - 1) is False    # 未命中的其他新通知仍为未读
+
+            # 6) 切换发布单位「教务处」：搜索该单位历史（1500 条 < 2000，2 批即搜完 exhausted=True）
+            dlg.combo_dept.setCurrentIndex(1)
+            qapp.processEvents()
+            assert dlg._fwdw == "10"
+            assert dlg.btn_expand.isVisible() is False  # 已搜完全部，自动隐藏「搜更早」
+            assert all(r["dept"] == "教务处" for r in dlg._search_matches)
+
+            # 7) 清空搜索词后自动退出搜索模式，并重载当前单位第 1 页
+            calls_before_clear = len(fetch_calls)
+            dlg.edit_filter.clear()
+            qapp.processEvents()
+            assert dlg.search_bar.isVisible() is False
+            assert len(fetch_calls) == calls_before_clear + 1
+            assert fetch_calls[-1][1] == "10"
+
+            dlg.close()
+
+            # 8) 重新打开对话框复用 Plugin._search_cache：搜「全部」近 2000 条 0 次额外搜索请求
+            dlg2 = oa_mod.NoticeViewerDialog(fake_oa)
+            dlg2.show()
+            qapp.processEvents()
+            calls_before_reopen_search = len(fetch_calls)
+            dlg2.edit_filter.setText("更早年度奖学金")
+            dlg2._on_search_trigger()
+            qapp.processEvents()
+            assert len(fetch_calls) == calls_before_reopen_search  # 完全命中共享缓存
+            assert [r["docid"] for r in dlg2._search_matches] == [60000 - 2600]
+
+            # 9) 切换为「仅当前页」后持久化设置且仅过滤当前页
+            cur_page_idx = [v for v, _ in oa_mod.SEARCH_SCOPES].index(-1)
+            dlg2.combo_scope.setCurrentIndex(cur_page_idx)
+            qapp.processEvents()
+            assert oa_mod._get_search_scope() == -1
+            assert dlg2.table.rowCount() == 0  # 第 2600 条不在第 1 页内
+            dlg2.close()
+
+
+def test_oa_cross_page_search_stop_mid_scan_keeps_partial_results(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        oa_cfg = Path(td) / "oa.toml"
+        pending_jobs = []
+
+        def queued_run_bg(job, name, callback, **kwargs):
+            if name == "oa_notice":
+                callback(job())
+            else:
+                pending_jobs.append((job, callback))
+
+        def fake_fetch_page(page, fwdw, pagesize):
+            start = (page - 1) * pagesize
+            rows = [
+                {
+                    "docid": 80000 - (start + i),
+                    "title": f"目标通知 {start + i}" if (start + i) in (500, 1500) else f"普通 {start + i}",
+                    "dept": "教务处",
+                    "date": "2026-11-01",
+                }
+                for i in range(pagesize)
+            ]
+            return {
+                "rows": rows,
+                "total_count": 10000,
+                "total_pages": max(1, 10000 // pagesize),
+                "depts": [],
+            }
+
+        fake_oa = MagicMock()
+        fake_oa.client = MagicMock()
+        fake_oa.client.fetch_page.side_effect = fake_fetch_page
+
+        with patch.object(oa_mod, "PLUGIN_CFG", oa_cfg), patch.object(
+            oa_mod, "run_bg", queued_run_bg
+        ):
+            dlg = oa_mod.NoticeViewerDialog(fake_oa)
+            dlg.show()
+            qapp.processEvents()
+
+            dlg.edit_filter.setText("目标通知")
+            dlg._on_search_trigger()
+            qapp.processEvents()
+            assert dlg._searching is True
+            assert dlg.btn_stop.isVisible() is True
+            assert len(pending_jobs) == 1
+
+            # 第 1 批返回（1000 条），命中第 500 条，同时排队第 2 批
+            job1, cb1 = pending_jobs.pop(0)
+            cb1(job1())
+            qapp.processEvents()
+            assert dlg._searching is True
+            assert [r["docid"] for r in dlg._search_matches] == [80000 - 500]
+            assert len(pending_jobs) == 1
+
+            # 用户点击「停止」：保留已命中结果，后续滞后回调不再推进搜索
+            dlg._on_stop_search()
+            qapp.processEvents()
+            assert dlg._searching is False
+            assert dlg.btn_stop.isVisible() is False
+            assert dlg.btn_expand.isVisible() is True
+            assert [r["docid"] for r in dlg._search_matches] == [80000 - 500]
+            assert "已暂停搜索" in dlg.status_label.text()
+
+            # 第 2 批晚到回调不应重新启动搜索或打断暂停态
+            job2, cb2 = pending_jobs.pop(0)
+            cb2(job2())
+            qapp.processEvents()
+            assert dlg._searching is False
+            assert len(pending_jobs) == 0
+            dlg.close()
+
+
+def test_oa_resize_during_search_then_clear_syncs_browse_row_count(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        oa_cfg = Path(td) / "oa.toml"
+        fetch_calls = []
+
+        def fake_run_bg(job, name, callback, **kwargs):
+            callback(job())
+
+        def fake_fetch_page(page, fwdw, pagesize):
+            fetch_calls.append((page, fwdw, pagesize))
+            total = 2500
+            start = (page - 1) * pagesize
+            rows = [
+                {
+                    "docid": 90000 - (start + i),
+                    "title": f"奖学金通知 {start + i}" if (start + i) % 5 == 0 else f"公告 {start + i}",
+                    "dept": "教务处",
+                    "date": "2026-12-09",
+                }
+                for i in range(min(pagesize, max(0, total - start)))
+            ]
+            return {
+                "rows": rows,
+                "total_count": total,
+                "total_pages": max(1, (total + pagesize - 1) // pagesize),
+                "depts": [],
+            }
+
+        fake_oa = MagicMock()
+        fake_oa.client = MagicMock()
+        fake_oa.client.fetch_page.side_effect = fake_fetch_page
+
+        with patch.object(oa_mod, "PLUGIN_CFG", oa_cfg), patch.object(
+            oa_mod, "run_bg", fake_run_bg
+        ):
+            dlg = oa_mod.NoticeViewerDialog(fake_oa)
+            dlg.resize(820, 620)
+            dlg.show()
+            qapp.processEvents()
+
+            ps_small = dlg.table.rowCount()
+            assert ps_small == oa_mod.calc_table_pagesize(dlg.table)
+
+            # 1) 未改变窗口大小：搜索后清空关键词，条数保持原样且不触发额外常规分页请求
+            dlg.edit_filter.setText("奖学金")
+            dlg._on_search_trigger()
+            qapp.processEvents()
+            calls_before_clear = len(fetch_calls)
+            dlg.edit_filter.clear()
+            qapp.processEvents()
+            assert len(fetch_calls) == calls_before_clear
+            assert dlg.table.rowCount() == ps_small
+
+            # 2) 搜索期间拉高窗口，再清空关键词：常规列表条数必须同步为大窗口条数
+            dlg.edit_filter.setText("奖学金")
+            dlg._on_search_trigger()
+            qapp.processEvents()
+            dlg.resize(820, 980)
+            qapp.processEvents()
+            dlg._resize_timer.stop()
+            dlg._on_resize_settled()
+            qapp.processEvents()
+
+            dlg.edit_filter.clear()
+            qapp.processEvents()
+            ps_large = oa_mod.calc_table_pagesize(dlg.table)
+            assert ps_large > ps_small
+            assert dlg.table.rowCount() == ps_large
+            assert dlg._pagesize == ps_large
+            assert dlg._browse_pagesize == ps_large
+
+            # 3) 搜索期间缩小窗口（甚至在防抖定时器未触发时立即清空关键词）：同样必须同步为小窗口条数
+            dlg.edit_filter.setText("奖学金")
+            dlg._on_search_trigger()
+            qapp.processEvents()
+            dlg.resize(820, 520)
+            qapp.processEvents()
+            dlg.edit_filter.clear()
+            qapp.processEvents()
+            ps_shrunk = oa_mod.calc_table_pagesize(dlg.table)
+            assert ps_shrunk < ps_large
+            assert dlg.table.rowCount() == ps_shrunk
+            assert dlg._pagesize == ps_shrunk
+            assert dlg._browse_pagesize == ps_shrunk
+
+            dlg.close()
+
+
+
+
 

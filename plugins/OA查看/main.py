@@ -71,6 +71,22 @@ DETAIL_CACHE_MAX = 20   # 通知详情内存缓存上限（含正文 HTML 与附
 ROUTE_CACHE_TTL = 300   # 首选访问通道记忆时长（秒）
 IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
+SEARCH_BATCH_SIZE = 1000    # 跨页搜索单批拉取条数（兼顾直连速度与 WebVPN 稳定性）
+SEARCH_EXPAND_STEP = 2000   # 「搜更早」每次扩展条数
+SEARCH_HEAD_SYNC_SIZE = 100 # 缓存过期时增量同步头部最新通知条数
+SEARCH_CACHE_TTL = 300      # 搜索索引缓存头同步冷却时长（秒）
+SEARCH_CACHE_MAX_DEPTS = 8  # 按发布单位缓存搜索索引的 LRU 上限
+SEARCH_DEBOUNCE_MS = 350    # 输入防抖毫秒数
+SEARCH_SCOPES = (
+    (2000, '近 2000 条'),
+    (5000, '近 5000 条'),
+    (10000, '近 10000 条'),
+    (0, '全部历史'),
+    (-1, '仅当前页'),
+)
+DEFAULT_SEARCH_SCOPE = 2000
+_VALID_SEARCH_SCOPES = {v for v, _ in SEARCH_SCOPES}
+
 # 行解析：标题(完整内容在 title 属性) + 发布单位 + 发布日期
 # 兼容 WebVPN 重写后的绝对 URL，只依赖 docid 还原详情链接
 _ROW_RE = re.compile(
@@ -212,6 +228,23 @@ def _get_poll_minutes() -> int:
         return DEFAULT_POLL_MINUTES
 
 
+def _get_search_scope() -> int:
+    try:
+        v = int(_get_cfg('notice', 'search_scope', DEFAULT_SEARCH_SCOPE))
+        return v if v in _VALID_SEARCH_SCOPES else DEFAULT_SEARCH_SCOPE
+    except Exception:
+        return DEFAULT_SEARCH_SCOPE
+
+
+def _set_search_scope(v: int):
+    try:
+        iv = int(v)
+        if iv in _VALID_SEARCH_SCOPES:
+            _set_cfg('notice', 'search_scope', iv)
+    except Exception:
+        pass
+
+
 def _get_win_size(key: str, default_w: int, default_h: int,
                   min_w: int = 400, min_h: int = 320) -> tuple[int, int]:
     try:
@@ -298,6 +331,33 @@ def _is_oa_url(url: str) -> bool:
     except Exception:
         return False
     return host == OA_HOST or host.startswith('oa-stu-edu-cn')
+
+
+def _match_notice_rows(rows: list[dict], query: str) -> list[dict]:
+    """按空格拆分多关键词（AND 匹配），同时检索标题、发布单位、日期与 docid"""
+    terms = [t for t in str(query or '').strip().lower().split() if t]
+    if not terms:
+        return list(rows)
+    matched = []
+    for r in rows:
+        haystack = (
+            f"{r.get('title', '')}\n"
+            f"{r.get('dept', '')}\n"
+            f"{r.get('date', '')}\n"
+            f"{r.get('docid', '')}"
+        ).lower()
+        if all(t in haystack for t in terms):
+            matched.append(r)
+    return matched
+
+
+def _rows_date_span(rows: list[dict]) -> str:
+    """返回通知列表覆盖的日期范围文本，如 '2026-06-07 ~ 2026-12-09'"""
+    dates = [str(r.get('date') or '').strip() for r in rows if r.get('date')]
+    if not dates:
+        return ''
+    lo, hi = min(dates), max(dates)
+    return lo if lo == hi else f'{lo} ~ {hi}'
 
 
 # =========================================================================
@@ -402,11 +462,13 @@ class OAClient:
             raise OAFetchError(f'WebVPN HTTP {r.status_code}')
         return r.content.decode('gbk', errors='replace')
 
-    def _post(self, data) -> str:
+    def _post(self, data, read_timeout: int | None = None) -> str:
+        rt_direct = int(read_timeout) if read_timeout else 10
+        rt_vpn = max(rt_direct + 5, 15) if read_timeout else 15
         route_map = {
-            'direct': ('直连', lambda: self._post_direct(data, False, (3, 10))),
-            'proxy': ('代理', lambda: self._post_direct(data, True, (3, 10))),
-            'webvpn': ('WebVPN', lambda: self._post_webvpn(data, (3, 15))),
+            'direct': ('直连', lambda: self._post_direct(data, False, (3, rt_direct))),
+            'proxy': ('代理', lambda: self._post_direct(data, True, (3, rt_direct))),
+            'webvpn': ('WebVPN', lambda: self._post_webvpn(data, (3, rt_vpn))),
         }
         errors = []
         for route in self._ordered_routes():
@@ -601,15 +663,17 @@ class OAClient:
 
     def fetch_page(self, page: int = 1, fwdw: str = '-1',
                    pagesize: int = DEFAULT_PAGESIZE) -> dict:
+        ps = int(pagesize)
         data = {
             'pageindex': max(int(page), 1),
-            'pagesize': int(pagesize),
+            'pagesize': ps,
             'totalcount': 0,
             'totalindex': 0,
             'keyword': '',
             'fwdw': str(fwdw),
         }
-        return self._parse_page(self._post(data))
+        read_timeout = 25 if ps >= 500 else None
+        return self._parse_page(self._post(data, read_timeout=read_timeout))
 
     @staticmethod
     def _strip_attachment_block(body_html: str) -> str:
@@ -693,23 +757,40 @@ class NoticeViewerDialog(FramelessDialog):
         self._total_pages = 1
         self._total_count = 0
         self._fwdw = '-1'
+        self._browse_fwdw = '-1'
         self._pagesize = _get_pagesize()
+        self._browse_pagesize = 0
         self._keep_docid: int | None = None
         self._depts = [('-1', '全部')]
         self._watermark = _get_watermark()
         self._all_rows: list[dict] = []
+
+        # 跨页搜索状态与本地回退缓存（正常运行时优先共享 Plugin._search_cache）
+        self._search_scope = _get_search_scope()
+        self._search_token = 0
+        self._searching = False
+        self._search_stopped = False
+        self._search_target = 0
+        self._search_page = 1
+        self._search_matches: list[dict] = []
+        self._local_search_cache: OrderedDict[str, dict] = OrderedDict()
 
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(200)
         self._resize_timer.timeout.connect(self._on_resize_settled)
 
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._on_search_debounce)
+
         self.setWindowTitle(PLUGIN_NAME)
         self._title_label.setText('汕大OA通知公告')
 
         bg, text, sec, border = _theme_colors()
 
-        # ── 工具行：发布单位筛选 + 页内筛选 + 刷新 ──
+        # ── 工具行：发布单位筛选 + 跨页搜索 + 刷新 ──
         bar = QWidget(self._outer)
         bar.setStyleSheet('background: transparent;')
         bl = QHBoxLayout(bar)
@@ -721,21 +802,69 @@ class NoticeViewerDialog(FramelessDialog):
         bl.addWidget(lbl)
 
         self.combo_dept = ComboBox(bar)
-        self.combo_dept.setFixedWidth(180)
+        self.combo_dept.setFixedWidth(168)
         self.combo_dept.currentIndexChanged.connect(self._on_dept_changed)
         bl.addWidget(self.combo_dept)
 
         self.edit_filter = LineEdit(bar)
-        self.edit_filter.setPlaceholderText('筛选当前页标题或单位…')
+        self.edit_filter.setPlaceholderText('搜索标题 / 单位 / 日期（支持空格多词，默认跨页搜近 2000 条）…')
         self.edit_filter.setClearButtonEnabled(True)
-        self.edit_filter.textChanged.connect(self._apply_filter)
+        self.edit_filter.returnPressed.connect(self._on_search_trigger)
+        self.edit_filter.textChanged.connect(self._on_filter_text_changed)
         bl.addWidget(self.edit_filter, 1)
+
+        self.btn_search = ToolButton(FIF.SEARCH, bar)
+        self.btn_search.setToolTip('立即跨页搜索（回车）')
+        self.btn_search.clicked.connect(lambda *_: self._on_search_trigger())
+        bl.addWidget(self.btn_search)
 
         self.btn_refresh = ToolButton(FIF.SYNC, bar)
         self.btn_refresh.setToolTip('刷新 (F5)')
         self.btn_refresh.clicked.connect(lambda *_: self.reload())
         bl.addWidget(self.btn_refresh)
         self.add_content(bar, 0)
+
+        # ── 搜索范围与进度控制条（输入关键词时自动展开，不占常规浏览空间） ──
+        self.search_bar = QWidget(self._outer)
+        self.search_bar.setStyleSheet('background: transparent;')
+        sbl = QHBoxLayout(self.search_bar)
+        sbl.setContentsMargins(0, 0, 0, 0)
+        sbl.setSpacing(8)
+
+        lbl_scope = CaptionLabel('搜索范围:', self.search_bar)
+        lbl_scope.setStyleSheet(f'color: {sec}; background: transparent;')
+        sbl.addWidget(lbl_scope)
+
+        self.combo_scope = ComboBox(self.search_bar)
+        self.combo_scope.setFixedWidth(128)
+        scope_idx = 0
+        for i, (val, label) in enumerate(SEARCH_SCOPES):
+            self.combo_scope.addItem(label)
+            if val == self._search_scope:
+                scope_idx = i
+        self.combo_scope.setCurrentIndex(scope_idx)
+        self.combo_scope.currentIndexChanged.connect(self._on_scope_changed)
+        sbl.addWidget(self.combo_scope)
+
+        self.btn_expand = PushButton(FIF.HISTORY, f'搜更早 +{SEARCH_EXPAND_STEP}', self.search_bar)
+        self.btn_expand.setToolTip('继续向更早的历史通知扩展搜索范围')
+        self.btn_expand.clicked.connect(lambda *_: self._on_expand_search())
+        self.btn_expand.setVisible(False)
+        sbl.addWidget(self.btn_expand)
+
+        self.btn_stop = PushButton(FIF.CANCEL, '停止', self.search_bar)
+        self.btn_stop.setToolTip('停止继续拉取，保留当前已命中的搜索结果')
+        self.btn_stop.clicked.connect(lambda *_: self._on_stop_search())
+        self.btn_stop.setVisible(False)
+        sbl.addWidget(self.btn_stop)
+
+        self.lbl_coverage = CaptionLabel('', self.search_bar)
+        self.lbl_coverage.setStyleSheet(f'color: {sec}; background: transparent;')
+        self.lbl_coverage.setMinimumWidth(0)
+        sbl.addWidget(self.lbl_coverage, 1)
+
+        self.search_bar.setVisible(False)
+        self.add_content(self.search_bar, 0)
 
         # ── 表格 ──
         self.table = QTableWidget(0, 3, self._outer)
@@ -761,9 +890,9 @@ class NoticeViewerDialog(FramelessDialog):
 
         # ── 按钮行 ──
         self.btn_prev = PushButton(FIF.UP, '上一页', self._outer)
-        self.btn_prev.clicked.connect(lambda *_: self.goto(self._page - 1))
+        self.btn_prev.clicked.connect(lambda *_: self.goto(self._current_page() - 1))
         self.btn_next = PushButton(FIF.DOWN, '下一页', self._outer)
-        self.btn_next.clicked.connect(lambda *_: self.goto(self._page + 1))
+        self.btn_next.clicked.connect(lambda *_: self.goto(self._current_page() + 1))
         self.btn_read = PushButton(FIF.ACCEPT, '全部标为已读', self._outer)
         self.btn_read.clicked.connect(lambda *_: self.mark_read())
         self.btn_open = PrimaryPushButton(FIF.LINK, '打开详情', self._outer)
@@ -841,6 +970,9 @@ class NoticeViewerDialog(FramelessDialog):
             return
         self._closed = True
         self._resize_timer.stop()
+        self._search_timer.stop()
+        self._search_token += 1
+        self._searching = False
         self._persist_geometry()
 
     def reject(self):
@@ -898,6 +1030,14 @@ class NoticeViewerDialog(FramelessDialog):
         old_ps = self._pagesize
         if new_ps == old_ps:
             return
+        if self._is_cross_page_search():
+            first_idx = max(0, (self._search_page - 1) * old_ps)
+            self._pagesize = new_ps
+            total_pages = self._search_total_pages()
+            self._search_page = min(first_idx // new_ps + 1, total_pages)
+            self._keep_docid = self._selected_docid()
+            self._render_search_results()
+            return
         if (
             self._page == 1
             and self._total_count > 0
@@ -921,12 +1061,20 @@ class NoticeViewerDialog(FramelessDialog):
     def reload(self):
         self._resize_timer.stop()
         new_ps = self._calc_pagesize()
-        if new_ps != self._pagesize and self._total_count > 0:
-            self._total_pages = max(1, (self._total_count + new_ps - 1) // new_ps)
         self._pagesize = new_ps
+        if self._is_cross_page_search():
+            self._start_search(force_sync=True, reset_page=False)
+            return
+        if self._browse_pagesize and new_ps != self._browse_pagesize and self._total_count > 0:
+            self._total_pages = max(1, (self._total_count + new_ps - 1) // new_ps)
         self.goto(self._page)
 
     def goto(self, page: int):
+        if self._is_cross_page_search():
+            total_pages = self._search_total_pages()
+            self._search_page = max(1, min(int(page), total_pages))
+            self._render_search_results()
+            return
         page = max(int(page), 1)
         if self._total_pages and page > self._total_pages:
             page = self._total_pages
@@ -947,23 +1095,41 @@ class NoticeViewerDialog(FramelessDialog):
         def job():
             return plugin.client.fetch_page(page, fwdw, pagesize)
 
-        run_bg(job, 'oa_notice', self._on_loaded, log_level=None)
+        run_bg(
+            job,
+            'oa_notice',
+            lambda res, _f=fwdw, _ps=pagesize: self._on_loaded(res, _f, _ps),
+            log_level=None,
+        )
 
-    def _on_loaded(self, result):
+    def _on_loaded(self, result, loaded_fwdw: str | None = None,
+                   loaded_pagesize: int | None = None):
         if self._closed:
             return
         self._loading = False
 
         if isinstance(result, Exception):
             self._keep_docid = None
-            self._set_paging_enabled(True)
-            self._set_status(f'加载失败: {result}')
+            if not self._is_cross_page_search():
+                self._set_paging_enabled(True)
+                self._set_status(f'加载失败: {result}')
             return
 
+        fwdw_key = str(self._fwdw if loaded_fwdw is None else loaded_fwdw)
         rows = result.get('rows', [])
         self._all_rows = list(rows)
+        self._browse_fwdw = fwdw_key
+        self._browse_pagesize = int(
+            self._pagesize if loaded_pagesize is None else loaded_pagesize
+        )
         self._total_pages = max(int(result.get('total_pages') or 1), 1)
         self._total_count = int(result.get('total_count') or 0)
+
+        # 若该单位已有搜索缓存且当前拉的是第 1 页，顺手将最新通知并入缓存头部
+        if self._requested_page == 1 and rows:
+            entry = self._get_cache_entry(fwdw_key, create=False)
+            if entry is not None and entry['rows']:
+                self._merge_head_rows(entry, rows, self._total_count, allow_reset=False)
 
         # 发布单位下拉：保留当前选择
         depts = result.get('depts') or []
@@ -978,30 +1144,511 @@ class NoticeViewerDialog(FramelessDialog):
             _set_watermark(self._watermark)
 
         self._page = self._requested_page
-        self._apply_filter()
-        self._set_paging_enabled(True)
+        if not self._is_cross_page_search():
+            self._apply_filter()
+            self._set_paging_enabled(True)
 
         # 若在第 1 页「全部」视图，同步菜单中的新通知计数
-        if self._page == 1 and self._fwdw == '-1':
+        if self._page == 1 and fwdw_key == '-1':
             self._sync_unread_badge()
 
         # 处理加载期间积累的翻页/筛选请求
         pending = self._pending_goto
         self._pending_goto = None
-        if pending:
+        if pending and not self._is_cross_page_search():
             self._fwdw = pending[1]
             self.goto(pending[0])
 
-    def _filtered_rows(self) -> list[dict]:
-        kw = self.edit_filter.text().strip().lower()
+    # ── 跨页搜索与缓存 ──
+
+    def _is_cross_page_search(self) -> bool:
+        return bool(self.edit_filter.text().strip()) and self._search_scope != -1
+
+    def _current_page(self) -> int:
+        return self._search_page if self._is_cross_page_search() else self._page
+
+    def _search_total_pages(self) -> int:
+        ps = max(int(self._pagesize or DEFAULT_PAGESIZE), 1)
+        return max(1, (len(self._search_matches) + ps - 1) // ps)
+
+    def _search_cache(self) -> OrderedDict:
+        cache = getattr(self.plugin, '_search_cache', None)
+        if isinstance(cache, OrderedDict):
+            return cache
+        return self._local_search_cache
+
+    def _get_cache_entry(self, fwdw: str, create: bool = False) -> dict | None:
+        cache = self._search_cache()
+        key = str(fwdw)
+        entry = cache.get(key)
+        if entry is not None:
+            cache.move_to_end(key)
+            return entry
+        if not create:
+            return None
+        entry = {
+            'rows': [],
+            'docids': set(),
+            'next_page': 1,
+            'total_count': 0,
+            'exhausted': False,
+            'synced_ts': 0.0,
+        }
+        cache[key] = entry
+        cache.move_to_end(key)
+        while len(cache) > SEARCH_CACHE_MAX_DEPTS:
+            cache.popitem(last=False)
+        return entry
+
+    @staticmethod
+    def _merge_head_rows(entry: dict, rows: list[dict], total_count: int,
+                         allow_reset: bool = True) -> bool:
+        """将头部最新通知合并进缓存；若全部未命中（说明新增超过同步批大小），重置缓存重拉"""
+        if not entry['rows']:
+            return False
+        new_rows = [r for r in rows if int(r['docid']) not in entry['docids']]
+        if (
+            allow_reset
+            and len(rows) >= SEARCH_HEAD_SYNC_SIZE
+            and len(new_rows) == len(rows)
+        ):
+            entry['rows'].clear()
+            entry['docids'].clear()
+            entry['next_page'] = 1
+            entry['exhausted'] = False
+            entry['synced_ts'] = 0.0
+            entry['total_count'] = max(entry['total_count'], int(total_count or 0))
+            return True
+        if new_rows:
+            entry['rows'] = new_rows + entry['rows']
+            for r in new_rows:
+                entry['docids'].add(int(r['docid']))
+        entry['total_count'] = max(entry['total_count'], int(total_count or 0))
+        entry['synced_ts'] = time.monotonic()
+        return False
+
+    @staticmethod
+    def _append_batch_rows(entry: dict, result: dict, requested_page: int):
+        rows = result.get('rows') or []
+        total_count = int(result.get('total_count') or 0)
+        total_pages = max(int(result.get('total_pages') or 1), 1)
+        if requested_page == 1 and not entry['rows']:
+            entry['synced_ts'] = time.monotonic()
+        for r in rows:
+            did = int(r['docid'])
+            if did not in entry['docids']:
+                entry['docids'].add(did)
+                entry['rows'].append(r)
+        entry['next_page'] = max(int(entry['next_page']), int(requested_page) + 1)
+        entry['total_count'] = max(int(entry['total_count']), total_count)
+        if (
+            not rows
+            or len(rows) < SEARCH_BATCH_SIZE
+            or (entry['total_count'] > 0 and len(entry['rows']) >= entry['total_count'])
+            or entry['next_page'] > total_pages
+        ):
+            entry['exhausted'] = True
+
+    def _set_search_bar_visible(self, visible: bool):
+        visible = bool(visible)
+        if self.search_bar.isVisible() == visible:
+            return
+        self.search_bar.setVisible(visible)
+        for lay in (
+            getattr(self, '_content_layout', None),
+            getattr(self, '_outerLayout', None),
+            self.layout(),
+        ):
+            if lay is not None:
+                lay.activate()
+
+    def _restore_browse_view(self):
+        """退出跨页搜索（或切回仅当前页）时同步常规列表条数与当前窗口高度"""
+        self._resize_timer.stop()
+        cur_ps = self._calc_pagesize()
+        need_reload = False
+
+        if self._browse_fwdw != self._fwdw:
+            self._page = 1
+            self._pagesize = cur_ps
+            need_reload = True
+        elif self._browse_pagesize == 0:
+            self._pagesize = cur_ps
+            need_reload = not self._loading
+        elif self._browse_pagesize != cur_ps:
+            old_ps = self._browse_pagesize
+            if (
+                self._page == 1
+                and self._total_count > 0
+                and len(self._all_rows) >= self._total_count
+                and self._total_count <= min(old_ps, cur_ps)
+            ):
+                self._pagesize = cur_ps
+                self._browse_pagesize = cur_ps
+                self._total_pages = 1
+            else:
+                first_idx = max(0, (self._page - 1) * old_ps)
+                new_page = first_idx // cur_ps + 1
+                self._pagesize = cur_ps
+                if self._total_count > 0:
+                    self._total_pages = max(1, (self._total_count + cur_ps - 1) // cur_ps)
+                    new_page = min(new_page, self._total_pages)
+                else:
+                    self._total_pages = max(self._total_pages, new_page)
+                self._page = new_page
+                need_reload = True
+        else:
+            self._pagesize = cur_ps
+
+        if need_reload:
+            self.goto(self._page)
+        else:
+            self._apply_filter()
+            self._set_paging_enabled(not self._loading)
+
+    def _on_filter_text_changed(self, text: str):
+        kw = text.strip()
         if not kw:
-            return self._all_rows
-        return [
-            r for r in self._all_rows
-            if kw in str(r.get('title', '')).lower()
-            or kw in str(r.get('dept', '')).lower()
-            or kw in str(r.get('date', '')).lower()
-        ]
+            self._exit_search_mode()
+            return
+        was_hidden = not self.search_bar.isVisible()
+        self._set_search_bar_visible(True)
+        if was_hidden and _is_auto_pagesize() and self._search_scope != -1:
+            self._pagesize = self._calc_pagesize()
+        if self._search_scope == -1:
+            self._search_timer.stop()
+            self._search_token += 1
+            self._searching = False
+            self._search_stopped = False
+            self._update_search_controls()
+            self._apply_filter()
+            return
+
+        # 先基于已有缓存（或当前页）即时刷新，避免用户输入时界面空等
+        self._search_page = 1
+        entry = self._get_cache_entry(self._fwdw, create=False)
+        if self._searching:
+            # 正在扫描同一单位的批次：直接按新关键词重算当前结果，避免重复派发同一批次请求
+            self._search_timer.stop()
+            if entry is not None and entry['rows']:
+                self._render_search_results()
+            return
+        if entry is not None and entry['rows']:
+            self._render_search_results()
+            stale = (time.monotonic() - entry['synced_ts']) > SEARCH_CACHE_TTL
+            target = 0 if self._search_scope == 0 else max(self._search_scope, len(entry['rows']))
+            need_more = (not entry['exhausted']) and (target == 0 or len(entry['rows']) < target)
+            if not stale and not need_more:
+                self._search_timer.stop()
+                self._searching = False
+                self._update_search_controls()
+                return
+        elif self._browse_fwdw == self._fwdw:
+            # 尚无缓存时先展示当前页预览，同时防抖启动跨页拉取
+            self._search_matches = _match_notice_rows(self._all_rows, kw)
+            self._fill_table(self._search_matches)
+            self._set_paging_enabled(False)
+            self._update_search_controls()
+            self._set_status(
+                f'当前页预览命中 {len(self._search_matches)} / {len(self._all_rows)} 条 · 即将自动跨页搜索…')
+
+        self._search_timer.start(SEARCH_DEBOUNCE_MS)
+
+    def _on_search_debounce(self):
+        if self._closed or not self.edit_filter.text().strip():
+            return
+        self._start_search(reset_page=True)
+
+    def _on_search_trigger(self):
+        self._search_timer.stop()
+        kw = self.edit_filter.text().strip()
+        if not kw:
+            self._exit_search_mode()
+            return
+        was_hidden = not self.search_bar.isVisible()
+        self._set_search_bar_visible(True)
+        if was_hidden and _is_auto_pagesize() and self._search_scope != -1:
+            self._pagesize = self._calc_pagesize()
+        self._start_search(reset_page=True)
+
+    def _on_scope_changed(self, index: int):
+        if 0 <= index < len(SEARCH_SCOPES):
+            self._search_scope = SEARCH_SCOPES[index][0]
+            _set_search_scope(self._search_scope)
+        kw = self.edit_filter.text().strip()
+        if not kw:
+            return
+        if self._search_scope == -1:
+            self._search_timer.stop()
+            self._search_token += 1
+            self._searching = False
+            self._search_stopped = False
+            self._update_search_controls()
+            self._restore_browse_view()
+            return
+        if _is_auto_pagesize():
+            self._pagesize = self._calc_pagesize()
+        self._start_search(reset_page=True)
+
+    def _on_expand_search(self):
+        if not self._is_cross_page_search():
+            return
+        entry = self._get_cache_entry(self._fwdw, create=True)
+        if entry['exhausted']:
+            return
+        next_target = len(entry['rows']) + SEARCH_EXPAND_STEP
+        self._start_search(target_override=next_target, reset_page=False)
+
+    def _on_stop_search(self):
+        if not self._searching:
+            return
+        self._search_stopped = True
+        self._search_token += 1
+        self._searching = False
+        self._render_search_results()
+
+    def _exit_search_mode(self):
+        self._search_timer.stop()
+        self._search_token += 1
+        self._searching = False
+        self._search_stopped = False
+        self._search_matches = []
+        self._search_page = 1
+        self._set_search_bar_visible(False)
+        self._restore_browse_view()
+
+    def _start_search(self, target_override: int | None = None,
+                      force_sync: bool = False, reset_page: bool = True):
+        kw = self.edit_filter.text().strip()
+        if not kw:
+            self._exit_search_mode()
+            return
+        if self._search_scope == -1:
+            self._search_token += 1
+            self._searching = False
+            self._search_stopped = False
+            self._update_search_controls()
+            self._apply_filter()
+            self._set_paging_enabled(not self._loading)
+            return
+
+        self._search_timer.stop()
+        self._search_stopped = False
+        if reset_page:
+            self._search_page = 1
+
+        fwdw = self._fwdw
+        entry = self._get_cache_entry(fwdw, create=True)
+        if target_override is not None:
+            target = int(target_override)
+        elif self._search_scope == 0:
+            target = 0
+        else:
+            target = max(int(self._search_scope), len(entry['rows']))
+        self._search_target = target
+
+        stale = bool(entry['rows']) and (
+            force_sync or (time.monotonic() - entry['synced_ts']) > SEARCH_CACHE_TTL
+        )
+        need_more = (not entry['exhausted']) and (target == 0 or len(entry['rows']) < target)
+
+        self._search_token += 1
+        token = self._search_token
+
+        if not stale and not need_more:
+            self._searching = False
+            self._render_search_results()
+            return
+
+        self._searching = True
+        if entry['rows']:
+            self._render_search_results()
+        else:
+            self._update_search_controls()
+            scope_text = '全部历史' if target == 0 else f'近 {target} 条'
+            self._set_status(f'正在搜索“{kw}”（{scope_text}）…')
+
+        if stale:
+            self._dispatch_search_head_sync(token, fwdw, target)
+        else:
+            self._dispatch_search_batch(token, fwdw, entry['next_page'], target)
+
+    def _dispatch_search_head_sync(self, token: int, fwdw: str, target: int):
+        plugin = self.plugin
+
+        def job():
+            return plugin.client.fetch_page(1, fwdw, SEARCH_HEAD_SYNC_SIZE)
+
+        run_bg(
+            job,
+            'oa_search',
+            lambda res, _t=token, _f=fwdw, _tg=target: self._on_search_head_synced(_t, _f, _tg, res),
+            log_level=None,
+        )
+
+    def _on_search_head_synced(self, token: int, fwdw: str, target: int, result):
+        if self._closed:
+            return
+        if isinstance(result, Exception):
+            if token != self._search_token or fwdw != self._fwdw:
+                return
+            self._searching = False
+            self._render_search_results(error=result)
+            return
+
+        entry = self._get_cache_entry(fwdw, create=True)
+        self._merge_head_rows(
+            entry,
+            result.get('rows') or [],
+            int(result.get('total_count') or 0),
+            allow_reset=True,
+        )
+        depts = result.get('depts') or []
+        if depts and len(self._depts) <= 1:
+            self._depts = [('-1', '全部')] + [d for d in depts if d[0] != '-1']
+            self._fill_depts()
+
+        if token != self._search_token or fwdw != self._fwdw or not self._is_cross_page_search():
+            return
+
+        need_more = (
+            not entry['exhausted']
+            and (target == 0 or len(entry['rows']) < target)
+            and not self._search_stopped
+        )
+        if need_more:
+            self._render_search_results()
+            self._dispatch_search_batch(token, fwdw, entry['next_page'], target)
+        else:
+            self._searching = False
+            self._render_search_results()
+
+    def _dispatch_search_batch(self, token: int, fwdw: str, req_page: int, target: int):
+        plugin = self.plugin
+
+        def job():
+            return plugin.client.fetch_page(req_page, fwdw, SEARCH_BATCH_SIZE)
+
+        run_bg(
+            job,
+            'oa_search',
+            lambda res, _t=token, _f=fwdw, _p=req_page, _tg=target: (
+                self._on_search_batch_loaded(_t, _f, _p, _tg, res)
+            ),
+            log_level=None,
+        )
+
+    def _on_search_batch_loaded(self, token: int, fwdw: str, req_page: int,
+                                target: int, result):
+        if self._closed:
+            return
+        if isinstance(result, Exception):
+            if token != self._search_token or fwdw != self._fwdw:
+                return
+            self._searching = False
+            self._render_search_results(error=result)
+            return
+
+        entry = self._get_cache_entry(fwdw, create=True)
+        self._append_batch_rows(entry, result, req_page)
+
+        depts = result.get('depts') or []
+        if depts and len(self._depts) <= 1:
+            self._depts = [('-1', '全部')] + [d for d in depts if d[0] != '-1']
+            self._fill_depts()
+
+        if token != self._search_token or fwdw != self._fwdw or not self._is_cross_page_search():
+            return
+
+        if self._search_matches:
+            self._keep_docid = self._selected_docid()
+
+        has_more = (
+            not entry['exhausted']
+            and (target == 0 or len(entry['rows']) < target)
+            and not self._search_stopped
+        )
+        if has_more:
+            self._render_search_results()
+            self._dispatch_search_batch(token, fwdw, entry['next_page'], target)
+        else:
+            self._searching = False
+            self._render_search_results()
+
+    def _update_search_controls(self):
+        is_cross = self._is_cross_page_search()
+        entry = self._get_cache_entry(self._fwdw, create=False) if is_cross else None
+        exhausted = bool(entry and entry['exhausted'])
+        has_rows = bool(entry and entry['rows'])
+
+        self.btn_stop.setVisible(is_cross and self._searching)
+        self.btn_expand.setVisible(is_cross and not self._searching and has_rows and not exhausted)
+
+        if is_cross and has_rows:
+            span = _rows_date_span(entry['rows'])
+            self.lbl_coverage.setText(f'覆盖 {span}' if span else '')
+        else:
+            self.lbl_coverage.setText('')
+
+    def _render_search_results(self, error: Exception | None = None):
+        kw = self.edit_filter.text().strip()
+        entry = self._get_cache_entry(self._fwdw, create=False)
+        corpus = entry['rows'] if entry else []
+        self._search_matches = _match_notice_rows(corpus, kw)
+
+        ps = max(int(self._pagesize or DEFAULT_PAGESIZE), 1)
+        total_pages = self._search_total_pages()
+        self._search_page = max(1, min(self._search_page, total_pages))
+        start = (self._search_page - 1) * ps
+        page_rows = self._search_matches[start:start + ps]
+
+        self._fill_table(page_rows)
+        self._set_paging_enabled(True)
+        self._update_search_controls()
+
+        scanned = len(corpus)
+        total = int(entry['total_count']) if entry else 0
+        exhausted = bool(entry and entry['exhausted'])
+        span = _rows_date_span(corpus)
+        span_part = f'（{span}）' if span else ''
+        hits = len(self._search_matches)
+
+        if error is not None:
+            if scanned:
+                self._set_status(
+                    f'扩展搜索出错（已保留已扫描的 {scanned} 条，命中 {hits} 条）: {error}')
+            else:
+                self._set_status(f'搜索失败: {error}')
+            return
+
+        if self._searching:
+            total_part = f' / {total}' if total > scanned else ''
+            self._set_status(
+                f'正在搜索“{kw}”：已扫描 {scanned}{total_part} 条{span_part}，命中 {hits} 条…')
+            return
+
+        if self._search_stopped:
+            total_part = f' / {total}' if total > scanned else ''
+            self._set_status(
+                f'已暂停搜索“{kw}”：已扫描 {scanned}{total_part} 条{span_part}，'
+                f'命中 {hits} 条 · 第 {self._search_page} / {total_pages} 页')
+            return
+
+        if hits == 0:
+            if exhausted:
+                self._set_status(f'搜索“{kw}”：已搜完全部 {scanned} 条{span_part}，无匹配结果')
+            else:
+                self._set_status(
+                    f'搜索“{kw}”：近 {scanned} 条{span_part}中无匹配，可点「搜更早」扩大范围')
+            return
+
+        scope_desc = f'全部 {scanned} 条' if exhausted else f'近 {scanned} 条'
+        self._set_status(
+            f'搜索“{kw}”：在{scope_desc}{span_part}中命中 {hits} 条 · '
+            f'第 {self._search_page} / {total_pages} 页')
+
+    def _filtered_rows(self) -> list[dict]:
+        return _match_notice_rows(self._all_rows, self.edit_filter.text())
 
     def _apply_filter(self, *_):
         rows = self._filtered_rows()
@@ -1009,7 +1656,7 @@ class NoticeViewerDialog(FramelessDialog):
         kw = self.edit_filter.text().strip()
         if kw:
             self._set_status(
-                f'第 {self._page} / {self._total_pages} 页 · 筛选命中 {len(rows)} / {len(self._all_rows)} 条')
+                f'第 {self._page} / {self._total_pages} 页 · 当前页筛选命中 {len(rows)} / {len(self._all_rows)} 条')
         elif self._total_count or self._all_rows:
             self._set_status(
                 f'第 {self._page} / {self._total_pages} 页 · 共 {self._total_count} 条')
@@ -1077,8 +1724,14 @@ class NoticeViewerDialog(FramelessDialog):
 
     def _set_paging_enabled(self, enabled: bool):
         try:
-            self.btn_prev.setEnabled(enabled and self._page > 1)
-            self.btn_next.setEnabled(enabled and self._page < self._total_pages)
+            if self._is_cross_page_search():
+                cur = self._search_page
+                total = self._search_total_pages()
+            else:
+                cur = self._page
+                total = self._total_pages
+            self.btn_prev.setEnabled(enabled and cur > 1)
+            self.btn_next.setEnabled(enabled and cur < total)
         except RuntimeError:
             pass
 
@@ -1086,7 +1739,10 @@ class NoticeViewerDialog(FramelessDialog):
         if 0 <= index < len(self._depts):
             self._fwdw = self._depts[index][0]
         self._page = 1
-        self.reload()
+        if self._is_cross_page_search():
+            self._start_search(reset_page=True)
+        else:
+            self.reload()
 
     # ── 操作 ──
 
@@ -1114,10 +1770,29 @@ class NoticeViewerDialog(FramelessDialog):
                 item.setForeground(QBrush())
                 item.setFont(QFont(self.table.font()))
                 break
-        if self._page == 1 and self._fwdw == '-1':
+        if self._page == 1 and self._browse_fwdw == '-1':
             self._sync_unread_badge()
 
     def mark_read(self):
+        if self._is_cross_page_search():
+            wm = self._watermark
+            read_set = _load_read_set()
+            changed = 0
+            for r in self._search_matches:
+                did = int(r.get('docid') or 0)
+                if did > wm and did not in read_set:
+                    read_set.add(did)
+                    changed += 1
+            if changed:
+                _save_read_set(read_set)
+                self._render_search_results()
+                if self._browse_fwdw == '-1' and self._page == 1:
+                    self._sync_unread_badge()
+                self._set_status(f'已将当前搜索命中的 {changed} 条未读通知标为已读')
+            else:
+                self._set_status('当前搜索命中的通知均已读')
+            return
+
         docids = [int(r['docid']) for r in self._all_rows if r.get('docid')]
         if not docids:
             for r in range(self.table.rowCount()):
@@ -1564,6 +2239,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._new_count = 0
         self._viewer_dlg = None
         self._detail_cache: OrderedDict[int, dict] = OrderedDict()
+        self._search_cache: OrderedDict[str, dict] = OrderedDict()
 
         # Windows 通知中枢（点击通知可追溯到内容）
         self.notifier = get_notifier()
@@ -1589,6 +2265,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             pass
         try:
             self.client.close()
+        except Exception:
+            pass
+        try:
+            self._search_cache.clear()
         except Exception:
             pass
         self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
