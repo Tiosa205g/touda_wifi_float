@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import weakref
 from typing import Optional, Sequence
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -104,6 +105,11 @@ class TrafficSparkline(QWidget):
         self.setFixedHeight(height)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        _connect_weak_theme(self, "refresh_theme")
+
+    def refresh_theme(self):
+        self._dark = _is_dark()
+        self.update()
 
     def set_theme(self, dark: bool):
         self._dark = bool(dark)
@@ -261,7 +267,8 @@ class TrafficCapsule(QWidget):
     """悬浮球常驻紧凑网速胶囊（无焦点顶置透明工具窗，视觉材质与当前皮肤联动）。
 
     - 预留 6px 透明外投影边距，使胶囊拥有与悬浮球一致的立体浮空光影；
-    - 未开启代理插件：视觉尺寸 104×22（画布 116×34），紧贴 92~108px 球体轮廓；
+    - 单行/双行保持统一视觉宽度 112px（画布宽 124px），避免启停代理或跨屏 DPI 切换时尺寸忽大忽小；
+    - 未开启代理插件：视觉尺寸 112×22（画布 124×34）；
     - 已开启代理插件：视觉尺寸 112×40（画布 124×52），双行呈现本机 + WebVPN 代理速率。
     """
 
@@ -270,7 +277,7 @@ class TrafficCapsule(QWidget):
     contextMenuRequested = Signal(QPoint)
 
     _SHADOW_PAD = 6
-    _SINGLE_SIZE = QSize(116, 34)
+    _SINGLE_SIZE = QSize(124, 34)
     _DUAL_SIZE = QSize(124, 52)
     _IDLE_THRESHOLD_BPS = 512.0
 
@@ -306,6 +313,7 @@ class TrafficCapsule(QWidget):
         self._proxy_up_zero = True
         self._proxy_down_zero = True
         self._proxy_status_text = ""
+        self._screen_watched = False
 
         self.setFixedSize(self._SINGLE_SIZE)
         _connect_weak_theme(self, "refresh_theme")
@@ -313,6 +321,164 @@ class TrafficCapsule(QWidget):
     def shadow_pad(self) -> int:
         """胶囊外围透明投影留白像素（供宿主按视觉边缘精确对齐）。"""
         return self._SHADOW_PAD
+
+    def expected_size(self) -> QSize:
+        """返回当前模式下的标准逻辑尺寸（不受跨屏 DPI 漂移影响）。"""
+        return QSize(self._DUAL_SIZE if self._has_proxy else self._SINGLE_SIZE)
+
+    def set_has_proxy(self, has_proxy: bool) -> bool:
+        """同步预设是否存在代理流量行（用于启动及插件启停时避免先小后大跳变）。"""
+        flag = bool(has_proxy)
+        old = self._has_proxy
+        self._has_proxy = flag
+        if not flag:
+            self._proxy_running = False
+            self._proxy_status_text = ""
+        elif not self._proxy_running and not self._proxy_status_text:
+            self._proxy_status_text = "未启动"
+        target_size = self.expected_size()
+        resized = self.size() != target_size or old != flag
+        self._enforce_logical_size()
+        if resized:
+            self.update()
+        return resized
+
+    def _connect_screen_watcher(self):
+        if self._screen_watched:
+            return
+        wh = self.windowHandle()
+        if wh is None:
+            return
+        self._screen_watched = True
+        weak_self = weakref.ref(self)
+
+        def _on_scr(screen):
+            obj = weak_self()
+            if obj is not None:
+                obj._on_screen_changed(screen)
+
+        self._screen_watch_cb = _on_scr
+        try:
+            wh.screenChanged.connect(_on_scr)
+        except Exception:
+            self._screen_watched = False
+
+    def _on_screen_changed(self, screen=None):
+        self._enforce_logical_size(screen)
+        weak_self = weakref.ref(self)
+
+        def _post_dpi():
+            obj = weak_self()
+            if obj is not None:
+                obj._enforce_logical_size(screen)
+
+        QTimer.singleShot(0, _post_dpi)
+
+    def _sync_native_dpi_size(self, screen=None):
+        """Windows 跨不同缩放比屏幕时，校验并纠正无边框工具窗物理像素尺寸。"""
+        if sys.platform != "win32" or not self.testAttribute(Qt.WA_WState_Created):
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.windll.user32
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return
+
+            scale = 0.0
+            get_dpi = getattr(user32, "GetDpiForWindow", None)
+            if get_dpi is not None:
+                try:
+                    dpi = int(get_dpi(hwnd))
+                    if dpi > 0:
+                        scale = dpi / 96.0
+                except Exception:
+                    scale = 0.0
+            if scale <= 0.0:
+                if screen is not None:
+                    scale = float(screen.devicePixelRatio() or 1.0)
+                else:
+                    scale = float(self.devicePixelRatioF() or 1.0)
+
+            expected = self.expected_size()
+            phys_w = max(1, int(round(expected.width() * scale)))
+            phys_h = max(1, int(round(expected.height() * scale)))
+            cur_w = rect.right - rect.left
+            cur_h = rect.bottom - rect.top
+            if abs(cur_w - phys_w) > 1 or abs(cur_h - phys_h) > 1:
+                SWP_NOMOVE = 0x0002
+                SWP_NOZORDER = 0x0004
+                SWP_NOACTIVATE = 0x0010
+                user32.SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    phys_w,
+                    phys_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+        except Exception:
+            pass
+
+    def _enforce_logical_size(self, screen=None):
+        expected = self.expected_size()
+        if (
+            self.minimumSize() != expected
+            or self.maximumSize() != expected
+            or self.size() != expected
+        ):
+            self.setFixedSize(expected)
+            if self.size() != expected:
+                self.resize(expected)
+        self._sync_native_dpi_size(screen)
+
+    def sync_geometry(self, target: QPoint, screen=None):
+        """统一同步目标屏幕、精确逻辑尺寸与坐标，避免多屏 DPI 缩放导致胶囊变形。"""
+        expected = self.expected_size()
+        wh = self.windowHandle()
+        screen_changed = False
+        if wh is not None and screen is not None and wh.screen() is not screen:
+            screen_changed = True
+            if not self.isVisible():
+                try:
+                    wh.setScreen(screen)
+                except Exception:
+                    pass
+        if (
+            self.minimumSize() != expected
+            or self.maximumSize() != expected
+            or self.size() != expected
+        ):
+            self.setFixedSize(expected)
+        if self.pos() != target:
+            self.move(target)
+        if screen_changed or self.size() != expected:
+            self._enforce_logical_size(screen)
+            if self.pos() != target:
+                self.move(target)
+        elif self.isVisible():
+            self._sync_native_dpi_size(screen)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._connect_screen_watcher()
+        self._enforce_logical_size()
+
+    def event(self, ev):
+        ev_type = ev.type()
+        dpi_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        scr_ev = getattr(QEvent, "ScreenChangeInternal", None)
+        res = super().event(ev)
+        if (dpi_ev is not None and ev_type == dpi_ev) or (scr_ev is not None and ev_type == scr_ev):
+            self._enforce_logical_size()
+            self.update()
+        return res
 
     def set_skin_id(self, skin_id: str):
         sid = str(skin_id or "crystal")
@@ -375,10 +541,9 @@ class TrafficCapsule(QWidget):
 
         self._is_active = max(s_up, s_down, p_active_rate) >= self._IDLE_THRESHOLD_BPS
 
-        target_size = self._DUAL_SIZE if self._has_proxy else self._SINGLE_SIZE
+        target_size = self.expected_size()
         resized = self.size() != target_size or (old_has_proxy != self._has_proxy)
-        if self.size() != target_size:
-            self.setFixedSize(target_size)
+        self._enforce_logical_size()
         self.update()
         return resized
 
@@ -414,6 +579,8 @@ class TrafficCapsule(QWidget):
         radius = 10.5 if self._has_proxy else rect.height() / 2.0
 
         is_naiwa = self._skin_id == "naiwa"
+        is_aurora = self._skin_id == "aurora"
+        dark = self._dark
         light_c, _, crest_c = status_palette(self._wifi_progress, self._wifi_state)
 
         # 静默无流量且未悬停时柔和降噪，避免在桌面上过于抢眼
@@ -423,34 +590,113 @@ class TrafficCapsule(QWidget):
         # 1. 与 WaterBall 同源的柔和多层外投影 + 悬停微光
         painter.save()
         painter.setPen(Qt.NoPen)
-        for spread, dy, alpha in ((4.0, 1.8, 22), (2.2, 1.2, 36), (1.0, 0.7, 50)):
+        sh_r, sh_g, sh_b = (58, 38, 10) if is_naiwa else (0, 0, 0)
+        shadow_steps = (
+            ((4.0, 1.8, 22), (2.2, 1.2, 36), (1.0, 0.7, 50))
+            if dark
+            else ((4.0, 1.8, 14), (2.2, 1.2, 24), (1.0, 0.7, 34))
+        )
+        for spread, dy, alpha in shadow_steps:
             sr = rect.adjusted(-spread * 0.7, -spread * 0.35 + dy, spread * 0.7, spread * 0.75 + dy)
-            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.setBrush(QColor(sh_r, sh_g, sh_b, alpha))
             painter.drawRoundedRect(sr, radius + spread * 0.45, radius + spread * 0.45)
 
         if self._hovered:
-            glow_c = QColor(250, 204, 21, 52) if is_naiwa else QColor(light_c.red(), light_c.green(), light_c.blue(), 48)
+            if is_naiwa:
+                glow_c = QColor(250, 204, 21, 52 if dark else 64)
+            elif is_aurora:
+                glow_c = QColor(56, 189, 248, 52 if dark else 48)
+            else:
+                glow_c = QColor(light_c.red(), light_c.green(), light_c.blue(), 48 if dark else 44)
             gr = rect.adjusted(-2.6, -2.0, 2.6, 2.4)
             painter.setBrush(glow_c)
             painter.drawRoundedRect(gr, radius + 2.0, radius + 2.0)
         painter.restore()
 
-        # 2. 匹配各皮肤材质的深邃半透明玻璃主体（浅/深色壁纸均通透高对比）
+        # 2. 匹配各皮肤材质且随浅/深主题自适应的半透明玻璃主体
         clip = QPainterPath()
         clip.addRoundedRect(rect, radius, radius)
 
         bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         if is_naiwa:
-            a_top = 224 if self._hovered else 208
-            a_bot = 238 if self._hovered else 224
-            bg_grad.setColorAt(0.0, QColor(42, 34, 20, a_top))
-            bg_grad.setColorAt(1.0, QColor(22, 18, 12, a_bot))
-            txt_primary = QColor(255, 251, 235, 245)
-            txt_zero = QColor(235, 224, 198, 165)
-            txt_muted = QColor(198, 184, 154, 190)
-            down_c = QColor(110, 231, 183)
-            up_c = QColor(253, 224, 71)
-        else:
+            if dark:
+                a_top = 224 if self._hovered else 208
+                a_bot = 238 if self._hovered else 224
+                bg_grad.setColorAt(0.0, QColor(42, 34, 20, a_top))
+                bg_grad.setColorAt(1.0, QColor(22, 18, 12, a_bot))
+                txt_primary = QColor(255, 251, 235, 245)
+                txt_zero = QColor(235, 224, 198, 165)
+                txt_muted = QColor(198, 184, 154, 190)
+                down_c = QColor(110, 231, 183)
+                up_c = QColor(253, 224, 71)
+                proxy_down_c = QColor(103, 232, 249)
+                proxy_up_c = QColor(196, 181, 253)
+                sheen_top = QColor(255, 248, 220, 34 if self._hovered else 24)
+                sep_mid = QColor(254, 240, 138, 48)
+                badge_run_pen = QColor(103, 232, 249, 115)
+                badge_run_bg = QColor(56, 189, 248, 36)
+                badge_run_fg = QColor(125, 211, 252)
+                badge_off_pen = QColor(198, 184, 154, 80)
+                badge_off_bg = QColor(250, 204, 21, 24)
+            else:
+                a_top = 244 if self._hovered else 234
+                a_bot = 250 if self._hovered else 242
+                bg_grad.setColorAt(0.0, QColor(255, 252, 238, a_top))
+                bg_grad.setColorAt(1.0, QColor(252, 234, 174, a_bot))
+                txt_primary = QColor(58, 40, 16, 246)
+                txt_zero = QColor(124, 90, 36, 185)
+                txt_muted = QColor(124, 90, 36, 205)
+                down_c = QColor(4, 120, 87)
+                up_c = QColor(194, 65, 12)
+                proxy_down_c = QColor(14, 116, 144)
+                proxy_up_c = QColor(124, 58, 237)
+                sheen_top = QColor(255, 255, 255, 145 if self._hovered else 115)
+                sep_mid = QColor(186, 134, 22, 72)
+                badge_run_pen = QColor(14, 116, 144, 140)
+                badge_run_bg = QColor(14, 116, 144, 30)
+                badge_run_fg = QColor(14, 116, 144)
+                badge_off_pen = QColor(124, 90, 36, 95)
+                badge_off_bg = QColor(186, 134, 22, 28)
+        elif is_aurora:
+            if dark:
+                a_top = 232 if self._hovered else 216
+                a_bot = 246 if self._hovered else 234
+                bg_grad.setColorAt(0.0, QColor(22, 31, 52, a_top))
+                bg_grad.setColorAt(1.0, QColor(10, 15, 29, a_bot))
+                txt_primary = QColor(241, 245, 249, 246)
+                txt_zero = QColor(178, 194, 214, 170)
+                txt_muted = QColor(148, 163, 184, 195)
+                down_c = QColor(52, 211, 153)
+                up_c = QColor(56, 189, 248)
+                proxy_down_c = QColor(34, 211, 238)
+                proxy_up_c = QColor(196, 181, 253)
+                sheen_top = QColor(186, 230, 253, 34 if self._hovered else 24)
+                sep_mid = QColor(125, 211, 252, 52)
+                badge_run_pen = QColor(103, 232, 249, 125)
+                badge_run_bg = QColor(56, 189, 248, 40)
+                badge_run_fg = QColor(125, 211, 252)
+                badge_off_pen = QColor(148, 163, 184, 75)
+                badge_off_bg = QColor(148, 163, 184, 24)
+            else:
+                a_top = 244 if self._hovered else 234
+                a_bot = 250 if self._hovered else 242
+                bg_grad.setColorAt(0.0, QColor(244, 250, 255, a_top))
+                bg_grad.setColorAt(1.0, QColor(233, 241, 255, a_bot))
+                txt_primary = QColor(15, 23, 42, 246)
+                txt_zero = QColor(71, 85, 105, 180)
+                txt_muted = QColor(100, 116, 139, 205)
+                down_c = QColor(5, 150, 105)
+                up_c = QColor(2, 132, 199)
+                proxy_down_c = QColor(8, 145, 178)
+                proxy_up_c = QColor(124, 58, 237)
+                sheen_top = QColor(255, 255, 255, 155 if self._hovered else 125)
+                sep_mid = QColor(99, 102, 241, 56)
+                badge_run_pen = QColor(2, 132, 199, 135)
+                badge_run_bg = QColor(14, 165, 233, 30)
+                badge_run_fg = QColor(3, 105, 161)
+                badge_off_pen = QColor(100, 116, 139, 95)
+                badge_off_bg = QColor(99, 102, 241, 20)
+        elif dark:
             a_top = 228 if self._hovered else 210
             a_bot = 242 if self._hovered else 228
             bg_grad.setColorAt(0.0, QColor(28, 39, 58, a_top))
@@ -460,9 +706,34 @@ class TrafficCapsule(QWidget):
             txt_muted = QColor(148, 163, 184, 195)
             down_c = QColor(52, 211, 153)
             up_c = QColor(56, 189, 248)
-
-        proxy_down_c = QColor(103, 232, 249)
-        proxy_up_c = QColor(196, 181, 253)
+            proxy_down_c = QColor(103, 232, 249)
+            proxy_up_c = QColor(196, 181, 253)
+            sheen_top = QColor(255, 255, 255, 34 if self._hovered else 24)
+            sep_mid = QColor(255, 255, 255, 42)
+            badge_run_pen = QColor(103, 232, 249, 115)
+            badge_run_bg = QColor(56, 189, 248, 36)
+            badge_run_fg = QColor(125, 211, 252)
+            badge_off_pen = QColor(148, 163, 184, 75)
+            badge_off_bg = QColor(148, 163, 184, 24)
+        else:
+            a_top = 246 if self._hovered else 234
+            a_bot = 250 if self._hovered else 242
+            bg_grad.setColorAt(0.0, QColor(252, 254, 255, a_top))
+            bg_grad.setColorAt(1.0, QColor(238, 246, 255, a_bot))
+            txt_primary = QColor(15, 23, 42, 246)
+            txt_zero = QColor(100, 116, 139, 185)
+            txt_muted = QColor(100, 116, 139, 205)
+            down_c = QColor(5, 150, 105)
+            up_c = QColor(2, 132, 199)
+            proxy_down_c = QColor(8, 145, 178)
+            proxy_up_c = QColor(124, 58, 237)
+            sheen_top = QColor(255, 255, 255, 160 if self._hovered else 125)
+            sep_mid = QColor(15, 23, 42, 34)
+            badge_run_pen = QColor(8, 145, 178, 130)
+            badge_run_bg = QColor(14, 165, 233, 28)
+            badge_run_fg = QColor(3, 105, 161)
+            badge_off_pen = QColor(100, 116, 139, 95)
+            badge_off_bg = QColor(15, 23, 42, 18)
 
         painter.save()
         painter.setClipPath(clip)
@@ -470,10 +741,17 @@ class TrafficCapsule(QWidget):
         painter.setBrush(QBrush(bg_grad))
         painter.drawRoundedRect(rect, radius, radius)
 
+        if is_aurora:
+            aurora_wash = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            aurora_wash.setColorAt(0.0, QColor(56, 189, 248, 28 if dark else 24))
+            aurora_wash.setColorAt(1.0, QColor(167, 139, 250, 24 if dark else 22))
+            painter.setBrush(QBrush(aurora_wash))
+            painter.drawRect(rect)
+
         # 顶部柔和玻璃反光层（呼应琉璃水球高光）
         sheen_rect = QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.46)
         sheen = QLinearGradient(sheen_rect.topLeft(), sheen_rect.bottomLeft())
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 34 if self._hovered else 24))
+        sheen.setColorAt(0.0, sheen_top)
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.setBrush(QBrush(sheen))
         painter.drawRect(sheen_rect)
@@ -483,25 +761,49 @@ class TrafficCapsule(QWidget):
         painter.save()
         rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
         if is_naiwa:
-            rim_grad.setColorAt(0.0, QColor(254, 240, 138, 185 if self._hovered else 125))
-            rim_grad.setColorAt(0.5, QColor(245, 198, 66, 150 if self._hovered else 85))
-            rim_grad.setColorAt(1.0, QColor(255, 251, 235, 95))
-        elif self._hovered:
-            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 200))
-            rim_grad.setColorAt(0.5, QColor(crest_c.red(), crest_c.green(), crest_c.blue(), 195))
-            rim_grad.setColorAt(1.0, QColor(255, 255, 255, 115))
+            if dark:
+                rim_grad.setColorAt(0.0, QColor(254, 240, 138, 185 if self._hovered else 125))
+                rim_grad.setColorAt(0.5, QColor(245, 198, 66, 150 if self._hovered else 85))
+                rim_grad.setColorAt(1.0, QColor(255, 251, 235, 95))
+            else:
+                rim_grad.setColorAt(0.0, QColor(217, 158, 28, 225 if self._hovered else 190))
+                rim_grad.setColorAt(0.5, QColor(186, 134, 22, 190 if self._hovered else 155))
+                rim_grad.setColorAt(1.0, QColor(217, 158, 28, 175))
+        elif is_aurora:
+            if dark:
+                rim_grad.setColorAt(0.0, QColor(56, 189, 248, 210 if self._hovered else 145))
+                rim_grad.setColorAt(0.5, QColor(129, 140, 248, 175 if self._hovered else 110))
+                rim_grad.setColorAt(1.0, QColor(167, 139, 250, 155 if self._hovered else 95))
+            else:
+                rim_grad.setColorAt(0.0, QColor(14, 165, 233, 210 if self._hovered else 160))
+                rim_grad.setColorAt(0.5, QColor(99, 102, 241, 180 if self._hovered else 130))
+                rim_grad.setColorAt(1.0, QColor(139, 92, 246, 180 if self._hovered else 135))
+        elif dark:
+            if self._hovered:
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, 200))
+                rim_grad.setColorAt(0.5, QColor(crest_c.red(), crest_c.green(), crest_c.blue(), 195))
+                rim_grad.setColorAt(1.0, QColor(255, 255, 255, 115))
+            else:
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, 125))
+                rim_grad.setColorAt(0.5, QColor(148, 163, 184, 62))
+                rim_grad.setColorAt(1.0, QColor(255, 255, 255, 75))
         else:
-            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 125))
-            rim_grad.setColorAt(0.5, QColor(148, 163, 184, 62))
-            rim_grad.setColorAt(1.0, QColor(255, 255, 255, 75))
+            if self._hovered:
+                rim_grad.setColorAt(0.0, QColor(light_c.red(), light_c.green(), light_c.blue(), 195))
+                rim_grad.setColorAt(0.5, QColor(crest_c.red(), crest_c.green(), crest_c.blue(), 210))
+                rim_grad.setColorAt(1.0, QColor(148, 163, 184, 155))
+            else:
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, 225))
+                rim_grad.setColorAt(0.5, QColor(148, 163, 184, 140))
+                rim_grad.setColorAt(1.0, QColor(148, 163, 184, 165))
         painter.setPen(QPen(QBrush(rim_grad), 1.0))
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(rect, radius, radius)
         painter.restore()
 
-        # 4. 速率文字与矢量微箭头
+        # 4. 速率文字与矢量微箭头（使用像素字号避免跨屏 DPI / 系统字体缩放引起胶囊内文字忽大忽小）
         font = QFont("Segoe UI")
-        font.setPointSizeF(7.8)
+        font.setPixelSize(10)
         font.setWeight(QFont.DemiBold)
         font.setStyleHint(QFont.SansSerif)
         painter.setFont(font)
@@ -522,10 +824,11 @@ class TrafficCapsule(QWidget):
 
         # 双行布局：第 1 行本机，居中渐隐细分割线，第 2 行 WebVPN 代理
         mid_y = rect.top() + rect.height() * 0.5
+        sep_edge = QColor(sep_mid.red(), sep_mid.green(), sep_mid.blue(), 0)
         sep_grad = QLinearGradient(rect.left() + 10.0, mid_y, rect.right() - 10.0, mid_y)
-        sep_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        sep_grad.setColorAt(0.5, QColor(255, 255, 255, 42))
-        sep_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        sep_grad.setColorAt(0.0, sep_edge)
+        sep_grad.setColorAt(0.5, sep_mid)
+        sep_grad.setColorAt(1.0, sep_edge)
         painter.save()
         painter.setPen(QPen(QBrush(sep_grad), 0.8))
         painter.drawLine(QPointF(rect.left() + 10.0, mid_y), QPointF(rect.right() - 10.0, mid_y))
@@ -547,18 +850,14 @@ class TrafficCapsule(QWidget):
         # 左侧柔和青蓝半透微标“代”（告别厚重实心紫块）
         badge_rect = QRectF(row2.left(), row2.center().y() - 6.0, 13.5, 12.0)
         painter.save()
-        painter.setPen(
-            QPen(QColor(103, 232, 249, 115) if self._proxy_running else QColor(148, 163, 184, 75), 0.8)
-        )
-        painter.setBrush(
-            QColor(56, 189, 248, 36) if self._proxy_running else QColor(148, 163, 184, 24)
-        )
+        painter.setPen(QPen(badge_run_pen if self._proxy_running else badge_off_pen, 0.8))
+        painter.setBrush(badge_run_bg if self._proxy_running else badge_off_bg)
         painter.drawRoundedRect(badge_rect, 4.0, 4.0)
         b_font = QFont("Microsoft YaHei UI")
-        b_font.setPointSizeF(6.5)
+        b_font.setPixelSize(9)
         b_font.setWeight(QFont.DemiBold)
         painter.setFont(b_font)
-        painter.setPen(QColor(125, 211, 252) if self._proxy_running else txt_muted)
+        painter.setPen(badge_run_fg if self._proxy_running else txt_muted)
         painter.drawText(badge_rect, Qt.AlignCenter, "代")
         painter.restore()
 
@@ -904,25 +1203,46 @@ class TrafficPopover(QWidget):
                 px_dc, px_uc = QColor(14, 116, 144), QColor(124, 58, 237)
                 sp_dark = False
         elif is_aurora:
-            text_pri = "#f1f5f9"
-            text_sec = "#94a3b8"
-            div_bg = "rgba(125, 211, 252, 34)"
-            pill_bg = "rgba(56, 189, 248, 38)"
-            pill_fg = "#7dd3fc"
-            btn_bg = "rgba(255, 255, 255, 18)"
-            btn_hover = "rgba(56, 189, 248, 42)"
-            down_fg = "#34d399"
-            up_fg = "#38bdf8"
-            p_down_fg = "#22d3ee"
-            p_up_fg = "#c4b5fd"
-            direct_bg = "rgba(56, 189, 248, 16)"
-            sp_bg = QColor(14, 22, 42, 165)
-            sp_bd = QColor(56, 189, 248, 52)
-            sp_grid = QColor(125, 211, 252, 26)
-            sp_txt = QColor(186, 230, 253, 205)
-            sys_dc, sys_uc = QColor(52, 211, 153), QColor(56, 189, 248)
-            px_dc, px_uc = QColor(34, 211, 238), QColor(196, 181, 253)
-            sp_dark = True
+            if self._dark:
+                text_pri = "#f1f5f9"
+                text_sec = "#94a3b8"
+                div_bg = "rgba(125, 211, 252, 34)"
+                pill_bg = "rgba(56, 189, 248, 38)"
+                pill_fg = "#7dd3fc"
+                btn_bg = "rgba(255, 255, 255, 18)"
+                btn_hover = "rgba(56, 189, 248, 42)"
+                down_fg = "#34d399"
+                up_fg = "#38bdf8"
+                p_down_fg = "#22d3ee"
+                p_up_fg = "#c4b5fd"
+                direct_bg = "rgba(56, 189, 248, 16)"
+                sp_bg = QColor(14, 22, 42, 165)
+                sp_bd = QColor(56, 189, 248, 52)
+                sp_grid = QColor(125, 211, 252, 26)
+                sp_txt = QColor(186, 230, 253, 205)
+                sys_dc, sys_uc = QColor(52, 211, 153), QColor(56, 189, 248)
+                px_dc, px_uc = QColor(34, 211, 238), QColor(196, 181, 253)
+                sp_dark = True
+            else:
+                text_pri = "#0f172a"
+                text_sec = "#475569"
+                div_bg = "rgba(99, 102, 241, 36)"
+                pill_bg = "rgba(14, 165, 233, 30)"
+                pill_fg = "#0369a1"
+                btn_bg = "rgba(99, 102, 241, 16)"
+                btn_hover = "rgba(14, 165, 233, 34)"
+                down_fg = "#059669"
+                up_fg = "#0284c7"
+                p_down_fg = "#0891b2"
+                p_up_fg = "#7c3aed"
+                direct_bg = "rgba(14, 165, 233, 18)"
+                sp_bg = QColor(255, 255, 255, 195)
+                sp_bd = QColor(56, 189, 248, 86)
+                sp_grid = QColor(99, 102, 241, 38)
+                sp_txt = QColor(71, 85, 105, 215)
+                sys_dc, sys_uc = QColor(5, 150, 105), QColor(2, 132, 199)
+                px_dc, px_uc = QColor(8, 145, 178), QColor(124, 58, 237)
+                sp_dark = False
         elif self._dark:
             text_pri = "#f1f5f9"
             text_sec = "#94a3b8"
@@ -1142,30 +1462,47 @@ class TrafficPopover(QWidget):
             painter.setBrush(QBrush(bar_grad))
             painter.drawRect(bar_r)
         elif is_aurora:
-            bg_grad.setColorAt(0.0, QColor(22, 29, 48, 246))
-            bg_grad.setColorAt(1.0, QColor(11, 16, 30, 250))
+            if self._dark:
+                bg_grad.setColorAt(0.0, QColor(22, 29, 48, 246))
+                bg_grad.setColorAt(1.0, QColor(11, 16, 30, 250))
+            else:
+                bg_grad.setColorAt(0.0, QColor(245, 250, 255, 250))
+                bg_grad.setColorAt(1.0, QColor(235, 242, 255, 248))
             painter.setBrush(QBrush(bg_grad))
             painter.drawRoundedRect(body_r, radius, radius)
 
             # 左上青蓝 + 右下紫罗兰双极光晕
             g1 = QRadialGradient(body_r.left() + 26.0, body_r.top() + 18.0, body_r.width() * 0.58)
-            g1.setColorAt(0.0, QColor(56, 189, 248, 38))
-            g1.setColorAt(1.0, QColor(56, 189, 248, 0))
+            g1.setColorAt(0.0, QColor(56, 189, 248, 38) if self._dark else QColor(14, 165, 233, 38))
+            g1.setColorAt(1.0, QColor(56, 189, 248, 0) if self._dark else QColor(14, 165, 233, 0))
             painter.setBrush(QBrush(g1))
             painter.drawRect(body_r)
 
             g2 = QRadialGradient(body_r.right() - 24.0, body_r.bottom() - 20.0, body_r.width() * 0.54)
-            g2.setColorAt(0.0, QColor(167, 139, 250, 30))
-            g2.setColorAt(1.0, QColor(167, 139, 250, 0))
+            g2.setColorAt(0.0, QColor(167, 139, 250, 30) if self._dark else QColor(139, 92, 246, 32))
+            g2.setColorAt(1.0, QColor(167, 139, 250, 0) if self._dark else QColor(139, 92, 246, 0))
             painter.setBrush(QBrush(g2))
             painter.drawRect(body_r)
+
+            if not self._dark:
+                sheen_r = QRectF(body_r.left(), body_r.top(), body_r.width(), body_r.height() * 0.28)
+                sheen = QLinearGradient(sheen_r.topLeft(), sheen_r.bottomLeft())
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 150))
+                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.setBrush(QBrush(sheen))
+                painter.drawRect(sheen_r)
 
             # 顶部 2.5px 极光霓虹饰条
             bar_r = QRectF(body_r.left(), body_r.top(), body_r.width(), 2.5)
             bar_grad = QLinearGradient(bar_r.topLeft(), bar_r.topRight())
-            bar_grad.setColorAt(0.0, QColor("#38bdf8"))
-            bar_grad.setColorAt(0.5, QColor("#818cf8"))
-            bar_grad.setColorAt(1.0, QColor("#2dd4bf"))
+            if self._dark:
+                bar_grad.setColorAt(0.0, QColor("#38bdf8"))
+                bar_grad.setColorAt(0.5, QColor("#818cf8"))
+                bar_grad.setColorAt(1.0, QColor("#2dd4bf"))
+            else:
+                bar_grad.setColorAt(0.0, QColor("#0284c7"))
+                bar_grad.setColorAt(0.5, QColor("#6366f1"))
+                bar_grad.setColorAt(1.0, QColor("#0d9488"))
             painter.setBrush(QBrush(bar_grad))
             painter.drawRect(bar_r)
         else:
@@ -1201,9 +1538,14 @@ class TrafficPopover(QWidget):
                 rim_grad.setColorAt(1.0, QColor(180, 122, 18, 195))
                 rim_w = 1.25
         elif is_aurora:
-            rim_grad.setColorAt(0.0, QColor(56, 189, 248, 130))
-            rim_grad.setColorAt(1.0, QColor(167, 139, 250, 88))
-            rim_w = 1.1
+            if self._dark:
+                rim_grad.setColorAt(0.0, QColor(56, 189, 248, 130))
+                rim_grad.setColorAt(1.0, QColor(167, 139, 250, 88))
+                rim_w = 1.1
+            else:
+                rim_grad.setColorAt(0.0, QColor(14, 165, 233, 165))
+                rim_grad.setColorAt(1.0, QColor(139, 92, 246, 135))
+                rim_w = 1.15
         elif self._dark:
             rim_grad.setColorAt(0.0, QColor(255, 255, 255, 86))
             rim_grad.setColorAt(1.0, QColor(148, 163, 184, 48))

@@ -626,14 +626,23 @@ class TrafficMonitor(QObject):
         if not providers:
             return None
         # 目前仅有一个代理流量提供者（WebVPN代理）；多提供者时取首个有效快照
-        for _name, obj in providers:
+        # 若插件已启用但单次采集出现瞬态异常，仍保留 enabled 状态避免胶囊单/双行闪烁跳变
+        first_name = "WebVPN全局代理"
+        for name, obj in providers:
+            first_name = str(name or first_name)
             try:
                 res = obj.get_traffic_stats()
                 if isinstance(res, dict):
                     return res
             except Exception:
                 logger.debug("采集插件流量失败", exc_info=True)
-        return None
+        return {
+            "name": first_name,
+            "running": False,
+            "active": False,
+            "mode": "",
+            "mode_label": "未运行",
+        }
 
     def sample_once(self) -> TrafficSnapshot:
         now = time.monotonic()

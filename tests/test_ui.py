@@ -1135,28 +1135,37 @@ def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
         history_up=(0.0, 32_000.0, 64_000.0),
     )
 
-    # 1. TrafficCapsule 保持深邃半透玻璃材质（奶蛙为暖棕金边玻璃，琉璃/星环为深蓝灰玻璃）
-    cap = TrafficCapsule()
-    cap.update_snapshot(snap)
-    cap_samples = {}
-    for sid in ("crystal", "aurora", "naiwa"):
-        cap.set_skin_id(sid)
-        assert cap.get_skin_id() == sid
-        img = QImage(cap.size(), QImage.Format_ARGB32)
-        img.fill(Qt.transparent)
-        cap.render(img)
-        # 左侧圆角内侧留白区 (x=10, y=mid)，避开箭头与速率数字
-        c = img.pixelColor(10, cap.height() // 2)
-        cap_samples[sid] = (c.red(), c.green(), c.blue(), c.alpha())
-    cap.close()
+    # 1. TrafficCapsule 在浅色与深色模式下均随主题与皮肤切换材质
+    for dark_flag in (False, True):
+        with patch("ui.components.traffic_widget._is_dark", return_value=dark_flag):
+            cap = TrafficCapsule()
+            cap.update_snapshot(snap)
+            cap_samples = {}
+            for sid in ("crystal", "aurora", "naiwa"):
+                cap.set_skin_id(sid)
+                assert cap.get_skin_id() == sid
+                img = QImage(cap.size(), QImage.Format_ARGB32)
+                img.fill(Qt.transparent)
+                cap.render(img)
+                # 左侧圆角内侧留白区 (x=10, y=mid)，避开箭头与速率数字
+                c = img.pixelColor(10, cap.height() // 2)
+                cap_samples[sid] = (c.red(), c.green(), c.blue(), c.alpha())
+            cap.close()
 
-    nr, ng, nb, na = cap_samples["naiwa"]
-    cr, cg, cb, ca = cap_samples["crystal"]
-    assert na > 180 and nr < 80 and nr > nb
-    assert ca > 180 and cr < 90 and cb >= cr
-    assert cap_samples["naiwa"] != cap_samples["crystal"]
+            nr, ng, nb, na = cap_samples["naiwa"]
+            cr, cg, cb, ca = cap_samples["crystal"]
+            ar, ag, ab, aa = cap_samples["aurora"]
+            assert cap_samples["naiwa"] != cap_samples["crystal"]
+            if dark_flag:
+                assert na > 180 and nr < 80 and nr > nb
+                assert ca > 180 and cr < 90 and cb >= cr
+                assert aa > 180 and ar < 90 and ab > ar
+            else:
+                assert na > 200 and nr > 230 and ng > 215 and nr > nb + 15
+                assert ca > 200 and cr > 220 and cg > 225 and cb >= cr
+                assert aa > 200 and ar > 205 and ab >= ar
 
-    # 2. TrafficPopover 在浅色与深色模式下均具备显著皮肤材质差异
+    # 2. TrafficPopover 在浅色与深色模式下均具备显著皮肤材质差异（含星环极光浅/深适配）
     for dark_flag in (False, True):
         with patch("ui.components.traffic_widget._is_dark", return_value=dark_flag):
             pop = TrafficPopover(show_direct=False)
@@ -1185,14 +1194,17 @@ def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
             tr, tg, tb, ta = pop_top["naiwa"]
             assert ta > 200 and tr > 200 and tg > 130 and tr > tb + 80
             br, bg, bb, ba = pop_body["naiwa"]
+            ar, ag, ab, aa = pop_body["aurora"]
             if not dark_flag:
                 assert ba > 220 and br > 240 and bg > 215 and br > bb + 20
                 assert pop_body["crystal"][2] >= pop_body["crystal"][0]
+                assert aa > 220 and ar > 215 and ag > 220 and ab >= ar
+                assert "#0f172a" in title_ss["aurora"]
             else:
                 assert ba > 220 and br < 90 and br > bb + 12
                 assert pop_body["crystal"][2] > pop_body["crystal"][0] + 8
-            # 星环极光始终深空底色
-            assert pop_body["aurora"][0] < 60 and pop_body["aurora"][2] >= pop_body["aurora"][0]
+                assert aa > 220 and ar < 60 and ab >= ar
+                assert "#f1f5f9" in title_ss["aurora"]
 
     # 3. FloatBall.set_skin 同步胶囊与浮卡皮肤，且奶蛙胶囊留出脚底防遮挡间距
     fb = FloatBall.__new__(FloatBall)
@@ -1217,6 +1229,85 @@ def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
     fb._traffic_capsule.close()
     fb._traffic_popover.close()
     fb.ui.waterBall.stop_animation()
+
+
+def test_traffic_widgets_and_profile_follow_live_theme_switch(qapp):
+    """全局 setTheme(LIGHT/DARK) 实时驱动流量胶囊、全部皮肤浮卡、波形图与托盘卡片切换配色"""
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.profile import ProfileCard
+    from ui.components.traffic_widget import TrafficCapsule, TrafficPopover, TrafficSparkline
+
+    snap = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=32_000.0, down_bps=256_000.0),
+        active_adapters=("以太网",),
+        proxy=ProxyTrafficSnapshot(
+            enabled=True,
+            running=True,
+            active=True,
+            mode="campus",
+            mode_label="校内+学术",
+            proxy_up_bps=4096.0,
+            proxy_down_bps=65_536.0,
+        ),
+        history_down=(0.0, 128_000.0, 256_000.0),
+        history_up=(0.0, 16_000.0, 32_000.0),
+    )
+
+    prev_mode = qconfig.themeMode.value
+    cap = TrafficCapsule()
+    pop = TrafficPopover()
+    spark = TrafficSparkline()
+    card = ProfileCard("res/ico/favicon.ico", "24sanzhang", "24sanzhang@stu.edu.cn", "v1.4.8.3")
+
+    try:
+        cap.update_snapshot(snap)
+        pop.update_snapshot(snap)
+        card.onUpdateTraffic(snap, enabled=True)
+
+        def _luma(widget, x: int, y: int) -> float:
+            img = QImage(widget.size(), QImage.Format_ARGB32)
+            img.fill(Qt.transparent)
+            widget.render(img)
+            c = img.pixelColor(x, y)
+            return 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+
+        for sid in ("crystal", "aurora", "naiwa"):
+            cap.set_skin_id(sid)
+            pop.set_skin_id(sid)
+            pop.adjustSize()
+
+            setTheme(Theme.DARK)
+            qapp.processEvents()
+            assert cap._dark is True
+            assert pop._dark is True
+            assert spark._dark is True
+            dark_cap_luma = _luma(cap, 10, cap.height() // 2)
+            dark_pop_luma = _luma(pop, 12, pop.height() // 2)
+            dark_card_ss = card.trafficBox.styleSheet()
+
+            setTheme(Theme.LIGHT)
+            qapp.processEvents()
+            assert cap._dark is False
+            assert pop._dark is False
+            assert spark._dark is False
+            light_cap_luma = _luma(cap, 10, cap.height() // 2)
+            light_pop_luma = _luma(pop, 12, pop.height() // 2)
+            light_card_ss = card.trafficBox.styleSheet()
+
+            assert light_cap_luma - dark_cap_luma > 120.0, f"{sid} capsule did not switch theme"
+            assert light_pop_luma - dark_pop_luma > 120.0, f"{sid} popover did not switch theme"
+            assert dark_card_ss != light_card_ss
+    finally:
+        cap.close()
+        pop.close()
+        spark.close()
+        card.close()
+        setTheme(prev_mode)
+        qapp.processEvents()
 
 
 def test_show_toast_requires_visible_standard_window_host(qapp, monkeypatch):
@@ -1297,6 +1388,59 @@ def test_show_toast_requires_visible_standard_window_host(qapp, monkeypatch):
     finally:
         for w in (hidden_dlg, capsule, popover, fake_ball, menu):
             w.close()
+        qapp.processEvents()
+
+
+def test_traffic_capsule_uniform_width_pre_sizing_and_dpi_size_guard(qapp):
+    """网速胶囊单/双行保持统一宽度，启动预设代理高度无跳变，外部/DPI 尺寸漂移后自动纠正"""
+    from PySide6.QtCore import QPoint, QSize
+    from ui.components.traffic_widget import TrafficCapsule
+
+    cap = TrafficCapsule()
+    try:
+        # 1. 单行与双行宽度严格一致
+        assert cap._SINGLE_SIZE.width() == cap._DUAL_SIZE.width() == 124
+        assert cap.size() == cap._SINGLE_SIZE
+        assert cap.expected_size() == cap._SINGLE_SIZE
+
+        # 2. set_has_proxy 立即切换为双行标准尺寸
+        assert cap.set_has_proxy(True) is True
+        assert cap.size() == cap._DUAL_SIZE
+        assert cap.expected_size() == cap._DUAL_SIZE
+
+        # 3. 模拟跨屏 DPI 导致控件尺寸漂移，sync_geometry / _enforce_logical_size 强制恢复标准尺寸
+        cap.setFixedSize(QSize(186, 78))
+        assert cap.size() == QSize(186, 78)
+        cap.sync_geometry(QPoint(120, 140), qapp.primaryScreen())
+        assert cap.size() == cap._DUAL_SIZE
+        assert cap.minimumSize() == cap._DUAL_SIZE
+        assert cap.maximumSize() == cap._DUAL_SIZE
+
+        # 4. FloatBall 在插件未挂载前不提前闪烁显示胶囊；同步代理布局后立即锁定双行尺寸
+        fb = FloatBall.__new__(FloatBall)
+        fb._ball_size = 108
+        fb.ui = MagicMock()
+        fb.ui.waterBall = WaterBall(108)
+        fb.ui.waterBall.pause_animation()
+        fb._is_tucked = False
+        fb._traffic_display_mode = "always"
+        fb._traffic_ready = False
+        fb._traffic_capsule = TrafficCapsule()
+        fb.isVisible = lambda: True
+
+        fb._sync_traffic_capsule_visibility()
+        assert fb._traffic_capsule.isVisible() is False
+
+        fake_pm = MagicMock()
+        fake_pm.get_traffic_providers.return_value = [("WebVPN全局代理", MagicMock())]
+        fb._sync_capsule_proxy_layout(fake_pm)
+        assert fb._traffic_capsule.has_proxy_row() is True
+        assert fb._traffic_capsule.size() == TrafficCapsule._DUAL_SIZE
+
+        fb._traffic_capsule.close()
+        fb.ui.waterBall.stop_animation()
+    finally:
+        cap.close()
         qapp.processEvents()
 
 

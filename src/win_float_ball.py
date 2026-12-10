@@ -548,6 +548,7 @@ class FloatBall(QWidget):
         )
         self._last_wifi_tip = "Touda WiFi · 正在初始化\n左键拖拽 | 双击刷新状态 | 右键菜单"
         self.traffic_monitor: Optional[TrafficMonitor] = None
+        self._traffic_ready: bool = False
         self._last_traffic_snapshot: Optional[TrafficSnapshot] = None
 
         self._traffic_capsule = TrafficCapsule(parent=None)
@@ -746,8 +747,28 @@ class FloatBall(QWidget):
         return self._edge_auto_hide
 
     # ── 实时流量监控与浮窗联动 ──
+    def _sync_capsule_proxy_layout(self, pm=None):
+        """根据当前已启用插件同步预设胶囊单/双行高度，避免启动或切换插件时尺寸跳变。"""
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is None or not hasattr(cap, "set_has_proxy"):
+            return
+        mgr = pm if pm is not None else getattr(self, "pm", None)
+        has_proxy = False
+        if mgr is not None:
+            getter = getattr(mgr, "get_traffic_providers", None)
+            if callable(getter):
+                try:
+                    has_proxy = bool(getter())
+                except Exception:
+                    has_proxy = False
+        resized = cap.set_has_proxy(has_proxy)
+        if resized and cap.isVisible():
+            self._sync_traffic_capsule_geometry()
+
     def attach_plugin_manager(self, pm):
         """绑定插件管理器并启动后台实时流量采集。"""
+        self._sync_capsule_proxy_layout(pm)
+        self._traffic_ready = True
         if self.traffic_monitor is None:
             self.traffic_monitor = TrafficMonitor(pm, interval_sec=1.0, parent=self)
             self.traffic_monitor.traffic_updated.connect(
@@ -757,6 +778,7 @@ class FloatBall(QWidget):
             self.traffic_monitor.start()
         else:
             self.traffic_monitor.set_plugin_manager(pm)
+        self._sync_traffic_capsule_visibility()
         tray = getattr(self, "tray", None)
         if tray is not None and hasattr(tray, "set_traffic_enabled"):
             tray.set_traffic_enabled(self._traffic_display_mode != "off")
@@ -787,6 +809,7 @@ class FloatBall(QWidget):
 
     def on_plugins_changed(self):
         """插件启用/禁用后立刻刷新流量监控快照，实时显隐代理流量区。"""
+        self._sync_capsule_proxy_layout()
         mon = getattr(self, "traffic_monitor", None)
         if mon is not None:
             mon.refresh_now()
@@ -950,16 +973,21 @@ class FloatBall(QWidget):
         scr = self._screen_for_pos(self.pos())
         if scr is None:
             return
-        target = self._compute_capsule_pos(self.pos(), cap.size(), scr.availableGeometry())
-        if cap.pos() != target:
-            cap.move(target)
+        size = cap.expected_size() if hasattr(cap, "expected_size") else cap.size()
+        target = self._compute_capsule_pos(self.pos(), size, scr.availableGeometry())
+        if hasattr(cap, "sync_geometry"):
+            cap.sync_geometry(target, scr)
+        else:
+            if cap.pos() != target:
+                cap.move(target)
 
     def _sync_traffic_capsule_visibility(self):
         cap = getattr(self, "_traffic_capsule", None)
         if cap is None:
             return
         should_show = (
-            self.get_traffic_display_mode() == "always"
+            getattr(self, "_traffic_ready", True)
+            and self.get_traffic_display_mode() == "always"
             and self.isVisible()
             and not self._is_tucked
             and self.ui.waterBall.get_dock_morph() < 0.05
@@ -968,6 +996,7 @@ class FloatBall(QWidget):
             self._sync_traffic_capsule_geometry()
             if not cap.isVisible():
                 cap.show()
+                self._sync_traffic_capsule_geometry()
         elif cap.isVisible():
             cap.hide()
 
@@ -978,6 +1007,12 @@ class FloatBall(QWidget):
         scr = self._screen_for_pos(self.pos())
         if scr is None:
             return
+        wh = pop.windowHandle()
+        if not pop.isVisible() and wh is not None and wh.screen() is not scr:
+            try:
+                wh.setScreen(scr)
+            except Exception:
+                pass
         pop.adjustSize()
         target = self._compute_popover_pos(self.pos(), pop.size(), scr.availableGeometry())
         if pop.pos() != target:

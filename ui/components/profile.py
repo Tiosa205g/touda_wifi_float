@@ -1,3 +1,5 @@
+import weakref
+
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
@@ -5,6 +7,36 @@ from qfluentwidgets import BodyLabel, CaptionLabel, ProgressBar, isDarkTheme, se
 
 from src.touda import wifi
 from src.traffic_monitor import TrafficSnapshot, format_speed
+
+
+def _disconnect_profile_theme(cb):
+    try:
+        from qfluentwidgets.common.config import qconfig
+
+        qconfig.themeChanged.disconnect(cb)
+    except Exception:
+        pass
+
+
+def _connect_profile_theme(widget: QWidget):
+    """弱引用监听 qconfig.themeChanged，使托盘卡片在主题切换时立即同步刷新。"""
+    try:
+        from qfluentwidgets.common.config import qconfig
+
+        weak_w = weakref.ref(widget)
+
+        def _cb(*_):
+            obj = weak_w()
+            if obj is None:
+                _disconnect_profile_theme(_cb)
+                return
+            obj.refresh_theme()
+
+        widget._theme_watch_cb = _cb
+        qconfig.themeChanged.connect(_cb)
+        widget.destroyed.connect(lambda *_: _disconnect_profile_theme(_cb))
+    except Exception:
+        pass
 
 
 def _fmt_mib(mib: float) -> str:
@@ -118,6 +150,7 @@ class ProfileCard(QWidget):
 
         outer.addWidget(self.cardBox)
         self.refresh_theme()
+        _connect_profile_theme(self)
 
     def refresh_theme(self):
         dark = isDarkTheme()

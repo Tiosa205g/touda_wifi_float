@@ -720,3 +720,20 @@ def test_plugin_manager_traffic_providers_and_webvpn_fast_path():
     assert res_live["proxy_down_bytes"] == 222
     assert res_live["direct_up_bytes"] == 33
     assert res_live["direct_down_bytes"] == 44
+
+
+def test_traffic_monitor_keeps_proxy_enabled_on_transient_provider_error():
+    from unittest.mock import MagicMock
+    from src.traffic_monitor import TrafficMonitor
+
+    bad_provider = MagicMock()
+    bad_provider.get_traffic_stats.side_effect = RuntimeError("transient error")
+    fake_pm = MagicMock()
+    fake_pm.get_traffic_providers.return_value = [("WebVPN全局代理", bad_provider)]
+
+    mon = TrafficMonitor(plugin_manager=fake_pm)
+    raw = mon._collect_proxy_raw()
+    assert isinstance(raw, dict)
+    assert raw["running"] is False
+    assert raw["name"] == "WebVPN全局代理"
+

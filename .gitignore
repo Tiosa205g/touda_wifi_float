@@ -6,6 +6,7 @@ output/
 /config/
 config.toml
 *.log
+last.log.*
 *.exe
 # Nuitka 插件依赖扫描生成的临时文件
 nuitka_plugin_deps.txt
