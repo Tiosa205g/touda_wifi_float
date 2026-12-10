@@ -31,6 +31,7 @@ from qfluentwidgets import (
     ProgressBar,
     PushButton,
     ScrollArea,
+    SpinBox,
     StrongBodyLabel,
     SwitchButton,
     TeachingTipTailPosition,
@@ -39,7 +40,7 @@ from qfluentwidgets import (
 )
 
 from src.config import CfgParse
-from src.logging_config import logger
+from src.logging_config import is_source, logger
 from ui.components.settings_cards import (
     FormFieldRow,
     PageHeader,
@@ -331,6 +332,7 @@ class GuideInterface(ScrollArea):
         self._step_extensions: dict[str, list[dict]] = {sid: [] for sid in self._STEP_IDS}
         self._plugin_sig: list[tuple[str, int]] = []
         self._plugin_chips: dict[str, StatusPill] = {}
+        self._prefSections: list[QWidget] = []
 
         self.scrollWidget = QWidget()
         self.scrollWidget.setObjectName("guideScrollContent")
@@ -427,7 +429,7 @@ class GuideInterface(ScrollArea):
         sbl.setContentsMargins(0, 0, 0, 0)
         sbl.setSpacing(10)
         self.stepPills: list[_StepPill] = []
-        for idx, title in enumerate(("校园网账号", "WebVPN (可选)", "外观与习惯", "悬浮球玩法")):
+        for idx, title in enumerate(("校园网账号", "WebVPN (可选)", "外观与偏好", "悬浮球玩法")):
             pill = _StepPill(idx, title, stepBar)
             pill.clicked.connect(self.set_step)
             sbl.addWidget(pill, 1)
@@ -816,7 +818,36 @@ class GuideInterface(ScrollArea):
         lay.addLayout(btnRow)
         return page
 
-    # ── Step 3: 外观与习惯 ──
+    def _create_pref_section(self, icon, title: str, parent: QWidget) -> tuple[QWidget, QVBoxLayout]:
+        """创建第 3 步内的轻量分组卡片容器（与插件扩展区块保持统一圆角与主题边框）"""
+        box = QWidget(parent)
+        box.setObjectName("guidePrefSection")
+        box.setAttribute(Qt.WA_StyledBackground, True)
+        sl = QVBoxLayout(box)
+        sl.setContentsMargins(14, 12, 14, 12)
+        sl.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        ic = IconWidget(icon, box)
+        ic.setFixedSize(16, 16)
+        head.addWidget(ic)
+        lbl = StrongBodyLabel(title, box)
+        setFont(lbl, 13, QFont.Weight.DemiBold)
+        head.addWidget(lbl)
+        head.addStretch(1)
+        sl.addLayout(head)
+
+        p = theme_palette()
+        box.setStyleSheet(
+            f"#guidePrefSection {{ background: {p['surface_alt']}; "
+            f"border: 1px solid {p['surface_border']}; border-radius: 10px; }}"
+        )
+        self._prefSections.append(box)
+        return box, sl
+
+    # ── Step 3: 外观与偏好 ──
     def _build_step_appearance(self) -> QWidget:
         page = QWidget(self.stack)
         page.setStyleSheet("background: transparent;")
@@ -824,64 +855,160 @@ class GuideInterface(ScrollArea):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        self._titleAppearance = StrongBodyLabel("第 3 步 · 选择悬浮球皮肤与启动习惯", page)
+        self._titleAppearance = StrongBodyLabel("第 3 步 · 外观显示与启动偏好", page)
         setFont(self._titleAppearance, 15, QFont.Weight.DemiBold)
         lay.addWidget(self._titleAppearance)
 
         desc = CaptionLabel(
-            "以下偏好均即时保存并生效，之后也可在左侧「常规」「外观与皮肤」页面随时调整。",
+            "以下偏好均即时保存并生效，之后也可在左侧「外观与皮肤」「常规」页面随时调整。",
             page,
         )
         desc.setWordWrap(True)
         lay.addWidget(desc)
 
-        self.cmbGuideSkin = ComboBox(page)
+        # ── 分组 1：外观与显示 ──
+        secDisplay, dispLay = self._create_pref_section(FIF.PALETTE, "外观与显示", page)
+
+        self.cmbGuideSkin = ComboBox(secDisplay)
         try:
             self.cmbGuideSkin.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
         except Exception:
             pass
         self.cmbGuideSkin.currentIndexChanged.connect(self._on_guide_skin_changed)
-        lay.addWidget(FormFieldRow("悬浮球皮肤", self.cmbGuideSkin, 110, parent=page))
+        dispLay.addWidget(FormFieldRow("悬浮球皮肤", self.cmbGuideSkin, 110, parent=secDisplay))
 
-        self.cmbGuideTheme = ComboBox(page)
+        self.cmbGuideTheme = ComboBox(secDisplay)
         self.cmbGuideTheme.addItems(["跟随系统 (自动)", "浅色模式", "深色模式"])
         try:
             self.cmbGuideTheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
         except Exception:
             pass
         self.cmbGuideTheme.currentIndexChanged.connect(self._on_guide_theme_changed)
-        lay.addWidget(FormFieldRow("界面主题", self.cmbGuideTheme, 110, parent=page))
+        dispLay.addWidget(FormFieldRow("界面主题", self.cmbGuideTheme, 110, parent=secDisplay))
 
-        switchesGrid = QGridLayout()
-        switchesGrid.setHorizontalSpacing(24)
-        switchesGrid.setVerticalSpacing(10)
+        dockSwitches = QGridLayout()
+        dockSwitches.setContentsMargins(0, 2, 0, 0)
+        dockSwitches.setHorizontalSpacing(24)
+        dockSwitches.setVerticalSpacing(8)
+        dockSwitches.setColumnStretch(0, 1)
+        dockSwitches.setColumnStretch(1, 1)
 
-        self.swGuideSnap = SwitchButton(page)
+        self.swGuideSnap = SwitchButton(secDisplay)
         self.swGuideSnap.setOnText("开")
         self.swGuideSnap.setOffText("关")
         self.swGuideSnap.checkedChanged.connect(self._on_guide_snap_changed)
 
-        self.swGuideAutoHide = SwitchButton(page)
+        self.swGuideAutoHide = SwitchButton(secDisplay)
         self.swGuideAutoHide.setOnText("开")
         self.swGuideAutoHide.setOffText("关")
         self.swGuideAutoHide.checkedChanged.connect(self._on_guide_autohide_changed)
 
-        self.swGuideSilent = SwitchButton(page)
+        self._add_switch_cell(dockSwitches, 0, 0, "屏幕吸边", "靠近屏幕边缘自动吸附", self.swGuideSnap)
+        self._add_switch_cell(dockSwitches, 0, 1, "贴边自动隐藏", "吸附后鼠标移开收缩为状态条", self.swGuideAutoHide)
+        dispLay.addLayout(dockSwitches)
+
+        dispLay.addWidget(HorizontalSeparator(secDisplay))
+
+        self.cmbGuideTraffic = ComboBox(secDisplay)
+        for m_id, m_label in (
+            ("always", "胶囊与悬停浮卡"),
+            ("capsule", "仅网速胶囊"),
+            ("hover", "仅悬停浮卡"),
+            ("off", "关闭"),
+        ):
+            self.cmbGuideTraffic.addItem(m_label, userData=m_id)
+        try:
+            self.cmbGuideTraffic.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbGuideTraffic.currentIndexChanged.connect(self._on_guide_traffic_mode_changed)
+        dispLay.addWidget(FormFieldRow("实时网速显示", self.cmbGuideTraffic, 110, parent=secDisplay))
+
+        self.swGuideTrafficDirect = SwitchButton(secDisplay)
+        self.swGuideTrafficDirect.setOnText("开")
+        self.swGuideTrafficDirect.setOffText("关")
+        self.swGuideTrafficDirect.checkedChanged.connect(self._on_guide_traffic_direct_changed)
+        dispLay.addWidget(
+            self._build_switch_cell(
+                "展开直连透传",
+                "悬停代理浮卡默认展开直连流量明细（需启用 WebVPN 代理插件）",
+                self.swGuideTrafficDirect,
+                parent=secDisplay,
+            )
+        )
+        lay.addWidget(secDisplay)
+
+        # ── 分组 2：启动与后台 ──
+        secStartup, startLay = self._create_pref_section(FIF.SETTING, "启动与后台", page)
+
+        intervalWrap = QWidget(secStartup)
+        intervalWrap.setStyleSheet("background: transparent;")
+        iwLay = QHBoxLayout(intervalWrap)
+        iwLay.setContentsMargins(0, 0, 0, 0)
+        iwLay.setSpacing(10)
+
+        self.spinGuideInterval = SpinBox(intervalWrap)
+        self.spinGuideInterval.setRange(10, 3600)
+        self.spinGuideInterval.setSingleStep(10)
+        self.spinGuideInterval.setKeyboardTracking(False)
+        self.spinGuideInterval.setFixedWidth(136)
+        self.spinGuideInterval.valueChanged.connect(self._on_guide_interval_changed)
+        iwLay.addWidget(self.spinGuideInterval)
+
+        intervalHint = CaptionLabel("秒 · 定期检测校园网在线状态与剩余流量", intervalWrap)
+        iwLay.addWidget(intervalHint)
+        iwLay.addStretch(1)
+        startLay.addWidget(FormFieldRow("状态检查间隔", intervalWrap, 110, parent=secStartup))
+
+        startLay.addWidget(HorizontalSeparator(secStartup))
+
+        startupSwitches = QGridLayout()
+        startupSwitches.setContentsMargins(0, 2, 0, 0)
+        startupSwitches.setHorizontalSpacing(24)
+        startupSwitches.setVerticalSpacing(10)
+        startupSwitches.setColumnStretch(0, 1)
+        startupSwitches.setColumnStretch(1, 1)
+
+        self.swGuideSilent = SwitchButton(secStartup)
         self.swGuideSilent.setOnText("开")
         self.swGuideSilent.setOffText("关")
         self.swGuideSilent.checkedChanged.connect(self._on_guide_silent_changed)
 
-        self.swGuideAutoStart = SwitchButton(page)
+        self.swGuideAutoStart = SwitchButton(secStartup)
         self.swGuideAutoStart.setOnText("开")
         self.swGuideAutoStart.setOffText("关")
         self.swGuideAutoStart.checkedChanged.connect(self._on_guide_autostart_changed)
 
-        self._add_switch_cell(switchesGrid, 0, 0, "屏幕吸边", "靠近屏幕边缘自动吸附", self.swGuideSnap)
-        self._add_switch_cell(switchesGrid, 0, 1, "贴边自动隐藏", "吸附后鼠标移开收缩为状态条", self.swGuideAutoHide)
-        self._add_switch_cell(switchesGrid, 1, 0, "静默启动", "启动后自动隐藏到系统托盘", self.swGuideSilent)
-        self._add_switch_cell(switchesGrid, 1, 1, "开机自启", "登录 Windows 时自动运行", self.swGuideAutoStart)
+        self.swGuideAdmin = SwitchButton(secStartup)
+        self.swGuideAdmin.setOnText("开")
+        self.swGuideAdmin.setOffText("关")
+        self.swGuideAdmin.checkedChanged.connect(self._on_guide_admin_changed)
 
-        lay.addLayout(switchesGrid)
+        self.swGuideAutoUpdate = SwitchButton(secStartup)
+        self.swGuideAutoUpdate.setOnText("开")
+        self.swGuideAutoUpdate.setOffText("关")
+        self.swGuideAutoUpdate.checkedChanged.connect(self._on_guide_autoupdate_changed)
+
+        self._add_switch_cell(startupSwitches, 0, 0, "静默启动", "启动后自动隐藏到系统托盘", self.swGuideSilent)
+        self._add_switch_cell(startupSwitches, 0, 1, "开机自启", "登录 Windows 时自动运行", self.swGuideAutoStart)
+        self._add_switch_cell(
+            startupSwitches,
+            1,
+            0,
+            "管理员启动",
+            "切换 IP / 全局代理推荐（打包版生效）",
+            self.swGuideAdmin,
+        )
+        self._add_switch_cell(
+            startupSwitches,
+            1,
+            1,
+            "自动检查更新",
+            "启动约 3 秒后静默检测新版本",
+            self.swGuideAutoUpdate,
+        )
+        startLay.addLayout(startupSwitches)
+        lay.addWidget(secStartup)
 
         lay.addWidget(self._create_ext_container("appearance", page))
 
@@ -903,21 +1030,28 @@ class GuideInterface(ScrollArea):
         return page
 
     @staticmethod
-    def _add_switch_cell(grid: QGridLayout, row: int, col: int, title: str, hint: str, sw: SwitchButton):
-        cell = QWidget()
+    def _build_switch_cell(title: str, hint: str, sw: SwitchButton, parent=None) -> QWidget:
+        cell = QWidget(parent)
         cell.setStyleSheet("background: transparent;")
+        cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         cl = QHBoxLayout(cell)
-        cl.setContentsMargins(0, 4, 0, 4)
+        cl.setContentsMargins(0, 2, 0, 2)
         cl.setSpacing(10)
         tc = QVBoxLayout()
-        tc.setSpacing(1)
+        tc.setContentsMargins(0, 0, 0, 0)
+        tc.setSpacing(2)
         tc.addWidget(BodyLabel(title, cell))
         cap = CaptionLabel(hint, cell)
         cap.setWordWrap(True)
         tc.addWidget(cap)
         cl.addLayout(tc, 1)
-        cl.addWidget(sw)
-        grid.addWidget(cell, row, col)
+        cl.addWidget(sw, 0, Qt.AlignVCenter)
+        return cell
+
+    @classmethod
+    def _add_switch_cell(cls, grid: QGridLayout, row: int, col: int, title: str, hint: str, sw: SwitchButton):
+        cell = cls._build_switch_cell(title, hint, sw)
+        grid.addWidget(cell, row, col, Qt.AlignTop)
 
     # ── Step 4: 悬浮球操作指南 ──
     def _build_step_usage(self) -> QWidget:
@@ -1079,25 +1213,53 @@ class GuideInterface(ScrollArea):
             self.cmbGuideTheme.setCurrentIndex({"auto": 0, "light": 1, "dark": 2}.get(theme_val, 0))
             self.cmbGuideTheme.blockSignals(False)
 
+            tr_mode = str(main_cfg.get("ui", "traffic_display", "always") or "always").strip().lower()
+            self.cmbGuideTraffic.blockSignals(True)
+            tr_idx = self.cmbGuideTraffic.findData(tr_mode)
+            self.cmbGuideTraffic.setCurrentIndex(tr_idx if tr_idx >= 0 else 0)
+            self.cmbGuideTraffic.blockSignals(False)
+
             snap_on = _parse_bool(main_cfg.get("ui", "edge_snap", True), True)
             hide_on = _parse_bool(main_cfg.get("ui", "edge_auto_hide", True), True)
+            direct_on = _parse_bool(main_cfg.get("ui", "traffic_show_direct", False), False)
             silent_on = _parse_bool(main_cfg.get("startup", "silent", False), False)
+            admin_on = _parse_bool(main_cfg.get("startup", "run_as_admin", False), False)
+            auto_update_on = _parse_bool(main_cfg.get("update", "auto_check", True), True)
+
+            interval_ms = main_cfg.get("main", "timer_interval", 60000)
+            try:
+                interval_s = max(10, min(3600, int(int(interval_ms) / 1000)))
+            except Exception:
+                interval_s = 60
+            self.spinGuideInterval.blockSignals(True)
+            self.spinGuideInterval.setValue(interval_s)
+            self.spinGuideInterval.blockSignals(False)
 
             self.swGuideSnap.blockSignals(True)
             self.swGuideAutoHide.blockSignals(True)
+            self.swGuideTrafficDirect.blockSignals(True)
             self.swGuideSilent.blockSignals(True)
             self.swGuideAutoStart.blockSignals(True)
+            self.swGuideAdmin.blockSignals(True)
+            self.swGuideAutoUpdate.blockSignals(True)
             self.swGuideSnap.setChecked(snap_on)
             self.swGuideAutoHide.setChecked(hide_on)
             self.swGuideAutoHide.setEnabled(snap_on)
+            self.swGuideTrafficDirect.setChecked(direct_on)
+            self.swGuideTrafficDirect.setEnabled(tr_mode in ("always", "hover"))
             self.swGuideSilent.setChecked(silent_on)
+            self.swGuideAdmin.setChecked(admin_on)
+            self.swGuideAutoUpdate.setChecked(auto_update_on)
             sw = self.window()
             if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "_is_auto_start_enabled"):
                 self.swGuideAutoStart.setChecked(sw.generalInterface._is_auto_start_enabled())
             self.swGuideSnap.blockSignals(False)
             self.swGuideAutoHide.blockSignals(False)
+            self.swGuideTrafficDirect.blockSignals(False)
             self.swGuideSilent.blockSignals(False)
             self.swGuideAutoStart.blockSignals(False)
+            self.swGuideAdmin.blockSignals(False)
+            self.swGuideAutoUpdate.blockSignals(False)
 
             # 刷新所有插件扩展区块状态与徽章
             for exts in self._step_extensions.values():
@@ -1159,6 +1321,13 @@ class GuideInterface(ScrollArea):
             chip.refresh_theme()
         for sp in self.stepPills:
             sp.refresh_theme()
+        p = theme_palette()
+        pref_qss = (
+            f"#guidePrefSection {{ background: {p['surface_alt']}; "
+            f"border: 1px solid {p['surface_border']}; border-radius: 10px; }}"
+        )
+        for sec_box in self._prefSections:
+            sec_box.setStyleSheet(pref_qss)
         for exts in self._step_extensions.values():
             for ext in exts:
                 sec = ext.get("section")
@@ -1291,11 +1460,48 @@ class GuideInterface(ScrollArea):
         if self._syncing:
             return
         val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
-        sw = self.window()
-        if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "cmbTheme"):
-            sw.generalInterface.cmbTheme.setCurrentIndex(idx)
+        si = getattr(self.window(), "skinInterface", None)
+        if si is not None and hasattr(si, "cmbTheme"):
+            si.cmbTheme.setCurrentIndex(idx)
             return
         self._main_cfg().write("ui", "theme", val)
+        self.configChanged.emit()
+
+    def _on_guide_traffic_mode_changed(self, *_):
+        if self._syncing:
+            return
+        mode = self.cmbGuideTraffic.currentData() or "always"
+        self._main_cfg().write("ui", "traffic_display", mode)
+        self.swGuideTrafficDirect.setEnabled(mode in ("always", "hover"))
+        if self._host is not None and hasattr(self._host, "set_traffic_display_mode"):
+            try:
+                self._host.set_traffic_display_mode(mode, persist=False)
+            except Exception:
+                logger.exception("引导页切换实时流量显示模式失败")
+        self.configChanged.emit()
+
+    def _on_guide_traffic_direct_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._main_cfg().write("ui", "traffic_show_direct", checked)
+        if self._host is not None and hasattr(self._host, "set_traffic_show_direct"):
+            try:
+                self._host.set_traffic_show_direct(checked, persist=False)
+            except Exception:
+                logger.exception("引导页切换直连透传展开设置失败")
+        self.configChanged.emit()
+
+    def _on_guide_interval_changed(self, value: int):
+        if self._syncing:
+            return
+        ms = max(10000, int(value) * 1000)
+        self._main_cfg().write("main", "timer_interval", ms)
+        timer = getattr(self._host, "update_timer", None)
+        if timer is not None:
+            try:
+                timer.setInterval(ms)
+            except Exception:
+                logger.exception("引导页即时更新轮询间隔失败")
         self.configChanged.emit()
 
     def _on_guide_snap_changed(self, checked: bool):
@@ -1334,6 +1540,33 @@ class GuideInterface(ScrollArea):
         if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "switchAutoStart"):
             sw.generalInterface.switchAutoStart.setChecked(checked)
             self.configChanged.emit()
+            if hasattr(sw.generalInterface, "_is_auto_start_enabled"):
+                self.swGuideAutoStart.blockSignals(True)
+                self.swGuideAutoStart.setChecked(sw.generalInterface._is_auto_start_enabled())
+                self.swGuideAutoStart.blockSignals(False)
+
+    def _on_guide_admin_changed(self, checked: bool):
+        if self._syncing:
+            return
+        if checked and is_source():
+            InfoBar.warning(
+                title="提示",
+                content="源码运行无需管理员权限，打包为 exe 后生效",
+                duration=3000,
+                parent=self,
+            )
+            self.swGuideAdmin.blockSignals(True)
+            self.swGuideAdmin.setChecked(False)
+            self.swGuideAdmin.blockSignals(False)
+            return
+        self._main_cfg().write("startup", "run_as_admin", checked)
+        self.configChanged.emit()
+
+    def _on_guide_autoupdate_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._main_cfg().write("update", "auto_check", checked)
+        self.configChanged.emit()
 
     def mark_completed(self):
         self._main_cfg().write("guide", "completed", True)

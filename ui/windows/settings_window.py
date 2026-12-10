@@ -175,7 +175,7 @@ class _BaseInterface(ScrollArea):
 
 
 class GeneralInterface(_BaseInterface):
-    """常规设置：状态检查、主题、启动选项与版本更新"""
+    """常规设置：状态检查、本地配置目录、启动选项与版本更新"""
 
     def __init__(self, parent=None, version: str = "v1.0.0", host=None):
         super().__init__(parent)
@@ -187,14 +187,14 @@ class GeneralInterface(_BaseInterface):
 
         header = self.addHeader(
             "常规设置",
-            "管理校园网状态轮询频率、界面主题、系统启动选项与版本更新",
+            "管理校园网状态轮询频率、本地配置目录、系统启动选项与版本更新",
         )
         self.btnOpenGuide = TransparentPushButton(FIF.HELP, "新手引导", header)
         self.btnOpenGuide.clicked.connect(self._open_guide)
         header.add_right_widget(self.btnOpenGuide)
 
-        # ── 网络与界面 ──
-        g_general = self.addGroup("网络与界面")
+        # ── 网络与数据 ──
+        g_general = self.addGroup("网络与数据")
 
         self.spinInterval = SpinBox(self.scrollWidget)
         self.spinInterval.setRange(10, 3600)
@@ -209,24 +209,6 @@ class GeneralInterface(_BaseInterface):
                 "定时检测校园网在线状态与剩余流量的周期，范围 10 – 3600 秒",
                 self.spinInterval,
                 self.btnSaveInterval,
-                parent=g_general,
-            )
-        )
-
-        self.cmbTheme = ComboBox(self.scrollWidget)
-        self.cmbTheme.setMinimumWidth(135)
-        self.cmbTheme.addItems(["自动", "浅色", "深色"])
-        try:
-            self.cmbTheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
-        except Exception:
-            pass
-        self.cmbTheme.currentIndexChanged.connect(self.applyTheme)
-        g_general.addSettingCard(
-            make_setting_card(
-                FIF.BRUSH,
-                "应用主题",
-                "切换设置与弹窗的明暗配色模式，默认跟随 Windows 系统设置",
-                self.cmbTheme,
                 parent=g_general,
             )
         )
@@ -335,12 +317,6 @@ class GeneralInterface(_BaseInterface):
         self.spinInterval.blockSignals(True)
         self.spinInterval.setValue(interval_s)
         self.spinInterval.blockSignals(False)
-
-        theme_value = str(self.mainCfg.get("ui", "theme", "auto") or "auto").lower()
-        idx_map = {"auto": 0, "light": 1, "dark": 2}
-        self.cmbTheme.blockSignals(True)
-        self.cmbTheme.setCurrentIndex(idx_map.get(theme_value, 0))
-        self.cmbTheme.blockSignals(False)
 
         self._load_startup_config()
         self._load_update_config()
@@ -462,24 +438,6 @@ class GeneralInterface(_BaseInterface):
                 logger.exception("即时更新轮询间隔失败")
         InfoBar.success(title="已保存", content=f"已设置间隔为 {seconds} 秒，重启软件后生效", duration=1500, parent=self)
 
-    def applyTheme(self, *_):
-        idx = self.cmbTheme.currentIndex()
-        val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
-        self.mainCfg.write("ui", "theme", val)
-        t = Theme.AUTO if val == "auto" else (Theme.LIGHT if val == "light" else Theme.DARK)
-        try:
-            setTheme(t)
-        except Exception:
-            pass
-        try:
-            sw = self.window()
-            if hasattr(sw, "applyCustomStyleForTheme"):
-                is_dark = t == Theme.DARK or (t == Theme.AUTO and isDarkTheme())
-                sw.applyCustomStyleForTheme(Theme.DARK if is_dark else Theme.LIGHT)
-        except Exception:
-            pass
-        InfoBar.success(title="已应用", content=f"主题已切换为 {self.cmbTheme.currentText()}", duration=1200, parent=self)
-
     def _load_update_config(self):
         """加载更新相关的配置状态"""
         self.switchAutoUpdate.blockSignals(True)
@@ -552,7 +510,7 @@ class GeneralInterface(_BaseInterface):
 
 
 class SkinInterface(_BaseInterface):
-    """皮肤与外观设置：悬浮球皮肤选择、多状态实时预览、自定义皮肤目录及屏幕吸边设置"""
+    """外观与皮肤设置：界面明暗主题、悬浮球皮肤与多状态预览、屏幕吸边及实时流量显示"""
 
     def __init__(self, parent=None, host=None):
         super().__init__(parent)
@@ -561,7 +519,7 @@ class SkinInterface(_BaseInterface):
 
         self.addHeader(
             "外观与皮肤",
-            "自定义悬浮球视觉皮肤、预览不同网络状态样式，并配置屏幕边缘吸附行为",
+            "切换界面明暗主题、自定义悬浮球视觉皮肤与状态预览，并配置屏幕边缘吸附与实时流量显示",
         )
 
         # ── 皮肤预览主卡片 ──
@@ -648,6 +606,27 @@ class SkinInterface(_BaseInterface):
         hp.addLayout(infoCol, 1)
         self.vLayout.addWidget(heroCard)
 
+        # ── 界面主题 ──
+        g_theme = self.addGroup("界面主题")
+
+        self.cmbTheme = ComboBox(self.scrollWidget)
+        self.cmbTheme.setMinimumWidth(135)
+        self.cmbTheme.addItems(["自动", "浅色", "深色"])
+        try:
+            self.cmbTheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbTheme.currentIndexChanged.connect(self.applyTheme)
+        g_theme.addSettingCard(
+            make_setting_card(
+                FIF.BRUSH,
+                "应用主题",
+                "切换设置与弹窗的明暗配色模式，默认跟随 Windows 系统设置",
+                self.cmbTheme,
+                parent=g_theme,
+            )
+        )
+
         # ── 贴边与交互 ──
         g_dock = self.addGroup("贴边与隐藏")
 
@@ -685,7 +664,8 @@ class SkinInterface(_BaseInterface):
         self.cmbTrafficMode = ComboBox(self.scrollWidget)
         self.cmbTrafficMode.setMinimumWidth(160)
         for m_id, m_label in (
-            ("always", "常驻网速胶囊"),
+            ("always", "胶囊与悬停浮卡"),
+            ("capsule", "仅网速胶囊"),
             ("hover", "仅悬停浮卡"),
             ("off", "关闭"),
         ):
@@ -736,6 +716,7 @@ class SkinInterface(_BaseInterface):
         cur_skin = str(self.mainCfg.get("ui", "skin", "crystal") or "crystal")
 
         self.cmbSkin.blockSignals(True)
+        self.cmbTheme.blockSignals(True)
         self.switchEdgeSnap.blockSignals(True)
         self.switchEdgeAutoHide.blockSignals(True)
         self.cmbTrafficMode.blockSignals(True)
@@ -753,6 +734,9 @@ class SkinInterface(_BaseInterface):
                 self.skinPreview.set_skin(active_skin.metadata.id)
                 self.lblSkinDesc.setText(active_skin.metadata.description)
 
+            theme_value = str(self.mainCfg.get("ui", "theme", "auto") or "auto").lower()
+            self.cmbTheme.setCurrentIndex({"auto": 0, "light": 1, "dark": 2}.get(theme_value, 0))
+
             snap_raw = self.mainCfg.get("ui", "edge_snap", True)
             snap_on = str(snap_raw).lower() == "true" or snap_raw is True
             self.switchEdgeSnap.setChecked(snap_on)
@@ -769,9 +753,10 @@ class SkinInterface(_BaseInterface):
             direct_raw = self.mainCfg.get("ui", "traffic_show_direct", False)
             direct_on = str(direct_raw).lower() == "true" or direct_raw is True
             self.switchTrafficDirect.setChecked(direct_on)
-            self.switchTrafficDirect.setEnabled(tr_mode != "off")
+            self.switchTrafficDirect.setEnabled(tr_mode in ("always", "hover"))
         finally:
             self.cmbSkin.blockSignals(False)
+            self.cmbTheme.blockSignals(False)
             self.switchEdgeSnap.blockSignals(False)
             self.switchEdgeAutoHide.blockSignals(False)
             self.cmbTrafficMode.blockSignals(False)
@@ -831,7 +816,7 @@ class SkinInterface(_BaseInterface):
     def applyTrafficMode(self, *_):
         mode = self.cmbTrafficMode.currentData() or "always"
         self.mainCfg.write("ui", "traffic_display", mode)
-        self.switchTrafficDirect.setEnabled(mode != "off")
+        self.switchTrafficDirect.setEnabled(mode in ("always", "hover"))
         if self._host is not None and hasattr(self._host, "set_traffic_display_mode"):
             try:
                 self._host.set_traffic_display_mode(mode, persist=False)
@@ -850,6 +835,24 @@ class SkinInterface(_BaseInterface):
             InfoBar.success(title="已开启", content="代理浮卡将默认展开直连透传流量", duration=1500, parent=self)
         else:
             InfoBar.info(title="已关闭", content="代理浮卡默认折叠直连透传明细", duration=1500, parent=self)
+
+    def applyTheme(self, *_):
+        idx = self.cmbTheme.currentIndex()
+        val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
+        self.mainCfg.write("ui", "theme", val)
+        t = Theme.AUTO if val == "auto" else (Theme.LIGHT if val == "light" else Theme.DARK)
+        try:
+            setTheme(t)
+        except Exception:
+            pass
+        try:
+            sw = self.window()
+            if hasattr(sw, "applyCustomStyleForTheme"):
+                is_dark = t == Theme.DARK or (t == Theme.AUTO and isDarkTheme())
+                sw.applyCustomStyleForTheme(Theme.DARK if is_dark else Theme.LIGHT)
+        except Exception:
+            pass
+        InfoBar.success(title="已应用", content=f"主题已切换为 {self.cmbTheme.currentText()}", duration=1200, parent=self)
 
 
 class WebVpnInterface(_BaseInterface):

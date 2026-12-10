@@ -1646,5 +1646,215 @@ def test_guide_interface_extends_with_webvpn_proxy_plugin(qapp, monkeypatch):
                 qapp.processEvents()
 
 
+def test_theme_moved_to_skin_interface_and_guide_full_preferences(qapp):
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text("", encoding="utf-8")
+
+        fake_host = MagicMock()
+        with (
+            patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)),
+            patch.object(sw_mod, "setTheme") as mock_set_theme,
+        ):
+            win = sw_mod.SettingsWindow(version="v1.4.8.3", pm=None, host=fake_host)
+            try:
+                assert not hasattr(win.generalInterface, "cmbTheme")
+                assert hasattr(win.skinInterface, "cmbTheme")
+
+                gi = win.guideInterface
+
+                # 主题切换联动外观与皮肤页
+                gi.cmbGuideTheme.setCurrentIndex(2)
+                assert win.skinInterface.cmbTheme.currentIndex() == 2
+                assert CfgParse(str(tmp_path / "main.toml")).get("ui", "theme") == "dark"
+                assert mock_set_theme.called
+
+                # 实时网速显示模式联动与直连透传禁用态
+                off_idx = gi.cmbGuideTraffic.findData("off")
+                assert off_idx >= 0
+                gi.cmbGuideTraffic.setCurrentIndex(off_idx)
+                fake_host.set_traffic_display_mode.assert_called_with("off", persist=False)
+                assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "off"
+                assert gi.swGuideTrafficDirect.isEnabled() is False
+                assert win.skinInterface.cmbTrafficMode.currentData() == "off"
+
+                # 状态检查间隔联动
+                gi.spinGuideInterval.setValue(120)
+                assert CfgParse(str(tmp_path / "main.toml")).get("main", "timer_interval") == 120000
+                fake_host.update_timer.setInterval.assert_called_with(120000)
+                assert win.generalInterface.spinInterval.value() == 120
+
+                # 自动检查更新联动
+                gi.swGuideAutoUpdate.setChecked(False)
+                assert CfgParse(str(tmp_path / "main.toml")).get("update", "auto_check") is False
+                assert win.generalInterface.switchAutoUpdate.isChecked() is False
+
+                # 管理员启动：源码运行拦截回弹；打包运行正常落盘并同步常规页
+                with patch("ui.windows.guide_interface.is_source", return_value=True):
+                    gi.swGuideAdmin.setChecked(True)
+                    assert gi.swGuideAdmin.isChecked() is False
+                    assert CfgParse(str(tmp_path / "main.toml")).get("startup", "run_as_admin") is not True
+
+                with patch("ui.windows.guide_interface.is_source", return_value=False):
+                    gi.swGuideAdmin.setChecked(True)
+                    assert CfgParse(str(tmp_path / "main.toml")).get("startup", "run_as_admin") is True
+                    assert win.generalInterface.switchAdmin.isChecked() is True
+
+                # 仅网速胶囊模式联动与直连透传禁用态
+                cap_idx = gi.cmbGuideTraffic.findData("capsule")
+                assert cap_idx >= 0
+                gi.cmbGuideTraffic.setCurrentIndex(cap_idx)
+                fake_host.set_traffic_display_mode.assert_called_with("capsule", persist=False)
+                assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "capsule"
+                assert gi.swGuideTrafficDirect.isEnabled() is False
+                assert win.skinInterface.cmbTrafficMode.currentData() == "capsule"
+                assert win.skinInterface.switchTrafficDirect.isEnabled() is False
+
+                # 第 3 步表单左对齐（状态检查间隔输入框不再居中漂浮）
+                win.resize(920, 960)
+                win.show()
+                gi.set_step(2)
+                gi.refresh_theme()
+                qapp.processEvents()
+                skin_x = gi.cmbGuideSkin.mapTo(gi.wizardCard, QPoint(0, 0)).x()
+                spin_x = gi.spinGuideInterval.mapTo(gi.wizardCard, QPoint(0, 0)).x()
+                assert abs(skin_x - spin_x) <= 2
+            finally:
+                win.close()
+                qapp.processEvents()
+
+
+def test_tray_menu_never_clips_or_scrolls_when_profile_card_grows(qapp):
+    """托盘 ProfileCard 随实时网速/代理行增高时，托盘菜单视图同步增高且不出现底部裁切滚动。"""
+    from PySide6.QtWidgets import QWidget
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from src.tray import Tray
+
+    host = QWidget()
+    tray = Tray(parent=host, version="v1.4.8.3")
+    try:
+        tray.menu.show()
+        qapp.processEvents()
+        base_menu_h = tray.menu.height()
+        assert tray.menu.view.verticalScrollBar().maximum() == 0
+
+        snap_sys = TrafficSnapshot(
+            timestamp=1.0,
+            system=TrafficRate(up_bps=12_000.0, down_bps=96_000.0, session_up_bytes=0, session_down_bytes=0),
+            active_adapters=("以太网",),
+            proxy=None,
+        )
+        tray.set_traffic_enabled(True)
+        tray.on_traffic_update(snap_sys)
+        tray.onMenuShow()
+        qapp.processEvents()
+        sys_menu_h = tray.menu.height()
+        assert sys_menu_h > base_menu_h
+        assert tray.menu.view.verticalScrollBar().maximum() == 0
+
+        snap_proxy = TrafficSnapshot(
+            timestamp=2.0,
+            system=TrafficRate(up_bps=12_000.0, down_bps=96_000.0, session_up_bytes=0, session_down_bytes=0),
+            active_adapters=("以太网",),
+            proxy=ProxyTrafficSnapshot(enabled=True, running=True, proxy_up_bps=4096.0, proxy_down_bps=8192.0),
+        )
+        tray.on_traffic_update(snap_proxy)
+        tray.onMenuShow()
+        qapp.processEvents()
+        proxy_menu_h = tray.menu.height()
+        assert proxy_menu_h > sys_menu_h
+        assert tray.menu.view.verticalScrollBar().maximum() == 0
+
+        # 隐藏状态下切回关闭，再弹出时高度应回缩且仍无滚动条
+        tray.menu.hide()
+        tray.set_traffic_enabled(False)
+        tray.onMenuShow()
+        tray.menu.show()
+        qapp.processEvents()
+        assert tray.menu.height() == base_menu_h
+        assert tray.menu.view.verticalScrollBar().maximum() == 0
+    finally:
+        tray.menu.close()
+        tray.hide()
+        host.close()
+        qapp.processEvents()
+
+
+def test_float_ball_capsule_only_traffic_mode(qapp):
+    """实时网速「仅网速胶囊」模式：常驻胶囊可见、监控与托盘保持开启、悬停/点击不弹详细浮卡且恢复原生 tooltip。"""
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import RoundMenu
+    from src.win_float_ball import _normalize_traffic_mode
+
+    assert _normalize_traffic_mode("capsule") == "capsule"
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "main.toml"
+        cfg_path.write_text('[main]\ncurrent_account = 0\n[ui]\ntraffic_display = "always"\n', encoding="utf-8")
+
+        fb = FloatBall.__new__(FloatBall)
+        fb.main_cfg = CfgParse(str(cfg_path))
+        fb._ball_size = 108
+        fb.ui = MagicMock()
+        fb.ui.waterBall = WaterBall(108)
+        fb.ui.waterBall.pause_animation()
+        fb._edge_snap_enabled = True
+        fb._edge_auto_hide = True
+        fb._traffic_display_mode = "always"
+        fb._traffic_show_direct = False
+        fb._traffic_ready = True
+        fb._is_tucked = False
+        fb._FloatBall__is_dragging = False
+        fb._last_wifi_tip = "Touda WiFi · 剩余 50 GiB"
+        fb._appearance_menu = RoundMenu()
+        fb.traffic_monitor = MagicMock()
+        fb.tray = MagicMock()
+        fb._traffic_capsule = MagicMock()
+        fb._traffic_capsule.isVisible.return_value = False
+        fb._traffic_popover = MagicMock()
+        fb._traffic_popover.isVisible.return_value = True
+        fb._popover_show_timer = MagicMock()
+        fb._popover_hide_timer = MagicMock()
+        fb._hide_timer = MagicMock()
+        fb.isVisible = lambda: True
+        fb._is_menu_open = lambda: False
+        fb._sync_traffic_capsule_geometry = MagicMock()
+
+        try:
+            # 通过右键菜单切换为「仅网速胶囊」
+            fb._repopulate_appearance_menu()
+            traffic_sub = next(m for m in fb._appearance_menu._subMenus if "实时流量" in m.title())
+            cap_act = next(a for a in traffic_sub.actions() if "仅网速胶囊" in a.text())
+            cap_act.trigger()
+
+            assert fb.get_traffic_display_mode() == "capsule"
+            CfgParse.clear_cache()
+            assert CfgParse(str(cfg_path)).get("ui", "traffic_display") == "capsule"
+
+            # 监控与托盘实时流量保持开启；胶囊显示且指针为普通箭头；已打开浮卡被隐藏；原生 tooltip 恢复
+            fb.traffic_monitor.set_enabled.assert_called_with(True)
+            fb.tray.set_traffic_enabled.assert_called_with(True)
+            fb._traffic_popover.hide.assert_called()
+            fb._traffic_capsule.show.assert_called()
+            fb._traffic_capsule.setCursor.assert_called_with(Qt.ArrowCursor)
+            assert fb.ui.waterBall.toolTip() == "Touda WiFi · 剩余 50 GiB"
+
+            # 悬停与点击胶囊均不弹出详细浮卡
+            fb._traffic_popover.isVisible.return_value = False
+            fb._traffic_popover.show.reset_mock()
+            fb._popover_show_timer.start.reset_mock()
+            fb._on_traffic_widget_hover(True)
+            fb._popover_show_timer.start.assert_not_called()
+            fb._show_traffic_popover()
+            fb._toggle_traffic_popover()
+            fb._traffic_popover.show.assert_not_called()
+        finally:
+            fb.ui.waterBall.stop_animation()
+
+
 
 

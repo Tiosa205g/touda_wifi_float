@@ -38,12 +38,26 @@ def _decode_b64(raw) -> str:
         return ""
 
 
-_TRAFFIC_MODES = ("always", "hover", "off")
+_TRAFFIC_MODES = ("always", "capsule", "hover", "off")
+TRAFFIC_DISPLAY_OPTIONS = (
+    ("always", "胶囊与悬停浮卡"),
+    ("capsule", "仅网速胶囊"),
+    ("hover", "仅悬停浮卡"),
+    ("off", "关闭"),
+)
 
 
 def _normalize_traffic_mode(val) -> str:
     v = str(val or "always").strip().lower()
     return v if v in _TRAFFIC_MODES else "always"
+
+
+def _traffic_shows_capsule(mode: str) -> bool:
+    return mode in ("always", "capsule")
+
+
+def _traffic_shows_popover(mode: str) -> bool:
+    return mode in ("always", "hover")
 
 
 def _parse_bool(val, default: bool = False) -> bool:
@@ -553,6 +567,9 @@ class FloatBall(QWidget):
 
         self._traffic_capsule = TrafficCapsule(parent=None)
         self._traffic_capsule.set_skin_id(self.ui.waterBall.get_skin_id())
+        self._traffic_capsule.setCursor(
+            Qt.PointingHandCursor if _traffic_shows_popover(self._traffic_display_mode) else Qt.ArrowCursor
+        )
         self._traffic_capsule.hoveredChanged.connect(self._on_traffic_widget_hover)
         self._traffic_capsule.clicked.connect(self._toggle_traffic_popover)
         self._traffic_capsule.contextMenuRequested.connect(self._open_menu_at_global)
@@ -818,7 +835,7 @@ class FloatBall(QWidget):
         return getattr(self, "_traffic_display_mode", "always")
 
     def set_traffic_display_mode(self, mode: str, *, persist: bool = True):
-        """切换实时流量显示模式：always / hover / off。"""
+        """切换实时流量显示模式：always / capsule / hover / off。"""
         norm = _normalize_traffic_mode(mode)
         self._traffic_display_mode = norm
         if persist:
@@ -834,8 +851,11 @@ class FloatBall(QWidget):
         tray = getattr(self, "tray", None)
         if tray is not None and hasattr(tray, "set_traffic_enabled"):
             tray.set_traffic_enabled(norm != "off")
-        if norm == "off":
+        if not _traffic_shows_popover(norm):
             self._hide_traffic_popover()
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None:
+            cap.setCursor(Qt.PointingHandCursor if _traffic_shows_popover(norm) else Qt.ArrowCursor)
         self._sync_waterball_tooltip()
         self._sync_traffic_capsule_visibility()
         self._sync_traffic_capsule_geometry()
@@ -861,7 +881,7 @@ class FloatBall(QWidget):
         wb = getattr(getattr(self, "ui", None), "waterBall", None)
         if wb is None:
             return
-        if self.get_traffic_display_mode() == "off":
+        if not _traffic_shows_popover(self.get_traffic_display_mode()):
             wb.setToolTip(getattr(self, "_last_wifi_tip", ""))
         else:
             wb.setToolTip("")
@@ -895,7 +915,7 @@ class FloatBall(QWidget):
             if t_hide is not None:
                 t_hide.stop()
             if (
-                self.get_traffic_display_mode() != "off"
+                _traffic_shows_popover(self.get_traffic_display_mode())
                 and not self.__is_dragging
                 and not self._is_menu_open()
                 and not self._is_tucked
@@ -987,7 +1007,7 @@ class FloatBall(QWidget):
             return
         should_show = (
             getattr(self, "_traffic_ready", True)
-            and self.get_traffic_display_mode() == "always"
+            and _traffic_shows_capsule(self.get_traffic_display_mode())
             and self.isVisible()
             and not self._is_tucked
             and self.ui.waterBall.get_dock_morph() < 0.05
@@ -1022,7 +1042,7 @@ class FloatBall(QWidget):
         pop = getattr(self, "_traffic_popover", None)
         if (
             pop is None
-            or self.get_traffic_display_mode() == "off"
+            or not _traffic_shows_popover(self.get_traffic_display_mode())
             or not self.isVisible()
             or self._is_tucked
             or self.__is_dragging
@@ -1054,7 +1074,7 @@ class FloatBall(QWidget):
 
     def _toggle_traffic_popover(self):
         pop = getattr(self, "_traffic_popover", None)
-        if pop is None or self.get_traffic_display_mode() == "off":
+        if pop is None or not _traffic_shows_popover(self.get_traffic_display_mode()):
             return
         if pop.isVisible():
             self._hide_traffic_popover()
@@ -1435,7 +1455,7 @@ class FloatBall(QWidget):
         if self._is_tucked:
             self._reveal_from_edge(animate=True)
         if (
-            self.get_traffic_display_mode() != "off"
+            _traffic_shows_popover(self.get_traffic_display_mode())
             and not self.__is_dragging
             and not self._is_menu_open()
         ):
@@ -1830,11 +1850,7 @@ class FloatBall(QWidget):
 
         traffic_sub = MyRoundMenu("实时流量显示", parent=menu)
         cur_mode = self.get_traffic_display_mode()
-        for mode_id, mode_label in (
-            ("always", "常驻网速胶囊"),
-            ("hover", "仅悬停浮卡"),
-            ("off", "关闭"),
-        ):
+        for mode_id, mode_label in TRAFFIC_DISPLAY_OPTIONS:
             t_prefix = "✓ " if mode_id == cur_mode else "   "
             traffic_sub.addAction(
                 Action(

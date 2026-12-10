@@ -42,26 +42,54 @@ class Tray(QSystemTrayIcon):
         self._traffic_enabled = True
 
     def _sync_profile_card_size(self):
-        """当 ProfileCard 高度变化时同步 SystemTrayMenu 列表项的 sizeHint，避免裁切或留白。"""
+        """当 ProfileCard 高度变化时同步 SystemTrayMenu 列表项与视图尺寸，避免裁切或出现滚动。"""
         try:
+            was_visible = self.menu.isVisible()
+            old_h = self.menu.height()
+            old_pos = self.menu.pos()
+
             item = self.menu.view.item(0)
             if item is not None:
                 item.setSizeHint(self.profile.size())
+            # RoundMenu.adjustSize() 不会重新计算 view 的固定高度，必须先调整 view 尺寸
+            self.menu.view.adjustSize()
+            self.menu.view.updateGeometries()
             self.menu.adjustSize()
+            lay = self.menu.layout()
+            if lay is not None:
+                lay.activate()
+            self.menu.updateGeometry()
+            sb = self.menu.view.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(0)
+
+            if was_visible and self.menu.height() != old_h:
+                new_h = self.menu.height()
+                scr = self.menu.screen()
+                if scr is not None:
+                    geo = scr.geometry()
+                    # 若菜单已在显示且增高后向下越界，向上平移以保持完整显示
+                    if old_pos.y() + new_h > geo.bottom():
+                        new_y = max(geo.top() + 4, old_pos.y() + old_h - new_h)
+                        self.menu.move(old_pos.x(), new_y)
         except Exception:
             pass
 
     def set_traffic_enabled(self, enabled: bool):
         self._traffic_enabled = bool(enabled)
-        if self.menu.isVisible():
-            if self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled):
-                self._sync_profile_card_size()
+        if self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled):
+            self._sync_profile_card_size()
 
     def on_traffic_update(self, snapshot):
         self._last_traffic = snapshot
         if self.menu.isVisible():
             if self.profile.onUpdateTraffic(snapshot, enabled=self._traffic_enabled):
                 self._sync_profile_card_size()
+        elif self._traffic_enabled:
+            has_proxy = bool(snapshot is not None and snapshot.proxy is not None and snapshot.proxy.enabled)
+            if has_proxy != getattr(self.profile, "_has_proxy_traffic", False):
+                if self.profile.onUpdateTraffic(snapshot, enabled=True):
+                    self._sync_profile_card_size()
 
     def onMenuShow(self):
         self.menu.setFocus()
@@ -74,8 +102,8 @@ class Tray(QSystemTrayIcon):
             hidden = parent.isHidden()
             self.actToggleBall.setText("显示悬浮球" if hidden else "隐藏悬浮球")
             self.actToggleBall.setIcon(FIF.VIEW.icon() if hidden else FIF.HIDE.icon())
-        if self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled):
-            self._sync_profile_card_size()
+        self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled)
+        self._sync_profile_card_size()
 
     def _toggle_ball_visibility(self):
         parent = self.parent()

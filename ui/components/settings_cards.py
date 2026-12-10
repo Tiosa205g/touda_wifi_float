@@ -250,7 +250,11 @@ class FormFieldRow(QWidget):
         self.labelWidget = BodyLabel(label, self)
         self.labelWidget.setFixedWidth(label_width)
         row.addWidget(self.labelWidget)
-        row.addWidget(field, 1)
+        if field.sizePolicy().horizontalPolicy() == QSizePolicy.Fixed or field.maximumWidth() < 16777215:
+            row.addWidget(field)
+            row.addStretch(1)
+        else:
+            row.addWidget(field, 1)
         outer.addLayout(row)
 
         self.hintLabel = None
