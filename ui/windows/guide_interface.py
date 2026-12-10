@@ -171,8 +171,140 @@ class _AutoHeightStackedWidget(QStackedWidget):
         return cur.minimumSizeHint() if cur is not None else super().minimumSizeHint()
 
 
+class _GuideExtensionSection(QWidget):
+    """嵌入引导步骤内部的插件额外配置区块（支持折叠/展开与主题同步）"""
+
+    def __init__(
+        self,
+        title: str,
+        ext_widget: QWidget,
+        subtitle: str = "",
+        icon=None,
+        collapsible: bool = True,
+        expanded: bool = True,
+        header_actions: Optional[list] = None,
+        on_height_changed: Optional[Callable[[], None]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("guideExtSection")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._ext_widget = ext_widget
+        self._collapsible = bool(collapsible)
+        self._expanded = True if not self._collapsible else bool(expanded)
+        self._on_height_changed = on_height_changed
+        self._has_subtitle = bool((subtitle or "").strip())
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+
+        ic = IconWidget(icon or FIF.DEVELOPER_TOOLS, self)
+        ic.setFixedSize(16, 16)
+        head.addWidget(ic)
+
+        self.titleLabel = StrongBodyLabel(title, self)
+        setFont(self.titleLabel, 14, QFont.Weight.DemiBold)
+        head.addWidget(self.titleLabel)
+
+        self.headerPill: Optional[StatusPill] = None
+        if callable(getattr(ext_widget, "get_header_status", None)):
+            self.headerPill = StatusPill("", "muted", self)
+            head.addWidget(self.headerPill)
+
+        head.addStretch(1)
+
+        for act in header_actions or []:
+            if isinstance(act, QWidget):
+                act.setParent(self)
+                head.addWidget(act)
+
+        self.btnToggle: Optional[TransparentPushButton] = None
+        if self._collapsible:
+            self.btnToggle = TransparentPushButton(FIF.UP, "收起", self)
+            self.btnToggle.clicked.connect(self.toggle_expanded)
+            head.addWidget(self.btnToggle)
+
+        outer.addLayout(head)
+
+        self._collapsedHint = CaptionLabel((subtitle or "").strip(), self)
+        self._collapsedHint.setWordWrap(True)
+        outer.addWidget(self._collapsedHint)
+
+        self._body = QWidget(self)
+        self._body.setStyleSheet("background: transparent;")
+        body_lay = QVBoxLayout(self._body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(8)
+        body_lay.addWidget(HorizontalSeparator(self._body))
+        ext_widget.setParent(self._body)
+        body_lay.addWidget(ext_widget)
+        outer.addWidget(self._body)
+
+        self._apply_expanded_ui()
+        self.refresh_theme()
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def _apply_expanded_ui(self):
+        self._body.setVisible(self._expanded)
+        self._collapsedHint.setVisible((not self._expanded) and self._has_subtitle)
+        if self.btnToggle is not None:
+            if self._expanded:
+                self.btnToggle.setIcon(FIF.UP)
+                self.btnToggle.setText("收起")
+            else:
+                self.btnToggle.setIcon(FIF.DOWN)
+                self.btnToggle.setText("展开配置")
+
+    def set_expanded(self, expanded: bool):
+        if not self._collapsible:
+            return
+        new_val = bool(expanded)
+        if new_val == self._expanded:
+            return
+        self._expanded = new_val
+        self._apply_expanded_ui()
+        lay = self.layout()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        self.updateGeometry()
+        self.adjustSize()
+        if callable(self._on_height_changed):
+            try:
+                self._on_height_changed()
+            except Exception:
+                pass
+
+    def toggle_expanded(self):
+        self.set_expanded(not self._expanded)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        self.setStyleSheet(
+            f"#guideExtSection {{ background: {p['surface_alt']}; "
+            f"border: 1px solid {p['surface_border']}; border-radius: 10px; }}"
+        )
+        if self.headerPill is not None:
+            self.headerPill.refresh_theme()
+        fn = getattr(self._ext_widget, "refresh_theme", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                logger.exception("引导扩展区块 refresh_theme 异常")
+
+
 class GuideInterface(ScrollArea):
     """新用户引导页面：实时配置进度 + 4步交互向导 + 悬浮球交互教学"""
+
+    _STEP_IDS = ("wifi", "webvpn", "appearance", "usage")
 
     navigateRequested = Signal(str)  # 请求跳转到指定设置页 objectName
     configChanged = Signal()         # 在向导中保存配置后通知其他设置页同步刷新
@@ -184,6 +316,7 @@ class GuideInterface(ScrollArea):
         version: str = "v1.0.0",
         config_dir_getter: Optional[Callable[[], str]] = None,
         host=None,
+        pm=None,
     ):
         super().__init__(parent)
         self._version = version
@@ -191,8 +324,13 @@ class GuideInterface(ScrollArea):
             lambda: os.path.join(os.getcwd(), "config")
         )
         self._host = host
+        self._pm = pm
         self._current_step = 0
         self._syncing = False
+        self._ext_containers: dict[str, QWidget] = {}
+        self._step_extensions: dict[str, list[dict]] = {sid: [] for sid in self._STEP_IDS}
+        self._plugin_sig: list[tuple[str, int]] = []
+        self._plugin_chips: dict[str, StatusPill] = {}
 
         self.scrollWidget = QWidget()
         self.scrollWidget.setObjectName("guideScrollContent")
@@ -268,35 +406,29 @@ class GuideInterface(ScrollArea):
         self.progressBar.setFixedHeight(6)
         heroMid.addWidget(self.progressBar)
 
-        chipsRow = QHBoxLayout()
-        chipsRow.setSpacing(8)
+        self._chipsRow = QHBoxLayout()
+        self._chipsRow.setSpacing(8)
         self.chipWifi = StatusPill("校园网账号: 未配置", "warning", self.heroCard)
         self.chipVpn = StatusPill("WebVPN: 未配置(可选)", "muted", self.heroCard)
         self.chipSkin = StatusPill("外观: 水晶球", "info", self.heroCard)
-        chipsRow.addWidget(self.chipWifi)
-        chipsRow.addWidget(self.chipVpn)
-        chipsRow.addWidget(self.chipSkin)
-        chipsRow.addStretch(1)
-        heroMid.addLayout(chipsRow)
+        self._chipsRow.addWidget(self.chipWifi)
+        self._chipsRow.addWidget(self.chipVpn)
+        self._chipsRow.addWidget(self.chipSkin)
+        self._chipsRow.addStretch(1)
+        heroMid.addLayout(self._chipsRow)
 
         hl.addLayout(heroMid, 1)
         self.vLayout.addWidget(self.heroCard)
 
-        # ── 步骤导航条 ──
+        # ── 步骤导航条（固定 4 步） ──
         stepBar = QWidget(self.scrollWidget)
         stepBar.setStyleSheet("background: transparent;")
         sbl = QHBoxLayout(stepBar)
         sbl.setContentsMargins(0, 0, 0, 0)
         sbl.setSpacing(10)
         self.stepPills: list[_StepPill] = []
-        step_titles = [
-            "校园网账号",
-            "WebVPN (可选)",
-            "外观与习惯",
-            "悬浮球玩法",
-        ]
-        for idx, t in enumerate(step_titles):
-            pill = _StepPill(idx, t, stepBar)
+        for idx, title in enumerate(("校园网账号", "WebVPN (可选)", "外观与习惯", "悬浮球玩法")):
+            pill = _StepPill(idx, title, stepBar)
             pill.clicked.connect(self.set_step)
             sbl.addWidget(pill, 1)
             self.stepPills.append(pill)
@@ -318,7 +450,18 @@ class GuideInterface(ScrollArea):
 
         self.vLayout.addWidget(self.wizardCard)
         self.vLayout.addStretch(1)
-        self._sync_stack_size()
+        self._rebuild_plugin_extensions(force=True)
+        self.set_step(0)
+
+    def _create_ext_container(self, step_id: str, parent: QWidget) -> QWidget:
+        container = QWidget(parent)
+        container.setStyleSheet("background: transparent;")
+        c_lay = QVBoxLayout(container)
+        c_lay.setContentsMargins(0, 4, 0, 0)
+        c_lay.setSpacing(8)
+        container.hide()
+        self._ext_containers[step_id] = container
+        return container
 
     def _sync_stack_size(self):
         """按当前步骤页的真实内容高度精确设置堆叠容器高度，消除多余留白"""
@@ -330,10 +473,23 @@ class GuideInterface(ScrollArea):
             else:
                 w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         if cur is not None:
+            if 0 <= self._current_step < len(self._STEP_IDS):
+                ext_box = self._ext_containers.get(self._STEP_IDS[self._current_step])
+                if ext_box is not None and not ext_box.isHidden():
+                    ext_lay = ext_box.layout()
+                    if ext_lay is not None:
+                        ext_lay.invalidate()
+                        ext_lay.activate()
+                    ext_box.updateGeometry()
             avail_w = max(560, self.wizardCard.width() - 40)
             lay = cur.layout()
-            if lay is not None and lay.hasHeightForWidth():
-                h = lay.totalHeightForWidth(avail_w)
+            if lay is not None:
+                lay.invalidate()
+                lay.activate()
+                if lay.hasHeightForWidth():
+                    h = lay.totalHeightForWidth(avail_w)
+                else:
+                    h = cur.sizeHint().height()
             else:
                 h = cur.sizeHint().height()
             self.stack.setFixedHeight(max(120, h))
@@ -344,6 +500,190 @@ class GuideInterface(ScrollArea):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._call_step_ext_hook(self._current_step, "on_enter")
+        self._sync_stack_size()
+
+    def hideEvent(self, event):
+        self._call_step_ext_hook(self._current_step, "on_leave")
+        super().hideEvent(event)
+
+    def cleanup(self):
+        """关闭设置窗口时释放动画与插件扩展区块资源（如轮询定时器）"""
+        try:
+            if getattr(self, "previewBall", None) is not None:
+                self.previewBall.stop_animation()
+        except Exception:
+            pass
+        for exts in self._step_extensions.values():
+            for ext in list(exts):
+                w = ext.get("ext_widget")
+                self._safe_widget_call(w, "on_leave")
+                self._safe_widget_call(w, "cleanup")
+
+    @staticmethod
+    def _safe_widget_call(widget, method_name: str, *args, default=None):
+        if widget is None:
+            return default
+        fn = getattr(widget, method_name, None)
+        if not callable(fn):
+            return default
+        try:
+            return fn(*args)
+        except Exception:
+            logger.exception(f"引导扩展区块调用 {method_name} 异常")
+            return default
+
+    def _call_step_ext_hook(self, step_index: int, method_name: str):
+        if 0 <= step_index < len(self._STEP_IDS):
+            sid = self._STEP_IDS[step_index]
+            for ext in self._step_extensions.get(sid, []):
+                self._safe_widget_call(ext.get("ext_widget"), method_name)
+
+    def _get_guide_providers(self) -> list[dict]:
+        pm = self._pm
+        if pm is None:
+            return []
+        getter = getattr(pm, "get_guide_providers", None)
+        if not callable(getter):
+            return []
+        try:
+            res = getter()
+            return list(res) if res else []
+        except Exception:
+            logger.exception("获取新手引导扩展插件列表失败")
+            return []
+
+    def sync_plugin_extensions(self):
+        """检测已启用引导扩展插件是否变化；若有变化则重建步骤内嵌扩展区块"""
+        self._rebuild_plugin_extensions(force=False)
+
+    def get_step_extensions(self, step_id: str) -> list[dict]:
+        """返回指定步骤下挂载的插件扩展条目快照"""
+        return list(self._step_extensions.get(step_id, []))
+
+    def _rebuild_plugin_extensions(self, force: bool = False):
+        providers = self._get_guide_providers()
+        sig = [(str(p.get("id") or ""), id(p.get("object"))) for p in providers]
+        if not force and sig == self._plugin_sig:
+            return
+        self._plugin_sig = sig
+
+        # 清理旧扩展区块
+        for sid, exts in self._step_extensions.items():
+            container = self._ext_containers.get(sid)
+            c_lay = container.layout() if container is not None else None
+            for ext in exts:
+                w = ext.get("ext_widget")
+                self._safe_widget_call(w, "on_leave")
+                self._safe_widget_call(w, "cleanup")
+                sec = ext.get("section")
+                if sec is not None:
+                    if c_lay is not None:
+                        c_lay.removeWidget(sec)
+                    sec.hide()
+                    sec.deleteLater()
+            exts.clear()
+            if container is not None:
+                container.hide()
+
+        for chip in self._plugin_chips.values():
+            self._chipsRow.removeWidget(chip)
+            chip.hide()
+            chip.deleteLater()
+        self._plugin_chips.clear()
+
+        chip_insert_idx = 2  # 插入在 chipWifi、chipVpn 之后，chipSkin 之前
+        context_base = {
+            "parent": self.stack,
+            "guide": self,
+            "config_dir": self._get_config_dir(),
+            "has_step_input": self._has_webvpn_inputs,
+            "save_step_config": lambda: self._save_vpn_config(
+                show_warning=True, show_success_toast=False
+            ),
+            "on_state_changed": self._on_plugin_ext_state_changed,
+            "on_height_changed": self._sync_stack_size,
+        }
+
+        for prov in providers:
+            pid = str(prov.get("id") or "")
+            pname = str(prov.get("name") or pid or "插件")
+            obj = prov.get("object")
+            try:
+                spec = obj.get_guide_section(dict(context_base))
+            except Exception:
+                logger.exception(f"插件 {pid} 的 get_guide_section 异常")
+                continue
+            if not isinstance(spec, dict):
+                continue
+            ext_widget = spec.get("widget")
+            if not isinstance(ext_widget, QWidget):
+                continue
+
+            raw_id = str(spec.get("id") or pid or pname).strip() or "plugin_ext"
+            target_step = str(spec.get("step") or "webvpn").strip()
+            if target_step not in self._ext_containers:
+                target_step = "webvpn"
+
+            container = self._ext_containers[target_step]
+            section = _GuideExtensionSection(
+                title=str(spec.get("title") or f"额外配置 · {pname}").strip(),
+                ext_widget=ext_widget,
+                subtitle=str(spec.get("subtitle") or "").strip(),
+                icon=spec.get("icon"),
+                collapsible=bool(spec.get("collapsible", True)),
+                expanded=bool(spec.get("expanded", True)),
+                header_actions=spec.get("header_actions") or [],
+                on_height_changed=self._sync_stack_size,
+                parent=container,
+            )
+            container.layout().addWidget(section)
+            container.show()
+
+            self._step_extensions[target_step].append({
+                "id": raw_id,
+                "plugin_id": pid,
+                "step": target_step,
+                "section": section,
+                "ext_widget": ext_widget,
+            })
+
+            if callable(getattr(ext_widget, "get_status_chip", None)):
+                chip = StatusPill("", "muted", self.heroCard)
+                self._chipsRow.insertWidget(chip_insert_idx, chip)
+                chip_insert_idx += 1
+                self._plugin_chips[raw_id] = chip
+
+        self._update_plugin_indicators()
+        self._sync_stack_size()
+        if self.isVisible():
+            self._call_step_ext_hook(self._current_step, "on_enter")
+
+    def _update_plugin_indicators(self):
+        """刷新所有插件扩展区块的标题徽章与顶部欢迎卡片状态芯片"""
+        for exts in self._step_extensions.values():
+            for ext in exts:
+                w = ext.get("ext_widget")
+                sec: Optional[_GuideExtensionSection] = ext.get("section")
+                if sec is not None and sec.headerPill is not None:
+                    res = self._safe_widget_call(w, "get_header_status")
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        sec.headerPill.set_state(str(res[0]), str(res[1]))
+                        sec.headerPill.show()
+                    else:
+                        sec.headerPill.hide()
+                chip = self._plugin_chips.get(ext["id"])
+                if chip is not None:
+                    res = self._safe_widget_call(w, "get_status_chip")
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        chip.set_state(str(res[0]), str(res[1]))
+                        chip.show()
+                    else:
+                        chip.hide()
+
+    def _on_plugin_ext_state_changed(self):
+        """插件扩展内部状态变化后，同步刷新徽章与当前页高度"""
+        self._update_plugin_indicators()
         self._sync_stack_size()
 
     # ── Step 1: 校园网账号 ──
@@ -355,10 +695,10 @@ class GuideInterface(ScrollArea):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        title = StrongBodyLabel("第 1 步 · 配置校园网主账号 (account_0)", page)
-        setFont(title, 15, QFont.Weight.DemiBold)
+        self._titleWifi = StrongBodyLabel("第 1 步 · 配置校园网主账号 (account_0)", page)
+        setFont(self._titleWifi, 15, QFont.Weight.DemiBold)
         self.lblWifiSavedState = StatusPill("尚未填写", "warning", page)
-        head.addWidget(title)
+        head.addWidget(self._titleWifi)
         head.addStretch(1)
         head.addWidget(self.lblWifiSavedState)
         lay.addLayout(head)
@@ -380,6 +720,8 @@ class GuideInterface(ScrollArea):
         self.editWifiName.returnPressed.connect(self.editWifiPwd.setFocus)
         self.editWifiPwd.returnPressed.connect(self._on_save_wifi_and_next)
         lay.addWidget(FormFieldRow("校园网密码", self.editWifiPwd, 96, parent=page))
+
+        lay.addWidget(self._create_ext_container("wifi", page))
 
         lay.addSpacing(4)
         lay.addWidget(HorizontalSeparator(page))
@@ -407,11 +749,11 @@ class GuideInterface(ScrollArea):
         lay.setSpacing(8)
 
         head = QHBoxLayout()
-        title = StrongBodyLabel("第 2 步 · 配置 WebVPN（校外访问校园网，可选）", page)
-        setFont(title, 15, QFont.Weight.DemiBold)
+        self._titleWebvpn = StrongBodyLabel("第 2 步 · 配置 WebVPN（校外访问校园网，可选）", page)
+        setFont(self._titleWebvpn, 15, QFont.Weight.DemiBold)
         self.btnFillSameUser = TransparentPushButton(FIF.SYNC, "填入校园网同款学号", page)
         self.btnFillSameUser.clicked.connect(self._copy_wifi_user_to_vpn)
-        head.addWidget(title)
+        head.addWidget(self._titleWebvpn)
         head.addStretch(1)
         head.addWidget(self.btnFillSameUser)
         lay.addLayout(head)
@@ -426,16 +768,19 @@ class GuideInterface(ScrollArea):
         self.editVpnName = LineEdit(page)
         self.editVpnName.setPlaceholderText("WebVPN 用户名（通常为学号，如 24sanzhang）")
         self.editVpnName.setClearButtonEnabled(True)
+        self.editVpnName.textChanged.connect(self._on_webvpn_inputs_changed)
         lay.addWidget(FormFieldRow("用户名", self.editVpnName, 96, parent=page))
 
         self.editVpnPwd = PasswordLineEdit(page)
         self.editVpnPwd.setPlaceholderText("WebVPN 登录密码")
+        self.editVpnPwd.textChanged.connect(self._on_webvpn_inputs_changed)
         lay.addWidget(FormFieldRow("密码", self.editVpnPwd, 96, parent=page))
 
         self.editVpnKey = LineEdit(page)
         self.editVpnKey.setPlaceholderText("数盾动态口令密钥 (Base32)，如 JBSWY3DPEHPK3PXP")
         self.editVpnKey.setClearButtonEnabled(True)
         self.editVpnKey.textChanged.connect(self._update_totp_preview)
+        self.editVpnKey.textChanged.connect(self._on_webvpn_inputs_changed)
         self.editVpnName.returnPressed.connect(self.editVpnPwd.setFocus)
         self.editVpnPwd.returnPressed.connect(self.editVpnKey.setFocus)
         self.editVpnKey.returnPressed.connect(self._on_save_vpn_and_next)
@@ -451,6 +796,8 @@ class GuideInterface(ScrollArea):
         otpRow.addStretch(1)
         otpRow.addWidget(self.btnVpnKeyHelp)
         lay.addLayout(otpRow)
+
+        lay.addWidget(self._create_ext_container("webvpn", page))
 
         lay.addSpacing(4)
         lay.addWidget(HorizontalSeparator(page))
@@ -477,9 +824,9 @@ class GuideInterface(ScrollArea):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        title = StrongBodyLabel("第 3 步 · 选择悬浮球皮肤与启动习惯", page)
-        setFont(title, 15, QFont.Weight.DemiBold)
-        lay.addWidget(title)
+        self._titleAppearance = StrongBodyLabel("第 3 步 · 选择悬浮球皮肤与启动习惯", page)
+        setFont(self._titleAppearance, 15, QFont.Weight.DemiBold)
+        lay.addWidget(self._titleAppearance)
 
         desc = CaptionLabel(
             "以下偏好均即时保存并生效，之后也可在左侧「常规」「外观与皮肤」页面随时调整。",
@@ -536,6 +883,8 @@ class GuideInterface(ScrollArea):
 
         lay.addLayout(switchesGrid)
 
+        lay.addWidget(self._create_ext_container("appearance", page))
+
         lay.addSpacing(4)
         lay.addWidget(HorizontalSeparator(page))
         btnRow = QHBoxLayout()
@@ -578,9 +927,9 @@ class GuideInterface(ScrollArea):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        title = StrongBodyLabel("第 4 步 · 认识悬浮球与常用操作", page)
-        setFont(title, 15, QFont.Weight.DemiBold)
-        lay.addWidget(title)
+        self._titleUsage = StrongBodyLabel("第 4 步 · 认识悬浮球与常用操作", page)
+        setFont(self._titleUsage, 15, QFont.Weight.DemiBold)
+        lay.addWidget(self._titleUsage)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -611,6 +960,8 @@ class GuideInterface(ScrollArea):
             self._tipCards.append(card)
         lay.addLayout(grid)
 
+        lay.addWidget(self._create_ext_container("usage", page))
+
         lay.addSpacing(4)
         lay.addWidget(HorizontalSeparator(page))
         btnRow = QHBoxLayout()
@@ -631,17 +982,46 @@ class GuideInterface(ScrollArea):
     # ── 状态加载与同步 ──
 
     def set_step(self, index: int):
-        index = max(0, min(3, int(index)))
+        index = max(0, min(len(self._STEP_IDS) - 1, int(index)))
+        prev = self._current_step
+        if prev != index:
+            self._call_step_ext_hook(prev, "on_leave")
         self._current_step = index
         self.stack.setCurrentIndex(index)
+        if prev != index:
+            self._call_step_ext_hook(index, "on_enter")
         self._sync_stack_size()
         self._refresh_step_pills()
 
     def _refresh_step_pills(self):
         wifi_ok, vpn_ok, completed = self._compute_completion()
-        done_flags = [wifi_ok, vpn_ok, completed or self._current_step > 2, completed]
+        done_flags = [
+            wifi_ok,
+            vpn_ok,
+            completed or self._current_step > 2,
+            completed,
+        ]
         for idx, pill in enumerate(self.stepPills):
             pill.set_state(active=(idx == self._current_step), done=done_flags[idx])
+
+    def _update_progress_and_desc(self):
+        wifi_ok, vpn_ok, completed = self._compute_completion()
+        score = (45 if wifi_ok else 0) + (30 if vpn_ok else 0) + (25 if completed else 0)
+        if wifi_ok and vpn_ok and completed:
+            score = 100
+        self.progressBar.setValue(score)
+
+        if completed:
+            self.guideStatusPill.set_state("已完成引导", "success")
+            self.btnSkipGuide.hide()
+            self.lblProgressDesc.setText("初始配置引导已完成！你可以随时使用下方步骤卡片修改核心设置或温习功能。")
+        else:
+            self.guideStatusPill.set_state("新手引导中", "info")
+            self.btnSkipGuide.show()
+            if not wifi_ok:
+                self.lblProgressDesc.setText("建议先完成第 1 步「校园网账号」，即可自动登录校园网并开启悬浮球流量监控。")
+            else:
+                self.lblProgressDesc.setText("校园网账号已就绪！你可以继续设置 WebVPN 与悬浮球外观，或直接点击右上角完成引导。")
 
     def _compute_completion(self) -> tuple[bool, bool, bool]:
         acc0_path = self._acc0_path()
@@ -719,12 +1099,14 @@ class GuideInterface(ScrollArea):
             self.swGuideSilent.blockSignals(False)
             self.swGuideAutoStart.blockSignals(False)
 
+            # 刷新所有插件扩展区块状态与徽章
+            for exts in self._step_extensions.values():
+                for ext in exts:
+                    self._safe_widget_call(ext.get("ext_widget"), "refresh_state")
+            self._update_plugin_indicators()
+
             # 进度统计
-            wifi_ok, vpn_ok, completed = self._compute_completion()
-            score = (45 if wifi_ok else 0) + (30 if vpn_ok else 0) + (25 if completed else 0)
-            if wifi_ok and vpn_ok and completed:
-                score = 100
-            self.progressBar.setValue(score)
+            wifi_ok, vpn_ok, _completed = self._compute_completion()
 
             if wifi_ok:
                 self.chipWifi.set_state(f"校园网: {wifi_name}", "success")
@@ -740,18 +1122,7 @@ class GuideInterface(ScrollArea):
 
             self.chipSkin.set_state(f"皮肤: {skin_label}", "info")
 
-            if completed:
-                self.guideStatusPill.set_state("已完成引导", "success")
-                self.btnSkipGuide.hide()
-                self.lblProgressDesc.setText("初始配置引导已完成！你可以随时使用下方步骤卡片修改核心设置或温习功能。")
-            else:
-                self.guideStatusPill.set_state("新手引导中", "info")
-                self.btnSkipGuide.show()
-                if not wifi_ok:
-                    self.lblProgressDesc.setText("建议先完成第 1 步「校园网账号」，即可自动登录校园网并开启悬浮球流量监控。")
-                else:
-                    self.lblProgressDesc.setText("校园网账号已就绪！你可以继续设置 WebVPN 与悬浮球外观，或直接点击右上角完成引导。")
-
+            self._update_progress_and_desc()
             self._refresh_step_pills()
         finally:
             self._syncing = False
@@ -784,8 +1155,15 @@ class GuideInterface(ScrollArea):
             self.lblOtpPreview,
         ):
             p.refresh_theme()
+        for chip in self._plugin_chips.values():
+            chip.refresh_theme()
         for sp in self.stepPills:
             sp.refresh_theme()
+        for exts in self._step_extensions.values():
+            for ext in exts:
+                sec = ext.get("section")
+                if sec is not None:
+                    sec.refresh_theme()
 
     # ── 交互处理 ──
 
@@ -842,18 +1220,38 @@ class GuideInterface(ScrollArea):
         except Exception:
             self.lblOtpPreview.set_state("密钥格式似乎有误，请确认是 Base32 字符", "warning")
 
-    def _on_save_vpn_and_next(self):
+    def _has_webvpn_inputs(self) -> bool:
+        name = self.editVpnName.text().strip()
+        pwd = self.editVpnPwd.text()
+        key = self.editVpnKey.text().strip().replace(" ", "")
+        return bool(name and pwd and key)
+
+    def _on_webvpn_inputs_changed(self, *_):
+        if self._syncing:
+            return
+        for ext in self._step_extensions.get("webvpn", []):
+            self._safe_widget_call(ext.get("ext_widget"), "refresh_state")
+        self._update_plugin_indicators()
+
+    def _save_vpn_config(self, show_warning: bool = True, show_success_toast: bool = True) -> bool:
         name = self.editVpnName.text().strip()
         pwd = self.editVpnPwd.text()
         key = self.editVpnKey.text().strip().replace(" ", "")
         if not name or not pwd or not key:
-            InfoBar.warning(
-                title="缺少信息",
-                content="请填写完整用户名、密码和数盾密钥，或点击「暂时跳过」",
-                duration=2200,
-                parent=self,
-            )
-            return
+            if show_warning:
+                InfoBar.warning(
+                    title="缺少信息",
+                    content="请填写完整用户名、密码和数盾密钥，或点击「暂时跳过」",
+                    duration=2200,
+                    parent=self,
+                )
+            if not name:
+                self.editVpnName.setFocus()
+            elif not pwd:
+                self.editVpnPwd.setFocus()
+            else:
+                self.editVpnKey.setFocus()
+            return False
         main_cfg = self._main_cfg()
         main_cfg.write_many(
             {"webvpn": {"name": name, "password": _b64_encode(pwd), "key": key}}
@@ -863,10 +1261,15 @@ class GuideInterface(ScrollArea):
             WebVpnCls.update_config(name, pwd, key)
         except Exception:
             pass
-        InfoBar.success(title="已保存", content="WebVPN 配置已保存", duration=1500, parent=self)
+        if show_success_toast:
+            InfoBar.success(title="已保存", content="WebVPN 配置已保存", duration=1500, parent=self)
         self.configChanged.emit()
         self.refresh_state()
-        self.set_step(2)
+        return True
+
+    def _on_save_vpn_and_next(self):
+        if self._save_vpn_config(show_warning=True, show_success_toast=True):
+            self.set_step(2)
 
     def _on_guide_skin_changed(self, *_):
         if self._syncing:

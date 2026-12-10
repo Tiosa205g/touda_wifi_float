@@ -47,6 +47,15 @@ class PluginSpec:
     @hook
     def get_traffic_stats(self) -> dict | None:
         """可选：向主程序提供插件实时流量统计快照（需支持在后台采集线程安全调用）"""
+    @hook
+    def get_guide_section(self, context: dict) -> dict | None:
+        """可选：向主程序「新手引导」指定步骤内嵌额外配置区块。
+
+        context 包含 parent、guide、config_dir、step_id、has_step_input、
+        save_step_config、on_state_changed、on_height_changed 等回调。
+        返回 dict（含 id/step/title/subtitle/icon/widget/collapsible/expanded/header_actions）
+        或返回 None 表示不扩展。
+        """
 
 
 # ── 插件发现 ──
@@ -367,6 +376,22 @@ class Manager:
             obj = plg.get('object')
             if obj is not None and self.is_valid_func(obj, 'get_traffic_stats'):
                 providers.append((plg.get('name') or plg.get('id') or 'plugin', obj))
+        return providers
+
+    def get_guide_providers(self) -> list[dict]:
+        """返回当前已启用且支持 get_guide_section 的插件快照。
+
+        每项包含 {'id': pid, 'name': name, 'object': instance}。
+        """
+        providers: list[dict] = []
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'get_guide_section'):
+                providers.append({
+                    'id': plg.get('id') or '',
+                    'name': plg.get('name') or plg.get('id') or 'plugin',
+                    'object': obj,
+                })
         return providers
 
     def shutdown(self):

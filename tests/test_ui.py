@@ -1444,4 +1444,207 @@ def test_traffic_capsule_uniform_width_pre_sizing_and_dpi_size_guard(qapp):
         qapp.processEvents()
 
 
+def test_guide_interface_extends_with_webvpn_proxy_plugin(qapp, monkeypatch):
+    import threading
+    import pyotp
+    import tomlkit
+    from src.plugin_manager import discover_plugins
+
+    CfgParse.clear_cache()
+    repo_root = Path(__file__).resolve().parent.parent
+    recs = discover_plugins(str(repo_root / "plugins"))
+    rec = next(r for r in recs if r["id"] == "WebVPN代理")
+    mod = rec["module"]
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text('["常用"]\n', encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text("", encoding="utf-8")
+
+        temp_plugin_cfg = tmp_path / "webvpn_proxy_config.toml"
+        monkeypatch.setattr(mod, "PLUGIN_CFG", temp_plugin_cfg)
+
+        # 同步执行后台任务，保证测试确定性且不残留线程
+        def _sync_run_bg(fn, name, callback=None, log_level=None):
+            try:
+                res = fn()
+            except Exception as exc:
+                res = exc
+            if callable(callback):
+                callback(res)
+
+        monkeypatch.setattr(mod, "_run_bg", _sync_run_bg)
+
+        # 构造不启动真实子进程与 HTTP 请求的插件实例
+        plg = rec["cls"]()
+        plg._status_lock = threading.Lock()
+        plg._cached_status = None
+        plg.auto_start = True
+        plg.proxy_port = 18118
+        plg.control_port = 18119
+        plg.enable_poll_log = False
+        fake_webvpn = MagicMock(name="", password="", key="", twfid="")
+        fake_webvpn.name = ""
+        fake_webvpn.password = ""
+        fake_webvpn.key = ""
+        fake_webvpn.twfid = ""
+        plg.api = MagicMock(webvpn=fake_webvpn, logger=MagicMock())
+
+        plg.fetch_status = MagicMock(side_effect=lambda: plg.get_cached_status())
+        plg.set_mode = MagicMock(return_value=(True, "已切换为 全局模式"))
+        plg.update_settings = MagicMock(return_value=(True, "设置已更新"))
+        plg.cert_action = MagicMock(return_value=(True, "根证书已安装到系统"))
+        plg.sync_webvpn_login = MagicMock(return_value=(True, "WebVPN 登录态已同步到代理内核"))
+        plg.start_daemon = MagicMock(return_value=(True, "已启动"))
+        plg.stop_daemon = MagicMock(return_value=(True, "已停止"))
+
+        fake_pm = MagicMock()
+        fake_pm.get_plugin_entries.return_value = []
+        fake_pm.get_guide_providers.return_value = [
+            {"id": "WebVPN代理", "name": "WebVPN全局代理", "object": plg}
+        ]
+
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+            win = sw_mod.SettingsWindow(version="v1.4.8.3", pm=fake_pm, host=None)
+            try:
+                gi = win.guideInterface
+                # 1. 带代理插件时保持 4 步向导，代理作为第 2 步（WebVPN）内嵌额外配置区块，并在顶部出现代理状态徽章
+                assert len(gi.stepPills) == 4
+                assert gi.stack.count() == 4
+                webvpn_exts = gi.get_step_extensions("webvpn")
+                assert len(webvpn_exts) == 1
+                assert webvpn_exts[0]["id"] == "webvpn_proxy"
+                assert gi._ext_containers["webvpn"].isHidden() is False
+                assert "webvpn_proxy" in gi._plugin_chips
+                assert "代理:" in gi._plugin_chips["webvpn_proxy"].text()
+
+                sec = webvpn_exts[0]["section"]
+                pw = webvpn_exts[0]["ext_widget"]
+
+                # 2. 第 1 步保存后进入第 2 步（WebVPN），同时承载基础表单与内嵌代理额外配置
+                gi.editWifiName.setText("24sanzhang")
+                gi.editWifiPwd.setText("secret_wifi")
+                gi._on_save_wifi_and_next()
+                assert gi.stack.currentIndex() == 1
+                qapp.processEvents()
+
+                # 3. 折叠 / 展开切换：默认展开，折叠后隐藏内容区、停表并收紧高度，再展开恢复
+                assert sec.is_expanded() is True
+                assert sec._body.isHidden() is False
+                expanded_h = gi.stack.height()
+                sec.set_expanded(False)
+                qapp.processEvents()
+                assert sec.is_expanded() is False
+                assert sec._body.isHidden() is True
+                assert pw._timer.isActive() is False
+                collapsed_h = gi.stack.height()
+                assert collapsed_h < expanded_h
+                sec.set_expanded(True)
+                qapp.processEvents()
+                assert sec.is_expanded() is True
+                assert sec._body.isHidden() is False
+                assert gi.stack.height() > collapsed_h + 100
+
+                # 4. 未填上方 WebVPN 凭据时提示在上方填写，点同步登录不会调用 sync_webvpn_login
+                assert "上方" in pw.pillAuth.text()
+                pw._on_sync_auth_clicked()
+                plg.sync_webvpn_login.assert_not_called()
+
+                # 填写上方 WebVPN 凭据（暂不点“保存并下一步”）：实时更新为“待同步”，点同步登录自动先保存并停留在第 2 步
+                gi._copy_wifi_user_to_vpn()
+                secret = pyotp.random_base32()
+                gi.editVpnPwd.setText("vpn_pwd")
+                gi.editVpnKey.setText(secret)
+                assert "待同步" in pw.pillAuth.text() or "已登录" in pw.pillAuth.text()
+
+                pw._on_sync_auth_clicked()
+                assert CfgParse(str(tmp_path / "main.toml")).get("webvpn", "name") == "24sanzhang"
+                assert gi.stack.currentIndex() == 1
+                plg.sync_webvpn_login.assert_called_once_with(force=True)
+
+                # 5. 内核未运行态：运行时开关禁用，但自启开关可用且落盘到临时 config.toml
+                assert pw.cmbMode.isEnabled() is False
+                assert pw.swSysProxy.isEnabled() is False
+                assert pw.swAutoStart.isEnabled() is True
+                pw.swAutoStart.setChecked(False)
+                assert plg.auto_start is False
+                assert tomlkit.loads(temp_plugin_cfg.read_text(encoding="utf-8"))["proxy"]["auto_start"] is False
+
+                # 6. 内核运行态（未安装证书）：运行时控件启用、模式切换与系统代理联动 proxy_enabled
+                plg._set_cached_status({
+                    "proxy_addr": "127.0.0.1:18118",
+                    "proxy_running": True,
+                    "system_proxy_active": False,
+                    "config": {
+                        "mode": "campus",
+                        "proxy_port": 18118,
+                        "tun_enabled": False,
+                        "include_academic": True,
+                        "direct_passthrough": True,
+                        "allow_lan": False,
+                    },
+                    "auth": {"has_twfid": False, "session_expired": False},
+                    "ca": {"installed": False},
+                    "tun_status": {"running": False},
+                })
+                pw.refresh_state()
+                gi._on_plugin_ext_state_changed()
+                assert pw.cmbMode.isEnabled() is True
+                assert pw.swSysProxy.isEnabled() is True
+                assert pw.is_completed() is False
+                assert "待装证书" in gi._plugin_chips["webvpn_proxy"].text()
+                assert sec.headerPill is not None and "运行中" in sec.headerPill.text()
+
+                # 切换模式 -> set_mode("all")
+                all_idx = next(i for i in range(pw.cmbMode.count()) if pw.cmbMode.itemData(i) == "all")
+                pw.cmbMode.setCurrentIndex(all_idx)
+                plg.set_mode.assert_called_with("all")
+
+                # 开启系统代理 -> 联动 proxy_enabled=True
+                pw.swSysProxy.setChecked(True)
+                plg.update_settings.assert_called_with({"proxy_enabled": True, "system_proxy": True})
+
+                # 7. 安装根证书并同步登录后，欢迎徽章与状态切为就绪态
+                plg._set_cached_status({
+                    "proxy_addr": "127.0.0.1:18118",
+                    "proxy_running": True,
+                    "system_proxy_active": True,
+                    "config": {
+                        "mode": "campus",
+                        "proxy_port": 18118,
+                        "tun_enabled": False,
+                        "include_academic": True,
+                        "direct_passthrough": True,
+                        "allow_lan": False,
+                    },
+                    "auth": {"has_twfid": True, "session_expired": False},
+                    "ca": {"installed": True},
+                    "tun_status": {"running": False},
+                })
+                pw.refresh_state()
+                gi._on_plugin_ext_state_changed()
+                assert pw.is_completed() is True
+                assert "系统代理" in gi._plugin_chips["webvpn_proxy"].text()
+
+                # 8. 第 2 步保存并下一步进入第 3 步（外观与习惯），且主题刷新正常
+                gi._on_save_vpn_and_next()
+                assert gi.stack.currentIndex() == 2
+                assert pw._timer.isActive() is False
+                gi.refresh_theme()
+
+                # 9. 动态禁用代理插件后移除第 2 步内嵌额外配置区块与欢迎徽章，保持 4 步结构不变
+                fake_pm.get_guide_providers.return_value = []
+                gi.sync_plugin_extensions()
+                assert gi.get_step_extensions("webvpn") == []
+                assert gi._ext_containers["webvpn"].isHidden() is True
+                assert len(gi.stepPills) == 4
+                assert gi.stack.count() == 4
+                assert not gi._plugin_chips
+            finally:
+                win.close()
+                qapp.processEvents()
+
+
+
 

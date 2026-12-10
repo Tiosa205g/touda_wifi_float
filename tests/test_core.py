@@ -737,3 +737,47 @@ def test_traffic_monitor_keeps_proxy_enabled_on_transient_provider_error():
     assert raw["running"] is False
     assert raw["name"] == "WebVPN全局代理"
 
+
+def test_plugin_manager_guide_providers_and_webvpn_auto_start(monkeypatch):
+    import tempfile
+    import tomlkit
+    from src.plugin_manager import Manager, discover_plugins
+
+    # 1. Manager.get_guide_providers 仅返回实现 get_guide_section 的已启用插件
+    mgr = Manager.__new__(Manager)
+    p_with = MagicMock()
+    p_with.get_guide_section = lambda ctx: None
+    p_without = object()
+    mgr.plugins = [
+        {"id": "WebVPN代理", "name": "WebVPN全局代理", "object": p_with},
+        {"id": "OA查看", "name": "OA查看", "object": p_without},
+    ]
+    providers = mgr.get_guide_providers()
+    assert len(providers) == 1
+    assert providers[0]["id"] == "WebVPN代理"
+    assert providers[0]["object"] is p_with
+
+    # 2. WebVPN代理 插件实现 get_guide_section，且 set_auto_start 正确写入临时 config.toml
+    recs = discover_plugins(str(REPO_ROOT / "plugins"))
+    rec = next(r for r in recs if r["id"] == "WebVPN代理")
+    mod = rec["module"]
+    plg = rec["cls"]()
+    assert callable(getattr(plg, "get_guide_section", None))
+
+    with tempfile.TemporaryDirectory() as td:
+        temp_cfg = Path(td) / "config.toml"
+        monkeypatch.setattr(mod, "PLUGIN_CFG", temp_cfg)
+
+        ok, msg = plg.set_auto_start(False)
+        assert ok is True and "关闭" in msg
+        assert plg.auto_start is False
+        data = tomlkit.loads(temp_cfg.read_text(encoding="utf-8"))
+        assert data["proxy"]["auto_start"] is False
+
+        ok2, msg2 = plg.set_auto_start(True)
+        assert ok2 is True and "开启" in msg2
+        assert plg.auto_start is True
+        data2 = tomlkit.loads(temp_cfg.read_text(encoding="utf-8"))
+        assert data2["proxy"]["auto_start"] is True
+
+

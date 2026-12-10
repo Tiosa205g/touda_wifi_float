@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 import pyotp
 import shiboken6
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -1581,6 +1581,8 @@ class LinksInterface(_BaseInterface):
 class PluginsInterface(QWidget):
     """插件管理：左侧搜索与列表，右侧卡片式详情（简介 / 启停 / 设置 / 目录）"""
 
+    pluginsChanged = Signal()
+
     def __init__(self, parent=None, pm=None):
         super().__init__(parent)
         self.pm = pm
@@ -1839,6 +1841,7 @@ class PluginsInterface(QWidget):
             duration=2000,
         )
         self.reload()
+        self.pluginsChanged.emit()
 
     def _on_setting(self):
         pid = self._current_id
@@ -1932,6 +1935,7 @@ class SettingsWindow(FluentWindow):
             version=self._version,
             config_dir_getter=_get_config_dir,
             host=self._host,
+            pm=pm,
         )
         self.guideInterface.setObjectName("guideInterface")
         self.generalInterface = GeneralInterface(self, version=self._version, host=self._host)
@@ -1977,6 +1981,7 @@ class SettingsWindow(FluentWindow):
         self.guideInterface.navigateRequested.connect(self.navigate_to)
         self.guideInterface.configChanged.connect(self._sync_pages_from_config)
         self.guideInterface.guideFinished.connect(self._on_guide_finished)
+        self.pluginsInterface.pluginsChanged.connect(self._on_plugins_changed)
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
         self.navigationInterface.setExpandWidth(210)
@@ -2035,6 +2040,7 @@ class SettingsWindow(FluentWindow):
         """按 objectName 切换到指定子页面；若目标为引导页则自动恢复其导航项"""
         if object_name == "guideInterface":
             self.set_guide_nav_visible(True)
+            self.guideInterface.sync_plugin_extensions()
             self.guideInterface.refresh_state()
         for w in self._pages:
             if w.objectName() == object_name:
@@ -2051,9 +2057,18 @@ class SettingsWindow(FluentWindow):
         except Exception:
             logger.exception("同步设置页状态异常")
 
+    def _on_plugins_changed(self):
+        """插件启停后同步刷新新手引导中的插件扩展区块"""
+        try:
+            self.guideInterface.sync_plugin_extensions()
+            self.guideInterface.refresh_state()
+        except Exception:
+            logger.exception("同步新手引导插件扩展区块异常")
+
     def _on_page_changed(self, _index: int):
         cur = self.stackedWidget.currentWidget()
         if cur is self.guideInterface:
+            self.guideInterface.sync_plugin_extensions()
             self.guideInterface.refresh_state()
         elif cur is self.accountsInterface:
             self.accountsInterface.reload()
@@ -2077,6 +2092,12 @@ class SettingsWindow(FluentWindow):
             from qfluentwidgets.common.config import qconfig
 
             qconfig.themeChanged.disconnect(self._onThemeChanged)
+        except Exception:
+            pass
+        try:
+            gi = getattr(self, "guideInterface", None)
+            if gi is not None and hasattr(gi, "cleanup"):
+                gi.cleanup()
         except Exception:
             pass
         for ball_owner, attr in (

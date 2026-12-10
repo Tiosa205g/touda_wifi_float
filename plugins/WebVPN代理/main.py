@@ -20,13 +20,13 @@ import tomlkit
 
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QHBoxLayout,
+    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QScrollArea, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CardWidget, ComboBox,
     FluentIcon as FIF, LineEdit, PrimaryPushButton,
-    PushButton, StrongBodyLabel, SwitchButton,
+    PushButton, StrongBodyLabel, SwitchButton, TransparentPushButton,
 )
 
 from plugin_sdk import PluginMenu, PluginSDK
@@ -34,6 +34,7 @@ from src.touda import run_bg
 from ui.components.frameless_dialog import (
     FramelessDialog, _position_dialog, _theme_colors, show_toast,
 )
+from ui.components.settings_cards import FormFieldRow, StatusPill, theme_palette
 
 PLUGIN_NAME = 'WebVPN全局代理'
 PLUGIN_VERSION = '1.0.0'
@@ -651,6 +652,526 @@ class WebVPNProxyDialog(FramelessDialog):
         dlg.exec()
 
 
+class WebVPNProxyGuideWidget(QWidget):
+    """嵌入主程序「新手引导」第 2 步（WebVPN）的全局代理额外配置控件"""
+
+    def __init__(self, plugin: 'Plugin', context: dict, parent=None):
+        super().__init__(parent)
+        self.plugin = plugin
+        self._context = context or {}
+        self._syncing = False
+        self._busy = False
+        self._disposed = False
+
+        self.setStyleSheet('background: transparent;')
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        desc = CaptionLabel(
+            '支持校内系统与学术资源免改网址直访。'
+            '建议先安装本地 HTTPS 根证书并同步上方 WebVPN 登录态，再选择分流规则与接入方式。',
+            self,
+        )
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+
+        # ── 快捷就绪检查区（内核 / 认证 / 根证书） ──
+        self.statusBox = QWidget(self)
+        self.statusBox.setObjectName('proxyGuideStatusBox')
+        self.statusBox.setAttribute(Qt.WA_StyledBackground, True)
+        sb_lay = QVBoxLayout(self.statusBox)
+        sb_lay.setContentsMargins(12, 8, 12, 8)
+        sb_lay.setSpacing(6)
+
+        self.pillDaemon = StatusPill('检测中…', 'muted', self.statusBox)
+        self.btnDaemon = PushButton(FIF.POWER_BUTTON, '启动内核', self.statusBox)
+        self.btnDaemon.setMinimumWidth(118)
+        self.btnDaemon.clicked.connect(self._on_toggle_daemon)
+        self._add_status_row(sb_lay, '代理内核', self.pillDaemon, self.btnDaemon)
+
+        self.pillAuth = StatusPill('未配置 WebVPN 账号', 'muted', self.statusBox)
+        self.btnSyncAuth = PushButton(FIF.SYNC, '同步登录', self.statusBox)
+        self.btnSyncAuth.setMinimumWidth(118)
+        self.btnSyncAuth.clicked.connect(self._on_sync_auth_clicked)
+        self._add_status_row(sb_lay, 'WebVPN 认证', self.pillAuth, self.btnSyncAuth)
+
+        self.pillCa = StatusPill('未安装', 'muted', self.statusBox)
+        self.btnInstallCa = PushButton(FIF.CERTIFICATE, '安装根证书', self.statusBox)
+        self.btnInstallCa.setMinimumWidth(118)
+        self.btnInstallCa.clicked.connect(self._on_toggle_ca)
+        self._add_status_row(sb_lay, 'HTTPS 根证书', self.pillCa, self.btnInstallCa)
+
+        lay.addWidget(self.statusBox)
+
+        # ── 分流规则 ──
+        self.cmbMode = ComboBox(self)
+        for key, label in _MODE_OPTIONS:
+            self.cmbMode.addItem(label, userData=key)
+        try:
+            self.cmbMode.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbMode.currentIndexChanged.connect(self._on_mode_changed)
+        lay.addWidget(FormFieldRow('分流规则', self.cmbMode, 96, parent=self))
+
+        # ── 核心开关 2×3 网格 ──
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(20)
+        grid.setVerticalSpacing(6)
+
+        self.swAutoStart = self._make_switch()
+        self.swAutoStart.checkedChanged.connect(self._on_toggle_auto_start)
+        self.swSysProxy = self._make_switch()
+        self.swSysProxy.checkedChanged.connect(self._on_toggle_sys_proxy)
+        self.swTun = self._make_switch()
+        self.swTun.checkedChanged.connect(self._on_toggle_tun)
+        self.swAcademic = self._make_switch()
+        self.swAcademic.checkedChanged.connect(
+            lambda v: self._post_setting({'include_academic': bool(v)})
+        )
+        self.swDirectPass = self._make_switch()
+        self.swDirectPass.checkedChanged.connect(
+            lambda v: self._post_setting({'direct_passthrough': bool(v)})
+        )
+        self.swLan = self._make_switch()
+        self.swLan.checkedChanged.connect(
+            lambda v: self._post_setting({'allow_lan': bool(v)})
+        )
+
+        self._add_switch_cell(
+            grid, 0, 0, '随主程序自启', '打开软件时自动启动代理内核', self.swAutoStart
+        )
+        self._lblSysProxyHint = self._add_switch_cell(
+            grid, 0, 1, 'Windows 系统代理',
+            '自动接管浏览器流量，退出时还原（避让 Clash）', self.swSysProxy,
+        )
+        self._add_switch_cell(
+            grid, 1, 0, 'TUN 虚拟网卡接管',
+            '接管全系统流量（需管理员权限，避让 Clash）', self.swTun,
+        )
+        self._add_switch_cell(
+            grid, 1, 1, '包含学术资源',
+            '校内模式下自动代理知网、IEEE、Springer 等', self.swAcademic,
+        )
+        self._add_switch_cell(
+            grid, 2, 0, '直连规则透传',
+            '非校内与游戏 UDP 直连；关闭则阻断省流量', self.swDirectPass,
+        )
+        self._add_switch_cell(
+            grid, 2, 1, '局域网共享代理',
+            '同一 Wi-Fi 下手机/平板可配置代理访问校内', self.swLan,
+        )
+        lay.addLayout(grid)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(2000)
+        self._timer.timeout.connect(self.refresh_async)
+
+        self.refresh_theme()
+        self.refresh_state()
+
+    @staticmethod
+    def _make_switch() -> SwitchButton:
+        sw = SwitchButton()
+        sw.setOnText('开')
+        sw.setOffText('关')
+        return sw
+
+    def _add_status_row(self, parent_lay: QVBoxLayout, label: str, pill: StatusPill, btn: QWidget):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        lbl = BodyLabel(label, self.statusBox)
+        lbl.setFixedWidth(92)
+        row.addWidget(lbl)
+        row.addWidget(pill)
+        row.addStretch(1)
+        row.addWidget(btn)
+        parent_lay.addLayout(row)
+
+    @staticmethod
+    def _add_switch_cell(
+        grid: QGridLayout, row: int, col: int, title: str, hint: str, sw: SwitchButton
+    ) -> CaptionLabel:
+        cell = QWidget()
+        cell.setStyleSheet('background: transparent;')
+        cl = QHBoxLayout(cell)
+        cl.setContentsMargins(0, 3, 0, 3)
+        cl.setSpacing(10)
+        tc = QVBoxLayout()
+        tc.setSpacing(1)
+        tc.addWidget(BodyLabel(title, cell))
+        cap = CaptionLabel(hint, cell)
+        cap.setWordWrap(True)
+        tc.addWidget(cap)
+        cl.addLayout(tc, 1)
+        sw.setParent(cell)
+        cl.addWidget(sw)
+        grid.addWidget(cell, row, col)
+        return cap
+
+    def _toast_parent(self):
+        return self._context.get('guide') or self.window() or self
+
+    def _notify_state_changed(self):
+        cb = self._context.get('on_state_changed')
+        if callable(cb) and not self._disposed:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _has_webvpn_creds(self) -> bool:
+        has_input = self._context.get('has_step_input')
+        if callable(has_input):
+            try:
+                if has_input():
+                    return True
+            except Exception:
+                pass
+        if self.plugin.has_webvpn_credentials():
+            return True
+        cfg_dir = self._context.get('config_dir')
+        if cfg_dir:
+            try:
+                from src.config import CfgParse
+                mc = CfgParse(os.path.join(cfg_dir, 'main.toml'))
+                name = str(mc.get('webvpn', 'name', '') or '').strip()
+                pwd = str(mc.get('webvpn', 'password', '') or '').strip()
+                key = str(mc.get('webvpn', 'key', '') or '').strip()
+                return bool(name and pwd and key)
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _set_switch(sw: SwitchButton, val: bool):
+        sw.blockSignals(True)
+        sw.setChecked(bool(val))
+        sw.blockSignals(False)
+
+    # ── 生命周期 ──
+
+    def on_enter(self):
+        if self._disposed:
+            return
+        self.refresh_state()
+        if self.isVisible():
+            self.refresh_async()
+            if not self._timer.isActive():
+                self._timer.start()
+
+    def on_leave(self):
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._disposed:
+            self.refresh_async()
+            if not self._timer.isActive():
+                self._timer.start()
+
+    def hideEvent(self, event):
+        if self._timer.isActive():
+            self._timer.stop()
+        super().hideEvent(event)
+
+    def cleanup(self):
+        self._disposed = True
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def refresh_theme(self):
+        p = theme_palette()
+        self.statusBox.setStyleSheet(
+            f"#proxyGuideStatusBox {{ background: {p['surface']}; "
+            f"border: 1px solid {p['surface_border']}; border-radius: 8px; }}"
+        )
+        for pill in (self.pillDaemon, self.pillAuth, self.pillCa):
+            pill.refresh_theme()
+
+    # ── 状态同步与对外徽章 ──
+
+    def refresh_state(self):
+        if self._disposed:
+            return
+        self._render_from_status(self.plugin.get_cached_status())
+
+    def refresh_async(self):
+        if self._disposed or self._busy:
+            return
+
+        def done(st):
+            if self._disposed or isinstance(st, Exception):
+                return
+            try:
+                self._render_from_status(st)
+                self._notify_state_changed()
+            except RuntimeError:
+                pass
+
+        lvl = logging.DEBUG if getattr(self.plugin, 'enable_poll_log', False) else None
+        _run_bg(self.plugin.fetch_status, '引导页WebVPN代理状态刷新', done, log_level=lvl)
+
+    def _render_from_status(self, st: Optional[dict]):
+        self._syncing = True
+        try:
+            self._set_switch(self.swAutoStart, getattr(self.plugin, 'auto_start', True))
+            has_creds = self._has_webvpn_creds()
+            runtime_widgets = (
+                self.cmbMode, self.swSysProxy, self.swTun,
+                self.swAcademic, self.swDirectPass, self.swLan,
+            )
+
+            if not st:
+                exe_ok = PROXY_EXE.exists()
+                self.pillDaemon.set_state(
+                    '未运行（可点击右侧启动）' if exe_ok else '缺少代理内核程序',
+                    'warning',
+                )
+                self.btnDaemon.setText('启动内核')
+                self.btnDaemon.setEnabled(exe_ok)
+
+                if has_creds:
+                    wv_twfid = getattr(getattr(self.plugin, 'api', None), 'webvpn', None)
+                    has_main_twfid = bool(getattr(wv_twfid, 'twfid', ''))
+                    self.pillAuth.set_state(
+                        '主程序已登录（启动内核后自动同步）' if has_main_twfid else '凭据已填，待同步',
+                        'info' if has_main_twfid else 'warning',
+                    )
+                    self.btnSyncAuth.setText('同步登录')
+                    self.btnSyncAuth.setEnabled(True)
+                else:
+                    self.pillAuth.set_state('请先在上方填写 WebVPN 凭据', 'muted')
+                    self.btnSyncAuth.setText('同步登录')
+                    self.btnSyncAuth.setEnabled(True)
+
+                self.pillCa.set_state('启动内核后可一键安装', 'muted')
+                self.btnInstallCa.setText('安装根证书')
+                self.btnInstallCa.setEnabled(False)
+
+                self._lblSysProxyHint.setText('自动接管浏览器流量，退出时还原（避让 Clash）')
+                for w in runtime_widgets:
+                    w.setEnabled(False)
+                return
+
+            for w in runtime_widgets:
+                w.setEnabled(True)
+
+            cfg = st.get('config') or {}
+            auth = st.get('auth') or {}
+            ca = st.get('ca') or {}
+            tun = st.get('tun_status') or {}
+
+            proxy_addr = st.get('proxy_addr') or f"127.0.0.1:{cfg.get('proxy_port', self.plugin.proxy_port)}"
+            self.pillDaemon.set_state(f'运行中 · {proxy_addr}', 'success')
+            self.btnDaemon.setText('停止内核')
+            self.btnDaemon.setEnabled(True)
+
+            if auth.get('login_in_progress'):
+                self.pillAuth.set_state('正在登录同步…', 'info')
+                self.btnSyncAuth.setText('同步中…')
+                self.btnSyncAuth.setEnabled(False)
+            elif auth.get('has_twfid') and not auth.get('session_expired'):
+                self.pillAuth.set_state('已同步登录态', 'success')
+                self.btnSyncAuth.setText('重新同步')
+                self.btnSyncAuth.setEnabled(True)
+            elif has_creds:
+                self.pillAuth.set_state('凭据已填，待同步', 'warning')
+                self.btnSyncAuth.setText('同步登录')
+                self.btnSyncAuth.setEnabled(True)
+            else:
+                self.pillAuth.set_state('请先在上方填写 WebVPN 凭据', 'muted')
+                self.btnSyncAuth.setText('同步登录')
+                self.btnSyncAuth.setEnabled(True)
+
+            ca_installed = bool(ca.get('installed'))
+            if ca_installed:
+                self.pillCa.set_state('系统已信任', 'success')
+                self.btnInstallCa.setText('卸载证书')
+            else:
+                self.pillCa.set_state('未安装（建议安装以免 HTTPS 警告）', 'warning')
+                self.btnInstallCa.setText('安装根证书')
+            self.btnInstallCa.setEnabled(True)
+
+            mode = cfg.get('mode', 'campus')
+            for i in range(self.cmbMode.count()):
+                if self.cmbMode.itemData(i) == mode:
+                    self.cmbMode.blockSignals(True)
+                    self.cmbMode.setCurrentIndex(i)
+                    self.cmbMode.blockSignals(False)
+                    break
+
+            sys_active = bool(st.get('system_proxy_active'))
+            if st.get('system_proxy_occupied') and not sys_active:
+                ext_desc = st.get('system_proxy_external') or '外部代理'
+                self._lblSysProxyHint.setText(f'当前被外部占用 ({ext_desc})，已自动避让')
+            else:
+                self._lblSysProxyHint.setText('自动接管浏览器流量，退出时还原（避让 Clash）')
+
+            self._set_switch(self.swSysProxy, sys_active)
+            self._set_switch(
+                self.swTun,
+                bool(cfg.get('tun_enabled') or tun.get('running') or tun.get('desired_enabled')),
+            )
+            self._set_switch(self.swAcademic, bool(cfg.get('include_academic', True)))
+            self._set_switch(self.swDirectPass, bool(cfg.get('direct_passthrough', True)))
+            self._set_switch(self.swLan, bool(cfg.get('allow_lan')))
+        finally:
+            self._syncing = False
+
+    def get_header_status(self) -> tuple[str, str]:
+        st = self.plugin.get_cached_status()
+        if st is None:
+            return ('内核未运行', 'warning') if PROXY_EXE.exists() else ('缺少代理内核', 'warning')
+        cfg = st.get('config') or {}
+        addr = st.get('proxy_addr') or f"127.0.0.1:{cfg.get('proxy_port', self.plugin.proxy_port)}"
+        return f'内核运行中 · {addr}', 'success'
+
+    def get_status_chip(self) -> tuple[str, str]:
+        st = self.plugin.get_cached_status()
+        if st is None:
+            return '代理: 未运行', 'muted'
+        cfg = st.get('config') or {}
+        ca_ok = bool((st.get('ca') or {}).get('installed'))
+        tun_on = bool(cfg.get('tun_enabled') or (st.get('tun_status') or {}).get('running'))
+        sys_on = bool(st.get('system_proxy_active') or cfg.get('system_proxy'))
+        mode = cfg.get('mode', 'campus')
+        mode_label = _MODE_LABELS.get(mode, mode)
+        if ca_ok and (sys_on or tun_on):
+            way = 'TUN' if tun_on else '系统代理'
+            return f'代理: {mode_label}·{way}', 'success'
+        if ca_ok:
+            return f'代理: {mode_label}', 'info'
+        return '代理: 待装证书', 'warning'
+
+    def is_completed(self) -> bool:
+        st = self.plugin.get_cached_status()
+        if st is None:
+            return False
+        ca_ok = bool((st.get('ca') or {}).get('installed'))
+        if not ca_ok:
+            return False
+        auth = st.get('auth') or {}
+        auth_ok = bool(auth.get('has_twfid') and not auth.get('session_expired'))
+        cfg = st.get('config') or {}
+        takeover = bool(
+            st.get('system_proxy_active')
+            or cfg.get('system_proxy')
+            or cfg.get('tun_enabled')
+            or (st.get('tun_status') or {}).get('running')
+        )
+        return auth_ok or takeover
+
+    # ── 交互操作 ──
+
+    def _run_action(self, label: str, fn, refresh_after: bool = True):
+        if self._disposed or self._busy:
+            return
+        self._busy = True
+
+        def done(res):
+            self._busy = False
+            if self._disposed:
+                return
+            log_obj = getattr(getattr(self.plugin, 'api', None), 'logger', None)
+            parent = self._toast_parent()
+            if isinstance(res, Exception):
+                _toast('error', f'{label}失败', str(res), parent=parent, logger=log_obj)
+            elif isinstance(res, tuple) and len(res) >= 2 and not res[0]:
+                _toast('warning', f'{label}未成功', str(res[1]), parent=parent, logger=log_obj)
+            else:
+                msg = res[1] if isinstance(res, tuple) and len(res) >= 2 and res[1] else f'{label}完成'
+                _toast('success', label, msg, duration=2000, parent=parent, logger=log_obj)
+            try:
+                self.refresh_state()
+                self._notify_state_changed()
+                if refresh_after and self.isVisible():
+                    self.refresh_async()
+            except RuntimeError:
+                pass
+
+        _run_bg(fn, label, done)
+
+    def _on_toggle_daemon(self):
+        if self.plugin.get_cached_status() is not None:
+            self._run_action('停止代理内核', self.plugin.stop_daemon)
+        else:
+            self._run_action('启动代理内核', self.plugin.start_daemon)
+
+    def _on_sync_auth_clicked(self):
+        has_input = self._context.get('has_step_input')
+        save_fn = self._context.get('save_step_config')
+        if callable(has_input) and has_input():
+            if callable(save_fn) and not save_fn():
+                return
+        elif not self.plugin.has_webvpn_credentials():
+            if callable(save_fn):
+                save_fn()
+            return
+        self._run_action('同步 WebVPN 登录', lambda: self.plugin.sync_webvpn_login(force=True))
+
+    def _on_toggle_ca(self):
+        st = self.plugin.get_cached_status()
+        installed = bool(((st or {}).get('ca') or {}).get('installed'))
+        act = 'uninstall' if installed else 'install'
+        label = '卸载根证书' if installed else '安装根证书'
+        self._run_action(label, lambda a=act: self.plugin.cert_action(a))
+
+    def _on_mode_changed(self, idx: int):
+        if self._syncing:
+            return
+        mode = self.cmbMode.itemData(idx)
+        if mode:
+            self._run_action('切换分流规则', lambda m=mode: self.plugin.set_mode(m))
+
+    def _on_toggle_auto_start(self, checked: bool):
+        if self._syncing:
+            return
+        ok, msg = self.plugin.set_auto_start(bool(checked))
+        log_obj = getattr(getattr(self.plugin, 'api', None), 'logger', None)
+        if ok:
+            _toast('success', '已更新自启设置', msg, duration=1800, parent=self._toast_parent(), logger=log_obj)
+        else:
+            self._set_switch(self.swAutoStart, getattr(self.plugin, 'auto_start', True))
+            _toast('error', '保存失败', msg, parent=self._toast_parent(), logger=log_obj)
+        self._notify_state_changed()
+
+    def _on_toggle_sys_proxy(self, checked: bool):
+        if self._syncing:
+            return
+        payload = {'proxy_enabled': True, 'system_proxy': True} if checked else {'system_proxy': False}
+        self._post_setting(payload)
+
+    def _on_toggle_tun(self, checked: bool):
+        if self._syncing:
+            return
+        if checked and not self.plugin.is_admin():
+            if not FramelessDialog.show_confirm(
+                '开启 TUN 虚拟网卡模式',
+                '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
+                self._toast_parent(),
+            ):
+                self._set_switch(self.swTun, False)
+                return
+        self._post_setting({'tun_enabled': bool(checked)})
+
+    def _post_setting(self, payload: dict):
+        if self._syncing:
+            return
+        self._run_action('更新代理设置', lambda p=payload: self.plugin.update_settings(p))
+
+    def open_full_panel(self):
+        self.plugin.on_setting()
+        if not self._disposed:
+            self.refresh_state()
+            self._notify_state_changed()
+            if self.isVisible():
+                self.refresh_async()
+
+
 class Plugin:
     @hook
     def start(self, api) -> bool:
@@ -860,6 +1381,46 @@ class Plugin:
             'total_up_bytes': max(0, total_up),
             'total_down_bytes': max(0, total_down),
         }
+
+    @hook
+    def get_guide_section(self, context: dict) -> dict:
+        """向主程序「新手引导」第 2 步（WebVPN）提供额外代理配置区块"""
+        widget = WebVPNProxyGuideWidget(self, context, parent=context.get('parent'))
+        btn_panel = TransparentPushButton(FIF.SETTING, '完整控制台')
+        btn_panel.clicked.connect(widget.open_full_panel)
+        return {
+            'id': 'webvpn_proxy',
+            'step': 'webvpn',
+            'title': '额外配置 · WebVPN 全局代理',
+            'subtitle': '已检测到 WebVPN 全局代理插件，展开可一键安装根证书、同步登录并配置分流规则与接入方式。',
+            'icon': FIF.GLOBE,
+            'widget': widget,
+            'collapsible': True,
+            'expanded': True,
+            'header_actions': [btn_panel],
+        }
+
+    def has_webvpn_credentials(self) -> bool:
+        wv = getattr(getattr(self, 'api', None), 'webvpn', None)
+        return bool(
+            wv is not None
+            and getattr(wv, 'name', '')
+            and getattr(wv, 'password', '')
+            and getattr(wv, 'key', '')
+        )
+
+    def set_auto_start(self, enabled: bool) -> tuple[bool, str]:
+        data = _ensure_config()
+        if 'proxy' not in data or not isinstance(data['proxy'], dict):
+            data['proxy'] = {}
+        data['proxy']['auto_start'] = bool(enabled)
+        try:
+            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
+                tomlkit.dump(data, f)
+        except Exception as e:
+            return False, f'保存配置失败: {e}'
+        self.auto_start = bool(enabled)
+        return True, '已开启随主程序自动启动代理内核' if enabled else '已关闭随主程序自动启动代理内核'
 
     def apply_settings(self):
         """通用 config.toml 编辑器保存后的热应用回调"""
