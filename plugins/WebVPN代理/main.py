@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CardWidget, ComboBox,
-    FluentIcon as FIF, InfoBar, LineEdit, PrimaryPushButton,
+    FluentIcon as FIF, LineEdit, PrimaryPushButton,
     PushButton, StrongBodyLabel, SwitchButton,
 )
 
@@ -544,7 +544,11 @@ class WebVPNProxyDialog(FramelessDialog):
                 msg = res[1] if isinstance(res, tuple) and len(res) >= 2 and res[1] else f'{label}完成'
                 _toast('success', label, msg, duration=2000, parent=self, logger=self.plugin.api.logger)
             if refresh_after:
-                self._refresh_async()
+                try:
+                    if self.isVisible():
+                        self._refresh_async()
+                except RuntimeError:
+                    pass
 
         _run_bg(fn, label, done)
 
@@ -596,7 +600,7 @@ class WebVPNProxyDialog(FramelessDialog):
         self._run_action('保存上游代理', lambda: self.plugin.update_settings({'upstream_proxy': addr}))
 
     def _open_web_panel(self):
-        self.plugin.open_web_panel()
+        self.plugin.open_web_panel(parent=self)
 
     def _export_clash_script(self):
         if self._busy:
@@ -1260,7 +1264,7 @@ class Plugin:
 
     # ── 托盘/悬浮球右键菜单动作 ──
 
-    def open_web_panel(self, *_):
+    def open_web_panel(self, *_, parent=None):
         def ensure_and_open():
             if self.fetch_status() is None:
                 ok, err = self.start_daemon()
@@ -1273,27 +1277,30 @@ class Plugin:
                 webbrowser.open(res[1])
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
-                _toast('error', '打开网页控制台失败', msg, logger=self.api.logger)
+                if parent is not None:
+                    _toast('error', '打开网页控制台失败', msg, parent=parent, logger=self.api.logger)
+                else:
+                    self.api.logger.error(f'[{PLUGIN_NAME}] 打开网页控制台失败: {msg}')
 
         _run_bg(ensure_and_open, '打开WebVPN网页控制台', done)
 
     def _menu_start_daemon(self, *_):
         def done(res):
             if isinstance(res, tuple) and res[0]:
-                _toast('success', PLUGIN_NAME, res[1], logger=self.api.logger)
+                self.api.logger.info(f'[{PLUGIN_NAME}] {res[1]}')
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
-                _toast('error', '启动失败', msg, logger=self.api.logger)
+                self.api.logger.error(f'[{PLUGIN_NAME}] 启动失败: {msg}')
 
         _run_bg(self.start_daemon, '启动代理内核', done)
 
     def _menu_setting(self, payload: dict, label: str):
         def done(res):
             if isinstance(res, tuple) and res[0]:
-                _toast('success', label, res[1], duration=2000, logger=self.api.logger)
+                self.api.logger.info(f'[{PLUGIN_NAME}] {label}: {res[1]}')
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
-                _toast('error', f'{label}失败', msg, logger=self.api.logger)
+                self.api.logger.error(f'[{PLUGIN_NAME}] {label}失败: {msg}')
 
         _run_bg(lambda: self.update_settings(payload), label, done)
 
@@ -1309,19 +1316,19 @@ class Plugin:
     def _menu_set_mode(self, mode: str):
         def done(res):
             if isinstance(res, tuple) and res[0]:
-                _toast('success', '分流规则', res[1], duration=2000, logger=self.api.logger)
+                self.api.logger.info(f'[{PLUGIN_NAME}] 分流规则: {res[1]}')
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
-                _toast('error', '切换规则失败', msg, logger=self.api.logger)
+                self.api.logger.error(f'[{PLUGIN_NAME}] 切换规则失败: {msg}')
 
         _run_bg(lambda: self.set_mode(mode), '切换分流规则', done)
 
     def _menu_sync_login(self, *_):
         def done(res):
             if isinstance(res, tuple) and res[0]:
-                _toast('success', 'WebVPN 同步', res[1], duration=2000, logger=self.api.logger)
+                self.api.logger.info(f'[{PLUGIN_NAME}] WebVPN 同步: {res[1]}')
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
-                _toast('warning', 'WebVPN 同步', msg, logger=self.api.logger)
+                self.api.logger.warning(f'[{PLUGIN_NAME}] WebVPN 同步: {msg}')
 
         _run_bg(lambda: self.sync_webvpn_login(force=False), '同步WebVPN登录', done)

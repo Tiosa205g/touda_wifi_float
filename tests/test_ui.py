@@ -1219,3 +1219,85 @@ def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
     fb.ui.waterBall.stop_animation()
 
 
+def test_show_toast_requires_visible_standard_window_host(qapp, monkeypatch):
+    """show_toast 仅在显式提供可见标准窗口 parent 时弹出，绝不回退桌面或非标准浮窗"""
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QWidget
+    from qfluentwidgets import InfoBar
+    from src.win_float_ball import MyRoundMenu
+    from ui.components.frameless_dialog import (
+        FramelessDialog,
+        find_toast_parent,
+        is_standard_toast_host,
+        show_toast,
+    )
+    from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
+
+    calls = []
+
+    def fake_success(**kwargs):
+        calls.append(kwargs)
+
+    def fail_desktop_view():
+        raise AssertionError("show_toast 不应再调用 InfoBar.desktopView()")
+
+    monkeypatch.setattr(InfoBar, "success", staticmethod(fake_success))
+    monkeypatch.setattr(InfoBar, "desktopView", staticmethod(fail_desktop_view))
+
+    fake_logger = MagicMock()
+
+    std_dlg = FramelessDialog()
+    std_dlg.show()
+    hidden_dlg = FramelessDialog()
+
+    capsule = TrafficCapsule()
+    capsule.show()
+    popover = TrafficPopover()
+    popover.show()
+    fake_ball = QWidget()
+    fake_ball.setObjectName("FloatBall")
+    fake_ball.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
+    fake_ball.show()
+    menu = MyRoundMenu()
+    menu.show()
+    qapp.processEvents()
+
+    try:
+        # 1. parent=None 时即使已有可见标准窗口，也不自动借用宿主或弹出桌面 Toast
+        show_toast("success", "无窗口", "不应显示", parent=None, logger=fake_logger)
+        assert calls == []
+        fake_logger.info.assert_called_with("[Toast/success] 无窗口: 不应显示")
+
+        # 2. 非标准窗口（悬浮球/流量胶囊/流量浮卡/右键菜单）与未显示对话框均拒绝
+        for bad_host in (fake_ball, capsule, popover, menu, hidden_dlg):
+            assert not is_standard_toast_host(bad_host)
+            show_toast("success", "非标准", "不应显示", parent=bad_host, logger=fake_logger)
+        assert calls == []
+
+        # 3. 可见标准窗口允许显示 Toast
+        assert is_standard_toast_host(std_dlg)
+        show_toast("success", "标准窗口", "正常显示", duration=1500, parent=std_dlg, logger=fake_logger)
+        assert len(calls) == 1
+        assert calls[0]["parent"] is std_dlg
+        assert calls[0]["title"] == "标准窗口"
+
+        # 4. find_toast_parent 只返回标准窗口，关闭后不再选中非标准浮窗
+        non_std = [fake_ball, capsule, popover, menu, hidden_dlg]
+        monkeypatch.setattr(QApplication, "activeWindow", staticmethod(lambda: None))
+        monkeypatch.setattr(QApplication, "topLevelWidgets", staticmethod(lambda: [*non_std, std_dlg]))
+        assert find_toast_parent() is std_dlg
+        std_dlg.close()
+        qapp.processEvents()
+
+        # 关闭后的标准窗口不再接受异步回调 Toast
+        show_toast("success", "已关闭", "不应显示", parent=std_dlg, logger=fake_logger)
+        assert len(calls) == 1
+        assert find_toast_parent() is None
+    finally:
+        for w in (hidden_dlg, capsule, popover, fake_ball, menu):
+            w.close()
+        qapp.processEvents()
+
+
+

@@ -1,6 +1,5 @@
 import os
 import re
-import time
 import webbrowser
 import base64
 from functools import partial
@@ -19,7 +18,7 @@ from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
 from src.logging_config import logger
 from src.traffic_monitor import TrafficMonitor, TrafficSnapshot
-from ui.components.frameless_dialog import FramelessDialog, show_toast
+from ui.components.frameless_dialog import FramelessDialog
 from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
 
 
@@ -1899,23 +1898,22 @@ class FloatBall(QWidget):
         new_site, count, convert_count = _convert_text_urls_to_webvpn(site)
 
         if count == 0:
-            show_toast("warning", "未识别到链接", "请先复制包含 http:// 或 https:// 的网址", 2500, logger=logger)
+            logger.info("剪贴板未识别到有效链接")
             return
 
         if convert_count == 0:
-            show_toast("info", "无需转换", f"剪贴板中的 {count} 个链接已是 WebVPN 格式", 2200, logger=logger)
+            logger.info(f"剪贴板中的 {count} 个链接已是 WebVPN 格式，无需转换")
             return
 
         cb.setText(new_site)
         logger.info(f"转换结果: 共识别到{count}个链接,成功修改{convert_count}个链接")
-        show_toast("success", "链接转换完成", f"已转换 {convert_count} 个链接并写入剪贴板", 2200, logger=logger)
 
     def open_custom_link(self):
         """打开剪贴板中的链接（自动提取文本中的有效 URL）"""
         raw = self.app.clipboard().text()
         link = _extract_url_from_text(raw)
         if not link:
-            show_toast("warning", "剪贴板无有效网址", "请先复制需要打开的网页链接", 2500, logger=logger)
+            logger.info("剪贴板无有效网址")
             return
         self.open_link_window(link, link)
 
@@ -1924,10 +1922,10 @@ class FloatBall(QWidget):
         一键登录webvpn：后台获取登录链接，完成后询问是否在浏览器打开或复制
         """
         if getattr(self, "_webvpn_action_busy", False):
-            show_toast("info", "请稍候", "WebVPN 请求正在进行中…", 1500, logger=logger)
+            logger.info("WebVPN 操作正在进行中，忽略重复请求")
             return
         if not self.webvpn.twfid and not (self.webvpn.name and self.webvpn.password):
-            show_toast("warning", "未配置 WebVPN", "请先在「设置 → WebVPN」填写账号信息", 3000, logger=logger)
+            logger.warning("未配置 WebVPN 账号信息，无法获取一键登录链接")
             return
         self._webvpn_action_busy = True
 
@@ -1938,43 +1936,40 @@ class FloatBall(QWidget):
             self._webvpn_action_busy = False
             if isinstance(result, Exception):
                 logger.error(f"获取登录链接失败: {result}")
-                show_toast("error", "获取一键登录链接失败", str(result), 3500, logger=logger)
                 return
             try:
                 if FramelessDialog.show_confirm("一键登录链接", "是否在浏览器中打开一键登录链接？\n（点击「取消」将链接复制到剪贴板）", self):
                     webbrowser.open(result)
                 else:
                     self.app.clipboard().setText(result)
-                    show_toast("success", "已复制", "WebVPN 一键登录链接已复制到剪贴板", 2200, logger=logger)
+                    logger.info("WebVPN 一键登录链接已复制到剪贴板")
             except Exception:
                 logger.exception("处理登录链接失败")
 
         touda.run_bg(task, "获取WebVPN登录链接", on_done)
 
     def copy_totp(self):
-        """复制 6 位 TOTP 动态口令并提示剩余有效秒数"""
+        """复制 6 位 TOTP 动态口令到剪贴板"""
         key = str(getattr(self.webvpn, "key", "") or "").strip().replace(" ", "")
         if not key:
-            show_toast("warning", "未配置动态口令密钥", "请先在「设置 → WebVPN」中填写 TOTP 密钥", 3000, logger=logger)
+            logger.warning("未配置动态口令密钥")
             return
         try:
             totp = pyotp.TOTP(key).now()
-            remain = 30 - (int(time.time()) % 30)
             self.app.clipboard().setText(totp)
-            show_toast("success", "动态口令已复制", f"口令 {totp}（剩余 {remain} 秒有效）", 2500, logger=logger)
-        except Exception as e:
+            logger.info("已复制 TOTP 动态口令到剪贴板")
+        except Exception:
             logger.exception("获取totp失败")
-            show_toast("error", "生成动态口令失败", f"请检查 TOTP 密钥格式：{e}", 3000, logger=logger)
 
     def copy_twfid(self):
         """
         复制用于登录的twfid（后台完成认证，避免阻塞主线程）
         """
         if getattr(self, "_webvpn_action_busy", False):
-            show_toast("info", "请稍候", "WebVPN 请求正在进行中…", 1500, logger=logger)
+            logger.info("WebVPN 操作正在进行中，忽略重复请求")
             return
         if not self.webvpn.twfid and not (self.webvpn.name and self.webvpn.password):
-            show_toast("warning", "未配置 WebVPN", "请先在「设置 → WebVPN」填写账号信息", 3000, logger=logger)
+            logger.warning("未配置 WebVPN 账号信息，无法获取 TWFID")
             return
         self._webvpn_action_busy = True
 
@@ -1986,14 +1981,13 @@ class FloatBall(QWidget):
             self._webvpn_action_busy = False
             if isinstance(result, Exception):
                 logger.error(f"自动登录webvpn失败，无法获取twfid: {result}")
-                show_toast("error", "获取 TWFID 失败", str(result), 3000, logger=logger)
                 return
             _ok, twfid = result
             if twfid:
                 self.app.clipboard().setText(str(twfid))
-                show_toast("success", "已复制 TWFID", "TWFID 登录凭据已复制到剪贴板", 2200, logger=logger)
+                logger.info("已复制 TWFID 到剪贴板")
             else:
-                show_toast("warning", "获取 TWFID 失败", "WebVPN 登录未成功，请检查账号或动态口令密钥", 3000, logger=logger)
+                logger.warning("获取 TWFID 失败：WebVPN 登录未成功")
 
         touda.run_bg(task, "获取twfid", on_done)
 
@@ -2017,12 +2011,11 @@ class FloatBall(QWidget):
         def on_done(result):
             if isinstance(result, Exception):
                 logger.error(f"webvpn打开链接失败: {result}")
-                show_toast("warning", "WebVPN 认证失败", "已改用直连方式打开链接", 2500, logger=logger)
                 webbrowser.open(link)
                 return
             twfid, url = result
             if not twfid or not url:
-                show_toast("warning", "WebVPN 未就绪", "未获取到有效登录态，已改用直连打开", 2500, logger=logger)
+                logger.warning("WebVPN 未就绪，已改用直连打开链接")
                 webbrowser.open(link)
                 return
             # 仅在首次使用该 twfid 时带上 twfid 参数，避免重复传递
@@ -2068,7 +2061,6 @@ class FloatBall(QWidget):
 
         if thread_busy:
             logger.warning("账号切换正在进行中，忽略重复请求")
-            show_toast("info", "请稍候", "正在切换账号，请勿重复点击", 1500, logger=logger)
             return
 
         try:
@@ -2091,11 +2083,9 @@ class FloatBall(QWidget):
                 ok = isinstance(result, bool) and result
                 if ok:
                     logger.info("切换账号成功")
-                    show_toast("success", "账号切换成功", f"当前在线账号：{name}", 2200, logger=logger)
                 else:
-                    logger.info("切换账号失败，但账号配置已保存，重启后将使用新账号")
                     reason = getattr(self.wifi, "last_error", "") or f"已设为默认账号 {name}"
-                    show_toast("warning", "账号已切换，但登录未成功", reason, 3200, logger=logger)
+                    logger.warning(f"切换账号失败，但账号配置已保存，重启后将使用新账号：{reason}")
 
             # 使用 run_bg 通过主线程 _CallbackRelay 队列化回调，确保主线程安全
             thread, worker = touda.run_bg(do_switch, "切换账号", on_finished)
@@ -2111,8 +2101,8 @@ class FloatBall(QWidget):
         """检查版本更新
 
         Args:
-            silent: 如果为 True，没有新版本时静默（不弹提示）；
-                     如果为 False，无论有没有新版本都会弹提示
+            silent: 如果为 True，没有新版本或失败时静默；
+                     如果为 False，没有新版本或失败时记录日志（有新版本均弹出更新对话框）
         """
         try:
             # 如果已有检查线程在运行，跳过（捕获 RuntimeError 防止 C++ 对象已删除）
@@ -2139,12 +2129,12 @@ class FloatBall(QWidget):
 
                 if isinstance(raw, Exception):
                     if not silent:
-                        show_toast("error", "检查更新失败", "网络异常，请稍后重试", 3000, logger=logger)
+                        logger.warning(f"检查更新失败: {raw}")
                     return
 
                 if raw is None:
                     if not silent:
-                        show_toast("info", "已是最新版", "当前没有可用更新", 3000, logger=logger)
+                        logger.info("检查更新完成：当前已是最新版")
                     return
 
                 # 有新版本：窗口可见直接弹，隐藏时缓存等 showEvent

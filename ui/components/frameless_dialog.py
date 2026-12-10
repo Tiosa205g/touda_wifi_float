@@ -68,19 +68,40 @@ def _center_on_screen(widget, width: int, height: int):
     _position_dialog(widget, None)
 
 
+_NON_STANDARD_TOAST_HOST_NAMES = frozenset({"FloatBall", "TrafficCapsule", "TrafficPopover"})
+
+
+def is_standard_toast_host(widget: Optional[QWidget]) -> bool:
+    """判断控件是否属于可见的标准窗口/对话框（排除悬浮球、流量浮窗、菜单等非标准窗口）"""
+    if not isinstance(widget, QWidget):
+        return False
+    try:
+        import shiboken6
+
+        if not shiboken6.isValid(widget):
+            return False
+        if not widget.isVisible():
+            return False
+        top = widget.window()
+        if not isinstance(top, QWidget) or not shiboken6.isValid(top):
+            return False
+        if not top.isVisible() or top.isMinimized():
+            return False
+        if top.objectName() in _NON_STANDARD_TOAST_HOST_NAMES:
+            return False
+        return top.windowType() in (Qt.Window, Qt.Dialog)
+    except Exception:
+        return False
+
+
 def find_toast_parent() -> Optional[QWidget]:
-    """为 InfoBar 选择安全宿主窗口（避开 100x100 悬浮球以免被裁剪）"""
+    """查找当前可见的标准窗口宿主（排除悬浮球、流量浮窗、菜单等非标准窗口）"""
     try:
         w = QApplication.activeWindow()
-        if w and w.objectName() != "FloatBall":
+        if is_standard_toast_host(w):
             return w
         for top in QApplication.topLevelWidgets():
-            if (
-                top.isVisible()
-                and top.isWindow()
-                and not top.isMinimized()
-                and top.objectName() != "FloatBall"
-            ):
+            if is_standard_toast_host(top):
                 return top
     except Exception:
         pass
@@ -95,16 +116,8 @@ def show_toast(
     parent: Optional[QWidget] = None,
     logger=None,
 ):
-    """统一安全 InfoBar 提示入口（主程序与插件共用）"""
-    host = parent if isinstance(parent, QWidget) else find_toast_parent()
-    if host is None:
-        try:
-            view = InfoBar.desktopView()
-            _remove_native_border(view)
-            host = view
-        except Exception:
-            host = None
-    if host is None:
+    """统一安全 InfoBar 提示入口（仅在显式提供可见标准窗口 parent 时显示）"""
+    if not is_standard_toast_host(parent):
         if logger is not None:
             logger.info(f"[Toast/{kind}] {title}: {content}")
         return
@@ -113,7 +126,7 @@ def show_toast(
             title=title,
             content=content,
             duration=duration,
-            parent=host,
+            parent=parent,
         )
     except Exception:
         if logger is not None:

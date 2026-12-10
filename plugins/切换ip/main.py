@@ -20,7 +20,6 @@ from datetime import datetime
 from src.config import CfgParse
 from src.logging_config import logger, is_source
 from src.touda import run_bg
-from ui.components.frameless_dialog import show_toast
 
 from plugin_sdk import PluginSDK, PluginMenu
 
@@ -78,11 +77,6 @@ def is_admin() -> bool:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
     except Exception:
         return False
-
-
-def _toast(kind: str, title: str, content: str, duration: int = 3000, parent=None):
-    """统一 toast 入口（复用主程序公共实现）"""
-    show_toast(kind, title, content, duration=duration, parent=parent, logger=logger)
 
 
 def _request_admin_restart() -> bool:
@@ -1799,7 +1793,7 @@ class Plugin:
             return
         net = calc_network(adapter['ip'], adapter['mask'])
         if not net:
-            _toast('warning', '计算失败', '无法计算子网范围')
+            logger.warning(f'[{PLUGIN_NAME}] 无法计算子网范围: {adapter.get("ip")}/{adapter.get("mask")}')
             return
         # 获取子网内所有可用 IP
         from plugin_sdk import PluginSDK
@@ -1822,7 +1816,7 @@ class Plugin:
             ips = [str(h) for h in all_hosts]
 
         if not ips:
-            _toast('info', '提示', '子网内没有可用 IP')
+            logger.info(f'[{PLUGIN_NAME}] 子网内没有可用 IP: {net}')
             return
 
         dlg = ScanResultDialog(adapter, ips, f'全子网扫描 (共 {len(ips)} 个)',
@@ -1896,13 +1890,11 @@ class Plugin:
             self._ip_action_busy = False
             adapter = None if isinstance(result, Exception) else result
             if not adapter:
-                _toast('warning', '无可用适配器', '未检测到任何网络适配器')
+                logger.warning(f'[{PLUGIN_NAME}] 未检测到任何网络适配器')
                 return
             dlg = ManualIpDialog(adapter)
             if dlg.exec() == QDialog.Accepted:
                 preferred = dlg.combo_adapter.currentText()
-                _toast('success', 'IP 设置成功',
-                       f'{preferred} 已设置为 {dlg.edit_ip.text()}')
                 self.sdk.logger_info(f'静态IP设置成功: {preferred} -> {dlg.edit_ip.text()}')
                 self._do_after_ip_set(preferred)
 
@@ -1931,15 +1923,14 @@ class Plugin:
         def on_done(result):
             self._ip_action_busy = False
             if isinstance(result, Exception):
-                _toast('error', '失败', str(result), duration=4000)
+                self.sdk.logger_error(f'恢复 DHCP 失败: {result}')
                 return
             ok, msg = result
             if ok:
-                _toast('success', 'DHCP 恢复成功', msg)
                 self.sdk.logger_info(f'DHCP 恢复成功: {adapter["name"]}')
                 self._do_after_ip_set(adapter['name'])
             else:
-                _toast('error', '失败', msg, duration=4000)
+                self.sdk.logger_error(f'恢复 DHCP 失败: {msg}')
 
         run_bg(lambda: set_dhcp(adapter['name']), '恢复DHCP', on_done)
 
