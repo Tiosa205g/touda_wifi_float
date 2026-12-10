@@ -925,7 +925,7 @@ func (s *Server) passthroughRawTCP(clientConn net.Conn, origHost string, origPor
 		return
 	}
 	s.emitLog("DIRECT", "info", "TCP %s (%s)", targetAddr, reason)
-	s.pipeBidirectional(clientConn, upConn)
+	s.pipeBidirectional(clientConn, upConn, s.tracker.AddDirectUp, s.tracker.AddDirectDown)
 }
 
 func isPlainHTTPPrefix(br *bufio.Reader, first byte) bool {
@@ -1115,7 +1115,7 @@ func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHo
 
 	var reqBody io.Reader = r.Body
 	if r.Body != nil {
-		reqBody = &countingReader{r: r.Body, onRead: s.tracker.AddUp}
+		reqBody = &countingReader{r: r.Body, onRead: s.tracker.AddProxyUp}
 	}
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), reqBody)
@@ -1309,7 +1309,7 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		// 对 4xx/5xx 的极小 JSON 响应（<=512B）抓取错误摘要输出到日志窗，便于快速排障，不影响大流量流式转发
 		if resp.StatusCode >= 400 && strings.Contains(ctype, "json") && resp.ContentLength >= 0 && resp.ContentLength <= 512 {
 			errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			s.tracker.AddDown(int64(len(errRaw)))
+			s.tracker.AddProxyDown(int64(len(errRaw)))
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(errRaw)
 			snippet := errRaw
@@ -1330,7 +1330,7 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 			resp.ContentLength < 0 ||
 			strings.Contains(ctype, "video/x-flv") ||
 			strings.Contains(ctype, "octet-stream")
-		nBytes := s.streamBody(w, resp.Body, flushStream)
+		nBytes := s.streamBody(w, resp.Body, flushStream, s.tracker.AddProxyDown)
 		s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
 			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(nBytes), time.Since(startedAt).Milliseconds())
 		return
@@ -1342,11 +1342,11 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
-	s.tracker.AddDown(int64(len(rawBytes)))
+	s.tracker.AddProxyDown(int64(len(rawBytes)))
 	if len(rawBytes) > maxRewriteBodyBytes {
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(rawBytes)
-		more := s.streamBody(w, resp.Body, false)
+		more := s.streamBody(w, resp.Body, false, s.tracker.AddProxyDown)
 		s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
 			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(rawBytes))+more), time.Since(startedAt).Milliseconds())
 		return
@@ -1508,7 +1508,7 @@ func (s *Server) handleWebSocketViaWebVPN(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	s.pipeBidirectional(wrapBufferedConn(clientConn, clientRW.Reader), wrapBufferedConn(upConn, upReader))
+	s.pipeBidirectional(wrapBufferedConn(clientConn, clientRW.Reader), wrapBufferedConn(upConn, upReader), s.tracker.AddProxyUp, s.tracker.AddProxyDown)
 }
 
 // ---- 直连普通 HTTP/HTTPS 请求转发（绝不经过上游 Clash，杜绝回环） ----
@@ -1531,7 +1531,11 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 	} else {
 		u.Host = net.JoinHostPort(host, strconv.Itoa(port))
 	}
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), r.Body)
+	var reqBody io.Reader = r.Body
+	if r.Body != nil {
+		reqBody = &countingReader{r: r.Body, onRead: s.tracker.AddDirectUp}
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), reqBody)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -1558,7 +1562,7 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	nBytes := s.streamBody(w, resp.Body, strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream"))
+	nBytes := s.streamBody(w, resp.Body, strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream"), s.tracker.AddDirectDown)
 	s.emitLog("DIRECT", "info", "%s %s << %d (%s, %dms)",
 		r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(nBytes), time.Since(startedAt).Milliseconds())
 }
@@ -1674,7 +1678,7 @@ var (
 	}
 )
 
-func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChunk bool) int64 {
+func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChunk bool, onDown func(int64)) int64 {
 	flusher, canFlush := w.(http.Flusher)
 	bp := proxyStreamBufPool.Get().(*[]byte)
 	defer proxyStreamBufPool.Put(bp)
@@ -1684,7 +1688,9 @@ func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChu
 		n, err := body.Read(buf)
 		if n > 0 {
 			total += int64(n)
-			s.tracker.AddDown(int64(n))
+			if onDown != nil {
+				onDown(int64(n))
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return total
 			}
@@ -1698,25 +1704,23 @@ func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChu
 	}
 }
 
-func (s *Server) pipeBidirectional(client, upstream net.Conn) {
+func (s *Server) pipeBidirectional(client, upstream net.Conn, onUp, onDown func(int64)) {
 	const halfCloseGrace = 15 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		bp := proxyCopyBufPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(upstream, client, *bp)
+		_, _ = traffic.CopyWithCount(upstream, client, *bp, onUp)
 		proxyCopyBufPool.Put(bp)
-		s.tracker.AddUp(n)
 		closeWrite(upstream)
 		_ = upstream.SetReadDeadline(time.Now().Add(halfCloseGrace))
 	}()
 	go func() {
 		defer wg.Done()
 		bp := proxyCopyBufPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(client, upstream, *bp)
+		_, _ = traffic.CopyWithCount(client, upstream, *bp, onDown)
 		proxyCopyBufPool.Put(bp)
-		s.tracker.AddDown(n)
 		closeWrite(client)
 		_ = client.SetReadDeadline(time.Now().Add(halfCloseGrace))
 	}()

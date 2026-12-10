@@ -38,6 +38,7 @@ type Hooks struct {
 	SetWinHTTPProxy    func(enable bool) error
 	SetAllowLAN        func(enable bool) error
 	ProxyRunning       func() bool
+	TunRunning         func() bool
 	TunStatus          func() any
 	IsAdmin            func() bool
 	SystemProxyActive  func() bool
@@ -135,6 +136,7 @@ func (s *Server) restartOnAddr(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/traffic", s.handleTraffic)
 	mux.HandleFunc("/mode", s.handleMode)
 	mux.HandleFunc("/settings", s.handleSettings)
 	mux.HandleFunc("/twfid", s.handleTWFID)
@@ -230,6 +232,40 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(dashboardHTML))
 }
 
+func (s *Server) trafficPayload() traffic.Snapshot {
+	if s.tracker == nil {
+		return traffic.Snapshot{
+			ProxyUpText: "0 B", ProxyDownText: "0 B",
+			DirectUpText: "0 B", DirectDownText: "0 B",
+			UpText: "0 B", DownText: "0 B",
+		}
+	}
+	return s.tracker.Snapshot()
+}
+
+func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.Get()
+	proxyRunning := cfg.ProxyEnabled
+	if s.hooks.ProxyRunning != nil {
+		proxyRunning = s.hooks.ProxyRunning()
+	} else if s.proxySrv != nil {
+		proxyRunning = s.proxySrv.IsRunning() && !s.proxySrv.IsBridgeActive()
+	}
+	clashBridgeActive := s.proxySrv != nil && s.proxySrv.IsBridgeActive()
+	tunRunning := false
+	if s.hooks.TunRunning != nil {
+		tunRunning = s.hooks.TunRunning()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active":              proxyRunning || clashBridgeActive || tunRunning,
+		"mode":                cfg.Mode,
+		"proxy_running":       proxyRunning,
+		"clash_bridge_active": clashBridgeActive,
+		"tun_running":         tunRunning,
+		"traffic":             s.trafficPayload(),
+	})
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.Get()
 	sysState := SysProxyState{Active: cfg.SystemProxy && cfg.ProxyEnabled}
@@ -257,8 +293,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.hooks.IsAdmin != nil {
 		isAdmin = s.hooks.IsAdmin()
 	}
-	up := s.tracker.BytesUp()
-	down := s.tracker.BytesDown()
 	proxyAddr := ""
 	var stats proxy.Stats
 	var autoBypass []proxy.AutoBypassItem
@@ -294,12 +328,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"thumbprint": s.caMgr.Thumbprint(),
 			"path":       s.caMgr.CertPath(),
 		},
-		"traffic": map[string]any{
-			"up_bytes":   up,
-			"down_bytes": down,
-			"up_text":    traffic.FormatBytes(up),
-			"down_text":  traffic.FormatBytes(down),
-		},
+		"traffic": s.trafficPayload(),
 	}
 	writeJSON(w, http.StatusOK, payload)
 }

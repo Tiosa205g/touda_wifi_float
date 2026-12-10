@@ -223,6 +223,7 @@ if __name__ == "__main__":
         win.wifi, win.webvpn, VERSION, CONFIG_DIR, MAIN_CFG, LINKS_CFG,
         app=app, parent=win
     )
+    win.attach_plugin_manager(win.pm)
 
     win.wifi.state_update.connect(win.tray.profile.onUpdateState)
     win.wifi.state_update.connect(win.on_state_update)

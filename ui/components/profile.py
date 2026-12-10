@@ -4,6 +4,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWi
 from qfluentwidgets import BodyLabel, CaptionLabel, ProgressBar, isDarkTheme, setFont
 
 from src.touda import wifi
+from src.traffic_monitor import TrafficSnapshot, format_speed
 
 
 def _fmt_mib(mib: float) -> str:
@@ -18,6 +19,8 @@ class ProfileCard(QWidget):
     def __init__(self, avatarPath: str, name: str, email: str, version: str, parent=None):
         super().__init__(parent=parent)
         self._state_kind = "muted"  # muted / success / info
+        self._traffic_enabled = False
+        self._has_proxy_traffic = False
         self.setFixedSize(324, 118)
         self.setStyleSheet("background: transparent;")
 
@@ -93,6 +96,26 @@ class ProfileCard(QWidget):
         setFont(self.fluxLabel, 11)
         cardLay.addWidget(self.fluxLabel)
 
+        # ── 底部实时流量条（按需显示，开启代理插件时多展示一行代理速率） ──
+        self.trafficBox = QWidget(self.cardBox)
+        self.trafficBox.setObjectName("trayTrafficBox")
+        self.trafficBox.setAttribute(Qt.WA_StyledBackground, True)
+        trLay = QVBoxLayout(self.trafficBox)
+        trLay.setContentsMargins(8, 5, 8, 5)
+        trLay.setSpacing(2)
+
+        self.sysTrafficLabel = CaptionLabel(text="实时  ↓ 0 B/s  ↑ 0 B/s", parent=self.trafficBox)
+        setFont(self.sysTrafficLabel, 10)
+        trLay.addWidget(self.sysTrafficLabel)
+
+        self.proxyTrafficLabel = CaptionLabel(text="代理  ↓ 0 B/s  ↑ 0 B/s", parent=self.trafficBox)
+        setFont(self.proxyTrafficLabel, 10)
+        self.proxyTrafficLabel.setVisible(False)
+        trLay.addWidget(self.proxyTrafficLabel)
+
+        self.trafficBox.setVisible(False)
+        cardLay.addWidget(self.trafficBox)
+
         outer.addWidget(self.cardBox)
         self.refresh_theme()
 
@@ -136,6 +159,64 @@ class ProfileCard(QWidget):
         self.emailLabel.setTextColor(sub_color, sub_color)
         self.versionLabel.setTextColor(sub_color, sub_color)
         self.fluxLabel.setTextColor(sub_color, sub_color)
+
+        tr_bg = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 103, 192, 0.055)"
+        tr_bd = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 103, 192, 0.10)"
+        self.trafficBox.setStyleSheet(
+            f"#trayTrafficBox {{ background: {tr_bg}; border: 1px solid {tr_bd}; border-radius: 6px; }}"
+        )
+        sys_tc = QColor(203, 213, 225) if dark else QColor(30, 41, 59)
+        proxy_tc = QColor(103, 232, 249) if dark else QColor(8, 145, 178)
+        self.sysTrafficLabel.setTextColor(sys_tc, sys_tc)
+        self.proxyTrafficLabel.setTextColor(proxy_tc, proxy_tc)
+
+    def _sync_card_height(self) -> bool:
+        if not self._traffic_enabled:
+            target_h = 118
+        elif self._has_proxy_traffic:
+            target_h = 166
+        else:
+            target_h = 148
+        if self.height() != target_h:
+            self.setFixedSize(324, target_h)
+            return True
+        return False
+
+    def onUpdateTraffic(self, snapshot: TrafficSnapshot | None, enabled: bool = True) -> bool:
+        """更新托盘卡片实时流量行；返回卡片高度是否变化。"""
+        self._traffic_enabled = bool(enabled)
+        if not self._traffic_enabled:
+            self._has_proxy_traffic = False
+            self.trafficBox.setVisible(False)
+            self.proxyTrafficLabel.setVisible(False)
+            return self._sync_card_height()
+
+        self.trafficBox.setVisible(True)
+        if snapshot is None:
+            self.sysTrafficLabel.setText("实时  ↓ 0 B/s  ↑ 0 B/s")
+            self._has_proxy_traffic = False
+            self.proxyTrafficLabel.setVisible(False)
+            return self._sync_card_height()
+
+        self.sysTrafficLabel.setText(
+            f"实时  ↓ {format_speed(snapshot.system.down_bps, compact=True)}  "
+            f"↑ {format_speed(snapshot.system.up_bps, compact=True)}"
+        )
+        proxy = snapshot.proxy
+        if proxy is not None and proxy.enabled:
+            self._has_proxy_traffic = True
+            self.proxyTrafficLabel.setVisible(True)
+            if proxy.running:
+                self.proxyTrafficLabel.setText(
+                    f"代理  ↓ {format_speed(proxy.proxy_down_bps, compact=True)}  "
+                    f"↑ {format_speed(proxy.proxy_up_bps, compact=True)}"
+                )
+            else:
+                self.proxyTrafficLabel.setText("代理  内核未运行")
+        else:
+            self._has_proxy_traffic = False
+            self.proxyTrafficLabel.setVisible(False)
+        return self._sync_card_height()
 
     @Slot(wifi.state)
     def onUpdateState(self, state: wifi.state):

@@ -1,0 +1,1227 @@
+"""悬浮球实时流量展示组件：迷你波形图、常驻网速胶囊与悬停详细浮卡。"""
+
+from __future__ import annotations
+
+import weakref
+from typing import Optional, Sequence
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.traffic_monitor import (
+    ProxyTrafficSnapshot,
+    TrafficRate,
+    TrafficSnapshot,
+    format_bytes,
+    format_speed,
+    format_speed_pill,
+)
+from ui.skins.base import status_palette
+
+
+def _is_dark() -> bool:
+    try:
+        from qfluentwidgets import isDarkTheme
+
+        return bool(isDarkTheme())
+    except Exception:
+        return False
+
+
+def _connect_weak_theme(widget: QWidget, method_name: str):
+    """弱引用绑定 qconfig.themeChanged，避免窗口销毁后触发悬空回调。"""
+    try:
+        from qfluentwidgets.common.config import qconfig
+
+        weak_w = weakref.ref(widget)
+
+        def _cb(*_):
+            obj = weak_w()
+            if obj is None:
+                try:
+                    qconfig.themeChanged.disconnect(_cb)
+                except Exception:
+                    pass
+                return
+            fn = getattr(obj, method_name, None)
+            if callable(fn):
+                fn()
+
+        setattr(widget, "_theme_watch_cb", _cb)
+        qconfig.themeChanged.connect(_cb)
+        widget.destroyed.connect(lambda *_: _disconnect_theme(_cb))
+    except Exception:
+        pass
+
+
+def _disconnect_theme(cb):
+    try:
+        from qfluentwidgets.common.config import qconfig
+
+        qconfig.themeChanged.disconnect(cb)
+    except Exception:
+        pass
+
+
+class TrafficSparkline(QWidget):
+    """近 30 秒实时网速迷你折线图（下行渐变面积 + 上行折线 + 峰值标尺）。"""
+
+    def __init__(
+        self,
+        down_color: QColor | None = None,
+        up_color: QColor | None = None,
+        height: int = 40,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._down_series: tuple[float, ...] = ()
+        self._up_series: tuple[float, ...] = ()
+        self._down_color = down_color or QColor(16, 185, 129)
+        self._up_color = up_color or QColor(56, 189, 248)
+        self._dark = _is_dark()
+        self._bg_color: Optional[QColor] = None
+        self._border_color: Optional[QColor] = None
+        self._grid_color: Optional[QColor] = None
+        self._text_color: Optional[QColor] = None
+        self.setFixedHeight(height)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+    def set_theme(self, dark: bool):
+        self._dark = bool(dark)
+        self._bg_color = None
+        self._border_color = None
+        self._grid_color = None
+        self._text_color = None
+        self.update()
+
+    def set_style(
+        self,
+        *,
+        dark: bool,
+        bg: Optional[QColor] = None,
+        border: Optional[QColor] = None,
+        grid: Optional[QColor] = None,
+        text: Optional[QColor] = None,
+        down_color: Optional[QColor] = None,
+        up_color: Optional[QColor] = None,
+    ):
+        self._dark = bool(dark)
+        self._bg_color = QColor(bg) if bg is not None else None
+        self._border_color = QColor(border) if border is not None else None
+        self._grid_color = QColor(grid) if grid is not None else None
+        self._text_color = QColor(text) if text is not None else None
+        if down_color is not None:
+            self._down_color = QColor(down_color)
+        if up_color is not None:
+            self._up_color = QColor(up_color)
+        self.update()
+
+    def set_series(self, down: Sequence[float], up: Sequence[float]):
+        self._down_series = tuple(max(0.0, float(v)) for v in down)
+        self._up_series = tuple(max(0.0, float(v)) for v in up)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        bg = (
+            self._bg_color
+            if self._bg_color is not None
+            else (QColor(255, 255, 255, 14) if self._dark else QColor(15, 23, 42, 10))
+        )
+        bd = (
+            self._border_color
+            if self._border_color is not None
+            else (QColor(255, 255, 255, 24) if self._dark else QColor(15, 23, 42, 22))
+        )
+        painter.setPen(QPen(bd, 1.0))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 6.0, 6.0)
+
+        plot = rect.adjusted(4.0, 5.0, -4.0, -4.0)
+        if plot.width() <= 4.0 or plot.height() <= 4.0:
+            return
+
+        # 中线辅助栅格
+        grid_c = (
+            self._grid_color
+            if self._grid_color is not None
+            else (QColor(255, 255, 255, 18) if self._dark else QColor(15, 23, 42, 18))
+        )
+        grid_pen = QPen(grid_c, 0.8, Qt.DashLine)
+        painter.setPen(grid_pen)
+        mid_y = plot.top() + plot.height() * 0.5
+        painter.drawLine(QPointF(plot.left(), mid_y), QPointF(plot.right(), mid_y))
+
+        n = max(len(self._down_series), len(self._up_series))
+        peak = max(
+            max(self._down_series, default=0.0),
+            max(self._up_series, default=0.0),
+            1024.0,  # 最低标尺 1 KB/s，避免极小噪点顶满画布
+        )
+        scale_max = peak * 1.15
+
+        if n >= 2:
+            self._paint_curve(painter, plot, self._down_series, scale_max, self._down_color, fill=True)
+            self._paint_curve(painter, plot, self._up_series, scale_max, self._up_color, fill=False)
+
+        # 右上角峰值标尺
+        scale_txt = format_speed(peak, compact=True)
+        font = QFont(painter.font())
+        font.setPointSizeF(7.5)
+        painter.setFont(font)
+        txt_c = (
+            self._text_color
+            if self._text_color is not None
+            else (QColor(180, 190, 204, 195) if self._dark else QColor(71, 85, 105, 195))
+        )
+        painter.setPen(txt_c)
+        painter.drawText(
+            rect.adjusted(4.0, 2.0, -5.0, -2.0),
+            Qt.AlignTop | Qt.AlignRight,
+            scale_txt,
+        )
+
+    @staticmethod
+    def _paint_curve(
+        painter: QPainter,
+        plot: QRectF,
+        values: Sequence[float],
+        scale_max: float,
+        color: QColor,
+        fill: bool,
+    ):
+        if len(values) < 2:
+            return
+        step_x = plot.width() / float(len(values) - 1)
+        pts: list[QPointF] = []
+        for idx, v in enumerate(values):
+            x = plot.left() + idx * step_x
+            ratio = max(0.0, min(1.0, v / scale_max))
+            y = plot.bottom() - ratio * plot.height()
+            pts.append(QPointF(x, y))
+
+        line_path = QPainterPath(pts[0])
+        for i in range(1, len(pts)):
+            prev = pts[i - 1]
+            cur = pts[i]
+            cx = (prev.x() + cur.x()) * 0.5
+            line_path.cubicTo(QPointF(cx, prev.y()), QPointF(cx, cur.y()), cur)
+
+        if fill:
+            area = QPainterPath(line_path)
+            area.lineTo(QPointF(pts[-1].x(), plot.bottom()))
+            area.lineTo(QPointF(pts[0].x(), plot.bottom()))
+            area.closeSubpath()
+            grad = QLinearGradient(plot.topLeft(), plot.bottomLeft())
+            c_top = QColor(color)
+            c_top.setAlpha(95)
+            c_bot = QColor(color)
+            c_bot.setAlpha(6)
+            grad.setColorAt(0.0, c_top)
+            grad.setColorAt(1.0, c_bot)
+            painter.save()
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(grad))
+            painter.drawPath(area)
+            painter.restore()
+
+        painter.save()
+        pen = QPen(color, 1.5)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(line_path)
+        painter.restore()
+
+
+class TrafficCapsule(QWidget):
+    """悬浮球常驻紧凑网速胶囊（无焦点顶置透明工具窗，视觉材质与当前皮肤联动）。
+
+    - 预留 6px 透明外投影边距，使胶囊拥有与悬浮球一致的立体浮空光影；
+    - 未开启代理插件：视觉尺寸 104×22（画布 116×34），紧贴 92~108px 球体轮廓；
+    - 已开启代理插件：视觉尺寸 112×40（画布 124×52），双行呈现本机 + WebVPN 代理速率。
+    """
+
+    hoveredChanged = Signal(bool)
+    clicked = Signal()
+    contextMenuRequested = Signal(QPoint)
+
+    _SHADOW_PAD = 6
+    _SINGLE_SIZE = QSize(116, 34)
+    _DUAL_SIZE = QSize(124, 52)
+    _IDLE_THRESHOLD_BPS = 512.0
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("TrafficCapsule")
+        self.setWindowFlags(
+            Qt.WindowStaysOnTopHint
+            | Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+        self._dark = _is_dark()
+        self._hovered = False
+        self._skin_id = "crystal"
+        self._wifi_progress = 100.0
+        self._wifi_state = "已登录"
+        self._is_active = False
+
+        self._sys_up_text = "0B"
+        self._sys_down_text = "0B"
+        self._sys_up_zero = True
+        self._sys_down_zero = True
+        self._has_proxy = False
+        self._proxy_running = False
+        self._proxy_up_text = "0B"
+        self._proxy_down_text = "0B"
+        self._proxy_up_zero = True
+        self._proxy_down_zero = True
+        self._proxy_status_text = ""
+
+        self.setFixedSize(self._SINGLE_SIZE)
+        _connect_weak_theme(self, "refresh_theme")
+
+    def shadow_pad(self) -> int:
+        """胶囊外围透明投影留白像素（供宿主按视觉边缘精确对齐）。"""
+        return self._SHADOW_PAD
+
+    def set_skin_id(self, skin_id: str):
+        sid = str(skin_id or "crystal")
+        if self._skin_id != sid:
+            self._skin_id = sid
+            self.update()
+
+    def get_skin_id(self) -> str:
+        return self._skin_id
+
+    def set_wifi_status(self, progress: float, wifi_state: str):
+        p = max(0.0, min(100.0, float(progress)))
+        st = str(wifi_state or "已登录")
+        if abs(self._wifi_progress - p) > 0.5 or self._wifi_state != st:
+            self._wifi_progress = p
+            self._wifi_state = st
+            self.update()
+
+    def refresh_theme(self):
+        self._dark = _is_dark()
+        self.update()
+
+    def has_proxy_row(self) -> bool:
+        return self._has_proxy
+
+    def update_snapshot(self, snap: TrafficSnapshot) -> bool:
+        """更新实时速率文本；返回尺寸是否发生变化（便于宿主重新对齐坐标）。"""
+        s_up = float(snap.system.up_bps or 0.0)
+        s_down = float(snap.system.down_bps or 0.0)
+        self._sys_up_text = format_speed_pill(s_up)
+        self._sys_down_text = format_speed_pill(s_down)
+        self._sys_up_zero = s_up < 1.0
+        self._sys_down_zero = s_down < 1.0
+
+        proxy = snap.proxy
+        old_has_proxy = self._has_proxy
+        p_active_rate = 0.0
+        if proxy is not None and proxy.enabled:
+            self._has_proxy = True
+            self._proxy_running = proxy.running
+            if proxy.running:
+                p_up = float(proxy.proxy_up_bps or 0.0)
+                p_down = float(proxy.proxy_down_bps or 0.0)
+                self._proxy_up_text = format_speed_pill(p_up)
+                self._proxy_down_text = format_speed_pill(p_down)
+                self._proxy_up_zero = p_up < 1.0
+                self._proxy_down_zero = p_down < 1.0
+                self._proxy_status_text = ""
+                p_active_rate = max(p_up, p_down)
+            else:
+                self._proxy_up_text = ""
+                self._proxy_down_text = ""
+                self._proxy_up_zero = True
+                self._proxy_down_zero = True
+                self._proxy_status_text = "未启动"
+        else:
+            self._has_proxy = False
+            self._proxy_running = False
+            self._proxy_status_text = ""
+
+        self._is_active = max(s_up, s_down, p_active_rate) >= self._IDLE_THRESHOLD_BPS
+
+        target_size = self._DUAL_SIZE if self._has_proxy else self._SINGLE_SIZE
+        resized = self.size() != target_size or (old_has_proxy != self._has_proxy)
+        if self.size() != target_size:
+            self.setFixedSize(target_size)
+        self.update()
+        return resized
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        self.hoveredChanged.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        self.hoveredChanged.emit(False)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        if event.button() == Qt.RightButton:
+            self.contextMenuRequested.emit(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        pad = float(self._SHADOW_PAD)
+        rect = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        radius = 10.5 if self._has_proxy else rect.height() / 2.0
+
+        is_naiwa = self._skin_id == "naiwa"
+        light_c, _, crest_c = status_palette(self._wifi_progress, self._wifi_state)
+
+        # 静默无流量且未悬停时柔和降噪，避免在桌面上过于抢眼
+        if not self._hovered and not self._is_active:
+            painter.setOpacity(0.84)
+
+        # 1. 与 WaterBall 同源的柔和多层外投影 + 悬停微光
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        for spread, dy, alpha in ((4.0, 1.8, 22), (2.2, 1.2, 36), (1.0, 0.7, 50)):
+            sr = rect.adjusted(-spread * 0.7, -spread * 0.35 + dy, spread * 0.7, spread * 0.75 + dy)
+            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.drawRoundedRect(sr, radius + spread * 0.45, radius + spread * 0.45)
+
+        if self._hovered:
+            glow_c = QColor(250, 204, 21, 52) if is_naiwa else QColor(light_c.red(), light_c.green(), light_c.blue(), 48)
+            gr = rect.adjusted(-2.6, -2.0, 2.6, 2.4)
+            painter.setBrush(glow_c)
+            painter.drawRoundedRect(gr, radius + 2.0, radius + 2.0)
+        painter.restore()
+
+        # 2. 匹配各皮肤材质的深邃半透明玻璃主体（浅/深色壁纸均通透高对比）
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
+
+        bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        if is_naiwa:
+            a_top = 224 if self._hovered else 208
+            a_bot = 238 if self._hovered else 224
+            bg_grad.setColorAt(0.0, QColor(42, 34, 20, a_top))
+            bg_grad.setColorAt(1.0, QColor(22, 18, 12, a_bot))
+            txt_primary = QColor(255, 251, 235, 245)
+            txt_zero = QColor(235, 224, 198, 165)
+            txt_muted = QColor(198, 184, 154, 190)
+            down_c = QColor(110, 231, 183)
+            up_c = QColor(253, 224, 71)
+        else:
+            a_top = 228 if self._hovered else 210
+            a_bot = 242 if self._hovered else 228
+            bg_grad.setColorAt(0.0, QColor(28, 39, 58, a_top))
+            bg_grad.setColorAt(1.0, QColor(11, 17, 30, a_bot))
+            txt_primary = QColor(244, 247, 252, 246)
+            txt_zero = QColor(186, 198, 214, 168)
+            txt_muted = QColor(148, 163, 184, 195)
+            down_c = QColor(52, 211, 153)
+            up_c = QColor(56, 189, 248)
+
+        proxy_down_c = QColor(103, 232, 249)
+        proxy_up_c = QColor(196, 181, 253)
+
+        painter.save()
+        painter.setClipPath(clip)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(bg_grad))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        # 顶部柔和玻璃反光层（呼应琉璃水球高光）
+        sheen_rect = QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.46)
+        sheen = QLinearGradient(sheen_rect.topLeft(), sheen_rect.bottomLeft())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 34 if self._hovered else 24))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setBrush(QBrush(sheen))
+        painter.drawRect(sheen_rect)
+        painter.restore()
+
+        # 3. 精致金属玻璃渐变异色描边
+        painter.save()
+        rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if is_naiwa:
+            rim_grad.setColorAt(0.0, QColor(254, 240, 138, 185 if self._hovered else 125))
+            rim_grad.setColorAt(0.5, QColor(245, 198, 66, 150 if self._hovered else 85))
+            rim_grad.setColorAt(1.0, QColor(255, 251, 235, 95))
+        elif self._hovered:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 200))
+            rim_grad.setColorAt(0.5, QColor(crest_c.red(), crest_c.green(), crest_c.blue(), 195))
+            rim_grad.setColorAt(1.0, QColor(255, 255, 255, 115))
+        else:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 125))
+            rim_grad.setColorAt(0.5, QColor(148, 163, 184, 62))
+            rim_grad.setColorAt(1.0, QColor(255, 255, 255, 75))
+        painter.setPen(QPen(QBrush(rim_grad), 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.restore()
+
+        # 4. 速率文字与矢量微箭头
+        font = QFont("Segoe UI")
+        font.setPointSizeF(7.8)
+        font.setWeight(QFont.DemiBold)
+        font.setStyleHint(QFont.SansSerif)
+        painter.setFont(font)
+
+        if not self._has_proxy:
+            inner = QRectF(rect.left() + 8.0, rect.top(), rect.width() - 16.0, rect.height())
+            self._draw_speed_pair(
+                painter,
+                inner,
+                self._sys_down_text,
+                self._sys_up_text,
+                down_c,
+                up_c,
+                txt_zero if self._sys_down_zero else txt_primary,
+                txt_zero if self._sys_up_zero else txt_primary,
+            )
+            return
+
+        # 双行布局：第 1 行本机，居中渐隐细分割线，第 2 行 WebVPN 代理
+        mid_y = rect.top() + rect.height() * 0.5
+        sep_grad = QLinearGradient(rect.left() + 10.0, mid_y, rect.right() - 10.0, mid_y)
+        sep_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+        sep_grad.setColorAt(0.5, QColor(255, 255, 255, 42))
+        sep_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.save()
+        painter.setPen(QPen(QBrush(sep_grad), 0.8))
+        painter.drawLine(QPointF(rect.left() + 10.0, mid_y), QPointF(rect.right() - 10.0, mid_y))
+        painter.restore()
+
+        row1 = QRectF(rect.left() + 9.0, rect.top() + 1.0, rect.width() - 18.0, rect.height() * 0.5 - 1.5)
+        self._draw_speed_pair(
+            painter,
+            row1,
+            self._sys_down_text,
+            self._sys_up_text,
+            down_c,
+            up_c,
+            txt_zero if self._sys_down_zero else txt_primary,
+            txt_zero if self._sys_up_zero else txt_primary,
+        )
+
+        row2 = QRectF(rect.left() + 7.5, mid_y + 1.0, rect.width() - 15.0, rect.height() * 0.5 - 1.5)
+        # 左侧柔和青蓝半透微标“代”（告别厚重实心紫块）
+        badge_rect = QRectF(row2.left(), row2.center().y() - 6.0, 13.5, 12.0)
+        painter.save()
+        painter.setPen(
+            QPen(QColor(103, 232, 249, 115) if self._proxy_running else QColor(148, 163, 184, 75), 0.8)
+        )
+        painter.setBrush(
+            QColor(56, 189, 248, 36) if self._proxy_running else QColor(148, 163, 184, 24)
+        )
+        painter.drawRoundedRect(badge_rect, 4.0, 4.0)
+        b_font = QFont("Microsoft YaHei UI")
+        b_font.setPointSizeF(6.5)
+        b_font.setWeight(QFont.DemiBold)
+        painter.setFont(b_font)
+        painter.setPen(QColor(125, 211, 252) if self._proxy_running else txt_muted)
+        painter.drawText(badge_rect, Qt.AlignCenter, "代")
+        painter.restore()
+
+        painter.setFont(font)
+        content_r2 = QRectF(
+            badge_rect.right() + 4.5,
+            row2.top(),
+            row2.right() - badge_rect.right() - 4.5,
+            row2.height(),
+        )
+        if not self._proxy_running:
+            painter.setPen(txt_muted)
+            painter.drawText(content_r2, Qt.AlignVCenter | Qt.AlignLeft, self._proxy_status_text or "未启动")
+        else:
+            self._draw_speed_pair(
+                painter,
+                content_r2,
+                self._proxy_down_text,
+                self._proxy_up_text,
+                proxy_down_c,
+                proxy_up_c,
+                txt_zero if self._proxy_down_zero else txt_primary,
+                txt_zero if self._proxy_up_zero else txt_primary,
+            )
+
+    @staticmethod
+    def _draw_mini_arrow(painter: QPainter, cx: float, cy: float, down: bool, color: QColor):
+        """绘制 5×6px 抗锯齿矢量箭头，高 DPI 下居中锐利不偏移。"""
+        painter.save()
+        pen = QPen(color, 1.25)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        if down:
+            painter.drawLine(QPointF(cx, cy - 2.6), QPointF(cx, cy + 2.4))
+            head = QPainterPath(QPointF(cx - 2.1, cy + 0.4))
+            head.lineTo(QPointF(cx, cy + 2.6))
+            head.lineTo(QPointF(cx + 2.1, cy + 0.4))
+            painter.drawPath(head)
+        else:
+            painter.drawLine(QPointF(cx, cy + 2.6), QPointF(cx, cy - 2.4))
+            head = QPainterPath(QPointF(cx - 2.1, cy - 0.4))
+            head.lineTo(QPointF(cx, cy - 2.6))
+            head.lineTo(QPointF(cx + 2.1, cy - 0.4))
+            painter.drawPath(head)
+        painter.restore()
+
+    @classmethod
+    def _draw_speed_pair(
+        cls,
+        painter: QPainter,
+        rect: QRectF,
+        down_txt: str,
+        up_txt: str,
+        down_c: QColor,
+        up_c: QColor,
+        down_txt_c: QColor,
+        up_txt_c: QColor,
+    ):
+        half = rect.width() * 0.5
+        left_r = QRectF(rect.left(), rect.top(), half - 1.0, rect.height())
+        right_r = QRectF(rect.left() + half + 1.5, rect.top(), half - 1.5, rect.height())
+        cy = rect.center().y()
+
+        # ↓ 下载在左，↑ 上传在右
+        arrow_slot = 8.5
+        cls._draw_mini_arrow(painter, left_r.left() + 3.0, cy, down=True, color=down_c)
+        painter.setPen(down_txt_c)
+        painter.drawText(
+            QRectF(left_r.left() + arrow_slot, left_r.top(), left_r.width() - arrow_slot, left_r.height()),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            down_txt,
+        )
+
+        cls._draw_mini_arrow(painter, right_r.left() + 3.0, cy, down=False, color=up_c)
+        painter.setPen(up_txt_c)
+        painter.drawText(
+            QRectF(right_r.left() + arrow_slot, right_r.top(), right_r.width() - arrow_slot, right_r.height()),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            up_txt,
+        )
+
+
+class TrafficPopover(QWidget):
+    """悬浮球悬停/点击弹出的详细实时流量浮卡（本机 + 迷你波形 + 代理流量 + 直连按需展开）。"""
+
+    hoveredChanged = Signal(bool)
+    resetRequested = Signal()
+    directToggled = Signal(bool)
+
+    _CARD_WIDTH = 286
+
+    def __init__(self, show_direct: bool = False, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("TrafficPopover")
+        self.setWindowFlags(
+            Qt.WindowStaysOnTopHint
+            | Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFixedWidth(self._CARD_WIDTH)
+
+        self._dark = _is_dark()
+        self._skin_id = "crystal"
+        self._show_direct = bool(show_direct)
+        self._last_snapshot: Optional[TrafficSnapshot] = None
+        self._wifi_summary = "校园网状态初始化中…"
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(0)
+
+        self._card = QFrame(self)
+        self._card.setObjectName("trafficPopoverCard")
+        self._card.setFrameShape(QFrame.NoFrame)
+        card_lay = QVBoxLayout(self._card)
+        card_lay.setContentsMargins(14, 12, 14, 11)
+        card_lay.setSpacing(8)
+
+        # ── 顶部栏：标题 + 活动网卡徽章 + 重置按钮 ──
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(6)
+        self.lblTitle = QLabel("实时网络流量", self._card)
+        self.lblAdapter = QLabel("检测中", self._card)
+        self.lblAdapter.setAlignment(Qt.AlignCenter)
+        self.btnReset = QPushButton("重置", self._card)
+        self.btnReset.setCursor(Qt.PointingHandCursor)
+        self.btnReset.setFixedHeight(20)
+        self.btnReset.clicked.connect(self.resetRequested.emit)
+        hdr.addWidget(self.lblTitle)
+        hdr.addWidget(self.lblAdapter)
+        hdr.addStretch(1)
+        hdr.addWidget(self.btnReset)
+        card_lay.addLayout(hdr)
+
+        # ── 本机流量数值双列 ──
+        sys_row = QHBoxLayout()
+        sys_row.setContentsMargins(0, 0, 0, 0)
+        sys_row.setSpacing(10)
+
+        down_col = QVBoxLayout()
+        down_col.setSpacing(1)
+        self.lblSysDownTitle = QLabel("↓ 下载速率", self._card)
+        self.lblSysDownVal = QLabel("0 B/s", self._card)
+        self.lblSysDownTot = QLabel("本次 0 B", self._card)
+        down_col.addWidget(self.lblSysDownTitle)
+        down_col.addWidget(self.lblSysDownVal)
+        down_col.addWidget(self.lblSysDownTot)
+
+        up_col = QVBoxLayout()
+        up_col.setSpacing(1)
+        self.lblSysUpTitle = QLabel("↑ 上传速率", self._card)
+        self.lblSysUpVal = QLabel("0 B/s", self._card)
+        self.lblSysUpTot = QLabel("本次 0 B", self._card)
+        up_col.addWidget(self.lblSysUpTitle)
+        up_col.addWidget(self.lblSysUpVal)
+        up_col.addWidget(self.lblSysUpTot)
+
+        sys_row.addLayout(down_col, 1)
+        sys_row.addLayout(up_col, 1)
+        card_lay.addLayout(sys_row)
+
+        # ── 本机 30 秒迷你波形 ──
+        self.sysSparkline = TrafficSparkline(
+            down_color=QColor(16, 185, 129),
+            up_color=QColor(56, 189, 248),
+            height=42,
+            parent=self._card,
+        )
+        card_lay.addWidget(self.sysSparkline)
+
+        # ── 代理流量区块（仅当代理插件启用时显示） ──
+        self.proxyContainer = QWidget(self._card)
+        self.proxyContainer.setStyleSheet("background: transparent;")
+        p_lay = QVBoxLayout(self.proxyContainer)
+        p_lay.setContentsMargins(0, 2, 0, 0)
+        p_lay.setSpacing(7)
+
+        self.proxyDivider = QFrame(self.proxyContainer)
+        self.proxyDivider.setFixedHeight(1)
+        p_lay.addWidget(self.proxyDivider)
+
+        p_hdr = QHBoxLayout()
+        p_hdr.setContentsMargins(0, 0, 0, 0)
+        p_hdr.setSpacing(6)
+        self.lblProxyTitle = QLabel("WebVPN 代理", self.proxyContainer)
+        self.lblProxyMode = QLabel("未运行", self.proxyContainer)
+        self.lblProxyMode.setAlignment(Qt.AlignCenter)
+        self.btnDirectToggle = QPushButton("直连 ▾", self.proxyContainer)
+        self.btnDirectToggle.setCheckable(True)
+        self.btnDirectToggle.setChecked(self._show_direct)
+        self.btnDirectToggle.setCursor(Qt.PointingHandCursor)
+        self.btnDirectToggle.setFixedHeight(20)
+        self.btnDirectToggle.clicked.connect(self._on_direct_btn_clicked)
+        p_hdr.addWidget(self.lblProxyTitle)
+        p_hdr.addWidget(self.lblProxyMode)
+        p_hdr.addStretch(1)
+        p_hdr.addWidget(self.btnDirectToggle)
+        p_lay.addLayout(p_hdr)
+
+        p_row = QHBoxLayout()
+        p_row.setContentsMargins(0, 0, 0, 0)
+        p_row.setSpacing(10)
+
+        p_down_col = QVBoxLayout()
+        p_down_col.setSpacing(1)
+        self.lblProxyDownTitle = QLabel("↓ 代理下载", self.proxyContainer)
+        self.lblProxyDownVal = QLabel("0 B/s", self.proxyContainer)
+        self.lblProxyDownTot = QLabel("累计 0 B", self.proxyContainer)
+        p_down_col.addWidget(self.lblProxyDownTitle)
+        p_down_col.addWidget(self.lblProxyDownVal)
+        p_down_col.addWidget(self.lblProxyDownTot)
+
+        p_up_col = QVBoxLayout()
+        p_up_col.setSpacing(1)
+        self.lblProxyUpTitle = QLabel("↑ 代理上传", self.proxyContainer)
+        self.lblProxyUpVal = QLabel("0 B/s", self.proxyContainer)
+        self.lblProxyUpTot = QLabel("累计 0 B", self.proxyContainer)
+        p_up_col.addWidget(self.lblProxyUpTitle)
+        p_up_col.addWidget(self.lblProxyUpVal)
+        p_up_col.addWidget(self.lblProxyUpTot)
+
+        p_row.addLayout(p_down_col, 1)
+        p_row.addLayout(p_up_col, 1)
+        p_lay.addLayout(p_row)
+
+        self.proxySparkline = TrafficSparkline(
+            down_color=QColor(6, 182, 212),
+            up_color=QColor(167, 139, 250),
+            height=34,
+            parent=self.proxyContainer,
+        )
+        p_lay.addWidget(self.proxySparkline)
+
+        self.lblDirectDetail = QLabel("直连透传  ↓ 0 B/s (0 B) · ↑ 0 B/s (0 B)", self.proxyContainer)
+        self.lblDirectDetail.setWordWrap(True)
+        self.lblDirectDetail.setVisible(self._show_direct)
+        p_lay.addWidget(self.lblDirectDetail)
+
+        self.proxyContainer.setVisible(False)
+        card_lay.addWidget(self.proxyContainer)
+
+        # ── 底部校园网状态摘要 ──
+        self.footerDivider = QFrame(self._card)
+        self.footerDivider.setFixedHeight(1)
+        card_lay.addWidget(self.footerDivider)
+
+        self.lblFooter = QLabel(self._wifi_summary, self._card)
+        self.lblFooter.setWordWrap(True)
+        card_lay.addWidget(self.lblFooter)
+
+        outer.addWidget(self._card)
+        self._sync_direct_btn_text()
+        self.refresh_theme()
+        self.adjustSize()
+        _connect_weak_theme(self, "refresh_theme")
+
+    def _on_direct_btn_clicked(self, checked: bool):
+        self._show_direct = bool(checked)
+        self._sync_direct_btn_text()
+        self.lblDirectDetail.setVisible(self._show_direct)
+        self.adjustSize()
+        self.directToggled.emit(self._show_direct)
+
+    def _sync_direct_btn_text(self):
+        self.btnDirectToggle.setText("直连 ▴" if self._show_direct else "直连 ▾")
+
+    def set_show_direct(self, show: bool):
+        flag = bool(show)
+        self._show_direct = flag
+        self.btnDirectToggle.blockSignals(True)
+        self.btnDirectToggle.setChecked(flag)
+        self.btnDirectToggle.blockSignals(False)
+        self._sync_direct_btn_text()
+        self.lblDirectDetail.setVisible(flag)
+        self.adjustSize()
+
+    def is_show_direct(self) -> bool:
+        return self._show_direct
+
+    def set_wifi_summary(self, text: str):
+        self._wifi_summary = text or ""
+        self.lblFooter.setText(self._wifi_summary)
+
+    def set_skin_id(self, skin_id: str):
+        sid = str(skin_id or "crystal")
+        if self._skin_id != sid:
+            self._skin_id = sid
+            self.refresh_theme()
+
+    def get_skin_id(self) -> str:
+        return self._skin_id
+
+    def refresh_theme(self):
+        self._dark = _is_dark()
+        is_naiwa = self._skin_id == "naiwa"
+        is_aurora = self._skin_id == "aurora"
+
+        if is_naiwa:
+            if self._dark:
+                text_pri = "#fffbeb"
+                text_sec = "#d6c198"
+                div_bg = "rgba(245, 198, 66, 52)"
+                pill_bg = "rgba(250, 204, 21, 48)"
+                pill_fg = "#fde047"
+                btn_bg = "rgba(250, 204, 21, 28)"
+                btn_hover = "rgba(250, 204, 21, 52)"
+                down_fg = "#6ee7b7"
+                up_fg = "#fcd34d"
+                p_down_fg = "#67e8f9"
+                p_up_fg = "#c4b5fd"
+                direct_bg = "rgba(250, 204, 21, 22)"
+                sp_bg = QColor(255, 244, 206, 18)
+                sp_bd = QColor(245, 198, 66, 62)
+                sp_grid = QColor(245, 198, 66, 32)
+                sp_txt = QColor(235, 215, 170, 210)
+                sys_dc, sys_uc = QColor(110, 231, 183), QColor(252, 211, 77)
+                px_dc, px_uc = QColor(103, 232, 249), QColor(196, 181, 253)
+                sp_dark = True
+            else:
+                text_pri = "#3a2810"
+                text_sec = "#7c5a24"
+                div_bg = "rgba(186, 134, 22, 55)"
+                pill_bg = "rgba(242, 198, 56, 86)"
+                pill_fg = "#854d0e"
+                btn_bg = "rgba(186, 134, 22, 34)"
+                btn_hover = "rgba(217, 158, 28, 66)"
+                down_fg = "#047857"
+                up_fg = "#c2410c"
+                p_down_fg = "#0e7490"
+                p_up_fg = "#7c3aed"
+                direct_bg = "rgba(186, 134, 22, 26)"
+                sp_bg = QColor(255, 253, 244, 190)
+                sp_bd = QColor(217, 158, 28, 100)
+                sp_grid = QColor(186, 134, 22, 50)
+                sp_txt = QColor(124, 90, 36, 215)
+                sys_dc, sys_uc = QColor(4, 120, 87), QColor(194, 65, 12)
+                px_dc, px_uc = QColor(14, 116, 144), QColor(124, 58, 237)
+                sp_dark = False
+        elif is_aurora:
+            text_pri = "#f1f5f9"
+            text_sec = "#94a3b8"
+            div_bg = "rgba(125, 211, 252, 34)"
+            pill_bg = "rgba(56, 189, 248, 38)"
+            pill_fg = "#7dd3fc"
+            btn_bg = "rgba(255, 255, 255, 18)"
+            btn_hover = "rgba(56, 189, 248, 42)"
+            down_fg = "#34d399"
+            up_fg = "#38bdf8"
+            p_down_fg = "#22d3ee"
+            p_up_fg = "#c4b5fd"
+            direct_bg = "rgba(56, 189, 248, 16)"
+            sp_bg = QColor(14, 22, 42, 165)
+            sp_bd = QColor(56, 189, 248, 52)
+            sp_grid = QColor(125, 211, 252, 26)
+            sp_txt = QColor(186, 230, 253, 205)
+            sys_dc, sys_uc = QColor(52, 211, 153), QColor(56, 189, 248)
+            px_dc, px_uc = QColor(34, 211, 238), QColor(196, 181, 253)
+            sp_dark = True
+        elif self._dark:
+            text_pri = "#f1f5f9"
+            text_sec = "#94a3b8"
+            div_bg = "rgba(255, 255, 255, 24)"
+            pill_bg = "rgba(56, 189, 248, 36)"
+            pill_fg = "#7dd3fc"
+            btn_bg = "rgba(255, 255, 255, 18)"
+            btn_hover = "rgba(255, 255, 255, 34)"
+            down_fg = "#34d399"
+            up_fg = "#38bdf8"
+            p_down_fg = "#22d3ee"
+            p_up_fg = "#c4b5fd"
+            direct_bg = "rgba(255, 255, 255, 12)"
+            sp_bg = sp_bd = sp_grid = sp_txt = None
+            sys_dc, sys_uc = QColor(16, 185, 129), QColor(56, 189, 248)
+            px_dc, px_uc = QColor(6, 182, 212), QColor(167, 139, 250)
+            sp_dark = True
+        else:
+            text_pri = "#0f172a"
+            text_sec = "#64748b"
+            div_bg = "rgba(15, 23, 42, 18)"
+            pill_bg = "rgba(14, 165, 233, 26)"
+            pill_fg = "#0369a1"
+            btn_bg = "rgba(15, 23, 42, 12)"
+            btn_hover = "rgba(15, 23, 42, 24)"
+            down_fg = "#059669"
+            up_fg = "#0284c7"
+            p_down_fg = "#0891b2"
+            p_up_fg = "#7c3aed"
+            direct_bg = "rgba(15, 23, 42, 10)"
+            sp_bg = sp_bd = sp_grid = sp_txt = None
+            sys_dc, sys_uc = QColor(16, 185, 129), QColor(56, 189, 248)
+            px_dc, px_uc = QColor(6, 182, 212), QColor(167, 139, 250)
+            sp_dark = False
+
+        self._card.setStyleSheet("#trafficPopoverCard { background: transparent; border: none; }")
+        self.lblTitle.setStyleSheet(f"color: {text_pri}; font-size: 13px; font-weight: 700; background: transparent;")
+        self.lblProxyTitle.setStyleSheet(f"color: {text_pri}; font-size: 12px; font-weight: 700; background: transparent;")
+        pill_ss = (
+            f"QLabel {{ color: {pill_fg}; background: {pill_bg}; border-radius: 8px; "
+            f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+        )
+        self.lblAdapter.setStyleSheet(pill_ss)
+        self.lblProxyMode.setStyleSheet(pill_ss)
+
+        btn_ss = (
+            f"QPushButton {{ color: {text_sec}; background: {btn_bg}; border: none; border-radius: 6px; "
+            f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {btn_hover}; color: {text_pri}; }}"
+            f"QPushButton:checked {{ background: {pill_bg}; color: {pill_fg}; }}"
+        )
+        self.btnReset.setStyleSheet(btn_ss)
+        self.btnDirectToggle.setStyleSheet(btn_ss)
+
+        sub_ss = f"color: {text_sec}; font-size: 10px; background: transparent;"
+        self.lblSysDownTitle.setStyleSheet(f"color: {down_fg}; font-size: 10px; font-weight: 600; background: transparent;")
+        self.lblSysUpTitle.setStyleSheet(f"color: {up_fg}; font-size: 10px; font-weight: 600; background: transparent;")
+        self.lblProxyDownTitle.setStyleSheet(f"color: {p_down_fg}; font-size: 10px; font-weight: 600; background: transparent;")
+        self.lblProxyUpTitle.setStyleSheet(f"color: {p_up_fg}; font-size: 10px; font-weight: 600; background: transparent;")
+
+        val_ss = f"color: {text_pri}; font-size: 15px; font-weight: 700; background: transparent;"
+        pval_ss = f"color: {text_pri}; font-size: 14px; font-weight: 700; background: transparent;"
+        self.lblSysDownVal.setStyleSheet(val_ss)
+        self.lblSysUpVal.setStyleSheet(val_ss)
+        self.lblProxyDownVal.setStyleSheet(pval_ss)
+        self.lblProxyUpVal.setStyleSheet(pval_ss)
+
+        self.lblSysDownTot.setStyleSheet(sub_ss)
+        self.lblSysUpTot.setStyleSheet(sub_ss)
+        self.lblProxyDownTot.setStyleSheet(sub_ss)
+        self.lblProxyUpTot.setStyleSheet(sub_ss)
+        self.lblFooter.setStyleSheet(sub_ss)
+        self.lblDirectDetail.setStyleSheet(
+            f"color: {text_sec}; background: {direct_bg}; border-radius: 6px; "
+            f"padding: 4px 7px; font-size: 10px;"
+        )
+
+        self.proxyDivider.setStyleSheet(f"background: {div_bg}; border: none;")
+        self.footerDivider.setStyleSheet(f"background: {div_bg}; border: none;")
+
+        self.sysSparkline.set_style(
+            dark=sp_dark,
+            bg=sp_bg,
+            border=sp_bd,
+            grid=sp_grid,
+            text=sp_txt,
+            down_color=sys_dc,
+            up_color=sys_uc,
+        )
+        self.proxySparkline.set_style(
+            dark=sp_dark,
+            bg=sp_bg,
+            border=sp_bd,
+            grid=sp_grid,
+            text=sp_txt,
+            down_color=px_dc,
+            up_color=px_uc,
+        )
+        self.update()
+
+    def update_snapshot(self, snap: TrafficSnapshot):
+        self._last_snapshot = snap
+        if snap.active_adapters:
+            nic = snap.active_adapters[0]
+            if len(snap.active_adapters) > 1:
+                nic = f"{nic} +{len(snap.active_adapters) - 1}"
+            if len(nic) > 14:
+                nic = nic[:13] + "…"
+            self.lblAdapter.setText(nic)
+        else:
+            self.lblAdapter.setText("无活动网卡")
+
+        self.lblSysDownVal.setText(format_speed(snap.system.down_bps))
+        self.lblSysUpVal.setText(format_speed(snap.system.up_bps))
+        self.lblSysDownTot.setText(f"本次 {format_bytes(snap.system.session_down_bytes)}")
+        self.lblSysUpTot.setText(f"本次 {format_bytes(snap.system.session_up_bytes)}")
+        self.sysSparkline.set_series(snap.history_down, snap.history_up)
+
+        proxy = snap.proxy
+        has_proxy = proxy is not None and proxy.enabled
+        vis_changed = self.proxyContainer.isVisible() != has_proxy
+        self.proxyContainer.setVisible(has_proxy)
+        if has_proxy and proxy is not None:
+            if not proxy.running:
+                self.lblProxyMode.setText("内核未运行")
+                self.lblProxyDownVal.setText("0 B/s")
+                self.lblProxyUpVal.setText("0 B/s")
+                self.lblProxyDownTot.setText("累计 0 B")
+                self.lblProxyUpTot.setText("累计 0 B")
+                self.lblDirectDetail.setText("直连透传  代理内核未运行")
+            else:
+                self.lblProxyMode.setText(proxy.mode_label or "运行中")
+                self.lblProxyDownVal.setText(format_speed(proxy.proxy_down_bps))
+                self.lblProxyUpVal.setText(format_speed(proxy.proxy_up_bps))
+                self.lblProxyDownTot.setText(f"累计 {format_bytes(proxy.proxy_total_down)}")
+                self.lblProxyUpTot.setText(f"累计 {format_bytes(proxy.proxy_total_up)}")
+                self.lblDirectDetail.setText(
+                    f"直连透传  ↓ {format_speed(proxy.direct_down_bps, compact=True)} ({format_bytes(proxy.direct_total_down)})"
+                    f" · ↑ {format_speed(proxy.direct_up_bps, compact=True)} ({format_bytes(proxy.direct_total_up)})"
+                )
+            self.proxySparkline.set_series(snap.proxy_history_down, snap.proxy_history_up)
+            self.lblDirectDetail.setVisible(self._show_direct)
+
+        if vis_changed:
+            self.adjustSize()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        card_r = QRectF(self._card.geometry())
+        if card_r.width() <= 2.0 or card_r.height() <= 2.0:
+            card_r = QRectF(self.rect()).adjusted(6.0, 6.0, -6.0, -6.0)
+
+        is_naiwa = self._skin_id == "naiwa"
+        is_aurora = self._skin_id == "aurora"
+
+        # 1. 柔和多层外投影
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        sh_r, sh_g, sh_b = (58, 38, 10) if is_naiwa else (0, 0, 0)
+        for spread, dy, alpha in ((5.0, 2.2, 16), (3.0, 1.4, 26), (1.4, 0.8, 36)):
+            sr = card_r.adjusted(-spread * 0.7, -spread * 0.35 + dy, spread * 0.7, spread * 0.75 + dy)
+            painter.setBrush(QColor(sh_r, sh_g, sh_b, alpha))
+            painter.drawRoundedRect(sr, 12.5 + spread * 0.4, 12.5 + spread * 0.4)
+        painter.restore()
+
+        # 2. 卡片主体分层材质（奶蛙奶黄糖釉 / 星环深空极光 / 琉璃磨砂玻璃）
+        body_r = card_r.adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = 12.5
+        clip = QPainterPath()
+        clip.addRoundedRect(body_r, radius, radius)
+
+        painter.save()
+        painter.setClipPath(clip)
+        painter.setPen(Qt.NoPen)
+
+        bg_grad = QLinearGradient(body_r.topLeft(), body_r.bottomLeft())
+        if is_naiwa:
+            if self._dark:
+                bg_grad.setColorAt(0.0, QColor(54, 41, 22, 246))
+                bg_grad.setColorAt(0.55, QColor(36, 27, 15, 248))
+                bg_grad.setColorAt(1.0, QColor(26, 20, 12, 250))
+            else:
+                bg_grad.setColorAt(0.0, QColor(255, 252, 238, 250))
+                bg_grad.setColorAt(0.55, QColor(254, 244, 206, 248))
+                bg_grad.setColorAt(1.0, QColor(252, 232, 168, 246))
+            painter.setBrush(QBrush(bg_grad))
+            painter.drawRoundedRect(body_r, radius, radius)
+
+            # 右上角暖阳柔光晕
+            bloom_r = body_r.width() * 0.62
+            bloom = QRadialGradient(body_r.right() - body_r.width() * 0.16, body_r.top() + 18.0, bloom_r)
+            bloom.setColorAt(0.0, QColor(250, 204, 21, 46 if self._dark else 62))
+            bloom.setColorAt(1.0, QColor(250, 204, 21, 0))
+            painter.setBrush(QBrush(bloom))
+            painter.drawRect(body_r)
+
+            # 顶部柔和釉面高光
+            sheen_r = QRectF(body_r.left(), body_r.top(), body_r.width(), body_r.height() * 0.28)
+            sheen = QLinearGradient(sheen_r.topLeft(), sheen_r.bottomLeft())
+            sheen.setColorAt(0.0, QColor(255, 248, 220, 26) if self._dark else QColor(255, 255, 255, 150))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setBrush(QBrush(sheen))
+            painter.drawRect(sheen_r)
+
+            # 顶部 3px 奶蛙蜂蜜金饰条
+            bar_r = QRectF(body_r.left(), body_r.top(), body_r.width(), 3.0)
+            bar_grad = QLinearGradient(bar_r.topLeft(), bar_r.topRight())
+            if self._dark:
+                bar_grad.setColorAt(0.0, QColor("#fde047"))
+                bar_grad.setColorAt(0.5, QColor("#f59e0b"))
+                bar_grad.setColorAt(1.0, QColor("#d97706"))
+            else:
+                bar_grad.setColorAt(0.0, QColor("#fde047"))
+                bar_grad.setColorAt(0.5, QColor("#f59e0b"))
+                bar_grad.setColorAt(1.0, QColor("#fbbf24"))
+            painter.setBrush(QBrush(bar_grad))
+            painter.drawRect(bar_r)
+        elif is_aurora:
+            bg_grad.setColorAt(0.0, QColor(22, 29, 48, 246))
+            bg_grad.setColorAt(1.0, QColor(11, 16, 30, 250))
+            painter.setBrush(QBrush(bg_grad))
+            painter.drawRoundedRect(body_r, radius, radius)
+
+            # 左上青蓝 + 右下紫罗兰双极光晕
+            g1 = QRadialGradient(body_r.left() + 26.0, body_r.top() + 18.0, body_r.width() * 0.58)
+            g1.setColorAt(0.0, QColor(56, 189, 248, 38))
+            g1.setColorAt(1.0, QColor(56, 189, 248, 0))
+            painter.setBrush(QBrush(g1))
+            painter.drawRect(body_r)
+
+            g2 = QRadialGradient(body_r.right() - 24.0, body_r.bottom() - 20.0, body_r.width() * 0.54)
+            g2.setColorAt(0.0, QColor(167, 139, 250, 30))
+            g2.setColorAt(1.0, QColor(167, 139, 250, 0))
+            painter.setBrush(QBrush(g2))
+            painter.drawRect(body_r)
+
+            # 顶部 2.5px 极光霓虹饰条
+            bar_r = QRectF(body_r.left(), body_r.top(), body_r.width(), 2.5)
+            bar_grad = QLinearGradient(bar_r.topLeft(), bar_r.topRight())
+            bar_grad.setColorAt(0.0, QColor("#38bdf8"))
+            bar_grad.setColorAt(0.5, QColor("#818cf8"))
+            bar_grad.setColorAt(1.0, QColor("#2dd4bf"))
+            painter.setBrush(QBrush(bar_grad))
+            painter.drawRect(bar_r)
+        else:
+            if self._dark:
+                bg_grad.setColorAt(0.0, QColor(28, 38, 56, 244))
+                bg_grad.setColorAt(1.0, QColor(15, 22, 36, 248))
+                sheen_alpha = 26
+            else:
+                bg_grad.setColorAt(0.0, QColor(252, 254, 255, 248))
+                bg_grad.setColorAt(1.0, QColor(240, 247, 255, 244))
+                sheen_alpha = 150
+            painter.setBrush(QBrush(bg_grad))
+            painter.drawRoundedRect(body_r, radius, radius)
+
+            sheen_r = QRectF(body_r.left(), body_r.top(), body_r.width(), body_r.height() * 0.28)
+            sheen = QLinearGradient(sheen_r.topLeft(), sheen_r.bottomLeft())
+            sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_alpha))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setBrush(QBrush(sheen))
+            painter.drawRect(sheen_r)
+        painter.restore()
+
+        # 3. 精致渐变外框描边
+        painter.save()
+        rim_grad = QLinearGradient(body_r.topLeft(), body_r.bottomRight())
+        if is_naiwa:
+            if self._dark:
+                rim_grad.setColorAt(0.0, QColor(245, 198, 66, 185))
+                rim_grad.setColorAt(1.0, QColor(186, 134, 22, 140))
+                rim_w = 1.2
+            else:
+                rim_grad.setColorAt(0.0, QColor(217, 158, 28, 220))
+                rim_grad.setColorAt(1.0, QColor(180, 122, 18, 195))
+                rim_w = 1.25
+        elif is_aurora:
+            rim_grad.setColorAt(0.0, QColor(56, 189, 248, 130))
+            rim_grad.setColorAt(1.0, QColor(167, 139, 250, 88))
+            rim_w = 1.1
+        elif self._dark:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 86))
+            rim_grad.setColorAt(1.0, QColor(148, 163, 184, 48))
+            rim_w = 1.0
+        else:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 210))
+            rim_grad.setColorAt(1.0, QColor(148, 163, 184, 95))
+            rim_w = 1.0
+        painter.setPen(QPen(QBrush(rim_grad), rim_w))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(body_r, radius, radius)
+        painter.restore()
+        super().paintEvent(event)
+
+    def enterEvent(self, event):
+        self.hoveredChanged.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hoveredChanged.emit(False)
+        super().leaveEvent(event)

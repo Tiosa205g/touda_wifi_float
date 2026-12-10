@@ -918,3 +918,304 @@ def test_accounts_make_current_syncs_host(qapp):
             win.close()
             qapp.processEvents()
 
+
+def test_traffic_capsule_popover_and_sparkline_render(qapp):
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficCapsule, TrafficPopover, TrafficSparkline
+
+    # Sparkline 离屏渲染
+    sp = TrafficSparkline()
+    sp.resize(240, 42)
+    sp.set_series([0, 1024, 20480, 51200, 10240], [0, 512, 4096, 8192, 2048])
+    img_sp = QImage(240, 42, QImage.Format_ARGB32)
+    sp.render(img_sp)
+    assert not img_sp.isNull()
+
+    snap_no_proxy = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=12_800, down_bps=2_500_000, session_up_bytes=40960, session_down_bytes=5_000_000),
+        active_adapters=("以太网",),
+        proxy=None,
+        history_down=(0.0, 1_000_000.0, 2_500_000.0),
+        history_up=(0.0, 6_000.0, 12_800.0),
+    )
+    snap_with_proxy = TrafficSnapshot(
+        timestamp=2.0,
+        system=snap_no_proxy.system,
+        active_adapters=("以太网",),
+        proxy=ProxyTrafficSnapshot(
+            enabled=True,
+            running=True,
+            active=True,
+            mode="campus",
+            mode_label="校内+学术",
+            proxy_up_bps=4096.0,
+            proxy_down_bps=512_000.0,
+            proxy_total_up=8192,
+            proxy_total_down=1_048_576,
+            direct_up_bps=1024.0,
+            direct_down_bps=20_480.0,
+            direct_total_up=2048,
+            direct_total_down=65_536,
+        ),
+        history_down=(0.0, 1_000_000.0, 2_500_000.0),
+        history_up=(0.0, 6_000.0, 12_800.0),
+        proxy_history_down=(0.0, 200_000.0, 512_000.0),
+        proxy_history_up=(0.0, 2000.0, 4096.0),
+    )
+
+    cap = TrafficCapsule()
+    cap.update_snapshot(snap_no_proxy)
+    assert cap.has_proxy_row() is False
+    h_single = cap.height()
+    for skin_id in ("crystal", "aurora", "naiwa", "custom:demo"):
+        cap.set_skin_id(skin_id)
+        cap.set_wifi_status(72.0, "已登录")
+        img_c1 = QImage(cap.size(), QImage.Format_ARGB32)
+        cap.render(img_c1)
+        assert not img_c1.isNull()
+
+    # 静默低速态渲染无异常
+    snap_idle = TrafficSnapshot(timestamp=1.5, system=TrafficRate(0.0, 0.0), proxy=None)
+    cap.update_snapshot(snap_idle)
+    assert cap._is_active is False
+    img_idle = QImage(cap.size(), QImage.Format_ARGB32)
+    cap.render(img_idle)
+    assert not img_idle.isNull()
+
+    resized = cap.update_snapshot(snap_with_proxy)
+    assert resized is True and cap.has_proxy_row() is True
+    assert cap.height() > h_single
+    assert cap._is_active is True
+    img_c2 = QImage(cap.size(), QImage.Format_ARGB32)
+    cap.render(img_c2)
+    assert not img_c2.isNull()
+    cap.close()
+
+    pop = TrafficPopover(show_direct=False)
+    pop.update_snapshot(snap_no_proxy)
+    assert pop.proxyContainer.isHidden() is True
+    pop.update_snapshot(snap_with_proxy)
+    assert pop.proxyContainer.isHidden() is False
+    assert pop.lblDirectDetail.isHidden() is True
+
+    toggled = []
+    pop.directToggled.connect(toggled.append)
+    pop.btnDirectToggle.click()
+    assert toggled == [True]
+    assert pop.lblDirectDetail.isHidden() is False
+    assert "直连透传" in pop.lblDirectDetail.text()
+
+    resets = []
+    pop.resetRequested.connect(lambda: resets.append(True))
+    pop.btnReset.click()
+    assert resets == [True]
+
+    pop.adjustSize()
+    img_p = QImage(pop.size(), QImage.Format_ARGB32)
+    pop.render(img_p)
+    assert not img_p.isNull()
+    pop.close()
+
+
+def test_tray_profile_card_traffic_rows_and_height(qapp):
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.profile import ProfileCard
+
+    card = ProfileCard("res/ico/favicon.ico", "24sanzhang", "24sanzhang@stu.edu.cn", "v1.4.8.2")
+    assert card.height() == 118
+
+    snap_sys = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=1024.0, down_bps=2048.0),
+        proxy=None,
+    )
+    assert card.onUpdateTraffic(snap_sys, enabled=True) is True
+    assert card.height() == 148
+    assert card.proxyTrafficLabel.isHidden() is True
+
+    snap_proxy = TrafficSnapshot(
+        timestamp=2.0,
+        system=TrafficRate(up_bps=1024.0, down_bps=2048.0),
+        proxy=ProxyTrafficSnapshot(enabled=True, running=True, active=True, proxy_down_bps=4096.0, proxy_up_bps=512.0),
+    )
+    assert card.onUpdateTraffic(snap_proxy, enabled=True) is True
+    assert card.height() == 166
+    assert card.proxyTrafficLabel.isHidden() is False
+    assert "4.0 K/s" in card.proxyTrafficLabel.text()
+
+    assert card.onUpdateTraffic(snap_proxy, enabled=False) is True
+    assert card.height() == 118
+
+
+def test_float_ball_capsule_position_and_menu_traffic_persistence(qapp):
+    from PySide6.QtCore import QSize
+    from qfluentwidgets import RoundMenu
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "main.toml"
+        cfg_path.write_text('[main]\ncurrent_account = 0\n[ui]\ntraffic_display = "always"\n', encoding="utf-8")
+
+        fb = FloatBall.__new__(FloatBall)
+        fb.main_cfg = CfgParse(str(cfg_path))
+        fb._ball_size = 108
+        fb.ui = MagicMock()
+        fb.ui.waterBall = WaterBall(108)
+        fb.ui.waterBall.pause_animation()
+        fb._edge_snap_enabled = True
+        fb._edge_auto_hide = True
+        fb._traffic_display_mode = "always"
+        fb._traffic_show_direct = False
+        fb._appearance_menu = RoundMenu()
+
+        # 常规位置：胶囊视觉上沿紧贴球体视觉下沿（含 6px 投影留白）
+        scr_geo = QRect(0, 0, 1920, 1040)
+        pos_normal = fb._compute_capsule_pos(QPoint(500, 300), QSize(116, 34), scr_geo)
+        assert pos_normal.y() + 6 == 300 + 108 - 8 + 1
+
+        # 靠近屏幕底边：胶囊自动翻转至球体上方且视觉不越界
+        pos_bottom = fb._compute_capsule_pos(QPoint(500, 950), QSize(124, 52), scr_geo)
+        assert pos_bottom.y() + 52 - 6 == 950 + 8 - 1
+        assert pos_bottom.y() + 6 >= scr_geo.top()
+
+        # 右键外观菜单切换实时流量模式并持久化
+        fb._repopulate_appearance_menu()
+        traffic_sub = next(m for m in fb._appearance_menu._subMenus if "实时流量" in m.title())
+        hover_act = next(a for a in traffic_sub.actions() if "仅悬停" in a.text())
+        hover_act.trigger()
+        assert fb.get_traffic_display_mode() == "hover"
+        CfgParse.clear_cache()
+        assert CfgParse(str(cfg_path)).get("ui", "traffic_display") == "hover"
+        fb.ui.waterBall.stop_animation()
+
+
+def test_settings_window_traffic_display_live_apply(qapp):
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text('[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8")
+
+        fake_host = MagicMock()
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+            win = sw_mod.SettingsWindow(version="v1.4.8.2", pm=None, host=fake_host)
+            si = win.skinInterface
+
+            idx_hover = si.cmbTrafficMode.findData("hover")
+            assert idx_hover >= 0
+            si.cmbTrafficMode.setCurrentIndex(idx_hover)
+            fake_host.set_traffic_display_mode.assert_called_with("hover", persist=False)
+            assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "hover"
+
+            si.switchTrafficDirect.setChecked(True)
+            fake_host.set_traffic_show_direct.assert_called_with(True, persist=False)
+            assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_show_direct") is True
+
+            idx_off = si.cmbTrafficMode.findData("off")
+            si.cmbTrafficMode.setCurrentIndex(idx_off)
+            assert si.switchTrafficDirect.isEnabled() is False
+
+            win.close()
+            qapp.processEvents()
+
+
+def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
+    from PySide6.QtCore import QSize, Qt
+    from src.traffic_monitor import TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
+
+    snap = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=64_000.0, down_bps=512_000.0, session_up_bytes=64_000, session_down_bytes=512_000),
+        active_adapters=("以太网",),
+        proxy=None,
+        history_down=(0.0, 256_000.0, 512_000.0),
+        history_up=(0.0, 32_000.0, 64_000.0),
+    )
+
+    # 1. TrafficCapsule 保持深邃半透玻璃材质（奶蛙为暖棕金边玻璃，琉璃/星环为深蓝灰玻璃）
+    cap = TrafficCapsule()
+    cap.update_snapshot(snap)
+    cap_samples = {}
+    for sid in ("crystal", "aurora", "naiwa"):
+        cap.set_skin_id(sid)
+        assert cap.get_skin_id() == sid
+        img = QImage(cap.size(), QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        cap.render(img)
+        # 左侧圆角内侧留白区 (x=10, y=mid)，避开箭头与速率数字
+        c = img.pixelColor(10, cap.height() // 2)
+        cap_samples[sid] = (c.red(), c.green(), c.blue(), c.alpha())
+    cap.close()
+
+    nr, ng, nb, na = cap_samples["naiwa"]
+    cr, cg, cb, ca = cap_samples["crystal"]
+    assert na > 180 and nr < 80 and nr > nb
+    assert ca > 180 and cr < 90 and cb >= cr
+    assert cap_samples["naiwa"] != cap_samples["crystal"]
+
+    # 2. TrafficPopover 在浅色与深色模式下均具备显著皮肤材质差异
+    for dark_flag in (False, True):
+        with patch("ui.components.traffic_widget._is_dark", return_value=dark_flag):
+            pop = TrafficPopover(show_direct=False)
+            pop.update_snapshot(snap)
+            pop_body = {}
+            pop_top = {}
+            title_ss = {}
+            for sid in ("crystal", "aurora", "naiwa"):
+                pop.set_skin_id(sid)
+                assert pop.get_skin_id() == sid
+                pop.adjustSize()
+                img = QImage(pop.size(), QImage.Format_ARGB32)
+                img.fill(Qt.transparent)
+                pop.render(img)
+                # 卡片左侧内边距纯背景区与顶部饰条中心点
+                cb_px = img.pixelColor(12, pop.height() // 2)
+                ct_px = img.pixelColor(pop.width() // 2, 8)
+                pop_body[sid] = (cb_px.red(), cb_px.green(), cb_px.blue(), cb_px.alpha())
+                pop_top[sid] = (ct_px.red(), ct_px.green(), ct_px.blue(), ct_px.alpha())
+                title_ss[sid] = pop.lblTitle.styleSheet()
+            pop.close()
+
+            assert pop_body["naiwa"] != pop_body["crystal"]
+            assert title_ss["naiwa"] != title_ss["crystal"]
+            # 奶蛙顶部蜂蜜金饰条（浅色与深色模式均鲜明暖黄）
+            tr, tg, tb, ta = pop_top["naiwa"]
+            assert ta > 200 and tr > 200 and tg > 130 and tr > tb + 80
+            br, bg, bb, ba = pop_body["naiwa"]
+            if not dark_flag:
+                assert ba > 220 and br > 240 and bg > 215 and br > bb + 20
+                assert pop_body["crystal"][2] >= pop_body["crystal"][0]
+            else:
+                assert ba > 220 and br < 90 and br > bb + 12
+                assert pop_body["crystal"][2] > pop_body["crystal"][0] + 8
+            # 星环极光始终深空底色
+            assert pop_body["aurora"][0] < 60 and pop_body["aurora"][2] >= pop_body["aurora"][0]
+
+    # 3. FloatBall.set_skin 同步胶囊与浮卡皮肤，且奶蛙胶囊留出脚底防遮挡间距
+    fb = FloatBall.__new__(FloatBall)
+    fb._ball_size = 108
+    fb.ui = MagicMock()
+    fb.ui.waterBall = WaterBall(108)
+    fb.ui.waterBall.pause_animation()
+    fb._traffic_capsule = TrafficCapsule()
+    fb._traffic_popover = TrafficPopover()
+
+    scr_geo = QRect(0, 0, 1920, 1040)
+    pos_crystal = fb._compute_capsule_pos(QPoint(500, 300), QSize(116, 34), scr_geo)
+    assert pos_crystal.y() + 6 == 300 + 108 - 8 + 1
+
+    fb.set_skin("naiwa", persist=False)
+    assert fb._traffic_capsule.get_skin_id() == "naiwa"
+    assert fb._traffic_popover.get_skin_id() == "naiwa"
+
+    pos_naiwa = fb._compute_capsule_pos(QPoint(500, 300), QSize(116, 34), scr_geo)
+    assert pos_naiwa.y() + 6 == 300 + 108 - 2 + 1
+
+    fb._traffic_capsule.close()
+    fb._traffic_popover.close()
+    fb.ui.waterBall.stop_animation()
+
+

@@ -479,8 +479,16 @@ class WebVPNProxyDialog(FramelessDialog):
             )
             self.lblServiceState.setText(f'运行中 · 代理 {proxy_addr} · {tun_txt} · {sys_txt}')
 
+            p_up_txt = traffic.get('proxy_up_text') or traffic.get('up_text', '0 B')
+            p_down_txt = traffic.get('proxy_down_text') or traffic.get('down_text', '0 B')
+            d_up = int(traffic.get('direct_up_bytes') or 0)
+            d_down = int(traffic.get('direct_down_bytes') or 0)
+            direct_part = (
+                f" · 直连 ↑ {traffic.get('direct_up_text', '0 B')} / ↓ {traffic.get('direct_down_text', '0 B')}"
+                if (d_up > 0 or d_down > 0) else ''
+            )
             self.lblTrafficState.setText(
-                f"代理流量 ↑ {traffic.get('up_text', '0 B')} / ↓ {traffic.get('down_text', '0 B')} · "
+                f"WebVPN ↑ {p_up_txt} / ↓ {p_down_txt}{direct_part} · "
                 f"WebVPN {stats.get('proxied', 0)} · 直连 {stats.get('direct', 0)} · "
                 f"阻断 {stats.get('blocked', 0)} · WS {stats.get('websocket', 0)}"
             )
@@ -650,6 +658,9 @@ class Plugin:
         self._relogin_lock = threading.Lock()
         self._http = requests.Session()
         self._http.trust_env = False  # 防止系统代理拦截对 127.0.0.1 控制接口的请求
+        self._traffic_http = requests.Session()
+        self._traffic_http.trust_env = False
+        self._traffic_lock = threading.Lock()
 
         self._status_lock = threading.Lock()
         self._cached_status: Optional[dict] = None
@@ -766,6 +777,86 @@ class Plugin:
     def on_exit(self):
         self._cleanup(fast=True)
 
+    @hook
+    def get_traffic_stats(self) -> dict:
+        """供主程序后台流量采集线程调用，返回 WebVPN 代理与直连透传累计字节快照。
+
+        为避免 Windows loopback 连接关闭端口触发 1~2s SYN 重试，先以缓存状态
+        判定内核是否在运行；未运行时直接返回零值未运行快照。
+        """
+        cached = self.get_cached_status()
+        if cached is None:
+            return {
+                'id': 'webvpn_proxy',
+                'name': PLUGIN_NAME,
+                'running': False,
+                'active': False,
+                'mode': '',
+                'mode_label': '未运行',
+                'proxy_up_bytes': 0,
+                'proxy_down_bytes': 0,
+                'direct_up_bytes': 0,
+                'direct_down_bytes': 0,
+                'total_up_bytes': 0,
+                'total_down_bytes': 0,
+            }
+
+        data = None
+        with self._traffic_lock:
+            if not self._stop_requested:
+                try:
+                    r = self._traffic_http.get(self._ctrl_url('/traffic'), timeout=0.4)
+                    if r.status_code == 200:
+                        data = r.json()
+                    elif r.status_code == 404:
+                        # 兼容尚未重新编译的旧版 webvpn_proxy.exe：回退读取缓存的 /status
+                        data = None
+                except Exception:
+                    data = None
+
+        if isinstance(data, dict) and isinstance(data.get('traffic'), dict):
+            tr = data['traffic']
+            mode = str(data.get('mode') or 'campus')
+            active = bool(
+                data.get('active')
+                or data.get('proxy_running')
+                or data.get('clash_bridge_active')
+                or data.get('tun_running')
+            )
+        else:
+            tr = (cached.get('traffic') or {}) if isinstance(cached, dict) else {}
+            cfg = (cached.get('config') or {}) if isinstance(cached, dict) else {}
+            tun = (cached.get('tun_status') or {}) if isinstance(cached, dict) else {}
+            mode = str(cfg.get('mode') or 'campus')
+            active = bool(
+                cached.get('proxy_running')
+                or cached.get('clash_bridge_active')
+                or tun.get('running')
+            )
+
+        total_up = int(tr.get('up_bytes') or 0)
+        total_down = int(tr.get('down_bytes') or 0)
+        has_split = ('proxy_up_bytes' in tr) or ('proxy_down_bytes' in tr)
+        proxy_up = int(tr.get('proxy_up_bytes') or 0) if has_split else total_up
+        proxy_down = int(tr.get('proxy_down_bytes') or 0) if has_split else total_down
+        direct_up = int(tr.get('direct_up_bytes') or 0) if has_split else 0
+        direct_down = int(tr.get('direct_down_bytes') or 0) if has_split else 0
+
+        return {
+            'id': 'webvpn_proxy',
+            'name': PLUGIN_NAME,
+            'running': True,
+            'active': active,
+            'mode': mode,
+            'mode_label': _MODE_LABELS.get(mode, mode),
+            'proxy_up_bytes': max(0, proxy_up),
+            'proxy_down_bytes': max(0, proxy_down),
+            'direct_up_bytes': max(0, direct_up),
+            'direct_down_bytes': max(0, direct_down),
+            'total_up_bytes': max(0, total_up),
+            'total_down_bytes': max(0, total_down),
+        }
+
     def apply_settings(self):
         """通用 config.toml 编辑器保存后的热应用回调"""
         old_ports = (self.proxy_port, self.control_port)
@@ -848,6 +939,11 @@ class Plugin:
                 self._http.close()
             except Exception:
                 pass
+            try:
+                with self._traffic_lock:
+                    self._traffic_http.close()
+            except Exception:
+                pass
         else:
             # 禁用插件路径：将停止守护进程与回调服务放到后台线程，避免阻塞设置界面
             def bg_cleanup():
@@ -862,6 +958,11 @@ class Plugin:
                         pass
                 try:
                     self._http.close()
+                except Exception:
+                    pass
+                try:
+                    with self._traffic_lock:
+                        self._traffic_http.close()
                 except Exception:
                     pass
 

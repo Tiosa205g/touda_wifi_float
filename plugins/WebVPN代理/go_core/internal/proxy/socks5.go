@@ -528,7 +528,7 @@ func (s *Server) handleSOCKS5UDPAssociate(ctrlConn net.Conn, stopCh <-chan struc
 			continue
 		}
 		if s.tracker != nil {
-			s.tracker.AddUp(int64(len(payload)))
+			s.tracker.AddDirectUp(int64(len(payload)))
 		}
 	}
 }
@@ -567,7 +567,7 @@ func (s *Server) pumpSOCKS5UDPReply(
 		n, err := sess.remoteConn.Read(buf[hdrLen:])
 		if n > 0 {
 			if s.tracker != nil {
-				s.tracker.AddDown(int64(n))
+				s.tracker.AddDirectDown(int64(n))
 			}
 			peersMu.Lock()
 			sess.lastActive = time.Now()

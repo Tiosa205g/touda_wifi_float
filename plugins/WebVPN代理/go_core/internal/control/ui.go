@@ -1157,7 +1157,12 @@ function renderStatus(s) {
   psBadge.className = 'pill ' + (proxyActive ? 'ok' : 'info');
   psBadge.textContent = proxyActive ? t('proxyStatsActive') : t('proxyStatsIdle');
 
-  document.getElementById('proxyTraffic').textContent = '↑ ' + s.traffic.up_text + ' / ↓ ' + s.traffic.down_text;
+  const pUp = s.traffic.proxy_up_text || s.traffic.up_text || '0 B';
+  const pDown = s.traffic.proxy_down_text || s.traffic.down_text || '0 B';
+  const hasDirect = (s.traffic.direct_up_bytes || 0) > 0 || (s.traffic.direct_down_bytes || 0) > 0;
+  document.getElementById('proxyTraffic').textContent = hasDirect
+    ? ('WebVPN ↑ ' + pUp + ' / ↓ ' + pDown + ' · 直连 ↑ ' + s.traffic.direct_up_text + ' / ↓ ' + s.traffic.direct_down_text)
+    : ('↑ ' + pUp + ' / ↓ ' + pDown);
   document.getElementById('reqStats').textContent = t('reqStatsFmt', {
     p: s.stats.proxied,
     d: s.stats.direct,

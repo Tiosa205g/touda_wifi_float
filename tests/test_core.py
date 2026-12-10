@@ -494,3 +494,229 @@ def test_wifi_login_last_error_diagnostics():
     ), patch.object(w, "getState"):
         assert w.login(logout_first=False) is True
         assert w.last_error == ""
+
+
+# ── 实时流量采集引擎与插件流量钩子 ──
+
+def test_traffic_formatters():
+    from src.traffic_monitor import format_bytes, format_speed, format_speed_pill
+
+    assert format_speed(0) == "0 B/s"
+    assert format_speed(512) == "512 B/s"
+    assert format_speed(1536) == "1.5 KB/s"
+    assert format_speed(1536, compact=True) == "1.5 K/s"
+    assert format_speed(200 * 1024, compact=True) == "200 K/s"
+    assert format_speed(2.5 * 1024 * 1024) == "2.50 MB/s"
+    assert format_speed(2.5 * 1024 * 1024, compact=True) == "2.50 M/s"
+    assert format_speed(15.3 * 1024 * 1024, compact=True) == "15.3 M/s"
+    assert format_speed(2.0 * 1024 ** 3, compact=True) == "2.00 G/s"
+
+    assert format_speed_pill(0) == "0B"
+    assert format_speed_pill(512) == "512B"
+    assert format_speed_pill(4.2 * 1024) == "4.2K"
+    assert format_speed_pill(512 * 1024) == "512K"
+    assert format_speed_pill(2.5 * 1024 * 1024) == "2.5M"
+    assert format_speed_pill(24 * 1024 * 1024) == "24M"
+    assert format_speed_pill(1.2 * 1024 ** 3) == "1.2G"
+
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(1024) == "1.0 KB"
+    assert format_bytes(5 * 1024 * 1024) == "5.0 MB"
+    assert format_bytes(3 * 1024 ** 3) == "3.00 GB"
+
+
+def test_select_nic_rows_filters_ndis_loopback_and_virtual_adapters():
+    from src.traffic_monitor import NicRow, _select_nic_rows
+
+    rows = [
+        # 真实物理网卡
+        NicRow(1, "以太网", "Realtek PCIe GbE Family Controller", 6, 1, True, False, 1000, 500),
+        # 附着在物理网卡上的 NDIS 过滤驱动（同流量，必须过滤）
+        NicRow(2, "以太网-WFP Filter", "Realtek PCIe GbE-WFP LightWeight Filter", 6, 1, False, True, 1000, 500),
+        # Mihomo / Wintun 虚拟网卡（必须过滤防止双重计数）
+        NicRow(3, "Mihomo", "Meta Tunnel #2", 53, 1, False, False, 9999, 9999),
+        NicRow(4, "STU-WebVPN", "Wintun Userspace Tunnel", 53, 1, True, False, 8888, 8888),
+        # Loopback 与 Tunnel
+        NicRow(5, "Loopback", "Software Loopback Interface", 24, 1, False, False, 500, 500),
+        NicRow(6, "Teredo", "Teredo Tunneling", 131, 1, False, False, 500, 500),
+        # 未连通物理网卡
+        NicRow(7, "WLAN", "Intel Wi-Fi 6", 71, 2, True, False, 0, 0),
+    ]
+    selected = _select_nic_rows(rows)
+    assert [r.luid for r in selected] == [1]
+
+    # Tier 2 回退：当无 HardwareInterface=True 时，回退至非虚拟以太网/Wi-Fi
+    fallback_rows = [
+        NicRow(10, "Mihomo", "Meta Tunnel", 53, 1, False, False, 9999, 9999),
+        NicRow(11, "Ethernet0", "VirtIO Network Adapter", 6, 1, False, False, 4000, 2000),
+    ]
+    selected_fb = _select_nic_rows(fallback_rows)
+    assert [r.luid for r in selected_fb] == [11]
+
+
+def test_system_traffic_sampler_per_luid_hotplug_sleep_and_reset():
+    from src.traffic_monitor import NicRow, SystemTrafficSampler
+
+    seq = [
+        [NicRow(1, "以太网", "Realtek", 6, 1, True, False, 1000, 500)],
+        # 1 秒后：+2048 down, +1024 up；同时热插拔新网卡 luid=2（已有 9GB 历史值，不得产生假尖峰）
+        [
+            NicRow(1, "以太网", "Realtek", 6, 1, True, False, 3048, 1524),
+            NicRow(2, "WLAN", "Intel Wi-Fi", 71, 1, True, False, 9_000_000_000, 1_000_000_000),
+        ],
+        # 再过 1 秒：luid=1 +1000 down，luid=2 +500 down / +200 up
+        [
+            NicRow(1, "以太网", "Realtek", 6, 1, True, False, 4048, 1524),
+            NicRow(2, "WLAN", "Intel Wi-Fi", 71, 1, True, False, 9_000_000_500, 1_000_000_200),
+        ],
+        # 休眠唤醒（dt = 30s > max_dt_sec）：安全归零不产生尖峰
+        [
+            NicRow(1, "以太网", "Realtek", 6, 1, True, False, 999999, 999999),
+        ],
+    ]
+    idx = {"i": 0}
+
+    def reader():
+        r = seq[idx["i"]]
+        idx["i"] += 1
+        return r
+
+    sampler = SystemTrafficSampler(reader=reader, history_len=10, max_dt_sec=10.0)
+
+    r0, adapters0, _, _ = sampler.sample(now=100.0)
+    assert r0.down_bps == 0.0 and r0.up_bps == 0.0
+    assert adapters0 == ("以太网",)
+
+    r1, adapters1, _, _ = sampler.sample(now=101.0)
+    assert r1.down_bps == pytest.approx(2048.0)
+    assert r1.up_bps == pytest.approx(1024.0)
+    assert r1.session_down_bytes == 2048
+    assert r1.session_up_bytes == 1024
+    assert adapters1 == ("以太网", "WLAN")
+
+    r2, _, _, _ = sampler.sample(now=102.0)
+    assert r2.down_bps == pytest.approx(1500.0)
+    assert r2.up_bps == pytest.approx(200.0)
+    assert r2.session_down_bytes == 3548
+    assert r2.session_up_bytes == 1224
+
+    r3, _, _, _ = sampler.sample(now=132.0)
+    assert r3.down_bps == 0.0 and r3.up_bps == 0.0
+
+    sampler.reset_session()
+    assert sampler._session_down == 0 and sampler._session_up == 0
+
+
+def test_proxy_traffic_sampler_split_restart_and_disabled():
+    from src.traffic_monitor import ProxyTrafficSampler
+
+    sampler = ProxyTrafficSampler(history_len=10)
+
+    # 未启用插件 -> None
+    snap, hd, hu = sampler.sample(None, now=10.0)
+    assert snap is None and hd == () and hu == ()
+
+    # 已启用但内核未运行
+    snap, _, _ = sampler.sample({"running": False, "active": False, "name": "WebVPN全局代理"}, now=11.0)
+    assert snap is not None and snap.enabled is True and snap.running is False
+
+    # 首次运行基线
+    snap1, _, _ = sampler.sample(
+        {
+            "running": True, "active": True, "mode": "campus", "mode_label": "校内+学术",
+            "proxy_up_bytes": 100, "proxy_down_bytes": 1000,
+            "direct_up_bytes": 50, "direct_down_bytes": 200,
+        },
+        now=12.0,
+    )
+    assert snap1.running is True and snap1.proxy_down_bps == 0.0
+
+    # 1 秒后增量
+    snap2, _, _ = sampler.sample(
+        {
+            "running": True, "active": True, "mode": "campus", "mode_label": "校内+学术",
+            "proxy_up_bytes": 600, "proxy_down_bytes": 5000,
+            "direct_up_bytes": 150, "direct_down_bytes": 1200,
+        },
+        now=13.0,
+    )
+    assert snap2.proxy_up_bps == pytest.approx(500.0)
+    assert snap2.proxy_down_bps == pytest.approx(4000.0)
+    assert snap2.direct_up_bps == pytest.approx(100.0)
+    assert snap2.direct_down_bps == pytest.approx(1000.0)
+
+    # 模拟内核重启计数器归零，不应产生负速率
+    snap3, _, _ = sampler.sample(
+        {
+            "running": True, "active": True, "mode": "campus", "mode_label": "校内+学术",
+            "proxy_up_bytes": 10, "proxy_down_bytes": 20,
+            "direct_up_bytes": 0, "direct_down_bytes": 0,
+        },
+        now=14.0,
+    )
+    assert snap3.proxy_up_bps == 0.0 and snap3.proxy_down_bps == 0.0
+
+
+def test_plugin_manager_traffic_providers_and_webvpn_fast_path():
+    from src.plugin_manager import Manager, discover_plugins
+
+    # 验证 Manager.get_traffic_providers 仅返回实现了 get_traffic_stats 的已启用插件
+    mgr = Manager.__new__(Manager)
+    p_with = MagicMock()
+    p_with.get_traffic_stats = lambda: {"running": False}
+    p_without = object()
+    mgr.plugins = [
+        {"id": "WebVPN代理", "name": "WebVPN全局代理", "object": p_with},
+        {"id": "OA查看", "name": "OA查看", "object": p_without},
+    ]
+    providers = mgr.get_traffic_providers()
+    assert len(providers) == 1 and providers[0][0] == "WebVPN全局代理"
+
+    # 验证 WebVPN代理 插件：内核未运行时绝不发起 HTTP 请求；运行且 /traffic 返回 404 时平滑回退缓存 /status
+    recs = discover_plugins(str(REPO_ROOT / "plugins"))
+    rec = next(r for r in recs if r["id"] == "WebVPN代理")
+    plg = rec["cls"]()
+    plg._status_lock = __import__("threading").Lock()
+    plg._traffic_lock = __import__("threading").Lock()
+    plg._stop_requested = False
+    plg.control_port = 18119
+    plg._cached_status = None
+    plg._traffic_http = MagicMock()
+
+    res_stopped = plg.get_traffic_stats()
+    assert res_stopped["running"] is False
+    plg._traffic_http.get.assert_not_called()
+
+    plg._cached_status = {
+        "proxy_running": True,
+        "config": {"mode": "campus"},
+        "traffic": {"up_bytes": 321, "down_bytes": 654},
+    }
+    plg._traffic_http.get.return_value = MagicMock(status_code=404)
+    res_fallback = plg.get_traffic_stats()
+    assert res_fallback["running"] is True
+    assert res_fallback["active"] is True
+    assert res_fallback["proxy_up_bytes"] == 321
+    assert res_fallback["proxy_down_bytes"] == 654
+
+    plg._traffic_http.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "active": True,
+            "mode": "all",
+            "traffic": {
+                "proxy_up_bytes": 111,
+                "proxy_down_bytes": 222,
+                "direct_up_bytes": 33,
+                "direct_down_bytes": 44,
+                "up_bytes": 144,
+                "down_bytes": 266,
+            },
+        },
+    )
+    res_live = plg.get_traffic_stats()
+    assert res_live["mode"] == "all"
+    assert res_live["proxy_up_bytes"] == 111
+    assert res_live["proxy_down_bytes"] == 222
+    assert res_live["direct_up_bytes"] == 33
+    assert res_live["direct_down_bytes"] == 44

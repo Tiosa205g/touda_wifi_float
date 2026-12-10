@@ -500,6 +500,7 @@ func main() {
 		SetWinHTTPProxy:    a.setWinHTTPProxy,
 		SetAllowLAN:        a.setAllowLAN,
 		ProxyRunning:       func() bool { return a.proxySrv.IsRunning() && !a.proxySrv.IsBridgeActive() },
+		TunRunning:         func() bool { return a.tunMgr.IsRunning() },
 		TunStatus:          func() any { return a.tunMgr.Status() },
 		IsAdmin:            winui.IsElevated,
 		SystemProxyActive:  a.sysProxy.IsActive,

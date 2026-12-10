@@ -117,4 +117,29 @@ func TestControlPanelEndpoints(t *testing.T) {
 	if cfgMap["direct_passthrough"] != false || cfgMap["use_upstream_proxy"] != true {
 		t.Fatalf("unexpected config fields in /status: %+v", cfgMap)
 	}
+
+	// 6. GET /traffic 分项计数与轻量响应
+	tracker.AddProxyUp(120)
+	tracker.AddProxyDown(2048)
+	tracker.AddDirectUp(30)
+	tracker.AddDirectDown(512)
+	resp, err = http.Get(base + "/traffic")
+	if err != nil {
+		t.Fatalf("GET /traffic: %v", err)
+	}
+	var trResp map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&trResp)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /traffic status=%d", resp.StatusCode)
+	}
+	trMap, _ := trResp["traffic"].(map[string]any)
+	if int(trMap["proxy_up_bytes"].(float64)) != 120 ||
+		int(trMap["proxy_down_bytes"].(float64)) != 2048 ||
+		int(trMap["direct_up_bytes"].(float64)) != 30 ||
+		int(trMap["direct_down_bytes"].(float64)) != 512 ||
+		int(trMap["up_bytes"].(float64)) != 150 ||
+		int(trMap["down_bytes"].(float64)) != 2560 {
+		t.Fatalf("unexpected /traffic payload: %+v", trMap)
+	}
 }

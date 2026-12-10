@@ -679,6 +679,46 @@ class SkinInterface(_BaseInterface):
             )
         )
 
+        # ── 实时流量显示 ──
+        g_traffic = self.addGroup("实时流量显示")
+
+        self.cmbTrafficMode = ComboBox(self.scrollWidget)
+        self.cmbTrafficMode.setMinimumWidth(160)
+        for m_id, m_label in (
+            ("always", "常驻网速胶囊"),
+            ("hover", "仅悬停浮卡"),
+            ("off", "关闭"),
+        ):
+            self.cmbTrafficMode.addItem(m_label, userData=m_id)
+        try:
+            self.cmbTrafficMode.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbTrafficMode.currentIndexChanged.connect(self.applyTrafficMode)
+        g_traffic.addSettingCard(
+            make_setting_card(
+                FIF.SPEED_HIGH,
+                "实时网速显示模式",
+                "在悬浮球旁实时显示本机上下行速率；开启 WebVPN 代理插件时自动额外展示代理流量",
+                self.cmbTrafficMode,
+                parent=g_traffic,
+            )
+        )
+
+        self.switchTrafficDirect = SwitchButton(self.scrollWidget)
+        self.switchTrafficDirect.setOnText("开")
+        self.switchTrafficDirect.setOffText("关")
+        self.switchTrafficDirect.checkedChanged.connect(self.toggleTrafficDirect)
+        g_traffic.addSettingCard(
+            make_setting_card(
+                FIF.GLOBE,
+                "代理浮卡默认展开直连透传",
+                "悬停详细浮卡中除 WebVPN 代理转发流量外，默认一并展开显示代理内核的直连透传流量",
+                self.switchTrafficDirect,
+                parent=g_traffic,
+            )
+        )
+
         self._load_config()
         self.cmbSkin.currentIndexChanged.connect(self.applySkin)
         self.addFooterSpacer()
@@ -698,6 +738,8 @@ class SkinInterface(_BaseInterface):
         self.cmbSkin.blockSignals(True)
         self.switchEdgeSnap.blockSignals(True)
         self.switchEdgeAutoHide.blockSignals(True)
+        self.cmbTrafficMode.blockSignals(True)
+        self.switchTrafficDirect.blockSignals(True)
         try:
             self.cmbSkin.clear()
             selected_idx = 0
@@ -719,10 +761,21 @@ class SkinInterface(_BaseInterface):
             hide_on = str(hide_raw).lower() == "true" or hide_raw is True
             self.switchEdgeAutoHide.setChecked(hide_on)
             self.switchEdgeAutoHide.setEnabled(snap_on)
+
+            tr_mode = str(self.mainCfg.get("ui", "traffic_display", "always") or "always").strip().lower()
+            tr_idx = self.cmbTrafficMode.findData(tr_mode)
+            self.cmbTrafficMode.setCurrentIndex(tr_idx if tr_idx >= 0 else 0)
+
+            direct_raw = self.mainCfg.get("ui", "traffic_show_direct", False)
+            direct_on = str(direct_raw).lower() == "true" or direct_raw is True
+            self.switchTrafficDirect.setChecked(direct_on)
+            self.switchTrafficDirect.setEnabled(tr_mode != "off")
         finally:
             self.cmbSkin.blockSignals(False)
             self.switchEdgeSnap.blockSignals(False)
             self.switchEdgeAutoHide.blockSignals(False)
+            self.cmbTrafficMode.blockSignals(False)
+            self.switchTrafficDirect.blockSignals(False)
 
     def reloadSkins(self):
         self._load_config()
@@ -774,6 +827,29 @@ class SkinInterface(_BaseInterface):
             InfoBar.success(title="已开启", content="吸边后鼠标移开将自动收缩为条状，悬停展开", duration=1500, parent=self)
         else:
             InfoBar.info(title="已关闭", content="贴边后将保持完整显示", duration=1500, parent=self)
+
+    def applyTrafficMode(self, *_):
+        mode = self.cmbTrafficMode.currentData() or "always"
+        self.mainCfg.write("ui", "traffic_display", mode)
+        self.switchTrafficDirect.setEnabled(mode != "off")
+        if self._host is not None and hasattr(self._host, "set_traffic_display_mode"):
+            try:
+                self._host.set_traffic_display_mode(mode, persist=False)
+            except Exception:
+                logger.exception("即时更新实时流量显示模式失败")
+        InfoBar.success(title="已应用", content=f"实时流量显示: {self.cmbTrafficMode.currentText()}", duration=1200, parent=self)
+
+    def toggleTrafficDirect(self, checked: bool):
+        self.mainCfg.write("ui", "traffic_show_direct", checked)
+        if self._host is not None and hasattr(self._host, "set_traffic_show_direct"):
+            try:
+                self._host.set_traffic_show_direct(checked, persist=False)
+            except Exception:
+                logger.exception("即时更新直连透传展开设置失败")
+        if checked:
+            InfoBar.success(title="已开启", content="代理浮卡将默认展开直连透传流量", duration=1500, parent=self)
+        else:
+            InfoBar.info(title="已关闭", content="代理浮卡默认折叠直连透传明细", duration=1500, parent=self)
 
 
 class WebVpnInterface(_BaseInterface):

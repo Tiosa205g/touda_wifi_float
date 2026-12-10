@@ -823,7 +823,12 @@ func (m *Manager) passthroughTUNDirect(clientConn net.Conn, targetHost string, d
 		return
 	}
 	m.emitLog("DIRECT", "info", "TUN TCP %s:%d (%s)", targetHost, dstPort, reason)
-	pipeBidirectional(clientConn, upConn, m.tracker)
+	var onUp, onDown func(int64)
+	if m.tracker != nil {
+		onUp = m.tracker.AddDirectUp
+		onDown = m.tracker.AddDirectDown
+	}
+	pipeBidirectional(clientConn, upConn, onUp, onDown)
 }
 
 func (m *Manager) handleTCPDNS(clientConn net.Conn) {
@@ -948,18 +953,15 @@ var tunCopyBufPool = sync.Pool{
 	},
 }
 
-func pipeBidirectional(client, upstream net.Conn, tracker *traffic.Tracker) {
+func pipeBidirectional(client, upstream net.Conn, onUp, onDown func(int64)) {
 	const halfCloseGrace = 15 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		bp := tunCopyBufPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(upstream, client, *bp)
+		_, _ = traffic.CopyWithCount(upstream, client, *bp, onUp)
 		tunCopyBufPool.Put(bp)
-		if tracker != nil {
-			tracker.AddUp(n)
-		}
 		if tc, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
@@ -968,11 +970,8 @@ func pipeBidirectional(client, upstream net.Conn, tracker *traffic.Tracker) {
 	go func() {
 		defer wg.Done()
 		bp := tunCopyBufPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(client, upstream, *bp)
+		_, _ = traffic.CopyWithCount(client, upstream, *bp, onDown)
 		tunCopyBufPool.Put(bp)
-		if tracker != nil {
-			tracker.AddDown(n)
-		}
 		if tc, ok := client.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}

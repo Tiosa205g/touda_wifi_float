@@ -44,6 +44,9 @@ class PluginSpec:
     @hook
     def on_exit(self):
         """程序退出时调用"""
+    @hook
+    def get_traffic_stats(self) -> dict | None:
+        """可选：向主程序提供插件实时流量统计快照（需支持在后台采集线程安全调用）"""
 
 
 # ── 插件发现 ──
@@ -289,6 +292,7 @@ class Manager:
             self._errors.pop(pid, None)
             self._persist_disabled_ids()
             self._notify_menus_changed()
+            self._notify_plugins_changed()
             return True, ''
         # 禁用
         if running is None:
@@ -318,6 +322,7 @@ class Manager:
         }
         self._persist_disabled_ids()
         self._notify_menus_changed()
+        self._notify_plugins_changed()
         return True, ''
 
     def open_plg_setting_by_id(self, pid: str) -> tuple:
@@ -344,6 +349,25 @@ class Manager:
                 fn(force=True)
             except Exception:
                 logger.exception('刷新右键菜单失败')
+
+    def _notify_plugins_changed(self):
+        """启用/禁用后通知宿主刷新插件联动状态（如实时流量监控）"""
+        parent = getattr(self.api, 'parent', None)
+        fn = getattr(parent, 'on_plugins_changed', None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                logger.exception('通知插件状态变更失败')
+
+    def get_traffic_providers(self) -> list[tuple[str, object]]:
+        """返回当前已启用且支持 get_traffic_stats 的插件快照（线程安全拷贝）"""
+        providers: list[tuple[str, object]] = []
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'get_traffic_stats'):
+                providers.append((plg.get('name') or plg.get('id') or 'plugin', obj))
+        return providers
 
     def shutdown(self):
         """程序退出时调用所有插件的 on_exit 钩子，释放插件持有的资源"""

@@ -18,7 +18,9 @@ from ui.skins import list_skins, reload_custom_skins, reload_custom_skins_if_cha
 from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
 from src.logging_config import logger
+from src.traffic_monitor import TrafficMonitor, TrafficSnapshot
 from ui.components.frameless_dialog import FramelessDialog, show_toast
+from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
 
 
 def _cfg_dir() -> str:
@@ -35,6 +37,14 @@ def _decode_b64(raw) -> str:
     except Exception:
         logger.warning("Base64 解码失败，已回退为空字符串")
         return ""
+
+
+_TRAFFIC_MODES = ("always", "hover", "off")
+
+
+def _normalize_traffic_mode(val) -> str:
+    v = str(val or "always").strip().lower()
+    return v if v in _TRAFFIC_MODES else "always"
 
 
 def _parse_bool(val, default: bool = False) -> bool:
@@ -531,6 +541,41 @@ class FloatBall(QWidget):
         self.ui.waterBall.set_skin(skin_id)
         self._edge_snap_enabled = _parse_bool(self.main_cfg.get("ui", "edge_snap", True), True)
         self._edge_auto_hide = _parse_bool(self.main_cfg.get("ui", "edge_auto_hide", True), True)
+        self._traffic_display_mode = _normalize_traffic_mode(
+            self.main_cfg.get("ui", "traffic_display", "always")
+        )
+        self._traffic_show_direct = _parse_bool(
+            self.main_cfg.get("ui", "traffic_show_direct", False), False
+        )
+        self._last_wifi_tip = "Touda WiFi · 正在初始化\n左键拖拽 | 双击刷新状态 | 右键菜单"
+        self.traffic_monitor: Optional[TrafficMonitor] = None
+        self._last_traffic_snapshot: Optional[TrafficSnapshot] = None
+
+        self._traffic_capsule = TrafficCapsule(parent=None)
+        self._traffic_capsule.set_skin_id(self.ui.waterBall.get_skin_id())
+        self._traffic_capsule.hoveredChanged.connect(self._on_traffic_widget_hover)
+        self._traffic_capsule.clicked.connect(self._toggle_traffic_popover)
+        self._traffic_capsule.contextMenuRequested.connect(self._open_menu_at_global)
+
+        self._traffic_popover = TrafficPopover(show_direct=self._traffic_show_direct, parent=None)
+        self._traffic_popover.set_skin_id(self.ui.waterBall.get_skin_id())
+        self._traffic_popover.hoveredChanged.connect(self._on_traffic_widget_hover)
+        self._traffic_popover.resetRequested.connect(self._on_traffic_reset_requested)
+        self._traffic_popover.directToggled.connect(
+            lambda checked: self.set_traffic_show_direct(checked, persist=True)
+        )
+
+        self._popover_show_timer = QTimer(self)
+        self._popover_show_timer.setSingleShot(True)
+        self._popover_show_timer.setInterval(220)
+        self._popover_show_timer.timeout.connect(self._show_traffic_popover)
+
+        self._popover_hide_timer = QTimer(self)
+        self._popover_hide_timer.setSingleShot(True)
+        self._popover_hide_timer.setInterval(280)
+        self._popover_hide_timer.timeout.connect(self._maybe_hide_traffic_popover)
+
+        self._sync_waterball_tooltip()
 
         # 屏幕吸边与自动隐藏状态
         self._docked_edge: Optional[str] = None
@@ -638,9 +683,18 @@ class FloatBall(QWidget):
     def set_skin(self, skin_id: str, *, persist: bool = True):
         """切换悬浮球皮肤并可选持久化到 main.toml"""
         self.ui.waterBall.set_skin(skin_id)
+        actual_skin = self.ui.waterBall.get_skin_id()
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None and hasattr(cap, "set_skin_id"):
+            cap.set_skin_id(actual_skin)
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None and hasattr(pop, "set_skin_id"):
+            pop.set_skin_id(actual_skin)
+        if cap is not None and cap.isVisible():
+            self._sync_traffic_capsule_geometry()
         if persist:
             try:
-                self.main_cfg.write("ui", "skin", self.ui.waterBall.get_skin_id())
+                self.main_cfg.write("ui", "skin", actual_skin)
             except Exception:
                 logger.exception("保存皮肤配置失败")
 
@@ -691,6 +745,290 @@ class FloatBall(QWidget):
 
     def is_edge_auto_hide_enabled(self) -> bool:
         return self._edge_auto_hide
+
+    # ── 实时流量监控与浮窗联动 ──
+    def attach_plugin_manager(self, pm):
+        """绑定插件管理器并启动后台实时流量采集。"""
+        if self.traffic_monitor is None:
+            self.traffic_monitor = TrafficMonitor(pm, interval_sec=1.0, parent=self)
+            self.traffic_monitor.traffic_updated.connect(
+                self.on_traffic_update, Qt.QueuedConnection
+            )
+            self.traffic_monitor.set_enabled(self._traffic_display_mode != "off")
+            self.traffic_monitor.start()
+        else:
+            self.traffic_monitor.set_plugin_manager(pm)
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "set_traffic_enabled"):
+            tray.set_traffic_enabled(self._traffic_display_mode != "off")
+
+    def stop_traffic_monitor(self):
+        """退出时停止流量采集线程并关闭胶囊与详细浮卡。"""
+        for attr in ("_popover_show_timer", "_popover_hide_timer"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except Exception:
+                    pass
+        mon = getattr(self, "traffic_monitor", None)
+        if mon is not None:
+            try:
+                mon.stop()
+            except Exception:
+                pass
+        for attr in ("_traffic_popover", "_traffic_capsule"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.hide()
+                    w.close()
+                except Exception:
+                    pass
+
+    def on_plugins_changed(self):
+        """插件启用/禁用后立刻刷新流量监控快照，实时显隐代理流量区。"""
+        mon = getattr(self, "traffic_monitor", None)
+        if mon is not None:
+            mon.refresh_now()
+
+    def get_traffic_display_mode(self) -> str:
+        return getattr(self, "_traffic_display_mode", "always")
+
+    def set_traffic_display_mode(self, mode: str, *, persist: bool = True):
+        """切换实时流量显示模式：always / hover / off。"""
+        norm = _normalize_traffic_mode(mode)
+        self._traffic_display_mode = norm
+        if persist:
+            try:
+                self.main_cfg.write("ui", "traffic_display", norm)
+            except Exception:
+                logger.exception("保存实时流量显示模式失败")
+        mon = getattr(self, "traffic_monitor", None)
+        if mon is not None:
+            mon.set_enabled(norm != "off")
+            if norm != "off":
+                mon.refresh_now()
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "set_traffic_enabled"):
+            tray.set_traffic_enabled(norm != "off")
+        if norm == "off":
+            self._hide_traffic_popover()
+        self._sync_waterball_tooltip()
+        self._sync_traffic_capsule_visibility()
+        self._sync_traffic_capsule_geometry()
+
+    def get_traffic_show_direct(self) -> bool:
+        return bool(getattr(self, "_traffic_show_direct", False))
+
+    def set_traffic_show_direct(self, show: bool, *, persist: bool = True):
+        flag = bool(show)
+        self._traffic_show_direct = flag
+        if persist:
+            try:
+                self.main_cfg.write("ui", "traffic_show_direct", flag)
+            except Exception:
+                logger.exception("保存直连透传展开状态失败")
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None:
+            pop.set_show_direct(flag)
+            if pop.isVisible():
+                self._position_traffic_popover()
+
+    def _sync_waterball_tooltip(self):
+        wb = getattr(getattr(self, "ui", None), "waterBall", None)
+        if wb is None:
+            return
+        if self.get_traffic_display_mode() == "off":
+            wb.setToolTip(getattr(self, "_last_wifi_tip", ""))
+        else:
+            wb.setToolTip("")
+
+    @Slot(object)
+    def on_traffic_update(self, snapshot: TrafficSnapshot):
+        """主线程槽：分发实时流量快照至胶囊、详细浮卡与托盘卡片。"""
+        self._last_traffic_snapshot = snapshot
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None:
+            resized = cap.update_snapshot(snapshot)
+            if resized and cap.isVisible():
+                self._sync_traffic_capsule_geometry()
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None and pop.isVisible():
+            pop.update_snapshot(snapshot)
+            self._position_traffic_popover()
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "on_traffic_update"):
+            tray.on_traffic_update(snapshot)
+
+    def _on_traffic_reset_requested(self):
+        mon = getattr(self, "traffic_monitor", None)
+        if mon is not None:
+            mon.reset_session()
+
+    def _on_traffic_widget_hover(self, hovered: bool):
+        if hovered:
+            self._hide_timer.stop()
+            t_hide = getattr(self, "_popover_hide_timer", None)
+            if t_hide is not None:
+                t_hide.stop()
+            if (
+                self.get_traffic_display_mode() != "off"
+                and not self.__is_dragging
+                and not self._is_menu_open()
+                and not self._is_tucked
+            ):
+                pop = getattr(self, "_traffic_popover", None)
+                t_show = getattr(self, "_popover_show_timer", None)
+                if pop is not None and not pop.isVisible() and t_show is not None:
+                    t_show.start()
+        else:
+            t_show = getattr(self, "_popover_show_timer", None)
+            if t_show is not None:
+                t_show.stop()
+            t_hide = getattr(self, "_popover_hide_timer", None)
+            if t_hide is not None:
+                t_hide.start()
+
+    def _compute_capsule_pos(self, ball_pos: QPoint, capsule_size: QSize, screen_geo: QRect) -> QPoint:
+        """按视觉边缘计算网速胶囊坐标（紧贴球体下沿 1px，贴底时自动翻转至球体上方）。"""
+        bsize = self._ball_size
+        margin = self._visual_margin()
+        cap = getattr(self, "_traffic_capsule", None)
+        pad = cap.shadow_pad() if (cap is not None and hasattr(cap, "shadow_pad")) else 6
+
+        cx = ball_pos.x() + bsize // 2
+        x = cx - capsule_size.width() // 2
+        min_x = screen_geo.left() + 2 - pad
+        max_x = screen_geo.right() - capsule_size.width() + pad - 1
+        x = max(min_x, min(x, max_x))
+
+        # 视觉上沿 = y + pad，紧贴球体视觉下沿 + 1px（奶蛙精灵图下沿较深，收窄留白避免遮挡脚底与悬停余量胶囊）
+        wb = getattr(getattr(self, "ui", None), "waterBall", None)
+        skin_id = wb.get_skin_id() if (wb is not None and hasattr(wb, "get_skin_id")) else "crystal"
+        top_inset = 3 if skin_id == "naiwa" else margin
+        bottom_inset = 2 if skin_id == "naiwa" else margin
+
+        y_below = ball_pos.y() + bsize - bottom_inset + 1 - pad
+        # 翻转至上方时：视觉下沿 = y + h - pad，紧贴球体视觉上沿 - 1px
+        y_above = ball_pos.y() + top_inset - capsule_size.height() + pad - 1
+        vis_bottom_limit = screen_geo.bottom() - 2
+        vis_top_limit = screen_geo.top() + 2
+
+        if y_below + capsule_size.height() - pad <= vis_bottom_limit:
+            y = y_below
+        elif y_above + pad >= vis_top_limit:
+            y = y_above
+        else:
+            y = max(vis_top_limit - pad, min(y_below, vis_bottom_limit - capsule_size.height() + pad))
+        return QPoint(x, y)
+
+    def _compute_popover_pos(self, ball_pos: QPoint, popover_size: QSize, screen_geo: QRect) -> QPoint:
+        """计算详细流量浮卡位置（根据球体在当前屏幕左右半区自动选择弹出侧并四边钳制）。"""
+        bsize = self._ball_size
+        margin = self._visual_margin()
+        gap = 8
+        ball_cx = ball_pos.x() + bsize // 2
+        screen_cx = screen_geo.left() + screen_geo.width() // 2
+        if ball_cx <= screen_cx:
+            x = ball_pos.x() + bsize - margin + gap
+            if x + popover_size.width() > screen_geo.right() - 4:
+                x = ball_pos.x() + margin - popover_size.width() - gap
+        else:
+            x = ball_pos.x() + margin - popover_size.width() - gap
+            if x < screen_geo.left() + 4:
+                x = ball_pos.x() + bsize - margin + gap
+        x = max(screen_geo.left() + 4, min(x, screen_geo.right() - popover_size.width() - 3))
+
+        y = ball_pos.y() + (bsize - popover_size.height()) // 2
+        y = max(screen_geo.top() + 4, min(y, screen_geo.bottom() - popover_size.height() - 3))
+        return QPoint(x, y)
+
+    def _sync_traffic_capsule_geometry(self):
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is None:
+            return
+        scr = self._screen_for_pos(self.pos())
+        if scr is None:
+            return
+        target = self._compute_capsule_pos(self.pos(), cap.size(), scr.availableGeometry())
+        if cap.pos() != target:
+            cap.move(target)
+
+    def _sync_traffic_capsule_visibility(self):
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is None:
+            return
+        should_show = (
+            self.get_traffic_display_mode() == "always"
+            and self.isVisible()
+            and not self._is_tucked
+            and self.ui.waterBall.get_dock_morph() < 0.05
+        )
+        if should_show:
+            self._sync_traffic_capsule_geometry()
+            if not cap.isVisible():
+                cap.show()
+        elif cap.isVisible():
+            cap.hide()
+
+    def _position_traffic_popover(self):
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is None:
+            return
+        scr = self._screen_for_pos(self.pos())
+        if scr is None:
+            return
+        pop.adjustSize()
+        target = self._compute_popover_pos(self.pos(), pop.size(), scr.availableGeometry())
+        if pop.pos() != target:
+            pop.move(target)
+
+    def _show_traffic_popover(self):
+        pop = getattr(self, "_traffic_popover", None)
+        if (
+            pop is None
+            or self.get_traffic_display_mode() == "off"
+            or not self.isVisible()
+            or self._is_tucked
+            or self.__is_dragging
+            or self._is_menu_open()
+        ):
+            return
+        snap = getattr(self, "_last_traffic_snapshot", None)
+        if snap is not None:
+            pop.update_snapshot(snap)
+        self._position_traffic_popover()
+        if not pop.isVisible():
+            pop.show()
+        pop.raise_()
+
+    def _hide_traffic_popover(self):
+        for attr in ("_popover_show_timer", "_popover_hide_timer"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                t.stop()
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None and pop.isVisible():
+            pop.hide()
+
+    def _maybe_hide_traffic_popover(self):
+        if self._is_cursor_inside():
+            return
+        self._hide_traffic_popover()
+        self._on_menu_closed()
+
+    def _toggle_traffic_popover(self):
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is None or self.get_traffic_display_mode() == "off":
+            return
+        if pop.isVisible():
+            self._hide_traffic_popover()
+        else:
+            self._show_traffic_popover()
+
+    def _open_menu_at_global(self, global_pos: QPoint):
+        self.waterBall_menu(self.mapFromGlobal(global_pos))
 
     def get_save_position(self) -> tuple[int, int]:
         """返回用于持久化保存的坐标（若当前贴边隐藏，则返回展开后的逻辑坐标）"""
@@ -968,7 +1306,18 @@ class FloatBall(QWidget):
             self._on_snap_finished()
 
     def _is_cursor_inside(self) -> bool:
-        return self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos())
+        pt = QCursor.pos()
+        if self.frameGeometry().adjusted(-4, -4, 4, 4).contains(pt):
+            return True
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None and cap.isVisible():
+            if cap.frameGeometry().adjusted(-4, -6, 4, 4).contains(pt):
+                return True
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None and pop.isVisible():
+            if pop.frameGeometry().adjusted(-8, -6, 8, 6).contains(pt):
+                return True
+        return False
 
     def _tuck_to_edge(self):
         if (
@@ -985,6 +1334,10 @@ class FloatBall(QWidget):
         self._hide_timer.stop()
         self._dock_watch_timer.stop()
         self._snap_anim.stop()
+        self._hide_traffic_popover()
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None and cap.isVisible():
+            cap.hide()
         self._set_expanded_geometry(self._logical_pos)
         self._is_tucked = True
         self.ui.waterBall.set_dock_state(self._docked_edge, True)
@@ -1005,6 +1358,8 @@ class FloatBall(QWidget):
             self.setFixedSize(compact.size())
             self.move(compact.topLeft())
             logger.info(f"悬浮球已贴边隐藏为条状: edge={self._docked_edge}, rect=({compact.x()}, {compact.y()}, {compact.width()}, {compact.height()})")
+        elif not self._is_tucked and self.ui.waterBall.get_dock_morph() <= 0.01:
+            self._sync_traffic_capsule_visibility()
 
     def _reveal_from_edge(self, animate: bool = True):
         self._hide_timer.stop()
@@ -1026,19 +1381,44 @@ class FloatBall(QWidget):
             self._morph_anim.start()
         else:
             self.ui.waterBall.set_dock_morph(0.0)
+            self._sync_traffic_capsule_visibility()
         self._sync_dock_watch()
 
     # ── 悬停与拖拽支持（支持多显示器及屏幕吸边） ──
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._sync_traffic_capsule_geometry()
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None and pop.isVisible():
+            self._position_traffic_popover()
+
     def enterEvent(self, event):
         self._hide_timer.stop()
+        t_hide = getattr(self, "_popover_hide_timer", None)
+        if t_hide is not None:
+            t_hide.stop()
         self.ui.waterBall.set_hovered(True)
         if self._is_tucked:
             self._reveal_from_edge(animate=True)
+        if (
+            self.get_traffic_display_mode() != "off"
+            and not self.__is_dragging
+            and not self._is_menu_open()
+        ):
+            t_show = getattr(self, "_popover_show_timer", None)
+            if t_show is not None:
+                t_show.start()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self.ui.waterBall.set_hovered(False)
         self.ui.waterBall.set_pressed(False)
+        t_show = getattr(self, "_popover_show_timer", None)
+        if t_show is not None:
+            t_show.stop()
+        t_hide = getattr(self, "_popover_hide_timer", None)
+        if t_hide is not None:
+            t_hide.start()
         if (
             not self._is_tucked
             and self._edge_snap_enabled
@@ -1046,6 +1426,7 @@ class FloatBall(QWidget):
             and self._docked_edge
             and not self.__is_dragging
             and not self._is_menu_open()
+            and not self._is_cursor_inside()
         ):
             self._hide_timer.start(self._HIDE_DELAY_MS)
         super().leaveEvent(event)
@@ -1053,6 +1434,7 @@ class FloatBall(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._hide_timer.stop()
+            self._hide_traffic_popover()
             self._snap_anim.stop()
             self._reveal_from_edge(animate=False)
             self.__is_dragging = True
@@ -1096,6 +1478,10 @@ class FloatBall(QWidget):
         """窗口隐藏时暂停波浪动画，减少 GPU/CPU 占用（定时器保持运行，保证网络认证状态）"""
         self._hide_timer.stop()
         self._dock_watch_timer.stop()
+        self._hide_traffic_popover()
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None and cap.isVisible():
+            cap.hide()
         self.ui.waterBall.pause_animation()
         super().hideEvent(event)
 
@@ -1116,18 +1502,32 @@ class FloatBall(QWidget):
             total = float(getattr(state, "total", 0.0) or 0.0)
             name = getattr(state, "name", "") or ""
             self.ui.waterBall.set_wifi_state(st, used, total)
+            cap = getattr(self, "_traffic_capsule", None)
+            if cap is not None and hasattr(cap, "set_wifi_status"):
+                pct_val = ((total - used) * 100.0 / total) if total > 0 else 100.0
+                cap.set_wifi_status(pct_val, st)
 
             if st == "未登录":
                 tip = "Touda WiFi · 未登录\n左键拖拽 | 双击刷新状态 | 右键菜单"
+                summary = "校园网 · 未登录（双击悬浮球刷新）"
             elif st == "无限流":
                 tip = "Touda WiFi · 无限流模式\n左键拖拽 | 双击刷新状态 | 右键菜单"
+                summary = "校园网 · 无限流模式"
             else:
                 rem = format_remaining_quota(used, total)
                 pct = ((total - used) * 100.0 / total) if total > 0 else 100.0
                 user_part = f" ({name})" if name and name != "<UNK>" else ""
                 quota_part = f"\n已用 {used:.1f} / {total:.1f} MiB ({rem}, {pct:.0f}%)" if total > 0 else ""
                 tip = f"Touda WiFi · 在线{user_part}{quota_part}\n左键拖拽 | 双击刷新状态 | 右键菜单"
-            self.ui.waterBall.setToolTip(tip)
+                summary = (
+                    f"校园网{user_part} · {rem} ({pct:.0f}%)"
+                    if total > 0 else f"校园网 · 在线{user_part}"
+                )
+            self._last_wifi_tip = tip
+            self._sync_waterball_tooltip()
+            pop = getattr(self, "_traffic_popover", None)
+            if pop is not None:
+                pop.set_wifi_summary(summary)
         except Exception:
             logger.exception("更新悬浮球状态失败")
 
@@ -1137,9 +1537,11 @@ class FloatBall(QWidget):
         以 FloatBall（主线程 QObject）为接收者连接 wifi.flux_update，
         后台线程发射时 Qt 自动走队列连接，保证在主线程操作 UI。
         """
-        self.ui.waterBall.set_progress(
-            ((total - used) * 100 / total) if total != 0 else 100
-        )
+        pct_val = ((total - used) * 100 / total) if total != 0 else 100
+        self.ui.waterBall.set_progress(pct_val)
+        cap = getattr(self, "_traffic_capsule", None)
+        if cap is not None and hasattr(cap, "set_wifi_status"):
+            cap.set_wifi_status(pct_val, getattr(self.ui.waterBall, "_wifi_state", "已登录"))
 
     def showEvent(self, event):
         """窗口显示时恢复波浪动画，并弹出缓存的更新提示（静默启动场景）"""
@@ -1162,6 +1564,7 @@ class FloatBall(QWidget):
             dlg.exec()
 
         super().showEvent(event)
+        self._sync_traffic_capsule_visibility()
         self._sync_dock_watch()
         if (
             self._edge_snap_enabled
@@ -1175,6 +1578,7 @@ class FloatBall(QWidget):
         """右键菜单：菜单框架缓存复用（防内存增长），账号/链接/插件/外观区每次打开时刷新"""
         global_pos = self.mapToGlobal(pos)
         self._hide_timer.stop()
+        self._hide_traffic_popover()
         self._reveal_from_edge(animate=False)
         if self._cached_menu is None:
             self._cached_menu = self._build_menu()
@@ -1306,11 +1710,12 @@ class FloatBall(QWidget):
                 except Exception:
                     plugins.append((plg.get("name", "?"), "ERROR"))
 
-            # 外观与吸边区：当前皮肤 + 可用皮肤列表 + 吸边设置
+            # 外观与吸边区：当前皮肤 + 可用皮肤列表 + 吸边设置 + 实时流量显示模式
             appearance = (
                 self.get_skin_id(),
                 self._edge_snap_enabled,
                 self._edge_auto_hide,
+                self.get_traffic_display_mode(),
                 tuple(s.metadata.id for s in list_skins()),
             )
 
@@ -1387,6 +1792,23 @@ class FloatBall(QWidget):
         )
         auto_hide_act.setEnabled(self._edge_snap_enabled)
         menu.addAction(auto_hide_act)
+        menu.addSeparator()
+
+        traffic_sub = MyRoundMenu("实时流量显示", parent=menu)
+        cur_mode = self.get_traffic_display_mode()
+        for mode_id, mode_label in (
+            ("always", "常驻网速胶囊"),
+            ("hover", "仅悬停浮卡"),
+            ("off", "关闭"),
+        ):
+            t_prefix = "✓ " if mode_id == cur_mode else "   "
+            traffic_sub.addAction(
+                Action(
+                    text=f"{t_prefix}{mode_label}",
+                    triggered=lambda _checked=False, m=mode_id: self.set_traffic_display_mode(m, persist=True),
+                )
+            )
+        menu.addMenu(traffic_sub)
 
     def _repopulate_account_menu(self):
         """重建账号子菜单（读取全部 account_*.toml 并标注当前激活账号）"""

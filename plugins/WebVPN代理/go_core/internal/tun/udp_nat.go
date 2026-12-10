@@ -50,7 +50,7 @@ func (m *Manager) handleDirectUDPSession(clientConn net.Conn, targetHost string,
 			_ = clientConn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
 			n, err := clientConn.Read(buf)
 			if n > 0 {
-				m.tracker.AddUp(int64(n))
+				m.tracker.AddDirectUp(int64(n))
 				if _, werr := upConn.Write(buf[:n]); werr != nil {
 					break
 				}
@@ -68,7 +68,7 @@ func (m *Manager) handleDirectUDPSession(clientConn net.Conn, targetHost string,
 			_ = upConn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
 			n, err := upConn.Read(buf)
 			if n > 0 {
-				m.tracker.AddDown(int64(n))
+				m.tracker.AddDirectDown(int64(n))
 				if _, werr := clientConn.Write(buf[:n]); werr != nil {
 					break
 				}

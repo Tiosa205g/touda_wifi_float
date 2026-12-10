@@ -38,15 +38,44 @@ class Tray(QSystemTrayIcon):
         logger.info('托盘创建完毕')
         self._settings_win = None
         self._cleaned_up = False
+        self._last_traffic = None
+        self._traffic_enabled = True
+
+    def _sync_profile_card_size(self):
+        """当 ProfileCard 高度变化时同步 SystemTrayMenu 列表项的 sizeHint，避免裁切或留白。"""
+        try:
+            item = self.menu.view.item(0)
+            if item is not None:
+                item.setSizeHint(self.profile.size())
+            self.menu.adjustSize()
+        except Exception:
+            pass
+
+    def set_traffic_enabled(self, enabled: bool):
+        self._traffic_enabled = bool(enabled)
+        if self.menu.isVisible():
+            if self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled):
+                self._sync_profile_card_size()
+
+    def on_traffic_update(self, snapshot):
+        self._last_traffic = snapshot
+        if self.menu.isVisible():
+            if self.profile.onUpdateTraffic(snapshot, enabled=self._traffic_enabled):
+                self._sync_profile_card_size()
 
     def onMenuShow(self):
         self.menu.setFocus()
         self.profile.refresh_theme()
         parent = self.parent()
         if parent is not None:
+            mode_fn = getattr(parent, "get_traffic_display_mode", None)
+            if callable(mode_fn):
+                self._traffic_enabled = mode_fn() != "off"
             hidden = parent.isHidden()
             self.actToggleBall.setText("显示悬浮球" if hidden else "隐藏悬浮球")
             self.actToggleBall.setIcon(FIF.VIEW.icon() if hidden else FIF.HIDE.icon())
+        if self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled):
+            self._sync_profile_card_size()
 
     def _toggle_ball_visibility(self):
         parent = self.parent()
@@ -132,6 +161,10 @@ class Tray(QSystemTrayIcon):
                     ui_updates["edge_snap"] = parent.is_edge_snap_enabled()
                 if hasattr(parent, 'is_edge_auto_hide_enabled'):
                     ui_updates["edge_auto_hide"] = parent.is_edge_auto_hide_enabled()
+                if hasattr(parent, 'get_traffic_display_mode'):
+                    ui_updates["traffic_display"] = parent.get_traffic_display_mode()
+                if hasattr(parent, 'get_traffic_show_direct'):
+                    ui_updates["traffic_show_direct"] = parent.get_traffic_show_direct()
                 if ui_updates:
                     updates["ui"] = ui_updates
                 mainc.write_many(updates, reload_first=False)
@@ -149,6 +182,13 @@ class Tray(QSystemTrayIcon):
                     parent.ui.waterBall.stop_animation()
             except Exception:
                 pass
+
+            # 必须在卸载插件前停止流量监控线程与浮窗，防止采集线程与插件清理竞争
+            try:
+                if hasattr(parent, 'stop_traffic_monitor'):
+                    parent.stop_traffic_monitor()
+            except Exception:
+                logger.exception("停止流量监控异常")
 
             # 通知所有插件释放资源
             if hasattr(parent, 'pm') and parent.pm is not None:
