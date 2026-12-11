@@ -2,7 +2,7 @@
 
 # 汕大校园网工具
 
-![Version](https://img.shields.io/badge/version-v1.4.8.3-blue)
+![Version](https://img.shields.io/badge/version-v1.4.8.4-blue)
 ![Python](https://img.shields.io/badge/python-3.12+-green)
 ![License](https://img.shields.io/badge/license-MIT-orange)
 ![Build](https://img.shields.io/github/actions/workflow/status/Tiosa205g/touda_wifi_float/build-release.yml?branch=main)
