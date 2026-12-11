@@ -1,11 +1,136 @@
+import ctypes
 import os
+import sys
 import weakref
+from PySide6.QtCore import QMargins, QPoint, QRect, Qt
+from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import QSystemTrayIcon
 from qfluentwidgets import Action, FluentIcon as FIF, SystemTrayMenu
 from src import config
 from ui.windows.settings_window import SettingsWindow
 from src.logging_config import logger
 from ui.components import ProfileCard
+
+
+class TrayMenu(SystemTrayMenu):
+    """系统托盘菜单：始终置顶并自动避让任务栏与屏幕四边，避免被任务栏遮挡。"""
+
+    def __init__(self, title: str = "", parent=None, tray_rect_provider=None):
+        super().__init__(title, parent=parent)
+        self._tray_rect_provider = tray_rect_provider
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def _target_screen(self):
+        geo = self.geometry()
+        scr = QGuiApplication.screenAt(geo.center())
+        if scr is None:
+            scr = QGuiApplication.screenAt(self.pos())
+        if scr is None:
+            scr = self.screen()
+        if scr is None:
+            scr = QGuiApplication.screenAt(QCursor.pos())
+        if scr is None:
+            scr = QGuiApplication.primaryScreen()
+        return scr
+
+    def _safe_screen_rect(self, screen=None) -> QRect:
+        """返回排除任务栏后的可用工作区；兼容任务栏自动隐藏场景。"""
+        scr = screen or self._target_screen()
+        if scr is None:
+            return QRect()
+        full = scr.geometry()
+        avail = QRect(scr.availableGeometry())
+
+        # 当系统任务栏开启“自动隐藏”时 availableGeometry 往往等于完整屏幕，
+        # 若托盘图标紧贴某条屏幕边缘，进一步避让该边缘的托盘/任务栏区域。
+        if callable(self._tray_rect_provider):
+            try:
+                tray_rect = self._tray_rect_provider()
+            except Exception:
+                tray_rect = QRect()
+            if (
+                isinstance(tray_rect, QRect)
+                and tray_rect.isValid()
+                and not tray_rect.isEmpty()
+                and full.intersects(tray_rect)
+            ):
+                if (
+                    avail.bottom() >= full.bottom() - 2
+                    and tray_rect.bottom() >= full.bottom() - 2
+                    and tray_rect.height() < full.height() // 3
+                ):
+                    avail.setBottom(min(avail.bottom(), tray_rect.top() - 1))
+                elif (
+                    avail.top() <= full.top() + 2
+                    and tray_rect.top() <= full.top() + 2
+                    and tray_rect.height() < full.height() // 3
+                ):
+                    avail.setTop(max(avail.top(), tray_rect.bottom() + 1))
+                elif (
+                    avail.right() >= full.right() - 2
+                    and tray_rect.right() >= full.right() - 2
+                    and tray_rect.width() < full.width() // 3
+                ):
+                    avail.setRight(min(avail.right(), tray_rect.left() - 1))
+                elif (
+                    avail.left() <= full.left() + 2
+                    and tray_rect.left() <= full.left() + 2
+                    and tray_rect.width() < full.width() // 3
+                ):
+                    avail.setLeft(max(avail.left(), tray_rect.right() + 1))
+        return avail
+
+    def clamp_to_available_screen(self, margin: int = 4, screen=None) -> QPoint:
+        """按菜单实际可见主体（扣除阴影外边距）将位置钳制在可用工作区内。"""
+        avail = self._safe_screen_rect(screen)
+        if not avail.isValid() or avail.isEmpty():
+            return self.pos()
+
+        if self.width() <= 0 or self.height() <= 0:
+            self.adjustSize()
+
+        lay = self.layout()
+        m = lay.contentsMargins() if lay is not None else QMargins(0, 0, 0, 0)
+        vis_w = max(1, self.width() - m.left() - m.right())
+        vis_h = max(1, self.height() - m.top() - m.bottom())
+
+        min_x = avail.left() + margin - m.left()
+        max_x = max(min_x, avail.right() - margin - vis_w - m.left() + 1)
+        min_y = avail.top() + margin - m.top()
+        max_y = max(min_y, avail.bottom() - margin - vis_h - m.top() + 1)
+
+        pos = self.pos()
+        target = QPoint(
+            max(min_x, min(pos.x(), max_x)),
+            max(min_y, min(pos.y(), max_y)),
+        )
+        if target != pos:
+            self.move(target)
+        return target
+
+    def _ensure_topmost(self):
+        self.raise_()
+        if sys.platform != "win32" or not self.testAttribute(Qt.WA_WState_Created):
+            return
+        try:
+            hwnd = int(self.winId())
+            if hwnd:
+                HWND_TOPMOST = -1
+                SWP_NOSIZE = 0x0001
+                SWP_NOMOVE = 0x0002
+                SWP_NOACTIVATE = 0x0010
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.clamp_to_available_screen()
+        self._ensure_topmost()
 
 
 class Tray(QSystemTrayIcon):
@@ -16,7 +141,7 @@ class Tray(QSystemTrayIcon):
         self.setToolTip('Touda WiFi')
 
         # 必须先创建 menu，因为 ProfileCard 需要以 menu 为 parent
-        self.menu = SystemTrayMenu("touda_wifi", parent=parent)
+        self.menu = TrayMenu("touda_wifi", parent=parent, tray_rect_provider=self.geometry)
         self.profile = ProfileCard("res/ico/favicon.ico", "未登录校园网", "暂未连接到校园网", version, parent=self.menu)
         self.menu.addWidget(self.profile, selectable=False)
         self.menu.aboutToShow.connect(self.onMenuShow)
@@ -46,7 +171,6 @@ class Tray(QSystemTrayIcon):
         try:
             was_visible = self.menu.isVisible()
             old_h = self.menu.height()
-            old_pos = self.menu.pos()
 
             item = self.menu.view.item(0)
             if item is not None:
@@ -64,14 +188,7 @@ class Tray(QSystemTrayIcon):
                 sb.setValue(0)
 
             if was_visible and self.menu.height() != old_h:
-                new_h = self.menu.height()
-                scr = self.menu.screen()
-                if scr is not None:
-                    geo = scr.geometry()
-                    # 若菜单已在显示且增高后向下越界，向上平移以保持完整显示
-                    if old_pos.y() + new_h > geo.bottom():
-                        new_y = max(geo.top() + 4, old_pos.y() + old_h - new_h)
-                        self.menu.move(old_pos.x(), new_y)
+                self.menu.clamp_to_available_screen()
         except Exception:
             pass
 

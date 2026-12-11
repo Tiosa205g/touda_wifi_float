@@ -1856,5 +1856,90 @@ def test_float_ball_capsule_only_traffic_mode(qapp):
             fb.ui.waterBall.stop_animation()
 
 
+def test_tray_menu_avoids_taskbar_and_stays_on_top(qapp):
+    """托盘右键菜单始终置顶并严格避让四边任务栏、自动隐藏任务栏及动态增高场景。"""
+    from PySide6.QtCore import QPoint, QRect, Qt
+    from PySide6.QtWidgets import QWidget
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from src.tray import Tray
+
+    class _FakeScreen:
+        def __init__(self, geo: QRect, avail: QRect):
+            self._geo = geo
+            self._avail = avail
+
+        def geometry(self) -> QRect:
+            return QRect(self._geo)
+
+        def availableGeometry(self) -> QRect:
+            return QRect(self._avail)
+
+    def _visible_rect(menu) -> QRect:
+        m = menu.layout().contentsMargins()
+        return QRect(
+            menu.pos().x() + m.left(),
+            menu.pos().y() + m.top(),
+            menu.width() - m.left() - m.right(),
+            menu.height() - m.top() - m.bottom(),
+        )
+
+    host = QWidget()
+    tray = Tray(parent=host, version="v1.4.8.3")
+    try:
+        # 1. 必须启用 WindowStaysOnTopHint，防止 Z 序落到任务栏或悬浮球下方
+        assert bool(tray.menu.windowFlags() & Qt.WindowStaysOnTopHint)
+
+        # 2. 底部任务栏场景（1920x1080，底部任务栏 48px）：菜单落在任务栏区域时应上移至工作区上方
+        bottom_bar_scr = _FakeScreen(QRect(0, 0, 1920, 1080), QRect(0, 0, 1920, 1032))
+        tray.menu._target_screen = lambda: bottom_bar_scr
+        tray.menu.move(1800, 900)
+        tray.menu.show()
+        qapp.processEvents()
+        vis = _visible_rect(tray.menu)
+        assert vis.bottom() <= 1031 - 4
+        assert vis.right() <= 1919 - 4
+
+        # 3. 菜单显示期间 ProfileCard 因代理开启而增高，仍应保持在任务栏上方
+        snap_proxy = TrafficSnapshot(
+            timestamp=2.0,
+            system=TrafficRate(up_bps=12_000.0, down_bps=96_000.0, session_up_bytes=0, session_down_bytes=0),
+            active_adapters=("以太网",),
+            proxy=ProxyTrafficSnapshot(enabled=True, running=True, proxy_up_bps=4096.0, proxy_down_bps=8192.0),
+        )
+        tray.set_traffic_enabled(True)
+        tray.on_traffic_update(snap_proxy)
+        qapp.processEvents()
+        vis_grown = _visible_rect(tray.menu)
+        assert vis_grown.bottom() <= 1031 - 4
+        assert tray.menu.view.verticalScrollBar().maximum() == 0
+
+        # 4. 顶部与左侧任务栏场景
+        top_bar_scr = _FakeScreen(QRect(0, 0, 1920, 1080), QRect(0, 48, 1920, 1032))
+        tray.menu._target_screen = lambda: top_bar_scr
+        tray.menu.move(100, 0)
+        tray.menu.clamp_to_available_screen()
+        assert _visible_rect(tray.menu).top() >= 48 + 4
+
+        left_bar_scr = _FakeScreen(QRect(0, 0, 1920, 1080), QRect(64, 0, 1856, 1080))
+        tray.menu._target_screen = lambda: left_bar_scr
+        tray.menu.move(0, 200)
+        tray.menu.clamp_to_available_screen()
+        assert _visible_rect(tray.menu).left() >= 64 + 4
+
+        # 5. 自动隐藏任务栏场景：availableGeometry == geometry，但托盘图标紧贴屏幕底边
+        autohide_scr = _FakeScreen(QRect(0, 0, 1920, 1080), QRect(0, 0, 1920, 1080))
+        tray.menu._target_screen = lambda: autohide_scr
+        tray.menu._tray_rect_provider = lambda: QRect(1600, 1032, 32, 48)
+        tray.menu.move(1600, 950)
+        tray.menu.clamp_to_available_screen()
+        assert _visible_rect(tray.menu).bottom() <= 1031 - 4
+    finally:
+        tray.menu.close()
+        tray.hide()
+        host.close()
+        qapp.processEvents()
+
+
+
 
 
