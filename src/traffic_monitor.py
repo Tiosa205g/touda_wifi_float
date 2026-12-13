@@ -77,21 +77,36 @@ def format_speed_pill(bps: float) -> str:
     return f"{gb:.1f}G"
 
 
-def format_bytes(n: int | float) -> str:
-    """将累计字节数格式化为 B / KB / MB / GB / TB。"""
+def format_bytes(n: int | float, compact: bool = False) -> str:
+    """将累计字节数格式化为 B / KB / MB / GB / TB。
+
+    compact=True 时省略空格与 B 后缀（如 0B / 12.3K / 256M / 1.25G），用于单行紧凑明细展示。
+    """
     val = max(0.0, float(n or 0.0))
     if val < 1024.0:
-        return f"{int(round(val))} B"
+        return f"{int(round(val))}B" if compact else f"{int(round(val))} B"
     kb = val / 1024.0
     if kb < 1024.0:
+        if compact:
+            return f"{kb:.0f}K" if kb >= 100.0 else f"{kb:.1f}K"
         return f"{kb:.1f} KB"
     mb = kb / 1024.0
     if mb < 1024.0:
+        if compact:
+            return f"{mb:.0f}M" if mb >= 100.0 else f"{mb:.1f}M"
         return f"{mb:.1f} MB"
     gb = mb / 1024.0
     if gb < 1024.0:
+        if compact:
+            if gb >= 100.0:
+                return f"{gb:.0f}G"
+            if gb >= 10.0:
+                return f"{gb:.1f}G"
+            return f"{gb:.2f}G"
         return f"{gb:.2f} GB"
     tb = gb / 1024.0
+    if compact:
+        return f"{tb:.1f}T" if tb >= 10.0 else f"{tb:.2f}T"
     return f"{tb:.2f} TB"
 
 
@@ -141,6 +156,14 @@ class ProxyTrafficSnapshot:
     direct_down_bps: float = 0.0
     direct_total_up: int = 0
     direct_total_down: int = 0
+    proxy_running: bool = False
+    system_proxy_active: bool = False
+    system_proxy_occupied: bool = False
+    system_proxy_external: str = ""
+    tun_enabled: bool = False
+    tun_running: bool = False
+    clash_bridge_active: bool = False
+    tun_standby_for_clash: bool = False
 
 
 @dataclass(frozen=True)
@@ -509,6 +532,15 @@ class ProxyTrafficSampler:
         self._hist_down.append(p_down_bps)
         self._hist_up.append(p_up_bps)
 
+        proxy_running = bool(raw.get("proxy_running", active))
+        system_proxy_active = bool(raw.get("system_proxy_active", False))
+        system_proxy_occupied = bool(raw.get("system_proxy_occupied", False))
+        system_proxy_external = str(raw.get("system_proxy_external") or "")
+        tun_running = bool(raw.get("tun_running", False))
+        tun_enabled = bool(raw.get("tun_enabled", tun_running))
+        clash_bridge_active = bool(raw.get("clash_bridge_active", False))
+        tun_standby_for_clash = bool(raw.get("tun_standby_for_clash", False))
+
         snap = ProxyTrafficSnapshot(
             enabled=True,
             running=True,
@@ -524,6 +556,14 @@ class ProxyTrafficSampler:
             direct_down_bps=d_down_bps,
             direct_total_up=d_up,
             direct_total_down=d_down,
+            proxy_running=proxy_running,
+            system_proxy_active=system_proxy_active,
+            system_proxy_occupied=system_proxy_occupied,
+            system_proxy_external=system_proxy_external,
+            tun_enabled=tun_enabled,
+            tun_running=tun_running,
+            clash_bridge_active=clash_bridge_active,
+            tun_standby_for_clash=tun_standby_for_clash,
         )
         return snap, tuple(self._hist_down), tuple(self._hist_up)
 

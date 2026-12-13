@@ -20,7 +20,6 @@ from src.logging_config import logger
 from src.network_mode import (
     NETWORK_MODE_AUTO,
     NETWORK_MODE_CAMPUS_ONLY,
-    NETWORK_MODE_OPTIONS,
     NETWORK_MODE_PROXY_ONLY,
     ProxyEffectiveStatus,
     normalize_network_mode,
@@ -603,6 +602,9 @@ class FloatBall(QWidget):
         self._traffic_popover.directToggled.connect(
             lambda checked: self.set_traffic_show_direct(checked, persist=True)
         )
+        self._traffic_popover.proxyModeRequested.connect(self._on_popover_proxy_mode_requested)
+        self._traffic_popover.proxySwitchRequested.connect(self._on_popover_proxy_switch_requested)
+        self._traffic_popover.proxyDaemonRequested.connect(self._on_popover_proxy_daemon_requested)
 
         self._popover_show_timer = QTimer(self)
         self._popover_show_timer.setSingleShot(True)
@@ -679,7 +681,6 @@ class FloatBall(QWidget):
         self._cached_menu = None  # 右键菜单缓存（框架构建一次复用，动态区每次打开刷新）
         self._link_menu = None
         self._webvpn_menu = None
-        self._network_menu = None
         self._account_menu = None
         self._plugin_menu = None
         self._appearance_menu = None
@@ -970,9 +971,26 @@ class FloatBall(QWidget):
         if resized and cap.isVisible():
             self._sync_traffic_capsule_geometry()
 
+    def _sync_popover_proxy_controls(self, pm=None):
+        """根据当前已启用插件是否支持 control_proxy 同步浮卡代理快捷控件显隐。"""
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is None or not hasattr(pop, "set_proxy_controllable"):
+            return
+        mgr = pm if pm is not None else getattr(self, "pm", None)
+        controllable = False
+        if mgr is not None:
+            checker = getattr(mgr, "has_proxy_controller", None)
+            if callable(checker):
+                try:
+                    controllable = bool(checker())
+                except Exception:
+                    controllable = False
+        pop.set_proxy_controllable(controllable)
+
     def attach_plugin_manager(self, pm):
         """绑定插件管理器并启动后台实时流量采集。"""
         self._sync_capsule_proxy_layout(pm)
+        self._sync_popover_proxy_controls(pm)
         self._traffic_ready = True
         if self.traffic_monitor is None:
             self.traffic_monitor = TrafficMonitor(pm, interval_sec=1.0, parent=self)
@@ -1016,6 +1034,7 @@ class FloatBall(QWidget):
     def on_plugins_changed(self):
         """插件启用/禁用后立刻刷新流量监控快照，实时显隐代理流量区。"""
         self._sync_capsule_proxy_layout()
+        self._sync_popover_proxy_controls()
         self.refresh_network_display()
         mon = getattr(self, "traffic_monitor", None)
         if mon is not None:
@@ -1103,6 +1122,62 @@ class FloatBall(QWidget):
         mon = getattr(self, "traffic_monitor", None)
         if mon is not None:
             mon.reset_session()
+
+    def _dispatch_popover_proxy_action(self, action: str, value, busy_text: str):
+        pm = getattr(self, "pm", None)
+        pop = getattr(self, "_traffic_popover", None)
+        if pm is None or not callable(getattr(pm, "control_proxy", None)):
+            return
+
+        done_called = [False]
+
+        def _on_done(ok: bool, msg: str):
+            done_called[0] = True
+            self._on_popover_proxy_action_done(ok, msg)
+
+        accepted = pm.control_proxy(action, value=value, on_done=_on_done)
+        if pop is not None:
+            try:
+                if accepted and not done_called[0]:
+                    pop.begin_proxy_action(busy_text)
+                elif not accepted:
+                    pop.finish_proxy_action(True, "")
+            except RuntimeError:
+                pass
+
+    def _on_popover_proxy_mode_requested(self, mode: str):
+        self._dispatch_popover_proxy_action("set_mode", mode, "切换中…")
+
+    def _on_popover_proxy_switch_requested(self, kind: str, enabled: bool):
+        mapping = {
+            "local": ("set_proxy_enabled", "切换中…"),
+            "system_proxy": ("set_system_proxy", "切换中…"),
+            "tun": ("set_tun_enabled", "提权中…" if enabled else "关闭中…"),
+        }
+        entry = mapping.get(str(kind or ""))
+        if entry is None:
+            return
+        action, busy_text = entry
+        self._dispatch_popover_proxy_action(action, bool(enabled), busy_text)
+
+    def _on_popover_proxy_daemon_requested(self, start: bool):
+        if start:
+            self._dispatch_popover_proxy_action("start_daemon", True, "启动中…")
+        else:
+            self._dispatch_popover_proxy_action("stop_daemon", False, "停止中…")
+
+    def _on_popover_proxy_action_done(self, ok: bool, msg: str):
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None:
+            try:
+                pop.finish_proxy_action(ok, msg)
+            except RuntimeError:
+                pass
+        mon = getattr(self, "traffic_monitor", None)
+        if mon is not None:
+            mon.refresh_now()
+        if hasattr(self, "refresh_network_display"):
+            self.refresh_network_display()
 
     def _on_traffic_widget_hover(self, hovered: bool):
         if hovered:
@@ -1858,7 +1933,6 @@ class FloatBall(QWidget):
         menu = MyRoundMenu()
         self._link_menu = MyRoundMenu("链接", parent=menu)
         self._webvpn_menu = MyRoundMenu("webvpn相关", parent=menu)
-        self._network_menu = MyRoundMenu("网络模式", parent=menu)
         self._account_menu = MyRoundMenu("账号", parent=menu)
         self._plugin_menu = MyRoundMenu("插件", parent=menu)
         self._appearance_menu = MyRoundMenu("外观与吸边", parent=menu)
@@ -1885,7 +1959,6 @@ class FloatBall(QWidget):
 
         menu.addMenu(self._link_menu)
         menu.addMenu(self._webvpn_menu)
-        menu.addMenu(self._network_menu)
         menu.addMenu(self._account_menu)
         # 插件子菜单常驻（空时显示占位项），运行时启用/禁用插件后结构保持正确
         menu.addMenu(self._plugin_menu)
@@ -1930,7 +2003,6 @@ class FloatBall(QWidget):
         if not force and spec is not None and spec == self._dynamic_spec:
             return
         self._dynamic_spec = spec
-        self._repopulate_network_menu()
         self._repopulate_account_menu()
         self._repopulate_link_menu()
         self._repopulate_plugin_menu()
@@ -1988,7 +2060,7 @@ class FloatBall(QWidget):
                 tuple(s.metadata.id for s in list_skins()),
             )
 
-            return (cur_acc, self.get_network_mode(), tuple(accounts), links_rev, tuple(plugins), appearance)
+            return (cur_acc, tuple(accounts), links_rev, tuple(plugins), appearance)
         except Exception:
             return None
 
@@ -2025,22 +2097,6 @@ class FloatBall(QWidget):
             except RuntimeError:
                 pass  # C++ 对象已销毁，无需处理
             sub.deleteLater()
-
-    def _repopulate_network_menu(self):
-        """重建网络工作模式子菜单"""
-        if self._network_menu is None:
-            return
-        menu = self._network_menu
-        self._clear_menu_for_rebuild(menu)
-        cur_mode = self.get_network_mode()
-        for mode_id, mode_label in NETWORK_MODE_OPTIONS:
-            prefix = "✓ " if mode_id == cur_mode else "   "
-            menu.addAction(
-                Action(
-                    text=f"{prefix}{mode_label}",
-                    triggered=lambda _checked=False, m=mode_id: self.set_network_mode(m, persist=True),
-                )
-            )
 
     def _repopulate_appearance_menu(self):
         """重建外观与吸边子菜单"""

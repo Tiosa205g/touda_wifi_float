@@ -111,6 +111,9 @@ class PluginSpec:
     @hook
     def on_network_env_changed(self, env: dict):
         """可选：当主程序网络环境（校内/校外/网络模式）变化时收到通知"""
+    @hook
+    def control_proxy(self, action: str, value=None, on_done=None) -> bool:
+        """可选：供主程序浮卡等快捷入口在主线程发起代理模式切换或开关控制"""
 
 
 # ── 插件发现 ──
@@ -478,6 +481,31 @@ class Manager:
                 except Exception:
                     logger.debug(f"获取插件 {plg.get('name', '?')} 代理状态失败", exc_info=True)
         return None
+
+    def has_proxy_controller(self) -> bool:
+        """当前是否已启用支持浮卡快捷控制的代理插件。"""
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'control_proxy'):
+                return True
+        return False
+
+    def control_proxy(self, action: str, value=None, on_done=None) -> bool:
+        """向当前已启用且支持快捷控制的代理插件派发控制动作。"""
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'control_proxy'):
+                try:
+                    return bool(obj.control_proxy(action, value=value, on_done=on_done))
+                except Exception:
+                    logger.exception(f"调用插件 {plg.get('name', '?')} control_proxy({action}) 失败")
+                    if callable(on_done):
+                        try:
+                            on_done(False, '代理控制调用异常')
+                        except Exception:
+                            pass
+                    return False
+        return False
 
     def notify_webvpn_key_changed(self, name: str, key: str):
         """主程序保存 WebVPN 密钥后通知 TOTP 插件同步绑定条目。"""

@@ -943,13 +943,21 @@ class TrafficCapsule(QWidget):
 
 
 class TrafficPopover(QWidget):
-    """悬浮球悬停/点击弹出的详细实时流量浮卡（本机 + 迷你波形 + 代理流量 + 直连按需展开）。"""
+    """悬浮球悬停/点击弹出的详细实时流量浮卡（本机 + 迷你波形 + 代理快捷控制/流量 + 直连单行明细）。"""
 
     hoveredChanged = Signal(bool)
     resetRequested = Signal()
     directToggled = Signal(bool)
+    proxyModeRequested = Signal(str)
+    proxySwitchRequested = Signal(str, bool)
+    proxyDaemonRequested = Signal(bool)
 
-    _CARD_WIDTH = 286
+    _CARD_WIDTH = 308
+    _MODE_ITEMS: tuple[tuple[str, str, str, int], ...] = (
+        ("campus", "校内+学术", "仅校内系统与学术资源走 WebVPN（推荐）", 4),
+        ("all", "全局", "除绕过名单外全部 Web 流量走 WebVPN", 3),
+        ("direct", "直连", "全部流量按直连规则处理，暂不经过 WebVPN", 3),
+    )
 
     def __init__(self, show_direct: bool = False, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -969,6 +977,40 @@ class TrafficPopover(QWidget):
         self._show_direct = bool(show_direct)
         self._last_snapshot: Optional[TrafficSnapshot] = None
         self._wifi_summary = "校园网状态初始化中…"
+
+        # 代理快捷控制状态
+        self._proxy_controllable = True
+        self._proxy_action_busy = False
+        self._proxy_busy_text = ""
+        self._proxy_error_text = ""
+        self._proxy_daemon_running = False
+        self._proxy_mode = ""
+        self._last_mode_label = "未运行"
+        self._proxy_local_on = False
+        self._proxy_sys_on = False
+        self._proxy_sys_occupied = False
+        self._proxy_sys_external = ""
+        self._proxy_tun_on = False
+        self._proxy_tun_running = False
+        self._proxy_clash_bridge = False
+        self._proxy_tun_standby = False
+
+        self._direct_detail_raw_text = "直连透传  ↓ 0B/s (0B) · ↑ 0B/s (0B)"
+        self._direct_detail_tooltip = "直连透传  ↓ 0 B/s (0 B) · ↑ 0 B/s (0 B)"
+
+        self._pill_styles: dict[str, str] = {}
+        self._power_start_ss = ""
+        self._power_stop_ss = ""
+
+        self._busy_guard_timer = QTimer(self)
+        self._busy_guard_timer.setSingleShot(True)
+        self._busy_guard_timer.setInterval(20000)
+        self._busy_guard_timer.timeout.connect(self._on_busy_guard_timeout)
+
+        self._error_clear_timer = QTimer(self)
+        self._error_clear_timer.setSingleShot(True)
+        self._error_clear_timer.setInterval(3000)
+        self._error_clear_timer.timeout.connect(self._on_error_clear_timeout)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -990,6 +1032,7 @@ class TrafficPopover(QWidget):
         self.lblAdapter.setAlignment(Qt.AlignCenter)
         self.btnReset = QPushButton("重置", self._card)
         self.btnReset.setCursor(Qt.PointingHandCursor)
+        self.btnReset.setFocusPolicy(Qt.NoFocus)
         self.btnReset.setFixedHeight(20)
         self.btnReset.clicked.connect(self.resetRequested.emit)
         hdr.addWidget(self.lblTitle)
@@ -1047,21 +1090,101 @@ class TrafficPopover(QWidget):
 
         p_hdr = QHBoxLayout()
         p_hdr.setContentsMargins(0, 0, 0, 0)
-        p_hdr.setSpacing(6)
+        p_hdr.setSpacing(5)
         self.lblProxyTitle = QLabel("WebVPN 代理", self.proxyContainer)
         self.lblProxyMode = QLabel("未运行", self.proxyContainer)
         self.lblProxyMode.setAlignment(Qt.AlignCenter)
-        self.btnDirectToggle = QPushButton("直连 ▾", self.proxyContainer)
+        self.btnDirectToggle = QPushButton("透传 ▾", self.proxyContainer)
         self.btnDirectToggle.setCheckable(True)
         self.btnDirectToggle.setChecked(self._show_direct)
         self.btnDirectToggle.setCursor(Qt.PointingHandCursor)
+        self.btnDirectToggle.setFocusPolicy(Qt.NoFocus)
         self.btnDirectToggle.setFixedHeight(20)
+        self.btnDirectToggle.setToolTip("展开/收起直连透传速率明细")
         self.btnDirectToggle.clicked.connect(self._on_direct_btn_clicked)
+
+        self.btnProxyPower = QPushButton("启动内核", self.proxyContainer)
+        self.btnProxyPower.setCursor(Qt.PointingHandCursor)
+        self.btnProxyPower.setFocusPolicy(Qt.NoFocus)
+        self.btnProxyPower.setFixedHeight(20)
+        self.btnProxyPower.clicked.connect(self._on_proxy_power_clicked)
+
         p_hdr.addWidget(self.lblProxyTitle)
         p_hdr.addWidget(self.lblProxyMode)
         p_hdr.addStretch(1)
         p_hdr.addWidget(self.btnDirectToggle)
+        p_hdr.addWidget(self.btnProxyPower)
         p_lay.addLayout(p_hdr)
+
+        # ── 代理快捷控制区：模式切换 + 代理开关 ──
+        self.proxyControlsBox = QWidget(self.proxyContainer)
+        self.proxyControlsBox.setStyleSheet("background: transparent;")
+        ctrl_lay = QVBoxLayout(self.proxyControlsBox)
+        ctrl_lay.setContentsMargins(0, 0, 0, 0)
+        ctrl_lay.setSpacing(5)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(6)
+        self.lblModeKey = QLabel("模式", self.proxyControlsBox)
+        self.lblModeKey.setFixedWidth(24)
+        self._modeSegFrame = QFrame(self.proxyControlsBox)
+        self._modeSegFrame.setObjectName("proxyModeSegFrame")
+        self._modeSegFrame.setFrameShape(QFrame.NoFrame)
+        seg_lay = QHBoxLayout(self._modeSegFrame)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(2)
+
+        self._mode_buttons: dict[str, QPushButton] = {}
+        for key, text, tip, stretch in self._MODE_ITEMS:
+            btn = QPushButton(text, self._modeSegFrame)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFixedHeight(20)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _checked=False, m=key: self._on_mode_btn_clicked(m))
+            seg_lay.addWidget(btn, stretch)
+            self._mode_buttons[key] = btn
+        self.btnModeCampus = self._mode_buttons["campus"]
+        self.btnModeAll = self._mode_buttons["all"]
+        self.btnModeDirect = self._mode_buttons["direct"]
+
+        mode_row.addWidget(self.lblModeKey)
+        mode_row.addWidget(self._modeSegFrame, 1)
+        ctrl_lay.addLayout(mode_row)
+
+        sw_row = QHBoxLayout()
+        sw_row.setContentsMargins(0, 0, 0, 0)
+        sw_row.setSpacing(6)
+        self.lblSwitchKey = QLabel("开关", self.proxyControlsBox)
+        self.lblSwitchKey.setFixedWidth(24)
+        sw_btn_row = QHBoxLayout()
+        sw_btn_row.setContentsMargins(0, 0, 0, 0)
+        sw_btn_row.setSpacing(5)
+
+        self.btnProxyLocal = QPushButton("本地代理", self.proxyControlsBox)
+        self.btnProxySystem = QPushButton("系统代理", self.proxyControlsBox)
+        self.btnProxyTun = QPushButton("TUN", self.proxyControlsBox)
+        for kind, btn in (
+            ("local", self.btnProxyLocal),
+            ("system_proxy", self.btnProxySystem),
+            ("tun", self.btnProxyTun),
+        ):
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFixedHeight(22)
+            btn.clicked.connect(
+                lambda _checked=False, k=kind, b=btn: self._on_switch_btn_clicked(k, b)
+            )
+            sw_btn_row.addWidget(btn, 1)
+
+        sw_row.addWidget(self.lblSwitchKey)
+        sw_row.addLayout(sw_btn_row, 1)
+        ctrl_lay.addLayout(sw_row)
+
+        p_lay.addWidget(self.proxyControlsBox)
 
         p_row = QHBoxLayout()
         p_row.setContentsMargins(0, 0, 0, 0)
@@ -1097,8 +1220,14 @@ class TrafficPopover(QWidget):
         )
         p_lay.addWidget(self.proxySparkline)
 
-        self.lblDirectDetail = QLabel("直连透传  ↓ 0 B/s (0 B) · ↑ 0 B/s (0 B)", self.proxyContainer)
-        self.lblDirectDetail.setWordWrap(True)
+        self.lblDirectDetail = QLabel(self._direct_detail_raw_text, self.proxyContainer)
+        direct_font = QFont("Microsoft YaHei UI")
+        direct_font.setPixelSize(10)
+        self.lblDirectDetail.setFont(direct_font)
+        self.lblDirectDetail.setWordWrap(False)
+        self.lblDirectDetail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.lblDirectDetail.setFixedHeight(22)
+        self.lblDirectDetail.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.lblDirectDetail.setVisible(self._show_direct)
         p_lay.addWidget(self.lblDirectDetail)
 
@@ -1117,8 +1246,26 @@ class TrafficPopover(QWidget):
         outer.addWidget(self._card)
         self._sync_direct_btn_text()
         self.refresh_theme()
+        self._sync_proxy_controls()
+        self._apply_direct_detail_text(self._direct_detail_raw_text, self._direct_detail_tooltip)
         self.adjustSize()
         _connect_weak_theme(self, "refresh_theme")
+
+    def closeEvent(self, event):
+        self._busy_guard_timer.stop()
+        self._error_clear_timer.stop()
+        super().closeEvent(event)
+
+    def _on_busy_guard_timeout(self):
+        if self._proxy_action_busy:
+            self._proxy_action_busy = False
+            self._proxy_busy_text = ""
+            self._sync_proxy_controls()
+
+    def _on_error_clear_timeout(self):
+        if self._proxy_error_text:
+            self._proxy_error_text = ""
+            self._sync_proxy_controls()
 
     def _on_direct_btn_clicked(self, checked: bool):
         self._show_direct = bool(checked)
@@ -1128,7 +1275,179 @@ class TrafficPopover(QWidget):
         self.directToggled.emit(self._show_direct)
 
     def _sync_direct_btn_text(self):
-        self.btnDirectToggle.setText("直连 ▴" if self._show_direct else "直连 ▾")
+        self.btnDirectToggle.setText("透传 ▴" if self._show_direct else "透传 ▾")
+
+    def _on_mode_btn_clicked(self, mode: str):
+        # 立即恢复受控视觉态，待后端确认或进入 busy 后再由状态驱动
+        self._sync_proxy_controls()
+        if self._proxy_action_busy or not self._proxy_daemon_running:
+            return
+        if mode == self._proxy_mode:
+            return
+        self.proxyModeRequested.emit(mode)
+
+    def _on_switch_btn_clicked(self, kind: str, btn: QPushButton):
+        target = bool(btn.isChecked())
+        self._sync_proxy_controls()
+        if self._proxy_action_busy or not self._proxy_daemon_running:
+            return
+        self.proxySwitchRequested.emit(kind, target)
+
+    def _on_proxy_power_clicked(self):
+        if self._proxy_action_busy:
+            return
+        self.proxyDaemonRequested.emit(not self._proxy_daemon_running)
+
+    def set_proxy_controllable(self, controllable: bool):
+        flag = bool(controllable)
+        changed = (self._proxy_controllable != flag) or (self.proxyControlsBox.isVisible() != flag)
+        self._proxy_controllable = flag
+        self.proxyControlsBox.setVisible(flag)
+        self.btnProxyPower.setVisible(flag)
+        self._sync_proxy_controls()
+        if changed:
+            self.adjustSize()
+
+    def is_proxy_controllable(self) -> bool:
+        return self._proxy_controllable
+
+    def begin_proxy_action(self, status_text: str = "切换中…"):
+        self._proxy_action_busy = True
+        self._proxy_busy_text = str(status_text or "切换中…")
+        self._proxy_error_text = ""
+        self._error_clear_timer.stop()
+        self._busy_guard_timer.start()
+        self._sync_proxy_controls()
+
+    def finish_proxy_action(self, ok: bool, message: str = ""):
+        self._busy_guard_timer.stop()
+        self._proxy_action_busy = False
+        self._proxy_busy_text = ""
+        if not ok:
+            self._proxy_error_text = "操作失败"
+            self.lblProxyMode.setToolTip(str(message or "代理操作失败"))
+            self._error_clear_timer.start()
+        else:
+            self._proxy_error_text = ""
+            self._error_clear_timer.stop()
+            self.lblProxyMode.setToolTip("")
+        self._sync_proxy_controls()
+
+    def _apply_direct_detail_text(self, text: str, tooltip: str = ""):
+        raw = str(text or "")
+        self._direct_detail_raw_text = raw
+        self._direct_detail_tooltip = str(tooltip or raw)
+        self.lblDirectDetail.setToolTip(self._direct_detail_tooltip)
+        avail = max(80, self._CARD_WIDTH - 12 - 28 - 16)
+        fm = self.lblDirectDetail.fontMetrics()
+        shown = fm.elidedText(raw, Qt.ElideRight, avail) if fm.horizontalAdvance(raw) > avail else raw
+        self.lblDirectDetail.setText(shown)
+
+    def _sync_proxy_controls(self):
+        busy = self._proxy_action_busy
+        running = self._proxy_daemon_running
+
+        # 1. 状态胶囊（lblProxyMode）
+        if busy:
+            pill_text = self._proxy_busy_text or "切换中…"
+            pill_tone = "info"
+        elif self._proxy_error_text:
+            pill_text = self._proxy_error_text
+            pill_tone = "error"
+        elif not running:
+            pill_text = "未运行"
+            pill_tone = "muted"
+        elif not self._proxy_controllable:
+            pill_text = self._last_mode_label or "运行中"
+            pill_tone = "info"
+        elif self._proxy_tun_running:
+            pill_text = "TUN 接管"
+            pill_tone = "active"
+        elif self._proxy_clash_bridge:
+            pill_text = "Clash 接力"
+            pill_tone = "active"
+        elif self._proxy_sys_on:
+            pill_text = "系统代理"
+            pill_tone = "active"
+        elif self._proxy_local_on:
+            pill_text = "本地代理"
+            pill_tone = "info"
+        else:
+            pill_text = "已关闭"
+            pill_tone = "muted"
+
+        self.lblProxyMode.setText(pill_text)
+        pill_ss = self._pill_styles.get(pill_tone) or self._pill_styles.get("info", "")
+        if pill_ss:
+            self.lblProxyMode.setStyleSheet(pill_ss)
+
+        # 2. 内核启停按钮
+        if running:
+            self.btnProxyPower.setText("停止")
+            self.btnProxyPower.setToolTip("停止 WebVPN 代理内核")
+            if self._power_stop_ss:
+                self.btnProxyPower.setStyleSheet(self._power_stop_ss)
+        else:
+            self.btnProxyPower.setText("启动内核")
+            self.btnProxyPower.setToolTip("启动 WebVPN 代理内核")
+            if self._power_start_ss:
+                self.btnProxyPower.setStyleSheet(self._power_start_ss)
+        self.btnProxyPower.setEnabled(not busy)
+        self.btnProxyPower.setCursor(Qt.ArrowCursor if busy else Qt.PointingHandCursor)
+
+        # 3. 代理模式分段按钮
+        ctrl_enabled = running and not busy
+        for key, _text, tip, _stretch in self._MODE_ITEMS:
+            btn = self._mode_buttons[key]
+            btn.blockSignals(True)
+            btn.setChecked(running and (key == self._proxy_mode))
+            btn.setEnabled(ctrl_enabled)
+            btn.blockSignals(False)
+            btn.setCursor(Qt.PointingHandCursor if ctrl_enabled else Qt.ArrowCursor)
+            btn.setToolTip(tip if running else "请先启动代理内核")
+
+        # 4. 代理开关按钮（本地代理 / 系统代理 / TUN）
+        local_on = running and self._proxy_local_on
+        sys_on = running and self._proxy_sys_on
+        tun_on = running and (self._proxy_tun_on or self._proxy_tun_running)
+
+        self.btnProxyLocal.blockSignals(True)
+        self.btnProxyLocal.setChecked(local_on)
+        self.btnProxyLocal.setEnabled(ctrl_enabled)
+        self.btnProxyLocal.setText("● 本地代理" if local_on else "本地代理")
+        self.btnProxyLocal.blockSignals(False)
+        self.btnProxyLocal.setCursor(Qt.PointingHandCursor if ctrl_enabled else Qt.ArrowCursor)
+        self.btnProxyLocal.setToolTip(
+            "开启/关闭本地 HTTP/SOCKS5 混合代理端口（关闭时同步关闭系统代理）"
+            if running else "请先启动代理内核"
+        )
+
+        self.btnProxySystem.blockSignals(True)
+        self.btnProxySystem.setChecked(sys_on)
+        self.btnProxySystem.setEnabled(ctrl_enabled)
+        self.btnProxySystem.setText("● 系统代理" if sys_on else "系统代理")
+        self.btnProxySystem.blockSignals(False)
+        self.btnProxySystem.setCursor(Qt.PointingHandCursor if ctrl_enabled else Qt.ArrowCursor)
+        if not running:
+            self.btnProxySystem.setToolTip("请先启动代理内核")
+        elif self._proxy_sys_occupied and not sys_on:
+            ext = self._proxy_sys_external or "外部代理"
+            self.btnProxySystem.setToolTip(f"当前系统代理被外部占用 ({ext})，点击可切换为 WebVPN 系统代理")
+        else:
+            self.btnProxySystem.setToolTip("开启/关闭 Windows 系统代理（开启时将自动启用本地代理端口）")
+
+        self.btnProxyTun.blockSignals(True)
+        self.btnProxyTun.setChecked(tun_on)
+        self.btnProxyTun.setEnabled(ctrl_enabled)
+        self.btnProxyTun.setText("● TUN" if tun_on else "TUN")
+        self.btnProxyTun.blockSignals(False)
+        self.btnProxyTun.setCursor(Qt.PointingHandCursor if ctrl_enabled else Qt.ArrowCursor)
+        if not running:
+            self.btnProxyTun.setToolTip("请先启动代理内核")
+        elif self._proxy_tun_standby:
+            self.btnProxyTun.setToolTip("检测到 Clash TUN，已自动避让并启用本地接力（点击可关闭 TUN）")
+        else:
+            self.btnProxyTun.setToolTip("开启/关闭 TUN 虚拟网卡全系统接管（首次开启可能需要管理员权限）")
 
     def set_show_direct(self, show: bool):
         flag = bool(show)
@@ -1182,6 +1501,25 @@ class TrafficPopover(QWidget):
                 sys_dc, sys_uc = QColor(110, 231, 183), QColor(252, 211, 77)
                 px_dc, px_uc = QColor(103, 232, 249), QColor(196, 181, 253)
                 sp_dark = True
+                seg_bg = "rgba(255, 244, 206, 16)"
+                seg_bd = "rgba(245, 198, 66, 50)"
+                seg_act_bg = "rgba(250, 204, 21, 78)"
+                seg_act_fg = "#fef08a"
+                sw_on_bg = "rgba(16, 185, 129, 44)"
+                sw_on_fg = "#6ee7b7"
+                sw_on_bd = "rgba(52, 211, 153, 120)"
+                sw_off_bd = "rgba(245, 198, 66, 36)"
+                pill_act_bg = "rgba(16, 185, 129, 48)"
+                pill_act_fg = "#6ee7b7"
+                pill_mut_bg = "rgba(255, 244, 206, 20)"
+                pill_mut_fg = "#c4b088"
+                pill_err_bg = "rgba(239, 68, 68, 56)"
+                pill_err_fg = "#fca5a5"
+                pwr_start_bg = "rgba(250, 204, 21, 64)"
+                pwr_start_fg = "#fef08a"
+                pwr_start_hov = "rgba(250, 204, 21, 96)"
+                pwr_stop_hov_bg = "rgba(239, 68, 68, 52)"
+                pwr_stop_hov_fg = "#fecaca"
             else:
                 text_pri = "#3a2810"
                 text_sec = "#7c5a24"
@@ -1202,6 +1540,25 @@ class TrafficPopover(QWidget):
                 sys_dc, sys_uc = QColor(4, 120, 87), QColor(194, 65, 12)
                 px_dc, px_uc = QColor(14, 116, 144), QColor(124, 58, 237)
                 sp_dark = False
+                seg_bg = "rgba(186, 134, 22, 24)"
+                seg_bd = "rgba(186, 134, 22, 62)"
+                seg_act_bg = "rgba(245, 158, 11, 86)"
+                seg_act_fg = "#713f12"
+                sw_on_bg = "rgba(5, 150, 105, 36)"
+                sw_on_fg = "#047857"
+                sw_on_bd = "rgba(5, 150, 105, 115)"
+                sw_off_bd = "rgba(186, 134, 22, 48)"
+                pill_act_bg = "rgba(5, 150, 105, 34)"
+                pill_act_fg = "#047857"
+                pill_mut_bg = "rgba(124, 90, 36, 22)"
+                pill_mut_fg = "#7c5a24"
+                pill_err_bg = "rgba(220, 38, 38, 32)"
+                pill_err_fg = "#b91c1c"
+                pwr_start_bg = "rgba(245, 158, 11, 78)"
+                pwr_start_fg = "#713f12"
+                pwr_start_hov = "rgba(245, 158, 11, 115)"
+                pwr_stop_hov_bg = "rgba(220, 38, 38, 34)"
+                pwr_stop_hov_fg = "#b91c1c"
         elif is_aurora:
             if self._dark:
                 text_pri = "#f1f5f9"
@@ -1223,6 +1580,25 @@ class TrafficPopover(QWidget):
                 sys_dc, sys_uc = QColor(52, 211, 153), QColor(56, 189, 248)
                 px_dc, px_uc = QColor(34, 211, 238), QColor(196, 181, 253)
                 sp_dark = True
+                seg_bg = "rgba(14, 22, 42, 150)"
+                seg_bd = "rgba(56, 189, 248, 44)"
+                seg_act_bg = "rgba(56, 189, 248, 66)"
+                seg_act_fg = "#bae6fd"
+                sw_on_bg = "rgba(16, 185, 129, 44)"
+                sw_on_fg = "#6ee7b7"
+                sw_on_bd = "rgba(52, 211, 153, 120)"
+                sw_off_bd = "rgba(125, 211, 252, 30)"
+                pill_act_bg = "rgba(16, 185, 129, 46)"
+                pill_act_fg = "#6ee7b7"
+                pill_mut_bg = "rgba(148, 163, 184, 28)"
+                pill_mut_fg = "#94a3b8"
+                pill_err_bg = "rgba(239, 68, 68, 56)"
+                pill_err_fg = "#fca5a5"
+                pwr_start_bg = "rgba(56, 189, 248, 64)"
+                pwr_start_fg = "#bae6fd"
+                pwr_start_hov = "rgba(56, 189, 248, 96)"
+                pwr_stop_hov_bg = "rgba(239, 68, 68, 52)"
+                pwr_stop_hov_fg = "#fecaca"
             else:
                 text_pri = "#0f172a"
                 text_sec = "#475569"
@@ -1243,6 +1619,25 @@ class TrafficPopover(QWidget):
                 sys_dc, sys_uc = QColor(5, 150, 105), QColor(2, 132, 199)
                 px_dc, px_uc = QColor(8, 145, 178), QColor(124, 58, 237)
                 sp_dark = False
+                seg_bg = "rgba(99, 102, 241, 14)"
+                seg_bd = "rgba(99, 102, 241, 42)"
+                seg_act_bg = "rgba(14, 165, 233, 46)"
+                seg_act_fg = "#0369a1"
+                sw_on_bg = "rgba(5, 150, 105, 32)"
+                sw_on_fg = "#047857"
+                sw_on_bd = "rgba(5, 150, 105, 110)"
+                sw_off_bd = "rgba(99, 102, 241, 30)"
+                pill_act_bg = "rgba(5, 150, 105, 30)"
+                pill_act_fg = "#047857"
+                pill_mut_bg = "rgba(100, 116, 139, 22)"
+                pill_mut_fg = "#64748b"
+                pill_err_bg = "rgba(220, 38, 38, 30)"
+                pill_err_fg = "#b91c1c"
+                pwr_start_bg = "rgba(14, 165, 233, 44)"
+                pwr_start_fg = "#0369a1"
+                pwr_start_hov = "rgba(14, 165, 233, 74)"
+                pwr_stop_hov_bg = "rgba(220, 38, 38, 30)"
+                pwr_stop_hov_fg = "#b91c1c"
         elif self._dark:
             text_pri = "#f1f5f9"
             text_sec = "#94a3b8"
@@ -1260,6 +1655,25 @@ class TrafficPopover(QWidget):
             sys_dc, sys_uc = QColor(16, 185, 129), QColor(56, 189, 248)
             px_dc, px_uc = QColor(6, 182, 212), QColor(167, 139, 250)
             sp_dark = True
+            seg_bg = "rgba(255, 255, 255, 12)"
+            seg_bd = "rgba(255, 255, 255, 26)"
+            seg_act_bg = "rgba(56, 189, 248, 62)"
+            seg_act_fg = "#bae6fd"
+            sw_on_bg = "rgba(16, 185, 129, 44)"
+            sw_on_fg = "#6ee7b7"
+            sw_on_bd = "rgba(52, 211, 153, 120)"
+            sw_off_bd = "rgba(255, 255, 255, 24)"
+            pill_act_bg = "rgba(16, 185, 129, 46)"
+            pill_act_fg = "#6ee7b7"
+            pill_mut_bg = "rgba(148, 163, 184, 28)"
+            pill_mut_fg = "#94a3b8"
+            pill_err_bg = "rgba(239, 68, 68, 56)"
+            pill_err_fg = "#fca5a5"
+            pwr_start_bg = "rgba(56, 189, 248, 58)"
+            pwr_start_fg = "#bae6fd"
+            pwr_start_hov = "rgba(56, 189, 248, 92)"
+            pwr_stop_hov_bg = "rgba(239, 68, 68, 52)"
+            pwr_stop_hov_fg = "#fecaca"
         else:
             text_pri = "#0f172a"
             text_sec = "#64748b"
@@ -1277,6 +1691,25 @@ class TrafficPopover(QWidget):
             sys_dc, sys_uc = QColor(16, 185, 129), QColor(56, 189, 248)
             px_dc, px_uc = QColor(6, 182, 212), QColor(167, 139, 250)
             sp_dark = False
+            seg_bg = "rgba(15, 23, 42, 10)"
+            seg_bd = "rgba(15, 23, 42, 22)"
+            seg_act_bg = "rgba(14, 165, 233, 44)"
+            seg_act_fg = "#0369a1"
+            sw_on_bg = "rgba(5, 150, 105, 30)"
+            sw_on_fg = "#047857"
+            sw_on_bd = "rgba(5, 150, 105, 108)"
+            sw_off_bd = "rgba(15, 23, 42, 20)"
+            pill_act_bg = "rgba(5, 150, 105, 28)"
+            pill_act_fg = "#047857"
+            pill_mut_bg = "rgba(100, 116, 139, 22)"
+            pill_mut_fg = "#64748b"
+            pill_err_bg = "rgba(220, 38, 38, 28)"
+            pill_err_fg = "#b91c1c"
+            pwr_start_bg = "rgba(14, 165, 233, 42)"
+            pwr_start_fg = "#0369a1"
+            pwr_start_hov = "rgba(14, 165, 233, 72)"
+            pwr_stop_hov_bg = "rgba(220, 38, 38, 28)"
+            pwr_stop_hov_fg = "#b91c1c"
 
         self._card.setStyleSheet("#trafficPopoverCard { background: transparent; border: none; }")
         self.lblTitle.setStyleSheet(f"color: {text_pri}; font-size: 13px; font-weight: 700; background: transparent;")
@@ -1285,17 +1718,73 @@ class TrafficPopover(QWidget):
             f"QLabel {{ color: {pill_fg}; background: {pill_bg}; border-radius: 8px; "
             f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
         )
+        self._pill_styles = {
+            "info": pill_ss,
+            "active": (
+                f"QLabel {{ color: {pill_act_fg}; background: {pill_act_bg}; border-radius: 8px; "
+                f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            ),
+            "muted": (
+                f"QLabel {{ color: {pill_mut_fg}; background: {pill_mut_bg}; border-radius: 8px; "
+                f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            ),
+            "error": (
+                f"QLabel {{ color: {pill_err_fg}; background: {pill_err_bg}; border-radius: 8px; "
+                f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            ),
+        }
         self.lblAdapter.setStyleSheet(pill_ss)
         self.lblProxyMode.setStyleSheet(pill_ss)
 
         btn_ss = (
             f"QPushButton {{ color: {text_sec}; background: {btn_bg}; border: none; border-radius: 6px; "
-            f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            f"padding: 1px 6px; font-size: 10px; font-weight: 600; }}"
             f"QPushButton:hover {{ background: {btn_hover}; color: {text_pri}; }}"
             f"QPushButton:checked {{ background: {pill_bg}; color: {pill_fg}; }}"
+            f"QPushButton:disabled {{ color: {pill_mut_fg}; background: {pill_mut_bg}; }}"
         )
         self.btnReset.setStyleSheet(btn_ss)
         self.btnDirectToggle.setStyleSheet(btn_ss)
+
+        self._power_start_ss = (
+            f"QPushButton {{ color: {pwr_start_fg}; background: {pwr_start_bg}; border: none; border-radius: 6px; "
+            f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {pwr_start_hov}; }}"
+            f"QPushButton:disabled {{ color: {pill_mut_fg}; background: {pill_mut_bg}; }}"
+        )
+        self._power_stop_ss = (
+            f"QPushButton {{ color: {text_sec}; background: {btn_bg}; border: none; border-radius: 6px; "
+            f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {pwr_stop_hov_bg}; color: {pwr_stop_hov_fg}; }}"
+            f"QPushButton:disabled {{ color: {pill_mut_fg}; background: {pill_mut_bg}; }}"
+        )
+
+        key_ss = f"color: {text_sec}; font-size: 10px; font-weight: 600; background: transparent;"
+        self.lblModeKey.setStyleSheet(key_ss)
+        self.lblSwitchKey.setStyleSheet(key_ss)
+
+        self._modeSegFrame.setStyleSheet(
+            f"#proxyModeSegFrame {{ background: {seg_bg}; border: 1px solid {seg_bd}; border-radius: 7px; }}"
+        )
+        seg_btn_ss = (
+            f"QPushButton {{ color: {text_sec}; background: transparent; border: none; border-radius: 5px; "
+            f"padding: 0px 4px; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton:hover:!checked:enabled {{ background: {btn_hover}; color: {text_pri}; }}"
+            f"QPushButton:checked {{ background: {seg_act_bg}; color: {seg_act_fg}; }}"
+            f"QPushButton:disabled {{ color: {pill_mut_fg}; }}"
+        )
+        for btn in self._mode_buttons.values():
+            btn.setStyleSheet(seg_btn_ss)
+
+        sw_btn_ss = (
+            f"QPushButton {{ color: {text_sec}; background: {btn_bg}; border: 1px solid {sw_off_bd}; "
+            f"border-radius: 6px; padding: 0px 4px; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton:hover:!checked:enabled {{ background: {btn_hover}; color: {text_pri}; }}"
+            f"QPushButton:checked {{ background: {sw_on_bg}; color: {sw_on_fg}; border: 1px solid {sw_on_bd}; }}"
+            f"QPushButton:disabled {{ color: {pill_mut_fg}; background: {pill_mut_bg}; border: 1px solid transparent; }}"
+        )
+        for btn in (self.btnProxyLocal, self.btnProxySystem, self.btnProxyTun):
+            btn.setStyleSheet(sw_btn_ss)
 
         sub_ss = f"color: {text_sec}; font-size: 10px; background: transparent;"
         self.lblSysDownTitle.setStyleSheet(f"color: {down_fg}; font-size: 10px; font-weight: 600; background: transparent;")
@@ -1317,7 +1806,7 @@ class TrafficPopover(QWidget):
         self.lblFooter.setStyleSheet(sub_ss)
         self.lblDirectDetail.setStyleSheet(
             f"color: {text_sec}; background: {direct_bg}; border-radius: 6px; "
-            f"padding: 4px 7px; font-size: 10px;"
+            f"padding: 2px 7px; font-size: 10px;"
         )
 
         self.proxyDivider.setStyleSheet(f"background: {div_bg}; border: none;")
@@ -1341,6 +1830,8 @@ class TrafficPopover(QWidget):
             down_color=px_dc,
             up_color=px_uc,
         )
+        self._sync_proxy_controls()
+        self._apply_direct_detail_text(self._direct_detail_raw_text, self._direct_detail_tooltip)
         self.update()
 
     def update_snapshot(self, snap: TrafficSnapshot):
@@ -1366,23 +1857,40 @@ class TrafficPopover(QWidget):
         vis_changed = self.proxyContainer.isVisible() != has_proxy
         self.proxyContainer.setVisible(has_proxy)
         if has_proxy and proxy is not None:
+            self._proxy_daemon_running = bool(proxy.running)
+            self._proxy_mode = str(proxy.mode or "")
+            self._last_mode_label = str(proxy.mode_label or ("运行中" if proxy.running else "未运行"))
+            self._proxy_local_on = bool(getattr(proxy, "proxy_running", proxy.active))
+            self._proxy_sys_on = bool(getattr(proxy, "system_proxy_active", False))
+            self._proxy_sys_occupied = bool(getattr(proxy, "system_proxy_occupied", False))
+            self._proxy_sys_external = str(getattr(proxy, "system_proxy_external", "") or "")
+            self._proxy_tun_on = bool(getattr(proxy, "tun_enabled", False))
+            self._proxy_tun_running = bool(getattr(proxy, "tun_running", False))
+            self._proxy_clash_bridge = bool(getattr(proxy, "clash_bridge_active", False))
+            self._proxy_tun_standby = bool(getattr(proxy, "tun_standby_for_clash", False))
+
             if not proxy.running:
-                self.lblProxyMode.setText("内核未运行")
                 self.lblProxyDownVal.setText("0 B/s")
                 self.lblProxyUpVal.setText("0 B/s")
                 self.lblProxyDownTot.setText("累计 0 B")
                 self.lblProxyUpTot.setText("累计 0 B")
-                self.lblDirectDetail.setText("直连透传  代理内核未运行")
+                self._apply_direct_detail_text("直连透传  代理内核未运行")
             else:
-                self.lblProxyMode.setText(proxy.mode_label or "运行中")
                 self.lblProxyDownVal.setText(format_speed(proxy.proxy_down_bps))
                 self.lblProxyUpVal.setText(format_speed(proxy.proxy_up_bps))
                 self.lblProxyDownTot.setText(f"累计 {format_bytes(proxy.proxy_total_down)}")
                 self.lblProxyUpTot.setText(f"累计 {format_bytes(proxy.proxy_total_up)}")
-                self.lblDirectDetail.setText(
-                    f"直连透传  ↓ {format_speed(proxy.direct_down_bps, compact=True)} ({format_bytes(proxy.direct_total_down)})"
-                    f" · ↑ {format_speed(proxy.direct_up_bps, compact=True)} ({format_bytes(proxy.direct_total_up)})"
+                d_spd = format_speed(proxy.direct_down_bps, compact=True).replace(" ", "")
+                u_spd = format_speed(proxy.direct_up_bps, compact=True).replace(" ", "")
+                d_tot = format_bytes(proxy.direct_total_down, compact=True)
+                u_tot = format_bytes(proxy.direct_total_up, compact=True)
+                compact_txt = f"直连透传  ↓ {d_spd} ({d_tot}) · ↑ {u_spd} ({u_tot})"
+                verbose_txt = (
+                    f"直连透传  ↓ {format_speed(proxy.direct_down_bps)} ({format_bytes(proxy.direct_total_down)})"
+                    f" · ↑ {format_speed(proxy.direct_up_bps)} ({format_bytes(proxy.direct_total_up)})"
                 )
+                self._apply_direct_detail_text(compact_txt, verbose_txt)
+            self._sync_proxy_controls()
             self.proxySparkline.set_series(snap.proxy_history_down, snap.proxy_history_up)
             self.lblDirectDetail.setVisible(self._show_direct)
 

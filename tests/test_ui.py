@@ -1940,6 +1940,204 @@ def test_tray_menu_avoids_taskbar_and_stays_on_top(qapp):
         qapp.processEvents()
 
 
+def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
+    """悬浮卡片支持切换代理模式、开关代理/内核，且直连透传网速在任意大流量下始终单行不换行"""
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficPopover
+
+    def _make_snap(
+        *,
+        running: bool = True,
+        mode: str = "campus",
+        proxy_running: bool = True,
+        system_proxy_active: bool = False,
+        tun_enabled: bool = False,
+        tun_running: bool = False,
+        direct_down_bps: float = 0.0,
+        direct_up_bps: float = 0.0,
+        direct_total_down: int = 0,
+        direct_total_up: int = 0,
+    ) -> TrafficSnapshot:
+        return TrafficSnapshot(
+            timestamp=1.0,
+            system=TrafficRate(up_bps=32_000.0, down_bps=256_000.0, session_up_bytes=1024, session_down_bytes=2048),
+            active_adapters=("以太网",),
+            proxy=ProxyTrafficSnapshot(
+                enabled=True,
+                running=running,
+                active=proxy_running or tun_running,
+                mode=mode,
+                mode_label={"campus": "校内+学术", "all": "全局模式", "direct": "直连模式"}.get(mode, "未运行"),
+                proxy_up_bps=4096.0,
+                proxy_down_bps=65_536.0,
+                proxy_total_up=8192,
+                proxy_total_down=131_072,
+                direct_down_bps=direct_down_bps,
+                direct_up_bps=direct_up_bps,
+                direct_total_down=direct_total_down,
+                direct_total_up=direct_total_up,
+                proxy_running=proxy_running,
+                system_proxy_active=system_proxy_active,
+                tun_enabled=tun_enabled,
+                tun_running=tun_running,
+            ),
+            history_down=(0.0, 128_000.0, 256_000.0),
+            history_up=(0.0, 16_000.0, 32_000.0),
+            proxy_history_down=(0.0, 32_768.0, 65_536.0),
+            proxy_history_up=(0.0, 2048.0, 4096.0),
+        )
+
+    prev_mode = qconfig.themeMode.value
+    pop = TrafficPopover(show_direct=True)
+    try:
+        # 1. 直连透传在零速与极大速率/累计下始终保持单行且浮卡总高不抖动
+        assert pop.lblDirectDetail.wordWrap() is False
+        pop.update_snapshot(_make_snap(direct_down_bps=0.0, direct_up_bps=0.0))
+        pop.adjustSize()
+        h_zero = pop.height()
+        assert pop.lblDirectDetail.height() <= 24
+        assert "直连透传" in pop.lblDirectDetail.text()
+
+        for d_bps, u_bps, d_tot, u_tot in (
+            (12.3 * 1024 * 1024, 856 * 1024, int(123.4 * 1024 * 1024), int(56.7 * 1024 * 1024)),
+            (99.9 * 1024 * 1024, 99.9 * 1024 * 1024, int(999.9 * 1024 * 1024), int(999.9 * 1024 * 1024)),
+            (9.99 * 1024**3, 9.99 * 1024**3, int(12.34 * 1024**4), int(12.34 * 1024**4)),
+        ):
+            pop.update_snapshot(
+                _make_snap(
+                    direct_down_bps=d_bps,
+                    direct_up_bps=u_bps,
+                    direct_total_down=d_tot,
+                    direct_total_up=u_tot,
+                )
+            )
+            pop.adjustSize()
+            assert pop.lblDirectDetail.height() <= 24
+            assert pop.height() == h_zero
+            assert "直连透传" in pop.lblDirectDetail.text()
+            assert "直连透传" in pop.lblDirectDetail.toolTip()
+
+        # 2. 内核未运行：模式与开关禁用，电源按钮为「启动内核」，点击触发 proxyDaemonRequested(True)
+        daemon_reqs = []
+        mode_reqs = []
+        switch_reqs = []
+        pop.proxyDaemonRequested.connect(daemon_reqs.append)
+        pop.proxyModeRequested.connect(mode_reqs.append)
+        pop.proxySwitchRequested.connect(lambda k, v: switch_reqs.append((k, v)))
+
+        pop.update_snapshot(_make_snap(running=False, mode="", proxy_running=False))
+        assert pop.btnProxyPower.isEnabled() is True
+        assert pop.btnProxyPower.text() == "启动内核"
+        assert pop.btnModeCampus.isEnabled() is False
+        assert pop.btnProxyLocal.isEnabled() is False
+        assert pop.btnProxySystem.isEnabled() is False
+        assert pop.btnProxyTun.isEnabled() is False
+        pop.btnProxyPower.click()
+        assert daemon_reqs == [True]
+
+        # 3. 内核运行中：切换模式与开关代理
+        pop.update_snapshot(
+            _make_snap(running=True, mode="campus", proxy_running=True, system_proxy_active=False, tun_enabled=False)
+        )
+        assert pop.btnProxyPower.text() == "停止"
+        assert pop.btnModeCampus.isChecked() is True
+        assert pop.btnModeAll.isChecked() is False
+        assert pop.btnProxyLocal.isChecked() is True
+        assert pop.btnProxySystem.isChecked() is False
+        assert pop.btnProxyTun.isChecked() is False
+
+        # 点击已激活模式不重复发射，点击其他模式发射 proxyModeRequested
+        pop.btnModeCampus.click()
+        assert mode_reqs == []
+        pop.btnModeAll.click()
+        assert mode_reqs == ["all"]
+
+        # 点击开关发射 (kind, target)，且未获后端确认前不误锁视觉态
+        pop.btnProxyLocal.click()
+        pop.btnProxySystem.click()
+        pop.btnProxyTun.click()
+        assert switch_reqs == [("local", False), ("system_proxy", True), ("tun", True)]
+        assert pop.btnProxySystem.isChecked() is False
+        assert pop.btnProxyTun.isChecked() is False
+
+        pop.btnProxyPower.click()
+        assert daemon_reqs == [True, False]
+
+        # 4. 异步 busy 保护：中间快照到达时仍保持 busy 提示与禁用态；失败后显示错误并在恢复后可用
+        pop.begin_proxy_action("切换中…")
+        assert pop.lblProxyMode.text() == "切换中…"
+        assert pop.btnModeAll.isEnabled() is False
+        pop.update_snapshot(_make_snap(running=True, mode="campus"))
+        assert pop.lblProxyMode.text() == "切换中…"
+        assert pop.btnModeAll.isEnabled() is False
+
+        pop.finish_proxy_action(False, "端口被占用")
+        assert pop.lblProxyMode.text() == "操作失败"
+        assert "端口被占用" in pop.lblProxyMode.toolTip()
+        assert pop.btnModeAll.isEnabled() is True
+
+        pop.finish_proxy_action(True, "")
+        assert pop.lblProxyMode.text() == "本地代理"
+
+        # 5. FloatBall 分发：覆盖异步回调、同步立即回调（不得卡死 busy）与取消回调
+        fb = FloatBall.__new__(FloatBall)
+        fb._traffic_popover = pop
+        fb.traffic_monitor = MagicMock()
+        fb.refresh_network_display = MagicMock()
+        fb.pm = MagicMock()
+
+        # 5a. 同步立即完成回调 -> 结束后不处于 busy
+        def _sync_ctrl(action, value=None, on_done=None):
+            if callable(on_done):
+                on_done(True, "ok")
+            return True
+
+        fb.pm.control_proxy.side_effect = _sync_ctrl
+        fb._on_popover_proxy_mode_requested("all")
+        assert pop._proxy_action_busy is False
+        fb.traffic_monitor.refresh_now.assert_called()
+
+        # 5b. 异步挂起回调 -> 进入 busy，回调后解除
+        held_cb = []
+
+        def _async_ctrl(action, value=None, on_done=None):
+            held_cb.append(on_done)
+            return True
+
+        fb.pm.control_proxy.side_effect = _async_ctrl
+        fb._on_popover_proxy_switch_requested("system_proxy", True)
+        assert pop._proxy_action_busy is True
+        held_cb[0](True, "ok")
+        assert pop._proxy_action_busy is False
+
+        # 5c. 用户取消（如 UAC 拒绝）返回 False -> 不进入 busy
+        fb.pm.control_proxy.side_effect = lambda action, value=None, on_done=None: False
+        fb._on_popover_proxy_switch_requested("tun", True)
+        assert pop._proxy_action_busy is False
+
+        # 6. 全皮肤 × 深浅色离屏渲染验证
+        pop.update_snapshot(
+            _make_snap(running=True, mode="all", proxy_running=True, system_proxy_active=True, tun_enabled=False)
+        )
+        for theme in (Theme.DARK, Theme.LIGHT):
+            setTheme(theme)
+            qapp.processEvents()
+            for sid in ("crystal", "aurora", "naiwa"):
+                pop.set_skin_id(sid)
+                pop.adjustSize()
+                img = QImage(pop.size(), QImage.Format_ARGB32)
+                img.fill(Qt.transparent)
+                pop.render(img)
+                assert not img.isNull()
+    finally:
+        pop.close()
+        setTheme(prev_mode)
+        qapp.processEvents()
+
+
 
 
 

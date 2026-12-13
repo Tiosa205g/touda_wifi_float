@@ -149,6 +149,20 @@ class _StripCellHoverDelegate(QStyledItemDelegate):
         option.state &= ~QStyle.State_MouseOver
 
 
+def _has_fluent_row_delegate(view) -> bool:
+    """判断视图是否自带 qfluentwidgets 整行委托（TableItemDelegate / ListItemDelegate）。
+
+    qfluentwidgets 的 TableWidget / TableView / ListWidget / ListView 在
+    entered / pressed / leaveEvent / updateSelectedRows 中直接调用
+    self.delegate.setHoverRow / setPressedRow / setSelectedRows，
+    不能用普通 QStyledItemDelegate 覆盖其委托，且本身已支持 Fluent 整行悬停高亮。
+    """
+    delegate = getattr(view, 'delegate', None)
+    if delegate is None and hasattr(view, 'itemDelegate'):
+        delegate = view.itemDelegate()
+    return delegate is not None and hasattr(delegate, 'setHoverRow')
+
+
 class RowHoverTracker(QObject):
     """跟踪鼠标所在行，整行铺悬停背景色
 
@@ -156,13 +170,25 @@ class RowHoverTracker(QObject):
     给行内所有单元格设置 BackgroundRole，整行一起高亮。
     同时挂 _StripCellHoverDelegate 压掉原生单格 hover 绘制。
     不与样式表/选中色冲突。
+
+    对于自带整行悬停委托的 qfluentwidgets 视图（TableWidget / ListWidget 等），
+    保留其原生 Fluent 委托，避免覆盖 delegate 导致 setHoverRow AttributeError。
     """
 
     def __init__(self, view, hover_color: Optional[QColor] = None):
         super().__init__(view)
         self._view = view
+        self._fluent_managed = _has_fluent_row_delegate(view)
+        self._custom_color = hover_color is not None
         self.hover_color = hover_color or _hover_bg_color()
         self.hover_row = -1
+        if self._fluent_managed:
+            self._delegate = getattr(view, 'delegate', None) or view.itemDelegate()
+            if self._custom_color:
+                view.setMouseTracking(True)
+                view.viewport().setMouseTracking(True)
+                view.viewport().installEventFilter(self)
+            return
         # 压掉原生样式对鼠标下单格的 hover 绘制（悬停只保留整行效果）
         self._delegate = _StripCellHoverDelegate(view)
         view.setItemDelegate(self._delegate)
@@ -182,6 +208,11 @@ class RowHoverTracker(QObject):
 
     def set_hover_row(self, row: int):
         if row == self.hover_row:
+            return
+        if self._fluent_managed and not self._custom_color:
+            self.hover_row = row
+            if hasattr(self._view, '_setHoverRow'):
+                self._view._setHoverRow(row)
             return
         self._paint_row(self.hover_row, False)
         self.hover_row = row

@@ -781,3 +781,154 @@ def test_plugin_manager_guide_providers_and_webvpn_auto_start(monkeypatch):
         assert data2["proxy"]["auto_start"] is True
 
 
+def test_format_bytes_compact_and_proxy_switch_states():
+    from src.traffic_monitor import ProxyTrafficSampler, format_bytes
+
+    assert format_bytes(0, compact=True) == "0B"
+    assert format_bytes(512, compact=True) == "512B"
+    assert format_bytes(4 * 1024 + 205, compact=True) == "4.2K"
+    assert format_bytes(256 * 1024, compact=True) == "256K"
+    assert format_bytes(12.3 * 1024 * 1024, compact=True) == "12.3M"
+    assert format_bytes(256 * 1024 * 1024, compact=True) == "256M"
+    assert format_bytes(1.25 * 1024**3, compact=True) == "1.25G"
+    assert format_bytes(12.3 * 1024**3, compact=True) == "12.3G"
+    assert format_bytes(256 * 1024**3, compact=True) == "256G"
+    assert format_bytes(1.5 * 1024**4, compact=True) == "1.50T"
+    # 默认 compact=False 保持兼容
+    assert format_bytes(1024) == "1.0 KB"
+
+    sampler = ProxyTrafficSampler(history_len=6)
+    snap, _, _ = sampler.sample(
+        {
+            "running": True,
+            "active": True,
+            "mode": "all",
+            "mode_label": "全局模式",
+            "proxy_up_bytes": 100,
+            "proxy_down_bytes": 200,
+            "proxy_running": True,
+            "system_proxy_active": True,
+            "system_proxy_occupied": False,
+            "system_proxy_external": "",
+            "tun_enabled": True,
+            "tun_running": False,
+            "clash_bridge_active": True,
+            "tun_standby_for_clash": True,
+        },
+        now=10.0,
+    )
+    assert snap is not None
+    assert snap.proxy_running is True
+    assert snap.system_proxy_active is True
+    assert snap.tun_enabled is True
+    assert snap.tun_running is False
+    assert snap.clash_bridge_active is True
+    assert snap.tun_standby_for_clash is True
+
+    # 兼容旧快照未携带新字段时的回退逻辑
+    snap_legacy, _, _ = sampler.sample(
+        {"running": True, "active": True, "mode": "campus", "proxy_up_bytes": 100, "proxy_down_bytes": 200},
+        now=11.0,
+    )
+    assert snap_legacy is not None
+    assert snap_legacy.proxy_running is True
+    assert snap_legacy.system_proxy_active is False
+    assert snap_legacy.tun_enabled is False
+
+
+def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
+    from src.plugin_manager import Manager, discover_plugins
+
+    recs = discover_plugins(str(REPO_ROOT / "plugins"))
+    rec = next(r for r in recs if r["id"] == "WebVPN代理")
+    mod = rec["module"]
+    plg = rec["cls"]()
+    plg._status_lock = __import__("threading").Lock()
+    plg._traffic_lock = __import__("threading").Lock()
+    plg._stop_requested = False
+    plg._quick_action_busy = False
+    plg.control_port = 18119
+    plg.api = MagicMock()
+    plg._traffic_http = MagicMock()
+
+    # 1. get_traffic_stats：即使 cached 尚记录 system_proxy_active=True，当实时 /traffic 返回 proxy_running=False 时应同步收敛为 False
+    plg._cached_status = {
+        "proxy_running": True,
+        "system_proxy_active": True,
+        "system_proxy_occupied": False,
+        "config": {"mode": "campus", "tun_enabled": True},
+        "tun_status": {"running": False, "standby_for_clash": True},
+        "traffic": {"up_bytes": 10, "down_bytes": 20},
+    }
+    plg._traffic_http.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "active": True,
+            "mode": "all",
+            "proxy_running": False,
+            "clash_bridge_active": True,
+            "tun_running": False,
+            "traffic": {"proxy_up_bytes": 1, "proxy_down_bytes": 2},
+        },
+    )
+    stats = plg.get_traffic_stats()
+    assert stats["proxy_running"] is False
+    assert stats["system_proxy_active"] is False
+    assert stats["clash_bridge_active"] is True
+    assert stats["tun_enabled"] is True
+    assert stats["tun_standby_for_clash"] is True
+
+    # 2. control_proxy 与 Manager.control_proxy / has_proxy_controller
+    def _sync_run_bg(fn, name, callback=None, log_level=None):
+        try:
+            res = fn()
+        except Exception as e:
+            res = e
+        if callable(callback):
+            callback(res)
+
+    monkeypatch.setattr(mod, "_run_bg", _sync_run_bg)
+
+    plg.set_mode = MagicMock(return_value=(True, "已切换为 全局模式"))
+    plg.update_settings = MagicMock(return_value=(True, "设置已更新"))
+    plg.start_daemon = MagicMock(return_value=(True, "已启动"))
+    plg.stop_daemon = MagicMock(return_value=(True, "代理内核已停止"))
+    plg.is_admin = MagicMock(return_value=False)
+
+    mgr = Manager.__new__(Manager)
+    mgr.plugins = [{"id": "WebVPN代理", "name": "WebVPN全局代理", "object": plg}]
+    assert mgr.has_proxy_controller() is True
+
+    results = []
+    assert mgr.control_proxy("set_mode", "invalid", on_done=lambda ok, m: results.append((ok, m))) is False
+    assert mgr.control_proxy("set_mode", "all", on_done=lambda ok, m: results.append((ok, m))) is True
+    plg.set_mode.assert_called_with("all")
+    assert results[-1][0] is True
+
+    assert mgr.control_proxy("set_proxy_enabled", False) is True
+    plg.update_settings.assert_called_with({"proxy_enabled": False})
+
+    # 开启系统代理应自动附带 proxy_enabled=True，避免本地代理未开时报错
+    assert mgr.control_proxy("set_system_proxy", True) is True
+    plg.update_settings.assert_called_with({"proxy_enabled": True, "system_proxy": True})
+    assert mgr.control_proxy("set_system_proxy", False) is True
+    plg.update_settings.assert_called_with({"system_proxy": False})
+
+    # 非管理员开启 TUN：取消确认弹窗应返回 False 且不调用 update_settings
+    plg.update_settings.reset_mock()
+    monkeypatch.setattr(mod.FramelessDialog, "show_confirm", staticmethod(lambda *a, **k: False))
+    assert mgr.control_proxy("set_tun_enabled", True) is False
+    plg.update_settings.assert_not_called()
+
+    # 确认弹窗后调用 update_settings({'tun_enabled': True})
+    monkeypatch.setattr(mod.FramelessDialog, "show_confirm", staticmethod(lambda *a, **k: True))
+    assert mgr.control_proxy("set_tun_enabled", True) is True
+    plg.update_settings.assert_called_with({"tun_enabled": True})
+
+    # 启动/停止内核
+    assert mgr.control_proxy("start_daemon", True) is True
+    plg.start_daemon.assert_called_once()
+    assert mgr.control_proxy("stop_daemon", False) is True
+    plg.stop_daemon.assert_called_once()
+
+

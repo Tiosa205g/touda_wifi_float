@@ -1231,6 +1231,7 @@ class Plugin:
         self._poll_timer: Optional[QTimer] = None
         self._twfid_connected = False
         self._poll_busy = False
+        self._quick_action_busy = False
         self._stop_requested = False
         self._auto_switched_on = False
         self._last_status_sig = None
@@ -1364,6 +1365,14 @@ class Plugin:
                 'direct_down_bytes': 0,
                 'total_up_bytes': 0,
                 'total_down_bytes': 0,
+                'proxy_running': False,
+                'system_proxy_active': False,
+                'system_proxy_occupied': False,
+                'system_proxy_external': '',
+                'tun_enabled': False,
+                'tun_running': False,
+                'clash_bridge_active': False,
+                'tun_standby_for_clash': False,
             }
 
         data = None
@@ -1379,25 +1388,49 @@ class Plugin:
                 except Exception:
                     data = None
 
+        cfg = (cached.get('config') or {}) if isinstance(cached, dict) else {}
+        tun = (cached.get('tun_status') or {}) if isinstance(cached, dict) else {}
+
         if isinstance(data, dict) and isinstance(data.get('traffic'), dict):
             tr = data['traffic']
-            mode = str(data.get('mode') or 'campus')
+            mode = str(data.get('mode') or cfg.get('mode') or 'campus')
+            proxy_running = (
+                bool(data['proxy_running'])
+                if 'proxy_running' in data
+                else bool(cached.get('proxy_running'))
+            )
+            clash_bridge_active = (
+                bool(data['clash_bridge_active'])
+                if 'clash_bridge_active' in data
+                else bool(cached.get('clash_bridge_active') or tun.get('standby_for_clash'))
+            )
+            tun_running = (
+                bool(data['tun_running'])
+                if 'tun_running' in data
+                else bool(tun.get('running'))
+            )
             active = bool(
                 data.get('active')
-                or data.get('proxy_running')
-                or data.get('clash_bridge_active')
-                or data.get('tun_running')
+                or proxy_running
+                or clash_bridge_active
+                or tun_running
             )
         else:
             tr = (cached.get('traffic') or {}) if isinstance(cached, dict) else {}
-            cfg = (cached.get('config') or {}) if isinstance(cached, dict) else {}
-            tun = (cached.get('tun_status') or {}) if isinstance(cached, dict) else {}
             mode = str(cfg.get('mode') or 'campus')
-            active = bool(
-                cached.get('proxy_running')
-                or cached.get('clash_bridge_active')
-                or tun.get('running')
+            proxy_running = bool(cached.get('proxy_running')) if isinstance(cached, dict) else False
+            clash_bridge_active = bool(
+                (cached.get('clash_bridge_active') if isinstance(cached, dict) else False)
+                or tun.get('standby_for_clash')
             )
+            tun_running = bool(tun.get('running'))
+            active = bool(proxy_running or clash_bridge_active or tun_running)
+
+        tun_standby_for_clash = bool(tun.get('standby_for_clash'))
+        tun_enabled = bool(cfg.get('tun_enabled') or tun_running or tun.get('desired_enabled'))
+        system_proxy_active = bool(cached.get('system_proxy_active')) and proxy_running
+        system_proxy_occupied = bool(cached.get('system_proxy_occupied'))
+        system_proxy_external = str(cached.get('system_proxy_external') or '')
 
         total_up = int(tr.get('up_bytes') or 0)
         total_down = int(tr.get('down_bytes') or 0)
@@ -1420,6 +1453,14 @@ class Plugin:
             'direct_down_bytes': max(0, direct_down),
             'total_up_bytes': max(0, total_up),
             'total_down_bytes': max(0, total_down),
+            'proxy_running': proxy_running,
+            'system_proxy_active': system_proxy_active,
+            'system_proxy_occupied': system_proxy_occupied,
+            'system_proxy_external': system_proxy_external,
+            'tun_enabled': tun_enabled,
+            'tun_running': tun_running,
+            'clash_bridge_active': clash_bridge_active,
+            'tun_standby_for_clash': tun_standby_for_clash,
         }
 
     @hook
@@ -1521,6 +1562,98 @@ class Plugin:
                 fn()
             except Exception:
                 pass
+
+    def _notify_host_proxy_changed(self):
+        """主线程回调：同步刷新悬浮球显示、菜单指纹与实时流量快照。"""
+        self._notify_host_network_display()
+        parent = getattr(getattr(self, 'api', None), 'parent', None)
+        if parent is not None:
+            try:
+                parent._dynamic_spec = None
+            except Exception:
+                pass
+            mon = getattr(parent, 'traffic_monitor', None)
+            if mon is not None and callable(getattr(mon, 'refresh_now', None)):
+                try:
+                    mon.refresh_now()
+                except Exception:
+                    pass
+
+    @hook
+    def control_proxy(self, action: str, value=None, on_done=None) -> bool:
+        """供悬浮卡片等主程序快捷入口在主线程发起代理模式切换或开关控制。"""
+        if getattr(self, '_stop_requested', False) or getattr(self, '_quick_action_busy', False):
+            return False
+
+        act = str(action or '').strip().lower()
+        if act == 'toggle_daemon':
+            want_start = bool(value) if isinstance(value, bool) else (self.get_cached_status() is None)
+            act = 'start_daemon' if want_start else 'stop_daemon'
+
+        if act == 'set_mode':
+            mode = str(value or '').strip().lower()
+            if mode not in ('campus', 'all', 'direct'):
+                return False
+            label = '切换代理模式'
+            task = lambda m=mode: self.set_mode(m)
+        elif act == 'set_proxy_enabled':
+            enable = bool(value)
+            label = '本地代理'
+            task = lambda v=enable: self.update_settings({'proxy_enabled': v})
+        elif act == 'set_system_proxy':
+            enable = bool(value)
+            payload = {'proxy_enabled': True, 'system_proxy': True} if enable else {'system_proxy': False}
+            label = 'Windows 系统代理'
+            task = lambda p=payload: self.update_settings(p)
+        elif act == 'set_tun_enabled':
+            enable = bool(value)
+            if enable and not self.is_admin():
+                if not FramelessDialog.show_confirm(
+                    '开启 TUN 虚拟网卡模式',
+                    '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
+                ):
+                    return False
+            label = 'TUN 模式'
+            task = lambda v=enable: self.update_settings({'tun_enabled': v})
+        elif act == 'start_daemon':
+            label = '启动代理内核'
+            task = self.start_daemon
+        elif act == 'stop_daemon':
+            label = '停止代理内核'
+            task = self.stop_daemon
+        else:
+            return False
+
+        self._quick_action_busy = True
+
+        def _finish(res):
+            self._quick_action_busy = False
+            if isinstance(res, Exception):
+                ok, msg = False, str(res)
+            elif isinstance(res, tuple) and len(res) >= 2:
+                ok, msg = bool(res[0]), str(res[1] or '')
+            else:
+                ok, msg = bool(res), ''
+
+            log_obj = getattr(getattr(self, 'api', None), 'logger', None)
+            if log_obj is not None:
+                try:
+                    if ok:
+                        log_obj.info(f'[{PLUGIN_NAME}] {label}: {msg or "完成"}')
+                    else:
+                        log_obj.warning(f'[{PLUGIN_NAME}] {label}失败: {msg}')
+                except Exception:
+                    pass
+
+            self._notify_host_proxy_changed()
+            if callable(on_done):
+                try:
+                    on_done(ok, msg)
+                except Exception:
+                    pass
+
+        _run_bg(task, label, _finish)
+        return True
 
     @hook
     def get_guide_section(self, context: dict) -> dict:
@@ -2038,6 +2171,7 @@ class Plugin:
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
                 self.api.logger.error(f'[{PLUGIN_NAME}] 启动失败: {msg}')
+            self._notify_host_proxy_changed()
 
         _run_bg(self.start_daemon, '启动代理内核', done)
 
@@ -2048,6 +2182,7 @@ class Plugin:
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
                 self.api.logger.error(f'[{PLUGIN_NAME}] {label}失败: {msg}')
+            self._notify_host_proxy_changed()
 
         _run_bg(lambda: self.update_settings(payload), label, done)
 
@@ -2067,6 +2202,7 @@ class Plugin:
             else:
                 msg = res[1] if isinstance(res, tuple) else str(res)
                 self.api.logger.error(f'[{PLUGIN_NAME}] 切换规则失败: {msg}')
+            self._notify_host_proxy_changed()
 
         _run_bg(lambda: self.set_mode(mode), '切换分流规则', done)
 
