@@ -70,6 +70,10 @@ def format_ball_label(progress: float, wifi_state: str) -> str:
     """根据登录状态与进度返回悬浮球主标签"""
     if wifi_state == "未登录":
         return "离线"
+    if wifi_state == "校外":
+        return "校外"
+    if wifi_state == "代理在线":
+        return "VPN"
     if wifi_state == "无限流":
         return "∞"
     return f"{int(round(max(0.0, min(100.0, progress))))}%"
@@ -82,6 +86,18 @@ def status_palette(progress: float, wifi_state: str) -> tuple[QColor, QColor, QC
             QColor(148, 163, 184),
             QColor(71, 85, 105),
             QColor(203, 213, 225),
+        )
+    if wifi_state == "校外":
+        return (
+            QColor(125, 160, 202),
+            QColor(71, 95, 130),
+            QColor(191, 219, 254),
+        )
+    if wifi_state == "代理在线":
+        return (
+            QColor(56, 189, 248),
+            QColor(37, 99, 235),
+            QColor(186, 230, 253),
         )
     if wifi_state == "无限流":
         return (
@@ -315,7 +331,12 @@ def paint_default_docked_bar(
     painter.drawRoundedRect(bar_rect, radius, radius)
 
     # 3. 内嵌动态进度填充条
-    pct = 1.0 if ctx.wifi_state == "无限流" else (0.18 if ctx.wifi_state == "未登录" else max(0.08, min(1.0, ctx.progress / 100.0)))
+    pct = (
+        1.0 if ctx.wifi_state == "无限流"
+        else 0.78 if ctx.wifi_state == "代理在线"
+        else 0.28 if ctx.wifi_state == "校外"
+        else (0.18 if ctx.wifi_state == "未登录" else max(0.08, min(1.0, ctx.progress / 100.0)))
+    )
     inset = 2.5
     inner = bar_rect.adjusted(inset, inset, -inset, -inset)
     if is_horizontal:

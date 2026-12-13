@@ -262,6 +262,20 @@ class ProfileCard(QWidget):
             self.emailLabel.setText("校园网不限流量模式")
             self.fluxBar.setValue(100)
             self.fluxLabel.setText("流量无上限 · 畅享校园网")
+        elif st == "代理在线":
+            self._state_kind = "info"
+            self.nameLabel.setText("校外代理模式")
+            self.statusPill.setText("代理在线")
+            self.emailLabel.setText(state.name if state.name and state.name != "<UNK>" else "WebVPN 全局代理已生效")
+            self.fluxBar.setValue(100)
+            self.fluxLabel.setText("通过 WebVPN 代理访问校内资源")
+        elif st == "校外":
+            self._state_kind = "muted"
+            self.nameLabel.setText("校外网络模式")
+            self.statusPill.setText("校外")
+            self.emailLabel.setText(state.name if state.name and state.name != "<UNK>" else "代理未接管或 TWFID 未就绪")
+            self.fluxBar.setValue(0)
+            self.fluxLabel.setText("开启 WebVPN 代理或使用快捷链接访问校内")
         elif st == "未登录":
             self._state_kind = "muted"
             self.nameLabel.setText("未登录校园网")
@@ -286,4 +300,32 @@ class ProfileCard(QWidget):
                 )
             else:
                 self.fluxLabel.setText(f"已用 {_fmt_mib(used)}")
+        self.refresh_theme()
+
+    def onUpdateProxyMode(self, proxy_status, *, network_mode: str = "auto", off_campus: bool = True):
+        """非校园网态更新托盘卡片为校外代理摘要。"""
+        if not off_campus:
+            return
+        if proxy_status is not None and getattr(proxy_status, "is_effective", False):
+            self._state_kind = "info"
+            self.nameLabel.setText("校外代理模式")
+            self.statusPill.setText("代理在线")
+            mode_lbl = getattr(proxy_status, "mode_label", "") or "校内+学术"
+            takeover = getattr(proxy_status, "takeover_label", "") or "已接管"
+            self.emailLabel.setText(f"{mode_lbl} · {takeover} · TWFID 有效")
+            self.fluxBar.setValue(100)
+            self.fluxLabel.setText("通过 WebVPN 代理访问校内与学术资源")
+        else:
+            self._state_kind = "muted"
+            self.nameLabel.setText("校外代理模式" if network_mode == "proxy_only" else "校外网络环境")
+            self.statusPill.setText("校外")
+            if proxy_status is not None and getattr(proxy_status, "daemon_running", False):
+                if not getattr(proxy_status, "twfid_valid", False):
+                    self.emailLabel.setText("代理内核运行中 · WebVPN 尚未登录")
+                else:
+                    self.emailLabel.setText("代理内核运行中 · 未开启系统代理/TUN")
+            else:
+                self.emailLabel.setText("未检测到校园网 · 代理未就绪")
+            self.fluxBar.setValue(0)
+            self.fluxLabel.setText("双击悬浮球刷新 WebVPN 或开启代理插件")
         self.refresh_theme()

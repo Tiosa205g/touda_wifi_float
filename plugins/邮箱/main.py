@@ -2554,24 +2554,23 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 pass
 
     def get_current_account(self) -> dict:
-        """读取主程序当前校园网账号（{'name':xxx,'pwd':xxx}）"""
+        """读取主程序当前校园网账号，未配置时自动回退 WebVPN 账号（{'name':xxx,'pwd':xxx}）"""
         try:
-            main = self.api.cfg(self.api.MAIN_CFG)
-            idx = main.get('main', 'current_account', 0)
-            current = self.api.cfg(
-                os.path.join(self.api.CFG_DIR, f'account_{idx}.toml')
+            from src.network_mode import resolve_shared_stu_credentials
+
+            name, password, _src = resolve_shared_stu_credentials(
+                self.api.CFG_DIR,
+                self.api.MAIN_CFG,
+                wifi_obj=getattr(self.api, 'wifi', None),
+                webvpn_obj=getattr(self.api, 'webvpn', None),
             )
-            name = current.get('setting', 'name', '')
-            password = base64.b64decode(
-                current.get('setting', 'password', '').encode('utf-8')
-            ).decode('utf-8')
             return {'name': name, 'pwd': password}
         except Exception as e:
             self.sdk.logger_error(f'读取当前账号失败: {e}')
             return {'name': '', 'pwd': ''}
 
     def list_accounts(self) -> list:
-        """列出所有校园网账号：[{'idx', 'name', 'email'}]"""
+        """列出所有校园网账号（无校园网账号时回退列出 WebVPN 账号）：[{'idx', 'name', 'email'}]"""
         accounts = []
         try:
             for fname in sorted(os.listdir(self.api.CFG_DIR)):
@@ -2588,12 +2587,20 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                     accounts.append({'idx': idx, 'name': name, 'email': email})
                 except Exception:
                     continue
+            if not accounts:
+                acc = self.get_current_account()
+                name = str(acc.get('name') or '').strip()
+                if name:
+                    email = name if '@' in name else f'{name}@{DEFAULT_SUFFIX}'
+                    accounts.append({'idx': -1, 'name': name, 'email': email})
         except Exception as e:
             self.sdk.logger_error(f'列出账号失败: {e}')
         return accounts
 
     def get_account_creds(self, idx: int) -> tuple:
-        """读取指定账号凭据：(email, password)"""
+        """读取指定账号凭据：(email, password)，idx=-1 表示回退 WebVPN 账号"""
+        if int(idx) == -1:
+            return self.get_mail_creds()
         try:
             cfg = self.api.cfg(
                 os.path.join(self.api.CFG_DIR, f'account_{idx}.toml'))

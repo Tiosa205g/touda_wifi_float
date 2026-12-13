@@ -13,8 +13,10 @@ dependencies = [
     "pyotp>=2.9",
     "pywin32>=308",
     "requests>=2.32",
+    "segno>=1.6",
     "tomlkit>=0.13",
     "urllib3>=2.2",
+    "zxing-cpp>=2.2",
 ]
 
 [project.optional-dependencies]

@@ -105,7 +105,12 @@ class CustomImageSkin(BaseFloatSkin):
         painter.setBrush(Qt.NoBrush)
         painter.drawEllipse(ring_rect)
 
-        pct = 100.0 if ctx.wifi_state == "无限流" else (12.0 if ctx.wifi_state == "未登录" else ctx.progress)
+        pct = (
+            100.0 if ctx.wifi_state == "无限流"
+            else 76.0 if ctx.wifi_state == "代理在线"
+            else 28.0 if ctx.wifi_state == "校外"
+            else (12.0 if ctx.wifi_state == "未登录" else ctx.progress)
+        )
         grad = QLinearGradient(ring_rect.topLeft(), ring_rect.bottomRight())
         grad.setColorAt(0.0, light_c)
         grad.setColorAt(1.0, dark_c)

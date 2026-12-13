@@ -17,6 +17,16 @@ from ui.skins import list_skins, reload_custom_skins, reload_custom_skins_if_cha
 from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
 from src.logging_config import logger
+from src.network_mode import (
+    NETWORK_MODE_AUTO,
+    NETWORK_MODE_CAMPUS_ONLY,
+    NETWORK_MODE_OPTIONS,
+    NETWORK_MODE_PROXY_ONLY,
+    ProxyEffectiveStatus,
+    normalize_network_mode,
+    probe_campus_network,
+)
+from src.totp_utils import ClipboardGuard, generate_totp, is_expiring_soon
 from src.traffic_monitor import TrafficMonitor, TrafficSnapshot
 from ui.components.frameless_dialog import FramelessDialog
 from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
@@ -561,6 +571,18 @@ class FloatBall(QWidget):
             self.main_cfg.get("ui", "traffic_show_direct", False), False
         )
         self._last_wifi_tip = "Touda WiFi · 正在初始化\n左键拖拽 | 双击刷新状态 | 右键菜单"
+        self._network_mode: str = normalize_network_mode(
+            self.main_cfg.get("network", "mode", NETWORK_MODE_AUTO)
+        )
+        self._on_campus: Optional[bool] = (
+            False if self._network_mode == NETWORK_MODE_PROXY_ONLY else None
+        )
+        self._last_adapters: tuple[str, ...] = ()
+        self._last_wifi_state = None
+        self._adapter_probe_timer = QTimer(self)
+        self._adapter_probe_timer.setSingleShot(True)
+        self._adapter_probe_timer.setInterval(1800)
+        self._adapter_probe_timer.timeout.connect(self._on_adapter_reprobe_timeout)
         self.traffic_monitor: Optional[TrafficMonitor] = None
         self._traffic_ready: bool = False
         self._last_traffic_snapshot: Optional[TrafficSnapshot] = None
@@ -657,6 +679,7 @@ class FloatBall(QWidget):
         self._cached_menu = None  # 右键菜单缓存（框架构建一次复用，动态区每次打开刷新）
         self._link_menu = None
         self._webvpn_menu = None
+        self._network_menu = None
         self._account_menu = None
         self._plugin_menu = None
         self._appearance_menu = None
@@ -695,6 +718,171 @@ class FloatBall(QWidget):
 
         if self._docked_edge and self._edge_auto_hide:
             self._hide_timer.start(1200)
+
+    # ── 网络工作模式（自动感知 / 仅校外代理 / 仅校园网）与状态联动 ──
+    def get_network_mode(self) -> str:
+        return normalize_network_mode(getattr(self, "_network_mode", NETWORK_MODE_AUTO))
+
+    def is_in_proxy_mode(self) -> bool:
+        mode = self.get_network_mode()
+        if mode == NETWORK_MODE_PROXY_ONLY:
+            return True
+        if mode == NETWORK_MODE_CAMPUS_ONLY:
+            return False
+        return getattr(self, "_on_campus", None) is False
+
+    def get_network_env(self) -> dict:
+        mode = self.get_network_mode()
+        in_proxy = self.is_in_proxy_mode()
+        if mode == NETWORK_MODE_PROXY_ONLY:
+            on_campus = False
+        elif mode == NETWORK_MODE_CAMPUS_ONLY:
+            on_campus = True
+        else:
+            on_campus = getattr(self, "_on_campus", None) is not False
+        return {
+            "mode": mode,
+            "on_campus": bool(on_campus),
+            "in_proxy_mode": bool(in_proxy),
+        }
+
+    def get_proxy_effective_status(self) -> Optional[ProxyEffectiveStatus]:
+        pm = getattr(self, "pm", None)
+        if pm is None or not hasattr(pm, "get_proxy_status"):
+            return None
+        try:
+            return pm.get_proxy_status()
+        except Exception:
+            return None
+
+    def set_network_mode(self, mode: str, *, persist: bool = True):
+        norm = normalize_network_mode(mode)
+        prev = self.get_network_mode()
+        self._network_mode = norm
+        if persist:
+            try:
+                self.main_cfg.write("network", "mode", norm)
+            except Exception:
+                logger.exception("保存网络工作模式失败")
+        if norm == NETWORK_MODE_PROXY_ONLY:
+            self._on_campus = False
+        elif norm == NETWORK_MODE_CAMPUS_ONLY:
+            self._on_campus = True
+        else:
+            self._on_campus = None
+
+        self._dynamic_spec = None
+        self.refresh_network_display()
+
+        pm = getattr(self, "pm", None)
+        if pm is not None and hasattr(pm, "notify_network_env_changed"):
+            pm.notify_network_env_changed(self.get_network_env())
+
+        if norm != prev:
+            if norm == NETWORK_MODE_PROXY_ONLY:
+                self.refresh_off_campus_status(probe_campus=False)
+            else:
+                timer = getattr(self, "update_timer", None)
+                if timer is not None:
+                    timer.update(manual=True)
+
+    def set_on_campus_detected(self, on_campus: bool):
+        """由探测/轮询结果更新自动模式下的校园网可达状态，并在变化时广播插件。"""
+        if self.get_network_mode() != NETWORK_MODE_AUTO:
+            return
+        flag = bool(on_campus)
+        prev = getattr(self, "_on_campus", None)
+        self._on_campus = flag
+        self.refresh_network_display()
+        if prev is not flag:
+            pm = getattr(self, "pm", None)
+            if pm is not None and hasattr(pm, "notify_network_env_changed"):
+                pm.notify_network_env_changed(self.get_network_env())
+
+    def _on_adapter_reprobe_timeout(self):
+        if self.get_network_mode() != NETWORK_MODE_AUTO:
+            return
+        def _probe():
+            return probe_campus_network(timeout=2.0)
+
+        def _done(res):
+            if isinstance(res, Exception):
+                return
+            is_campus = bool(res)
+            self.set_on_campus_detected(is_campus)
+            if is_campus:
+                timer = getattr(self, "update_timer", None)
+                if timer is not None:
+                    timer.update(manual=False)
+
+        touda.run_bg(_probe, "网卡变更校园网复检", _done)
+
+    def refresh_network_display(self):
+        """根据当前网络模式与代理状态统一刷新悬浮球、胶囊、浮卡与托盘卡片。"""
+        try:
+            in_proxy = self.is_in_proxy_mode()
+            if not in_proxy:
+                if getattr(self, "_last_wifi_state", None) is not None:
+                    self.on_state_update(self._last_wifi_state)
+                return
+
+            proxy_st = self.get_proxy_effective_status()
+            effective = bool(proxy_st is not None and proxy_st.is_effective)
+            ball_state = "代理在线" if effective else "校外"
+            pct_val = 76.0 if effective else 28.0
+
+            wb = getattr(getattr(self, "ui", None), "waterBall", None)
+            if wb is not None:
+                wb.set_wifi_state(ball_state, 0.0, 0.0)
+                wb.set_progress(pct_val)
+            cap = getattr(self, "_traffic_capsule", None)
+            if cap is not None and hasattr(cap, "set_wifi_status"):
+                cap.set_wifi_status(pct_val, ball_state)
+
+            if effective:
+                mode_lbl = proxy_st.mode_label or "校内+学术"
+                takeover = proxy_st.takeover_label or "已接管"
+                tip = f"Touda WiFi · 校外代理在线 ({mode_lbl} · {takeover})\n左键拖拽 | 双击刷新代理 | 右键菜单"
+                summary = f"校外代理 · {mode_lbl} ({takeover}) 已生效（双击刷新）"
+            else:
+                tip = "Touda WiFi · 校外网络（代理未就绪）\n左键拖拽 | 双击刷新 WebVPN | 右键菜单"
+                summary = "校外网络 · 代理未生效（双击刷新）"
+
+            self._last_wifi_tip = tip
+            self._sync_waterball_tooltip()
+            pop = getattr(self, "_traffic_popover", None)
+            if pop is not None:
+                pop.set_wifi_summary(summary)
+            tray = getattr(self, "tray", None)
+            if tray is not None and hasattr(tray, "profile") and hasattr(tray.profile, "onUpdateProxyMode"):
+                tray.profile.onUpdateProxyMode(
+                    proxy_st, network_mode=self.get_network_mode(), off_campus=True
+                )
+        except Exception:
+            logger.exception("刷新校外代理显示状态失败")
+
+    def refresh_off_campus_status(self, *, probe_campus: bool = False):
+        """校外态双击刷新：后台刷新 WebVPN 登录与代理状态，自动模式下顺带轻探测一次校园网。"""
+        def _task():
+            campus_ok = False
+            if probe_campus and self.get_network_mode() == NETWORK_MODE_AUTO:
+                campus_ok = probe_campus_network(timeout=2.0)
+                if campus_ok:
+                    return ("campus", True)
+            if self.webvpn.name and self.webvpn.password:
+                self.webvpn.autoLogin()
+            return ("off_campus", bool(self.webvpn.twfid))
+
+        def _done(res):
+            if isinstance(res, Exception):
+                return
+            if isinstance(res, tuple) and res[0] == "campus":
+                self.set_on_campus_detected(True)
+                self.update_timer.update(manual=True)
+            else:
+                self.refresh_network_display()
+
+        touda.run_bg(_task, "刷新校外WebVPN状态", _done)
 
     # ── 皮肤与吸边公共控制接口 ──
     def set_skin(self, skin_id: str, *, persist: bool = True):
@@ -796,6 +984,7 @@ class FloatBall(QWidget):
         else:
             self.traffic_monitor.set_plugin_manager(pm)
         self._sync_traffic_capsule_visibility()
+        self.refresh_network_display()
         tray = getattr(self, "tray", None)
         if tray is not None and hasattr(tray, "set_traffic_enabled"):
             tray.set_traffic_enabled(self._traffic_display_mode != "off")
@@ -827,6 +1016,7 @@ class FloatBall(QWidget):
     def on_plugins_changed(self):
         """插件启用/禁用后立刻刷新流量监控快照，实时显隐代理流量区。"""
         self._sync_capsule_proxy_layout()
+        self.refresh_network_display()
         mon = getattr(self, "traffic_monitor", None)
         if mon is not None:
             mon.refresh_now()
@@ -890,6 +1080,12 @@ class FloatBall(QWidget):
     def on_traffic_update(self, snapshot: TrafficSnapshot):
         """主线程槽：分发实时流量快照至胶囊、详细浮卡与托盘卡片。"""
         self._last_traffic_snapshot = snapshot
+        adapters = tuple(getattr(snapshot, "active_adapters", ()) or ())
+        if adapters and adapters != self._last_adapters:
+            had_prev = bool(self._last_adapters)
+            self._last_adapters = adapters
+            if had_prev and self.get_network_mode() == NETWORK_MODE_AUTO:
+                self._adapter_probe_timer.start()
         cap = getattr(self, "_traffic_capsule", None)
         if cap is not None:
             resized = cap.update_snapshot(snapshot)
@@ -1525,7 +1721,12 @@ class FloatBall(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.update_timer.update(manual=True)
+            if self.is_in_proxy_mode():
+                self.refresh_off_campus_status(
+                    probe_campus=(self.get_network_mode() == NETWORK_MODE_AUTO)
+                )
+            else:
+                self.update_timer.update(manual=True)
             event.accept()
 
     def hideEvent(self, event):
@@ -1551,7 +1752,16 @@ class FloatBall(QWidget):
     def on_state_update(self, state):
         """WiFi 状态更新槽：同步皮肤状态与悬停提示"""
         try:
+            self._last_wifi_state = state
             st = getattr(state, "state", "未登录")
+            if self.is_in_proxy_mode() and st == "未登录":
+                self.refresh_network_display()
+                return
+            if st in ("已登录", "无限流") and self.get_network_mode() == NETWORK_MODE_AUTO and self._on_campus is not True:
+                self._on_campus = True
+                pm = getattr(self, "pm", None)
+                if pm is not None and hasattr(pm, "notify_network_env_changed"):
+                    pm.notify_network_env_changed(self.get_network_env())
             used = float(getattr(state, "used", 0.0) or 0.0)
             total = float(getattr(state, "total", 0.0) or 0.0)
             name = getattr(state, "name", "") or ""
@@ -1591,6 +1801,8 @@ class FloatBall(QWidget):
         以 FloatBall（主线程 QObject）为接收者连接 wifi.flux_update，
         后台线程发射时 Qt 自动走队列连接，保证在主线程操作 UI。
         """
+        if self.is_in_proxy_mode() and total == 0 and used == 0:
+            return
         pct_val = ((total - used) * 100 / total) if total != 0 else 100
         self.ui.waterBall.set_progress(pct_val)
         cap = getattr(self, "_traffic_capsule", None)
@@ -1646,6 +1858,7 @@ class FloatBall(QWidget):
         menu = MyRoundMenu()
         self._link_menu = MyRoundMenu("链接", parent=menu)
         self._webvpn_menu = MyRoundMenu("webvpn相关", parent=menu)
+        self._network_menu = MyRoundMenu("网络模式", parent=menu)
         self._account_menu = MyRoundMenu("账号", parent=menu)
         self._plugin_menu = MyRoundMenu("插件", parent=menu)
         self._appearance_menu = MyRoundMenu("外观与吸边", parent=menu)
@@ -1672,6 +1885,7 @@ class FloatBall(QWidget):
 
         menu.addMenu(self._link_menu)
         menu.addMenu(self._webvpn_menu)
+        menu.addMenu(self._network_menu)
         menu.addMenu(self._account_menu)
         # 插件子菜单常驻（空时显示占位项），运行时启用/禁用插件后结构保持正确
         menu.addMenu(self._plugin_menu)
@@ -1716,6 +1930,7 @@ class FloatBall(QWidget):
         if not force and spec is not None and spec == self._dynamic_spec:
             return
         self._dynamic_spec = spec
+        self._repopulate_network_menu()
         self._repopulate_account_menu()
         self._repopulate_link_menu()
         self._repopulate_plugin_menu()
@@ -1773,7 +1988,7 @@ class FloatBall(QWidget):
                 tuple(s.metadata.id for s in list_skins()),
             )
 
-            return (cur_acc, tuple(accounts), links_rev, tuple(plugins), appearance)
+            return (cur_acc, self.get_network_mode(), tuple(accounts), links_rev, tuple(plugins), appearance)
         except Exception:
             return None
 
@@ -1810,6 +2025,22 @@ class FloatBall(QWidget):
             except RuntimeError:
                 pass  # C++ 对象已销毁，无需处理
             sub.deleteLater()
+
+    def _repopulate_network_menu(self):
+        """重建网络工作模式子菜单"""
+        if self._network_menu is None:
+            return
+        menu = self._network_menu
+        self._clear_menu_for_rebuild(menu)
+        cur_mode = self.get_network_mode()
+        for mode_id, mode_label in NETWORK_MODE_OPTIONS:
+            prefix = "✓ " if mode_id == cur_mode else "   "
+            menu.addAction(
+                Action(
+                    text=f"{prefix}{mode_label}",
+                    triggered=lambda _checked=False, m=mode_id: self.set_network_mode(m, persist=True),
+                )
+            )
 
     def _repopulate_appearance_menu(self):
         """重建外观与吸边子菜单"""
@@ -2000,15 +2231,28 @@ class FloatBall(QWidget):
         touda.run_bg(task, "获取WebVPN登录链接", on_done)
 
     def copy_totp(self):
-        """复制 6 位 TOTP 动态口令到剪贴板"""
+        """复制 6 位 TOTP 动态口令到剪贴板（复用剪贴板定时自动清理与临近过期保护）"""
         key = str(getattr(self.webvpn, "key", "") or "").strip().replace(" ", "")
         if not key:
             logger.warning("未配置动态口令密钥")
             return
+        clear_sec = 30
+        warn_sec = 3
+        pm = getattr(self, "pm", None)
+        if pm is not None:
+            for plg in getattr(pm, "plugins", []):
+                obj = plg.get("object")
+                if obj is not None and hasattr(obj, "auto_clear_clipboard_sec"):
+                    clear_sec = int(getattr(obj, "auto_clear_clipboard_sec", 30) or 0)
+                    warn_sec = int(getattr(obj, "expiring_threshold_sec", 3) or 3)
+                    break
         try:
-            totp = pyotp.TOTP(key).now()
-            self.app.clipboard().setText(totp)
-            logger.info("已复制 TOTP 动态口令到剪贴板")
+            code, remain, _period = generate_totp(key)
+            ClipboardGuard.copy_code(code, clear_after_sec=clear_sec, app=self.app)
+            if is_expiring_soon(remain, warn_sec):
+                logger.warning(f"已复制 TOTP 动态口令（仅剩 {remain}s 即将刷新，{clear_sec}s 后自动清理剪贴板）")
+            else:
+                logger.info(f"已复制 TOTP 动态口令到剪贴板（剩余 {remain}s，{clear_sec}s 后自动清理）")
         except Exception:
             logger.exception("获取totp失败")
 
@@ -2043,10 +2287,18 @@ class FloatBall(QWidget):
         touda.run_bg(task, "获取twfid", on_done)
 
     def open_link_window(self, name: str, link: str, *args):
+        # 智能开链：若 WebVPN 全局代理已生效且分流规则覆盖目标链接，直接打开原网址，不再多余弹窗
+        proxy_st = self.get_proxy_effective_status()
+        if proxy_st is not None and proxy_st.covers_url(link):
+            logger.info(f"WebVPN 全局代理已生效 ({proxy_st.mode_label}·{proxy_st.takeover_label})，直接打开原链接: {link}")
+            webbrowser.open(link)
+            return
+
         preview = name[:70] + ("..." if len(name) > 70 else "")
+        hint = "（当前处于校外网络，推荐通过 WebVPN 打开校内资源）" if self.is_in_proxy_mode() else ""
         choice = FramelessDialog.show_link_choice(
             "打开链接",
-            f"请选择打开方式：\n{preview}",
+            f"请选择打开方式：{hint}\n{preview}",
             self,
         )
         if choice == "cancel":
@@ -2216,6 +2468,7 @@ class Update_timer(QTimer):
         self.wifi = wifi
         self._thread = None  # 当前轮询线程引用（防重入）
         self._worker = None
+        self._off_campus_ticks = 0
         try:
             main = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
             interval = int(main.get("main", "timer_interval", 60000))
@@ -2226,7 +2479,26 @@ class Update_timer(QTimer):
         self.start()
 
     def update(self, manual: bool = False):
-        """轮询入口：网络请求放入后台线程执行，避免阻塞 UI 主线程"""
+        """轮询入口：根据网络工作模式执行校园网轮询或校外静默退避。"""
+        host = self.parent()
+        mode = host.get_network_mode() if hasattr(host, "get_network_mode") else NETWORK_MODE_AUTO
+
+        if mode == NETWORK_MODE_PROXY_ONLY:
+            # 仅校外代理模式：彻底停止访问 a.stu.edu.cn，手动刷新时同步 WebVPN/代理状态
+            if manual and hasattr(host, "refresh_off_campus_status"):
+                host.refresh_off_campus_status(probe_campus=False)
+            return
+
+        if mode == NETWORK_MODE_AUTO and hasattr(host, "is_in_proxy_mode") and host.is_in_proxy_mode():
+            if manual:
+                host.refresh_off_campus_status(probe_campus=True)
+                return
+            self._off_campus_ticks += 1
+            # 校外退避：每 5 个周期轻探测一次是否回到校园网，期间零刷屏
+            if self._off_campus_ticks < 5:
+                return
+            self._off_campus_ticks = 0
+
         try:
             busy = self._thread is not None and self._thread.isRunning()
         except RuntimeError:
@@ -2239,10 +2511,31 @@ class Update_timer(QTimer):
             return
 
         def do_update():
+            if mode == NETWORK_MODE_AUTO:
+                if not probe_campus_network(timeout=2.0):
+                    return ("off_campus", None)
+                state = self.wifi.getState(quiet=True)
+                if state.state == "未登录":
+                    self.wifi.login(logout_first=False)
+                return ("campus", state)
+
             state = self.wifi.getState()
             if state.state == "未登录":
                 self.wifi.login(logout_first=False)
+            return ("campus", state)
 
-        thread, worker = touda.start_worker_in_thread(do_update, "状态轮询")
+        def on_done(res):
+            if isinstance(res, Exception) or not isinstance(res, tuple):
+                return
+            kind, _st = res
+            if mode == NETWORK_MODE_AUTO and hasattr(host, "set_on_campus_detected"):
+                if kind == "off_campus":
+                    self._off_campus_ticks = 0
+                    host.set_on_campus_detected(False)
+                else:
+                    self._off_campus_ticks = 0
+                    host.set_on_campus_detected(True)
+
+        thread, worker = touda.run_bg(do_update, "状态轮询", on_done)
         self._thread = thread
         self._worker = worker

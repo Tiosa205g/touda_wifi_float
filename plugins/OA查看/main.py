@@ -377,8 +377,9 @@ class OAClient:
     成功通道记忆 ROUTE_CACHE_TTL 秒，避免校外每次请求/图片都空等 6 秒超时。
     """
 
-    def __init__(self, webvpn=None):
+    def __init__(self, webvpn=None, api=None):
         self.webvpn = webvpn
+        self.api = api
         self._pools: dict[str, queue.LifoQueue] = {
             'direct': queue.LifoQueue(maxsize=4),
             'proxy': queue.LifoQueue(maxsize=4),
@@ -387,6 +388,7 @@ class OAClient:
         self._route_lock = threading.Lock()
         self._preferred_route: str | None = None
         self._preferred_ts: float = 0.0
+        self._merged_ca_cache: tuple[str, float, str] | None = None
 
     # ---- 连接池 ----
 
@@ -427,12 +429,51 @@ class OAClient:
 
     def _ordered_routes(self) -> list[str]:
         base = ['direct', 'proxy', 'webvpn']
+        if self.api is not None:
+            try:
+                env = self.api.get_network_env() if callable(getattr(self.api, 'get_network_env', None)) else {}
+                if env.get('in_proxy_mode'):
+                    pst = self.api.get_proxy_status() if callable(getattr(self.api, 'get_proxy_status', None)) else None
+                    if pst is not None and (pst.is_effective or pst.proxy_running):
+                        base = ['proxy', 'webvpn', 'direct']
+                    else:
+                        base = ['webvpn', 'proxy', 'direct']
+            except Exception:
+                pass
         with self._route_lock:
             pref = self._preferred_route
             ts = self._preferred_ts
         if pref in base and (time.monotonic() - ts) < ROUTE_CACHE_TTL:
             return [pref] + [r for r in base if r != pref]
         return base
+
+    def _get_https_verify_target(self):
+        """当 WebVPN 全局代理生效且本地根证书存在时，合并 certifi 与代理根证书，避免 MITM 导致误报 SSLError。"""
+        if self.api is None or not callable(getattr(self.api, 'get_proxy_status', None)):
+            return True
+        try:
+            pst = self.api.get_proxy_status()
+            if pst is None or not pst.is_effective:
+                return True
+            ca_path = str(getattr(pst, 'ca_cert_path', '') or '').strip()
+            if not ca_path:
+                return True
+            ca_file = Path(ca_path)
+            if not ca_file.exists():
+                return True
+            mtime = ca_file.stat().st_mtime
+            if self._merged_ca_cache and self._merged_ca_cache[0] == ca_path and self._merged_ca_cache[1] == mtime:
+                if Path(self._merged_ca_cache[2]).exists():
+                    return self._merged_ca_cache[2]
+            import certifi
+            base_pem = Path(certifi.where()).read_text(encoding='utf-8', errors='ignore')
+            ca_pem = ca_file.read_text(encoding='utf-8', errors='ignore')
+            out_path = str(ca_file.with_name('merged_ca_bundle.pem'))
+            Path(out_path).write_text(base_pem.rstrip() + '\n\n' + ca_pem.strip() + '\n', encoding='utf-8')
+            self._merged_ca_cache = (ca_path, mtime, out_path)
+            return out_path
+        except Exception:
+            return True
 
     def _remember_route(self, route: str):
         with self._route_lock:
@@ -564,15 +605,16 @@ class OAClient:
             except Exception:
                 return False
 
-        # 直连模式：开启证书校验，避免浏览器打开后落入证书告警或 502 网关页
+        # 直连/代理模式：开启证书校验（代理生效时兼容合并代理本地根证书，避免 MITM 误报）
+        verify_target = self._get_https_verify_target()
         for trust_env in (False, True):
             s = requests.Session()
             s.trust_env = trust_env
             try:
-                r = s.head(https_url, timeout=(2, 3), verify=True, allow_redirects=True)
+                r = s.head(https_url, timeout=(2, 3), verify=verify_target, allow_redirects=True)
                 if r.status_code in (405, 501):
                     r.close()
-                    r = s.get(https_url, timeout=(2, 3), verify=True,
+                    r = s.get(https_url, timeout=(2, 3), verify=verify_target,
                               allow_redirects=True, stream=True)
                 ok = (200 <= r.status_code < 400
                       and str(r.url or '').lower().startswith('https://'))
@@ -2069,7 +2111,19 @@ class NoticeDetailDialog(FramelessDialog):
         if not url.startswith(('http://', 'https://', 'mailto:')):
             return
         if _is_oa_url(url):
-            self._open_resolved_url(url, use_vpn=False)
+            use_vpn = False
+            api = getattr(self.plugin, 'api', None)
+            if api is not None:
+                try:
+                    env = api.get_network_env() if callable(getattr(api, 'get_network_env', None)) else {}
+                    pst = api.get_proxy_status() if callable(getattr(api, 'get_proxy_status', None)) else None
+                    if env.get('in_proxy_mode') and not (pst is not None and pst.covers_url(url)):
+                        wv = getattr(api, 'webvpn', None)
+                        if wv is not None and (getattr(wv, 'twfid', '') or (getattr(wv, 'name', '') and getattr(wv, 'password', ''))):
+                            use_vpn = True
+                except Exception:
+                    pass
+            self._open_resolved_url(url, use_vpn=use_vpn)
         else:
             webbrowser.open(url)
 
@@ -2234,7 +2288,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         """插件加载时执行,传api包含已实例化的wifi和webvpn类"""
         self.api = api
         self.sdk = PluginSDK(api, PLUGIN_NAME)
-        self.client = OAClient(api.webvpn)
+        self.client = OAClient(api.webvpn, api=api)
         self._polling = False
         self._new_count = 0
         self._viewer_dlg = None

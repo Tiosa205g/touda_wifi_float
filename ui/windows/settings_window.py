@@ -196,6 +196,23 @@ class GeneralInterface(_BaseInterface):
         # ── 网络与数据 ──
         g_general = self.addGroup("网络与数据")
 
+        from src.network_mode import NETWORK_MODE_OPTIONS
+
+        self.cmbNetworkMode = ComboBox(self.scrollWidget)
+        for mode_id, mode_label in NETWORK_MODE_OPTIONS:
+            self.cmbNetworkMode.addItem(mode_label, userData=mode_id)
+        self.cmbNetworkMode.setMinimumWidth(240)
+        self.cmbNetworkMode.currentIndexChanged.connect(self.onNetworkModeChanged)
+        g_general.addSettingCard(
+            make_setting_card(
+                FIF.GLOBE,
+                "网络工作模式",
+                "自动感知校园网与校外宽带/手机流量；长期不使用校园网可选「仅校外代理模式」",
+                self.cmbNetworkMode,
+                parent=g_general,
+            )
+        )
+
         self.spinInterval = SpinBox(self.scrollWidget)
         self.spinInterval.setRange(10, 3600)
         self.spinInterval.setSingleStep(10)
@@ -318,8 +335,33 @@ class GeneralInterface(_BaseInterface):
         self.spinInterval.setValue(interval_s)
         self.spinInterval.blockSignals(False)
 
+        from src.network_mode import normalize_network_mode
+
+        net_mode = normalize_network_mode(self.mainCfg.get("network", "mode", "auto"))
+        self.cmbNetworkMode.blockSignals(True)
+        idx = self.cmbNetworkMode.findData(net_mode)
+        self.cmbNetworkMode.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmbNetworkMode.blockSignals(False)
+
         self._load_startup_config()
         self._load_update_config()
+
+    def onNetworkModeChanged(self, _index: int):
+        mode = self.cmbNetworkMode.currentData()
+        if not mode:
+            return
+        self.mainCfg.write("network", "mode", str(mode))
+        if self._host is not None and hasattr(self._host, "set_network_mode"):
+            try:
+                self._host.set_network_mode(str(mode), persist=False)
+            except Exception:
+                logger.exception("即时应用网络工作模式失败")
+        InfoBar.success(
+            title="已切换网络模式",
+            content=f"当前模式：{self.cmbNetworkMode.currentText()}",
+            duration=1500,
+            parent=self,
+        )
 
     def _load_startup_config(self):
         """从配置和注册表加载启动相关的开关状态（阻止信号触发通知）"""
@@ -921,8 +963,11 @@ class WebVpnInterface(_BaseInterface):
         self.btnCopyOtp = TransparentPushButton(FIF.COPY, "复制口令", formCard)
         self.btnCopyOtp.clicked.connect(self._copy_current_otp)
         self.btnCopyOtp.setEnabled(False)
+        self.btnImportOtp = TransparentPushButton(FIF.QRCODE, "扫码 / 链接导入", formCard)
+        self.btnImportOtp.clicked.connect(self._import_totp_key)
         otpRow.addWidget(self.otpPreviewPill)
         otpRow.addWidget(self.btnCopyOtp)
+        otpRow.addWidget(self.btnImportOtp)
         otpRow.addStretch(1)
         fl.addLayout(otpRow)
 
@@ -1017,15 +1062,49 @@ class WebVpnInterface(_BaseInterface):
             self.otpPreviewPill.set_state("密钥格式无效，请检查 Base32 字符", "warning")
             self.btnCopyOtp.setEnabled(False)
 
+    def _import_totp_key(self):
+        from src.totp_utils import run_totp_import_dialog
+
+        items = run_totp_import_dialog(parent=self, webvpn_mode=True)
+        if not items:
+            return
+        first = items[0]
+        self.editKey.setText(first.secret)
+        if first.account and not self.editName.text().strip():
+            self.editName.setText(first.account)
+        pm = getattr(self._host, "pm", None) or getattr(self.window(), "_pm", None)
+        if pm is not None and hasattr(pm, "notify_webvpn_key_changed"):
+            pm.notify_webvpn_key_changed(self.editName.text().strip() or first.account, first.secret)
+        InfoBar.success(
+            title="已导入数盾密钥",
+            content="密钥已填入并同步至 TOTP 验证器，点击「保存设置」生效",
+            duration=2200,
+            parent=self,
+        )
+
     def _copy_current_otp(self):
         key = self.editKey.text().strip().replace(" ", "")
         if not key:
             return
         try:
-            code = pyotp.TOTP(key).now()
-            from PySide6.QtWidgets import QApplication
-            QApplication.clipboard().setText(code)
-            InfoBar.success(title="已复制", content=f"动态口令 {code} 已复制到剪贴板", duration=1500, parent=self)
+            from src.totp_utils import ClipboardGuard, generate_totp, is_expiring_soon
+
+            code, remain, _ = generate_totp(key)
+            ClipboardGuard.copy_code(code, clear_after_sec=30)
+            if is_expiring_soon(remain, 3):
+                InfoBar.warning(
+                    title="口令即将刷新",
+                    content=f"动态口令 {code} 已复制（仅剩 {remain}s，30s 后自动清理）",
+                    duration=2200,
+                    parent=self,
+                )
+            else:
+                InfoBar.success(
+                    title="已复制",
+                    content=f"动态口令 {code} 已复制（剩余 {remain}s，30s 后自动清理）",
+                    duration=1500,
+                    parent=self,
+                )
         except Exception as e:
             InfoBar.error(title="生成失败", content=str(e), duration=2000, parent=self)
 
@@ -1042,6 +1121,9 @@ class WebVpnInterface(_BaseInterface):
         from src.touda import webvpn as WebVpnCls
 
         WebVpnCls.update_config(name, pwd, key)
+        pm = getattr(self._host, "pm", None) or getattr(self.window(), "_pm", None)
+        if pm is not None and hasattr(pm, "notify_webvpn_key_changed"):
+            pm.notify_webvpn_key_changed(name, key)
         InfoBar.success(title="已保存", content="WebVPN 设置已保存并立即生效", duration=1500, parent=self)
 
     def copyTwfid(self):

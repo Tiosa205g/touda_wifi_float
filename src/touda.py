@@ -335,9 +335,9 @@ class webvpn(QObject):
             response_auth = self.session.get(url_auth, headers=self.header, timeout=(3, 7))
         except requests.exceptions.RequestException as e:
             logger.warning(f"访问 WebVPN 认证接口失败: {e}")
-            return "访问webvpn失败,请检查是否连接WiFi"
+            return "访问 WebVPN 失败，请检查网络连接"
         if response_auth.status_code != 200:
-            return "访问webvpn失败,请检查是否连接WiFi"
+            return "访问 WebVPN 失败，请检查网络连接"
 
         try:
             root = etree.fromstring(response_auth.content)
@@ -784,12 +784,12 @@ class wifi(QObject):
         self.last_error = f"认证服务响应异常 (HTTP {r.status_code})"
         return False
 
-    def getState(self) -> state:
+    def getState(self, quiet: bool = False) -> state:
         """
         获取当前登录状态
         """
         with self._lock:
-            return self._get_state()
+            return self._get_state(quiet=quiet)
 
     def _clear_netms_cookies(self):
         """清理 SSO 与 netms 域名的旧会话 Cookie，保留校园网认证门户 Cookie"""
@@ -869,17 +869,20 @@ class wifi(QObject):
         logger.warning("从 netms 获取流量失败，可能 SSO 登录未通过或页面结构变更")
         return None
 
-    def _get_state(self) -> state:
+    def _get_state(self, quiet: bool = False) -> state:
         state = self.state()
 
         try:
             r = self.session.post(
                 "https://a.stu.edu.cn/ac_portal/userflux",
                 headers=self.header,
-                timeout=(3, 7),
+                timeout=(1.5, 3) if quiet else (3, 7),
             )
         except requests.exceptions.RequestException as e:
-            logger.exception(f"获取校园网状态失败: {e}")
+            if quiet:
+                logger.debug(f"获取校园网状态不可达（静默）: {e}")
+            else:
+                logger.warning(f"获取校园网状态失败: {e}")
             state.state = "未登录"
             state.total = 0
             state.used = 0

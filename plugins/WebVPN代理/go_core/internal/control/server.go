@@ -322,6 +322,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"system_proxy_external": sysState.ExternalDesc,
 		"winhttp_proxy_active":  winhttpActive,
 		"lan_ips":               proxy.ListLANIPs(),
+		"local_lan_subnets":     router.LocalLANSubnetStrings(),
 		"is_local_client":       isLoopbackRequest(r),
 		"ca": map[string]any{
 			"installed":  s.caMgr.IsInstalledInWindows(),
@@ -377,6 +378,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		WinHTTPProxy       *bool     `json:"winhttp_proxy"`
 		AllowLAN           *bool     `json:"allow_lan"`
 		IncludeAcademic    *bool     `json:"include_academic"`
+		BypassLocalLAN     *bool     `json:"bypass_local_lan"`
 		UpstreamProxy      *string   `json:"upstream_proxy"`
 		KeepaliveInterval  *int      `json:"keepalive_interval"`
 		AutoLoginPopup     *bool     `json:"auto_login_popup"`
@@ -428,7 +430,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	needSimpleUpdate := req.DirectPassthrough != nil || req.UseUpstreamProxy != nil ||
-		req.IncludeAcademic != nil || req.UpstreamProxy != nil || req.KeepaliveInterval != nil ||
+		req.IncludeAcademic != nil || req.BypassLocalLAN != nil || req.UpstreamProxy != nil || req.KeepaliveInterval != nil ||
 		req.AutoLoginPopup != nil || req.BypassDomains != nil
 	if needSimpleUpdate {
 		err := s.store.Update(func(c *config.Config) {
@@ -440,6 +442,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.IncludeAcademic != nil {
 				c.IncludeAcademic = *req.IncludeAcademic
+			}
+			if req.BypassLocalLAN != nil {
+				c.BypassLocalLAN = *req.BypassLocalLAN
 			}
 			if req.UpstreamProxy != nil {
 				c.UpstreamProxy = strings.TrimSpace(*req.UpstreamProxy)
@@ -461,7 +466,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.DirectPassthrough != nil && !*req.DirectPassthrough && s.proxySrv != nil {
 			s.proxySrv.ClearAutoBypassHosts()
 		}
-		if (req.DirectPassthrough != nil || req.IncludeAcademic != nil || req.BypassDomains != nil) && s.hooks.OnRuleChanged != nil {
+		if (req.DirectPassthrough != nil || req.IncludeAcademic != nil || req.BypassLocalLAN != nil || req.BypassDomains != nil) && s.hooks.OnRuleChanged != nil {
 			s.hooks.OnRuleChanged()
 		}
 	}

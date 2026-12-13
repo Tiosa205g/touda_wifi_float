@@ -73,3 +73,39 @@ func TestRouterModes(t *testing.T) {
 		t.Errorf("non-WebVPN protocol with DirectPassthrough=true should passthrough, got %v", got)
 	}
 }
+
+func TestRouterBypassLocalLAN(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeCampus
+	cfg.BypassLocalLAN = true
+
+	// 家庭路由器 192.168.1.0/24、手机热点 172.20.10.0/28，同时故意混入过宽的 /8 和 /16 验证掩码保护
+	r := NewWithLocalSubnets(cfg, []string{"192.168.1.0/24", "172.20.10.0/28", "10.0.0.0/8", "192.168.0.0/16"})
+
+	if r.ShouldProxy("192.168.1.1") || r.Decide("192.168.1.1") != RouteBypass {
+		t.Errorf("local home router 192.168.1.1 should be bypassed")
+	}
+	if r.ShouldProxy("172.20.10.1") || r.Decide("172.20.10.1") != RouteBypass {
+		t.Errorf("local hotspot gateway 172.20.10.1 should be bypassed")
+	}
+	// 校内私网段（非本机局域网）应继续走 WebVPN，且不能被 /8 或 /16 误吞
+	if !r.ShouldProxy("192.168.48.182") || r.Decide("192.168.48.182") != RouteWebVPN {
+		t.Errorf("campus private IP 192.168.48.182 should still proxy via WebVPN")
+	}
+	if !r.ShouldProxy("10.54.26.14") || r.Decide("10.54.26.14") != RouteWebVPN {
+		t.Errorf("campus private IP 10.54.26.14 should still proxy via WebVPN")
+	}
+
+	// PAC 中应生成本机局域网 DIRECT 规则
+	pac := r.GeneratePAC("127.0.0.1")
+	if !strings.Contains(pac, `isInNet(host, "192.168.1.0", "255.255.255.0")`) {
+		t.Errorf("PAC should contain local LAN direct rule, got:\n%s", pac)
+	}
+
+	// 关闭 BypassLocalLAN 后应恢复代理 192.168.1.1
+	cfg.BypassLocalLAN = false
+	rOff := NewWithLocalSubnets(cfg, []string{"192.168.1.0/24"})
+	if !rOff.ShouldProxy("192.168.1.1") {
+		t.Errorf("192.168.1.1 should proxy when BypassLocalLAN=false")
+	}
+}

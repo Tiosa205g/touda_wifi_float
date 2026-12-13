@@ -276,7 +276,12 @@ class NaiwaSkin(BaseFloatSkin):
         wd.setAlpha(185)
         wc = QColor(crest_c)
         wc.setAlpha(210)
-        wave_pct = 14.0 if ctx.wifi_state == "未登录" else (100.0 if ctx.wifi_state == "无限流" else ctx.progress)
+        wave_pct = (
+            14.0 if ctx.wifi_state == "未登录"
+            else 28.0 if ctx.wifi_state == "校外"
+            else 76.0 if ctx.wifi_state == "代理在线"
+            else (100.0 if ctx.wifi_state == "无限流" else ctx.progress)
+        )
         paint_dual_waves(
             painter=wp,
             rect=local_belly,
@@ -331,7 +336,9 @@ class NaiwaSkin(BaseFloatSkin):
         painter.save()
         font = QFont(painter.font())
         font.setWeight(QFont.Bold)
-        font.setPointSizeF(max(7.5, h * (0.105 if label == "∞" else (0.080 if label == "离线" else 0.088))))
+        font.setPointSizeF(
+            max(7.5, h * (0.105 if label == "∞" else (0.080 if label in ("离线", "校外") else (0.082 if label == "VPN" else 0.088))))
+        )
         painter.setFont(font)
         for dx, dy in ((-0.8, 0.0), (0.8, 0.0), (0.0, -0.8), (0.0, 0.8)):
             painter.setPen(QColor(255, 250, 235, 225))
@@ -346,6 +353,8 @@ class NaiwaSkin(BaseFloatSkin):
                 sub = format_remaining_quota(ctx.used_mb, ctx.total_mb) or "在线"
             elif ctx.wifi_state == "无限流":
                 sub = "无限流"
+            elif ctx.wifi_state == "代理在线":
+                sub = "代理在线"
             else:
                 sub = "点击刷新"
             if sub:

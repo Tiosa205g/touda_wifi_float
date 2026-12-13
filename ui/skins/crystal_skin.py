@@ -65,11 +65,17 @@ class CrystalSkin(BaseFloatSkin):
 
         # 3. 双层动态水波
         wave_amp = max(2.2, d * 0.052)
+        wave_pct = (
+            18.0 if ctx.wifi_state == "未登录"
+            else 28.0 if ctx.wifi_state == "校外"
+            else 76.0 if ctx.wifi_state == "代理在线"
+            else ctx.progress
+        )
         paint_dual_waves(
             painter=painter,
             rect=inner_rect,
             clip_path=clip_path,
-            progress=ctx.progress if ctx.wifi_state != "未登录" else 18.0,
+            progress=wave_pct,
             wave_offset=ctx.wave_offset,
             wave_amp=wave_amp,
             light_color=light_c,
@@ -141,14 +147,18 @@ class CrystalSkin(BaseFloatSkin):
                 sub_label = format_remaining_quota(ctx.used_mb, ctx.total_mb) or "在线"
             elif ctx.wifi_state == "无限流":
                 sub_label = "无限流"
+            elif ctx.wifi_state == "代理在线":
+                sub_label = "代理在线"
             else:
                 sub_label = "点击刷新"
 
         painter.save()
         main_font = QFont(painter.font())
         main_font.setWeight(QFont.Bold)
-        if label in ("离线",):
+        if label in ("离线", "校外"):
             main_font.setPointSizeF(max(9.0, d * 0.19))
+        elif label == "VPN":
+            main_font.setPointSizeF(max(9.0, d * 0.20))
         elif label == "∞":
             main_font.setPointSizeF(max(12.0, d * 0.30))
         else:

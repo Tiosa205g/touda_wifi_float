@@ -196,7 +196,7 @@ if __name__ == "__main__":
     from PySide6.QtGui import QIcon, QPixmapCache
     from PySide6.QtNetwork import QLocalServer
     from PySide6.QtWidgets import QApplication
-    from src.touda import start_worker_in_thread
+    from src.touda import run_bg, start_worker_in_thread
     from src import win_float_ball
     from src.plugin_manager import Manager
     from src.tray import Tray
@@ -234,10 +234,36 @@ if __name__ == "__main__":
     # 避免直连 lambda 在工作线程里操作 UI
     win.wifi.flux_update.connect(win.on_flux_update)
 
-    # 后台执行校园网登录和 WebVPN 登录，不阻塞 UI（启动时跳过离线 logout 超时）
-    wifi_thread, wifi_worker = start_worker_in_thread(
-        lambda: win.wifi.login(logout_first=False), "校园网登录"
-    )
+    # 后台执行校园网登录和 WebVPN 登录，不阻塞 UI（根据网络模式决定是否跳过校园网登录）
+    from src.network_mode import NETWORK_MODE_AUTO, NETWORK_MODE_PROXY_ONLY, probe_campus_network
+
+    net_mode = win.get_network_mode()
+    if net_mode == NETWORK_MODE_PROXY_ONLY:
+        logger.info("当前为「仅校外代理模式」，启动时跳过校园网登录")
+        win.refresh_network_display()
+        win.pm.notify_network_env_changed(win.get_network_env())
+    elif net_mode == NETWORK_MODE_AUTO:
+        def _auto_startup_login():
+            if probe_campus_network(timeout=2.0):
+                if win.wifi.name and win.wifi.password:
+                    return ("campus", win.wifi.login(logout_first=False))
+                win.wifi.getState(quiet=True)
+                return ("campus", True)
+            return ("off_campus", False)
+
+        def _on_auto_startup_done(res):
+            if isinstance(res, tuple) and res[0] == "off_campus":
+                win.set_on_campus_detected(False)
+            elif isinstance(res, tuple) and res[0] == "campus":
+                win.set_on_campus_detected(True)
+
+        wifi_thread, wifi_worker = run_bg(
+            _auto_startup_login, "自动网络探测与校园网登录", _on_auto_startup_done
+        )
+    else:
+        wifi_thread, wifi_worker = start_worker_in_thread(
+            lambda: win.wifi.login(logout_first=False), "校园网登录"
+        )
     webvpn_thread, webvpn_worker = start_worker_in_thread(
         win.webvpn.autoLogin, "webvpn登录"
     )

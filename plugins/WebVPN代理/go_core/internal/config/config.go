@@ -85,6 +85,7 @@ type Config struct {
 	AutoLoginPopup     bool     `json:"auto_login_popup"`
 	AutoLoginCooldown  int      `json:"auto_login_cooldown"`
 	IncludeAcademic    bool     `json:"include_academic"`
+	BypassLocalLAN     bool     `json:"bypass_local_lan"` // 自动直连放行本机当前物理网卡所在局域网网段（防家庭路由器/热点网关/NAS 误走 WebVPN）
 	ProxyDomains       []string `json:"proxy_domains"`
 	AcademicDomains    []string `json:"academic_domains"`
 	ProxyCIDRs         []string `json:"proxy_cidrs"`
@@ -113,6 +114,7 @@ func Default() Config {
 		AutoLoginPopup:     true,
 		AutoLoginCooldown:  300,
 		IncludeAcademic:    true,
+		BypassLocalLAN:     true,
 		ProxyDomains:       append([]string(nil), DefaultCampusDomains...),
 		AcademicDomains:    append([]string(nil), DefaultAcademicDomains...),
 		ProxyCIDRs:         append([]string(nil), DefaultPrivateCIDRs...),
@@ -247,6 +249,10 @@ func (s *Store) loadConfigFile() {
 	}
 	if cfg.AutoLoginCooldown <= 0 {
 		cfg.AutoLoginCooldown = 300
+	}
+	// 若旧版 config.json 尚未包含 bypass_local_lan 字段，默认开启本机局域网直连避让
+	if _, hasBypassLAN := rawFields["bypass_local_lan"]; !hasBypassLAN {
+		cfg.BypassLocalLAN = true
 	}
 	// 若旧版 config.json 仍停留在最早的 4 项默认绕过名单，自动平滑补齐微软证书固定的极小更新元数据域名
 	if isLegacyDefaultBypass(cfg.BypassDomains) {

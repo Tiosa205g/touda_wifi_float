@@ -19,6 +19,52 @@ class Api:
         self.logger = logger
         self.app = app
         self.parent = parent
+        self.pm = None
+
+    def get_totp_code(self, query: str) -> dict | None:
+        """跨插件安全取码接口（只读）：返回实时口令与剩余秒数，绝不暴露明文密钥。"""
+        if self.pm is None:
+            return None
+        svc = self.pm.get_totp_service()
+        if svc is None or not callable(getattr(svc, "get_code", None)):
+            return None
+        try:
+            return svc.get_code(query)
+        except Exception:
+            logger.exception("调用跨插件 TOTP 取码服务失败")
+            return None
+
+    def list_totp_entries(self) -> list[dict]:
+        """跨插件列出 TOTP 条目安全元数据（不含密钥）。"""
+        if self.pm is None:
+            return []
+        svc = self.pm.get_totp_service()
+        if svc is None or not callable(getattr(svc, "list_entries", None)):
+            return []
+        try:
+            return list(svc.list_entries() or [])
+        except Exception:
+            logger.exception("列出 TOTP 条目元数据失败")
+            return []
+
+    def get_proxy_status(self):
+        """查询当前已启用 WebVPN 代理插件的生效状态快照（ProxyEffectiveStatus | None）。"""
+        if self.pm is None:
+            return None
+        return self.pm.get_proxy_status()
+
+    def get_network_env(self) -> dict:
+        """获取主程序当前网络环境（mode / on_campus / in_proxy_mode）。"""
+        parent = self.parent
+        fn = getattr(parent, "get_network_env", None)
+        if callable(fn):
+            try:
+                env = fn()
+                if isinstance(env, dict):
+                    return env
+            except Exception:
+                pass
+        return {"mode": "auto", "on_campus": True, "in_proxy_mode": False}
 # 1. 定义钩子规范（插件需实现的接口）
 hook = pluggy.HookspecMarker("toudawifi")
 
@@ -56,6 +102,15 @@ class PluginSpec:
         返回 dict（含 id/step/title/subtitle/icon/widget/collapsible/expanded/header_actions）
         或返回 None 表示不扩展。
         """
+    @hook
+    def get_totp_service(self) -> object | None:
+        """可选：向主程序与其他插件提供只读 TOTP 取码与 WebVPN 密钥同步服务"""
+    @hook
+    def get_proxy_status(self) -> dict | None:
+        """可选：向主程序与其他插件提供代理运行与接管状态快照"""
+    @hook
+    def on_network_env_changed(self, env: dict):
+        """可选：当主程序网络环境（校内/校外/网络模式）变化时收到通知"""
 
 
 # ── 插件发现 ──
@@ -121,6 +176,7 @@ def discover_plugins(plugin_root: str) -> list[dict]:
 class Manager:
     def __init__(self,wifi,webvpn,version,cfg_dir,main_cfg,links_cfg,app=None,parent=None):
         self.api = Api(wifi,webvpn,version,cfg_dir,main_cfg,links_cfg,app,parent)
+        self.api.pm = self
         # 创建插件管理器并注册钩子规范
         self.pm = pluggy.PluginManager("toudawifi")
         self.pm.add_hookspecs(PluginSpec)
@@ -393,6 +449,55 @@ class Manager:
                     'object': obj,
                 })
         return providers
+
+    def get_totp_service(self) -> object | None:
+        """返回当前已启用的 TOTP 只读服务对象（若无返回 None）。"""
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'get_totp_service'):
+                try:
+                    svc = obj.get_totp_service()
+                    if svc is not None:
+                        return svc
+                except Exception:
+                    logger.exception(f"获取插件 {plg.get('name', '?')} 的 TOTP 服务失败")
+        return None
+
+    def get_proxy_status(self):
+        """返回当前已启用代理插件的 ProxyEffectiveStatus 快照（若无返回 None）。"""
+        from src.network_mode import ProxyEffectiveStatus
+
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'get_proxy_status'):
+                try:
+                    raw = obj.get_proxy_status()
+                    st = ProxyEffectiveStatus.from_dict(raw)
+                    if st is not None:
+                        return st
+                except Exception:
+                    logger.debug(f"获取插件 {plg.get('name', '?')} 代理状态失败", exc_info=True)
+        return None
+
+    def notify_webvpn_key_changed(self, name: str, key: str):
+        """主程序保存 WebVPN 密钥后通知 TOTP 插件同步绑定条目。"""
+        svc = self.get_totp_service()
+        fn = getattr(svc, 'sync_from_webvpn', None) if svc is not None else None
+        if callable(fn):
+            try:
+                fn(name, key)
+            except Exception:
+                logger.exception("通知 TOTP 插件同步 WebVPN 密钥失败")
+
+    def notify_network_env_changed(self, env: dict):
+        """网络环境（校内/校外/网络模式）变化时广播通知支持该钩子的插件。"""
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'on_network_env_changed'):
+                try:
+                    obj.on_network_env_changed(dict(env))
+                except Exception:
+                    logger.exception(f"通知插件 {plg.get('name', '?')} 网络环境变化失败")
 
     def shutdown(self):
         """程序退出时调用所有插件的 on_exit 钩子，释放插件持有的资源"""

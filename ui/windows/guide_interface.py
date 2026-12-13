@@ -85,6 +85,14 @@ def is_first_run_guide_needed(config_dir: str) -> bool:
             main_cfg = CfgParse(main_path)
             if _parse_bool(main_cfg.get("guide", "completed", False), False):
                 return False
+            # 仅校外代理模式或已配置 WebVPN 凭据的用户同样视为已完成首启配置
+            net_mode = str(main_cfg.get("network", "mode", "auto") or "auto").strip().lower()
+            if net_mode == "proxy_only":
+                return False
+            vpn_name = str(main_cfg.get("webvpn", "name", "") or "").strip()
+            vpn_key = str(main_cfg.get("webvpn", "key", "") or "").strip()
+            if vpn_name and vpn_key:
+                return False
 
         acc0_path = os.path.join(config_dir, "account_0.toml")
         if os.path.exists(acc0_path):
@@ -723,6 +731,27 @@ class GuideInterface(ScrollArea):
         self.editWifiPwd.returnPressed.connect(self._on_save_wifi_and_next)
         lay.addWidget(FormFieldRow("校园网密码", self.editWifiPwd, 96, parent=page))
 
+        # 非校园网（手机流量 / 宽带 + WebVPN 代理）一键切换开关
+        self.swNoCampusWifi = SwitchButton(page)
+        self.swNoCampusWifi.setOnText("开")
+        self.swNoCampusWifi.setOffText("关")
+        self.swNoCampusWifi.checkedChanged.connect(self._on_toggle_no_campus_wifi)
+        no_wifi_row = QHBoxLayout()
+        no_wifi_row.setContentsMargins(0, 4, 0, 2)
+        no_wifi_row.setSpacing(10)
+        no_wifi_col = QVBoxLayout()
+        no_wifi_col.setSpacing(1)
+        no_wifi_col.addWidget(BodyLabel("我不使用校园网（仅用手机流量 / 宽带 + WebVPN 代理）", page))
+        no_wifi_hint = CaptionLabel(
+            "开启后将切换为「仅校外代理模式」，彻底关闭校园网登录与轮询，直接前往第 2 步配置 WebVPN 与代理。",
+            page,
+        )
+        no_wifi_hint.setWordWrap(True)
+        no_wifi_col.addWidget(no_wifi_hint)
+        no_wifi_row.addLayout(no_wifi_col, 1)
+        no_wifi_row.addWidget(self.swNoCampusWifi)
+        lay.addLayout(no_wifi_row)
+
         lay.addWidget(self._create_ext_container("wifi", page))
 
         lay.addSpacing(4)
@@ -792,10 +821,13 @@ class GuideInterface(ScrollArea):
         otpRow.setContentsMargins(108, 0, 0, 0)
         otpRow.setSpacing(8)
         self.lblOtpPreview = StatusPill("输入密钥后可实时验证 6 位动态口令", "muted", page)
+        self.btnImportVpnKey = TransparentPushButton(FIF.QRCODE, "扫码 / 链接导入", page)
+        self.btnImportVpnKey.clicked.connect(self._on_import_vpn_key)
         self.btnVpnKeyHelp = TransparentPushButton(FIF.HELP, "如何获取数盾密钥？", page)
         self.btnVpnKeyHelp.clicked.connect(self._show_vpn_key_tip)
         otpRow.addWidget(self.lblOtpPreview)
         otpRow.addStretch(1)
+        otpRow.addWidget(self.btnImportVpnKey)
         otpRow.addWidget(self.btnVpnKeyHelp)
         lay.addLayout(otpRow)
 
@@ -1164,10 +1196,11 @@ class GuideInterface(ScrollArea):
             wifi_name = str(CfgParse(acc0_path).get("setting", "name", "") or "").strip()
 
         main_cfg = self._main_cfg()
+        net_mode = str(main_cfg.get("network", "mode", "auto") or "auto").strip().lower()
         vpn_name = str(main_cfg.get("webvpn", "name", "") or "").strip()
         vpn_key = str(main_cfg.get("webvpn", "key", "") or "").strip()
         completed = _parse_bool(main_cfg.get("guide", "completed", False), False)
-        return bool(wifi_name), bool(vpn_name and vpn_key), completed
+        return bool(wifi_name) or (net_mode == "proxy_only"), bool(vpn_name and vpn_key), completed
 
     def refresh_state(self):
         """从配置文件重载向导状态并刷新进度条与表单"""
@@ -1183,6 +1216,15 @@ class GuideInterface(ScrollArea):
             self.editWifiPwd.setText(wifi_pwd)
 
             main_cfg = self._main_cfg()
+            net_mode = str(main_cfg.get("network", "mode", "auto") or "auto").strip().lower()
+            is_proxy_only = (net_mode == "proxy_only")
+            self.swNoCampusWifi.blockSignals(True)
+            self.swNoCampusWifi.setChecked(is_proxy_only)
+            self.swNoCampusWifi.blockSignals(False)
+            self.editWifiName.setEnabled(not is_proxy_only)
+            self.editWifiPwd.setEnabled(not is_proxy_only)
+            self.btnSaveWifiStep.setText("下一步：配置 WebVPN 与代理" if is_proxy_only else "保存并下一步")
+
             vpn_name = str(main_cfg.get("webvpn", "name", "") or "")
             vpn_pwd = _b64_decode(main_cfg.get("webvpn", "password", "") or "")
             vpn_key = str(main_cfg.get("webvpn", "key", "") or "")
@@ -1270,7 +1312,10 @@ class GuideInterface(ScrollArea):
             # 进度统计
             wifi_ok, vpn_ok, _completed = self._compute_completion()
 
-            if wifi_ok:
+            if is_proxy_only:
+                self.chipWifi.set_state("校外代理模式", "info")
+                self.lblWifiSavedState.set_state("已选校外代理模式", "info")
+            elif wifi_ok:
                 self.chipWifi.set_state(f"校园网: {wifi_name}", "success")
                 self.lblWifiSavedState.set_state(f"已配置: {wifi_name}", "success")
             else:
@@ -1336,7 +1381,23 @@ class GuideInterface(ScrollArea):
 
     # ── 交互处理 ──
 
+    def _on_toggle_no_campus_wifi(self, checked: bool):
+        if self._syncing:
+            return
+        new_mode = "proxy_only" if checked else "auto"
+        self._main_cfg().write("network", "mode", new_mode)
+        if self._host is not None and hasattr(self._host, "set_network_mode"):
+            try:
+                self._host.set_network_mode(new_mode, persist=False)
+            except Exception:
+                pass
+        self.configChanged.emit()
+        self.refresh_state()
+
     def _on_save_wifi_and_next(self):
+        if self.swNoCampusWifi.isChecked():
+            self.set_step(1)
+            return
         name = self.editWifiName.text().strip()
         pwd = self.editWifiPwd.text()
         if not name or not pwd:
@@ -1402,6 +1463,26 @@ class GuideInterface(ScrollArea):
             self._safe_widget_call(ext.get("ext_widget"), "refresh_state")
         self._update_plugin_indicators()
 
+    def _on_import_vpn_key(self):
+        from src.totp_utils import run_totp_import_dialog
+
+        items = run_totp_import_dialog(parent=self, webvpn_mode=True)
+        if not items:
+            return
+        first = items[0]
+        self.editVpnKey.setText(first.secret)
+        if first.account and not self.editVpnName.text().strip():
+            self.editVpnName.setText(first.account)
+        pm = self._pm or getattr(self._host, "pm", None)
+        if pm is not None and hasattr(pm, "notify_webvpn_key_changed"):
+            pm.notify_webvpn_key_changed(self.editVpnName.text().strip() or first.account, first.secret)
+        InfoBar.success(
+            title="已导入数盾密钥",
+            content="密钥已填入并同步至 TOTP 验证器",
+            duration=1800,
+            parent=self,
+        )
+
     def _save_vpn_config(self, show_warning: bool = True, show_success_toast: bool = True) -> bool:
         name = self.editVpnName.text().strip()
         pwd = self.editVpnPwd.text()
@@ -1430,6 +1511,9 @@ class GuideInterface(ScrollArea):
             WebVpnCls.update_config(name, pwd, key)
         except Exception:
             pass
+        pm = self._pm or getattr(self._host, "pm", None)
+        if pm is not None and hasattr(pm, "notify_webvpn_key_changed"):
+            pm.notify_webvpn_key_changed(name, key)
         if show_success_toast:
             InfoBar.success(title="已保存", content="WebVPN 配置已保存", duration=1500, parent=self)
         self.configChanged.emit()

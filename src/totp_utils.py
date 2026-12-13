@@ -1,0 +1,956 @@
+"""TOTP 共享工具库：密钥校验、URI/Google 迁移码解析、二维码编解码、DPAPI 与加密备份、剪贴板自动清理。
+
+设计要点：
+- 零 PIL / 零 numpy 依赖：直接通过 PySide6 QImage + zxingcpp 解码二维码，segno 生成二维码；
+- 纯 Python 解析 Google Authenticator `otpauth-migration://` protobuf 载荷；
+- Windows DPAPI 透明用户级加密，兼容旧格式并优雅降级；
+- 标准库 PBKDF2-HMAC-SHA256 + SHA256-CTR + Encrypt-then-MAC HMAC-SHA256 加密备份。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import sys
+import time
+from dataclasses import dataclass
+from typing import Iterable, Optional
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+import pyotp
+import segno
+import shiboken6
+import zxingcpp
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    FluentIcon as FIF,
+    PlainTextEdit,
+    PrimaryPushButton,
+    PushButton,
+)
+
+from src.logging_config import logger
+
+
+_DIGEST_MAP = {
+    "SHA1": hashlib.sha1,
+    "SHA256": hashlib.sha256,
+    "SHA512": hashlib.sha512,
+}
+
+
+@dataclass
+class TotpEntryData:
+    """解析后的 TOTP 条目中间结构（明文密钥仅存在于内存中）。"""
+
+    name: str
+    secret: str
+    issuer: str = ""
+    account: str = ""
+    digits: int = 6
+    period: int = 30
+    algorithm: str = "SHA1"
+
+
+# ── Base32 & TOTP 生成 ──
+
+
+def normalize_secret(raw: str) -> str:
+    """清洗并校验 Base32 密钥（移除空格与连字符，转大写，验证合法性）。"""
+    cleaned = "".join(ch for ch in str(raw or "").strip().upper() if ch not in (" ", "-", "\t", "\r", "\n"))
+    if not cleaned:
+        raise ValueError("密钥不能为空")
+    padded = cleaned + "=" * ((8 - len(cleaned) % 8) % 8)
+    try:
+        decoded = base64.b32decode(padded, casefold=True)
+    except Exception as e:
+        raise ValueError(f"无效的 Base32 密钥: {e}") from e
+    if not decoded:
+        raise ValueError("无效的 Base32 密钥")
+    return cleaned.rstrip("=")
+
+
+def normalize_algorithm(alg: str) -> str:
+    v = str(alg or "SHA1").strip().upper().replace("-", "")
+    return v if v in _DIGEST_MAP else "SHA1"
+
+
+def generate_totp(
+    secret: str,
+    *,
+    digits: int = 6,
+    period: int = 30,
+    algorithm: str = "SHA1",
+    at_time: Optional[float] = None,
+) -> tuple[str, int, int]:
+    """生成 TOTP 动态口令，返回 (code, remaining_sec, period)。"""
+    norm_secret = normalize_secret(secret)
+    d = 8 if int(digits or 6) == 8 else 6
+    p = max(10, int(period or 30))
+    alg = normalize_algorithm(algorithm)
+    digest = _DIGEST_MAP[alg]
+    totp = pyotp.TOTP(norm_secret, digits=d, interval=p, digest=digest)
+    now = time.time() if at_time is None else float(at_time)
+    code = totp.at(int(now))
+    remain = p - (int(now) % p)
+    return str(code).zfill(d), int(remain), p
+
+
+def is_expiring_soon(remaining: int, threshold: int = 3) -> bool:
+    return int(remaining) <= max(1, int(threshold))
+
+
+# ── otpauth:// 与 Google Authenticator 迁移码解析 ──
+
+
+def parse_otpauth_uri(uri: str) -> Optional[TotpEntryData]:
+    """解析标准 otpauth://totp/... URI。"""
+    text = str(uri or "").strip()
+    if not text.lower().startswith("otpauth://"):
+        return None
+    parsed = urlparse(text)
+    if parsed.scheme.lower() != "otpauth":
+        return None
+    if parsed.netloc.lower() != "totp":
+        return None
+
+    qs = parse_qs(parsed.query)
+    raw_secret = (qs.get("secret") or [""])[0]
+    if not raw_secret:
+        return None
+    try:
+        secret = normalize_secret(raw_secret)
+    except ValueError:
+        return None
+
+    label = unquote(parsed.path.lstrip("/")).strip()
+    issuer = unquote((qs.get("issuer") or [""])[0]).strip()
+    account = ""
+    if ":" in label:
+        lbl_issuer, lbl_account = label.split(":", 1)
+        if not issuer:
+            issuer = lbl_issuer.strip()
+        account = lbl_account.strip()
+    else:
+        account = label
+
+    try:
+        digits = int((qs.get("digits") or ["6"])[0])
+    except ValueError:
+        digits = 6
+    if digits not in (6, 8):
+        digits = 6
+
+    try:
+        period = int((qs.get("period") or ["30"])[0])
+    except ValueError:
+        period = 30
+    if period < 10 or period > 300:
+        period = 30
+
+    alg = normalize_algorithm((qs.get("algorithm") or ["SHA1"])[0])
+    name = issuer or account or "未命名令牌"
+    if issuer and account and issuer.lower() != account.lower():
+        name = f"{issuer} ({account})"
+    return TotpEntryData(
+        name=name,
+        secret=secret,
+        issuer=issuer,
+        account=account,
+        digits=digits,
+        period=period,
+        algorithm=alg,
+    )
+
+
+def build_otpauth_uri(
+    *,
+    name: str,
+    secret: str,
+    issuer: str = "",
+    account: str = "",
+    digits: int = 6,
+    period: int = 30,
+    algorithm: str = "SHA1",
+) -> str:
+    """构造标准 otpauth://totp/... URI（用于二维码导出供手机扫码）。"""
+    norm_secret = normalize_secret(secret)
+    iss = (issuer or "").strip()
+    acc = (account or "").strip() or (name or "account").strip()
+    label = f"{iss}:{acc}" if iss else acc
+    params = [f"secret={quote(norm_secret, safe='')}"]
+    if iss:
+        params.append(f"issuer={quote(iss, safe='')}")
+    alg = normalize_algorithm(algorithm)
+    if alg != "SHA1":
+        params.append(f"algorithm={alg}")
+    d = 8 if int(digits or 6) == 8 else 6
+    if d != 6:
+        params.append(f"digits={d}")
+    p = max(10, int(period or 30))
+    if p != 30:
+        params.append(f"period={p}")
+    return f"otpauth://totp/{quote(label, safe=':@')}?{'&'.join(params)}"
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 64:
+            raise ValueError("protobuf varint 溢出")
+    raise ValueError("protobuf varint 意外截断")
+
+
+def _iter_pb_fields(buf: bytes):
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:  # varint
+            val, pos = _read_varint(buf, pos)
+            yield field_num, wire_type, val
+        elif wire_type == 2:  # length-delimited
+            length, pos = _read_varint(buf, pos)
+            end = pos + length
+            if end > n:
+                raise ValueError("protobuf 字段长度越界")
+            yield field_num, wire_type, buf[pos:end]
+            pos = end
+        elif wire_type == 1:  # 64-bit
+            if pos + 8 > n:
+                raise ValueError("protobuf fixed64 越界")
+            yield field_num, wire_type, buf[pos : pos + 8]
+            pos += 8
+        elif wire_type == 5:  # 32-bit
+            if pos + 4 > n:
+                raise ValueError("protobuf fixed32 越界")
+            yield field_num, wire_type, buf[pos : pos + 4]
+            pos += 4
+        else:
+            raise ValueError(f"不支持的 protobuf wire type: {wire_type}")
+
+
+def parse_google_migration_uri(uri: str) -> list[TotpEntryData]:
+    """纯 Python 解析 Google Authenticator `otpauth-migration://offline?data=...` 批量迁移码。"""
+    text = str(uri or "").strip()
+    if not text.lower().startswith("otpauth-migration://"):
+        return []
+    parsed = urlparse(text)
+    qs = parse_qs(parsed.query)
+    raw_data = (qs.get("data") or [""])[0]
+    if not raw_data:
+        return []
+    b64 = raw_data.replace(" ", "+")
+    b64 += "=" * ((4 - len(b64) % 4) % 4)
+    try:
+        payload = base64.b64decode(b64)
+    except Exception:
+        return []
+
+    alg_map = {1: "SHA1", 2: "SHA256", 3: "SHA512"}
+    digit_map = {1: 6, 2: 8}
+    entries: list[TotpEntryData] = []
+
+    try:
+        for field_num, wire_type, value in _iter_pb_fields(payload):
+            if field_num != 1 or wire_type != 2:
+                continue
+            secret_bytes = b""
+            raw_name = ""
+            issuer = ""
+            alg = "SHA1"
+            digits = 6
+            otp_type = 2  # 默认 TOTP
+            for fn, wt, v in _iter_pb_fields(value):
+                if fn == 1 and wt == 2:
+                    secret_bytes = v
+                elif fn == 2 and wt == 2:
+                    raw_name = v.decode("utf-8", errors="replace").strip()
+                elif fn == 3 and wt == 2:
+                    issuer = v.decode("utf-8", errors="replace").strip()
+                elif fn == 4 and wt == 0:
+                    alg = alg_map.get(int(v), "SHA1")
+                elif fn == 5 and wt == 0:
+                    digits = digit_map.get(int(v), 6)
+                elif fn == 6 and wt == 0:
+                    otp_type = int(v)
+            # 跳过 HOTP (1)，仅保留 TOTP (2 或未指定 0)
+            if otp_type == 1 or not secret_bytes:
+                continue
+            secret_b32 = base64.b32encode(secret_bytes).decode("ascii").rstrip("=")
+            account = raw_name
+            if ":" in raw_name:
+                p_iss, p_acc = raw_name.split(":", 1)
+                if not issuer:
+                    issuer = p_iss.strip()
+                account = p_acc.strip()
+            display_name = issuer or account or "导入令牌"
+            if issuer and account and issuer.lower() != account.lower():
+                display_name = f"{issuer} ({account})"
+            entries.append(
+                TotpEntryData(
+                    name=display_name,
+                    secret=secret_b32,
+                    issuer=issuer,
+                    account=account,
+                    digits=digits,
+                    period=30,
+                    algorithm=alg,
+                )
+            )
+    except Exception as e:
+        logger.warning(f"解析 Google 迁移码失败: {e}")
+        return []
+    return entries
+
+
+def parse_import_text(raw: str) -> list[TotpEntryData]:
+    """解析用户输入/扫码文本，支持多行 otpauth://、otpauth-migration:// 或纯 Base32 密钥。"""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    results: list[TotpEntryData] = []
+    for line in text.splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        low = token.lower()
+        if low.startswith("otpauth-migration://"):
+            results.extend(parse_google_migration_uri(token))
+        elif low.startswith("otpauth://"):
+            item = parse_otpauth_uri(token)
+            if item is not None:
+                results.append(item)
+        else:
+            try:
+                sec = normalize_secret(token)
+                results.append(TotpEntryData(name="未命名令牌", secret=sec))
+            except ValueError:
+                continue
+    return results
+
+
+# ── 二维码识别与生成（零 PIL / 零 numpy） ──
+
+
+def decode_qr_from_qimage(img: QImage) -> list[str]:
+    """从 PySide6 QImage 解码所有二维码文本。"""
+    if img is None or img.isNull():
+        return []
+    gray = img.convertToFormat(QImage.Format.Format_Grayscale8)
+    w, h = gray.width(), gray.height()
+    if w <= 0 or h <= 0:
+        return []
+    bpl = gray.bytesPerLine()
+    raw = bytes(gray.constBits())
+    if bpl == w:
+        packed = raw[: w * h]
+    else:
+        packed = b"".join(raw[y * bpl : y * bpl + w] for y in range(h))
+    view = memoryview(packed).cast("B", (h, w))
+    barcodes = zxingcpp.read_barcodes(
+        view,
+        formats=zxingcpp.BarcodeFormat.QRCode,
+        try_rotate=True,
+        try_downscale=True,
+        try_invert=True,
+    )
+    texts: list[str] = []
+    for bc in barcodes:
+        t = (bc.text or "").strip()
+        if t and t not in texts:
+            texts.append(t)
+    return texts
+
+
+def decode_qr_from_file(path: str) -> list[str]:
+    """从本地图片文件解码二维码文本。"""
+    if not path or not os.path.exists(path):
+        return []
+    img = QImage(path)
+    return decode_qr_from_qimage(img)
+
+
+def decode_qr_from_clipboard() -> list[str]:
+    """从系统剪贴板读取图片二维码或 otpauth 文本。"""
+    cb = QApplication.clipboard()
+    if cb is None:
+        return []
+    img = cb.image()
+    if img is not None and not img.isNull():
+        res = decode_qr_from_qimage(img)
+        if res:
+            return res
+    text = (cb.text() or "").strip()
+    if text:
+        return [text]
+    return []
+
+
+def render_qr_qpixmap(text: str, scale: int = 6, border: int = 4) -> QPixmap:
+    """使用 segno 纯 Python 生成二维码 QPixmap。"""
+    qr = segno.make(text, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="png", scale=max(2, int(scale)), border=max(1, int(border)))
+    pm = QPixmap()
+    pm.loadFromData(buf.getvalue(), "PNG")
+    return pm
+
+
+# ── Windows DPAPI 透明加密 ──
+
+
+def dpapi_encrypt(plaintext: str) -> str:
+    """使用 Windows DPAPI（当前登录用户）加密字符串；非 Windows 回退 b64。"""
+    data = str(plaintext or "").encode("utf-8")
+    if sys.platform == "win32":
+        try:
+            import win32crypt
+
+            blob = win32crypt.CryptProtectData(data, "ToudaTOTP", None, None, None, 0)
+            return "dpapi:" + base64.b64encode(blob).decode("ascii")
+        except Exception as e:
+            logger.warning(f"DPAPI 加密失败，回退 Base64: {e}")
+    return "b64:" + base64.b64encode(data).decode("ascii")
+
+
+def dpapi_decrypt(encoded: str) -> str:
+    """解密 dpapi:/b64: 格式的密钥；损坏或非当前用户加密的密文抛出 ValueError。"""
+    text = str(encoded or "").strip()
+    if not text:
+        return ""
+    if text.startswith("dpapi:"):
+        if sys.platform != "win32":
+            raise ValueError("非 Windows 平台无法解密 DPAPI 密文")
+        try:
+            import win32crypt
+
+            raw = base64.b64decode(text[6:].encode("ascii"))
+            _desc, plain = win32crypt.CryptUnprotectData(raw, None, None, None, 0)
+            return plain.decode("utf-8")
+        except Exception as e:
+            raise ValueError(f"DPAPI 解密失败: {e}") from e
+    if text.startswith("b64:"):
+        try:
+            return base64.b64decode(text[4:].encode("ascii")).decode("utf-8")
+        except Exception as e:
+            raise ValueError(f"Base64 解密失败: {e}") from e
+    return text
+
+
+# ── 口令加密备份（纯标准库 PBKDF2-HMAC-SHA256 + SHA256-CTR + Encrypt-then-MAC） ──
+
+
+_BACKUP_FORMAT = "touda-totp-backup"
+_BACKUP_VERSION = 1
+_BACKUP_ITERATIONS = 200_000
+
+
+def _sha256_ctr_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    out = bytearray(len(data))
+    block_size = 32
+    counter = 0
+    for offset in range(0, len(data), block_size):
+        ks = hashlib.sha256(key + nonce + counter.to_bytes(8, "big")).digest()
+        chunk = data[offset : offset + block_size]
+        for i, b in enumerate(chunk):
+            out[offset + i] = b ^ ks[i]
+        counter += 1
+    return bytes(out)
+
+
+def encrypt_backup_payload(entries: list[dict], passphrase: str) -> dict:
+    """将 TOTP 条目列表加密为可跨机迁移的 JSON 字典。"""
+    pwd = str(passphrase or "")
+    if len(pwd) < 4:
+        raise ValueError("备份口令长度不能少于 4 位")
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pwd.encode("utf-8"), salt, _BACKUP_ITERATIONS, dklen=64)
+    enc_key, mac_key = dk[:32], dk[32:]
+    plaintext = json.dumps({"entries": entries}, ensure_ascii=False).encode("utf-8")
+    ciphertext = _sha256_ctr_xor(enc_key, nonce, plaintext)
+    mac_input = _BACKUP_VERSION.to_bytes(4, "big") + salt + nonce + ciphertext
+    mac = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
+    return {
+        "format": _BACKUP_FORMAT,
+        "version": _BACKUP_VERSION,
+        "kdf": "pbkdf2-sha256",
+        "iterations": _BACKUP_ITERATIONS,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+        "mac": base64.b64encode(mac).decode("ascii"),
+    }
+
+
+def decrypt_backup_payload(payload: dict, passphrase: str) -> list[dict]:
+    """校验 MAC 并解密加密备份，返回条目列表。"""
+    if not isinstance(payload, dict) or payload.get("format") != _BACKUP_FORMAT:
+        raise ValueError("不是有效的 Touda TOTP 加密备份文件")
+    version = int(payload.get("version") or 0)
+    if version != _BACKUP_VERSION:
+        raise ValueError(f"不支持的备份版本: {version}")
+    iterations = int(payload.get("iterations") or _BACKUP_ITERATIONS)
+    if iterations < 10_000 or iterations > 2_000_000:
+        raise ValueError("备份文件参数异常")
+    try:
+        salt = base64.b64decode(str(payload["salt"]))
+        nonce = base64.b64decode(str(payload["nonce"]))
+        ciphertext = base64.b64decode(str(payload["ciphertext"]))
+        expected_mac = base64.b64decode(str(payload["mac"]))
+    except Exception as e:
+        raise ValueError("备份文件格式已损坏") from e
+
+    dk = hashlib.pbkdf2_hmac("sha256", str(passphrase or "").encode("utf-8"), salt, iterations, dklen=64)
+    enc_key, mac_key = dk[:32], dk[32:]
+    mac_input = version.to_bytes(4, "big") + salt + nonce + ciphertext
+    actual_mac = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
+    if not hmac.compare_digest(actual_mac, expected_mac):
+        raise ValueError("密码错误或备份文件已被篡改")
+
+    plaintext = _sha256_ctr_xor(enc_key, nonce, ciphertext)
+    try:
+        obj = json.loads(plaintext.decode("utf-8"))
+        entries = obj.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("缺少 entries 字段")
+        return entries
+    except Exception as e:
+        raise ValueError(f"解密后数据解析失败: {e}") from e
+
+
+# ── 剪贴板定时自动清理守护 ──
+
+
+class ClipboardGuard:
+    """主线程剪贴板定时自动清理：仅当剪贴板内容仍为该口令时才清空，防误删新复制内容。"""
+
+    _timer: Optional[QTimer] = None
+    _expected_code: str = ""
+
+    @classmethod
+    def copy_code(cls, code: str, *, clear_after_sec: int = 30, app=None) -> bool:
+        target_app = app or QApplication.instance()
+        if target_app is None:
+            return False
+        cb = target_app.clipboard()
+        if cb is None:
+            return False
+        text = str(code or "")
+        cb.setText(text)
+        cls._expected_code = text
+
+        if cls._timer is not None:
+            try:
+                cls._timer.stop()
+            except RuntimeError:
+                cls._timer = None
+
+        sec = int(clear_after_sec or 0)
+        if sec > 0 and text:
+            timer = cls._timer
+            if timer is None:
+                timer = QTimer(target_app)
+                timer.setSingleShot(True)
+                timer.timeout.connect(cls._on_timeout)
+                cls._timer = timer
+            timer.start(sec * 1000)
+        return True
+
+    @classmethod
+    def _on_timeout(cls):
+        expected = cls._expected_code
+        cls._expected_code = ""
+        if not expected:
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        cb = app.clipboard()
+        if cb is None:
+            return
+        try:
+            if cb.text() == expected:
+                cb.clear()
+                logger.info("已自动清理剪贴板中的 TOTP 动态口令")
+        except Exception:
+            pass
+
+    @classmethod
+    def cancel(cls):
+        cls._expected_code = ""
+        if cls._timer is not None:
+            try:
+                cls._timer.stop()
+            except RuntimeError:
+                cls._timer = None
+
+
+# ── 屏幕框选截屏识别二维码控件与通用导入对话框 ──
+
+
+class ScreenCaptureOverlay(QDialog):
+    """全屏半透明框选截屏模态蒙层：支持多屏与高 DPI，拖拽框选区域后记录 captured_image 并发射 captured(QImage)。"""
+
+    captured = Signal(QImage)
+    cancelled = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Dialog
+        )
+        self.setWindowModality(Qt.ApplicationModal)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
+        self._origin: Optional[QPoint] = None
+        self._current: Optional[QPoint] = None
+        self.captured_image: Optional[QImage] = None
+
+        screens = QGuiApplication.screens()
+        if screens:
+            virtual_rect = screens[0].geometry()
+            for scr in screens[1:]:
+                virtual_rect = virtual_rect.united(scr.geometry())
+            dpr = max((float(scr.devicePixelRatio() or 1.0) for scr in screens), default=1.0)
+        else:
+            virtual_rect = QRect(0, 0, 1920, 1080)
+            dpr = 1.0
+
+        self._virtual_rect = virtual_rect
+        self._dpr = dpr
+        self._full_pixmap = self._grab_virtual_desktop(screens, virtual_rect, dpr)
+        self.setGeometry(virtual_rect)
+
+    @staticmethod
+    def _grab_virtual_desktop(screens, virtual_rect: QRect, dpr: float = 1.0) -> QPixmap:
+        scale = max(1.0, float(dpr or 1.0))
+        phys_w = max(1, int(round(virtual_rect.width() * scale)))
+        phys_h = max(1, int(round(virtual_rect.height() * scale)))
+        canvas = QPixmap(phys_w, phys_h)
+        canvas.setDevicePixelRatio(scale)
+        canvas.fill(Qt.black)
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for scr in screens:
+            geo = scr.geometry()
+            pm = scr.grabWindow(0)
+            target = QRect(geo.topLeft() - virtual_rect.topLeft(), geo.size())
+            painter.drawPixmap(target, pm)
+        painter.end()
+        return canvas
+
+    def _selection_rect(self) -> QRect:
+        if self._origin is None or self._current is None:
+            return QRect()
+        return QRect(self._origin, self._current).normalized()
+
+    def _to_pixmap_rect(self, sel: QRect) -> QRect:
+        dpr = float(self._full_pixmap.devicePixelRatio() or 1.0)
+        pm_rect = self._full_pixmap.rect()
+        r = QRect(
+            int(round(sel.x() * dpr)),
+            int(round(sel.y() * dpr)),
+            int(round(sel.width() * dpr)),
+            int(round(sel.height() * dpr)),
+        )
+        return r.intersected(pm_rect)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.setGeometry(self._virtual_rect)
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.drawPixmap(self.rect(), self._full_pixmap)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 110))
+        sel = self._selection_rect()
+        if sel.width() > 4 and sel.height() > 4:
+            painter.drawPixmap(sel, self._full_pixmap, self._to_pixmap_rect(sel))
+            painter.setPen(QPen(QColor(56, 189, 248), 2))
+            painter.drawRect(sel)
+        else:
+            primary = QGuiApplication.primaryScreen()
+            if primary is not None:
+                hint_rect = primary.geometry().translated(-self._virtual_rect.topLeft())
+            else:
+                hint_rect = self.rect()
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(
+                hint_rect.adjusted(0, 28, 0, 0),
+                Qt.AlignHCenter | Qt.AlignTop,
+                "拖动鼠标框选二维码区域（按 Esc 或右键取消）",
+            )
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.captured_image = None
+            self.cancelled.emit()
+            self.reject()
+            return
+        if event.button() == Qt.LeftButton:
+            self._origin = event.position().toPoint()
+            self._current = self._origin
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._origin is not None:
+            self._current = event.position().toPoint()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._origin is not None:
+            self._current = event.position().toPoint()
+            sel = self._selection_rect()
+            self._origin = None
+            if sel.width() >= 12 and sel.height() >= 12:
+                cropped = self._full_pixmap.copy(self._to_pixmap_rect(sel)).toImage()
+                self.captured_image = cropped
+                self.captured.emit(cropped)
+                self.accept()
+            else:
+                self.captured_image = None
+                self.cancelled.emit()
+                self.reject()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.captured_image = None
+            self.cancelled.emit()
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+
+def run_totp_import_dialog(
+    parent=None, *, webvpn_mode: bool = False
+) -> list[TotpEntryData]:
+    """弹出统一的 TOTP 导入对话框（截屏扫码 / 剪贴板 / 本地图片 / 粘贴 URI 或密钥）。"""
+    from ui.components.frameless_dialog import FramelessDialog, show_toast
+
+    result_entries: list[TotpEntryData] = []
+    dlg = FramelessDialog(parent)
+    title = "导入 WebVPN 数盾密钥" if webvpn_mode else "导入 TOTP 令牌"
+    dlg.setWindowTitle(title)
+    dlg._title_label.setText(title)
+
+    body = QWidget(dlg._outer)
+    body.setStyleSheet("background: transparent;")
+    lay = QVBoxLayout(body)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(10)
+
+    tip_text = (
+        "支持从网页二维码截屏、剪贴板图片、本地图片识别，或直接粘贴 otpauth:// 链接 / Base32 密钥。"
+        if webvpn_mode
+        else "支持截屏框选二维码、剪贴板图片/链接、本地二维码图片，以及 otpauth:// 与 Google Authenticator 迁移码批量导入。"
+    )
+    tip = CaptionLabel(tip_text, body)
+    tip.setWordWrap(True)
+    lay.addWidget(tip)
+
+    btn_row = QHBoxLayout()
+    btn_row.setSpacing(8)
+    btn_screen = PushButton(FIF.PHOTO, "屏幕框选扫码", body)
+    btn_clip = PushButton(FIF.PASTE, "识别剪贴板", body)
+    btn_file = PushButton(FIF.FOLDER, "选择二维码图片", body)
+    btn_row.addWidget(btn_screen)
+    btn_row.addWidget(btn_clip)
+    btn_row.addWidget(btn_file)
+    lay.addLayout(btn_row)
+
+    lbl_input = BodyLabel("或粘贴 otpauth:// 链接、Google 迁移码、Base32 密钥（每行一条）：", body)
+    lay.addWidget(lbl_input)
+
+    txt = PlainTextEdit(body)
+    txt.setPlaceholderText("otpauth://totp/... 或 otpauth-migration://offline?data=... 或 JBSWY3DPEHPK3PXP")
+    txt.setMinimumHeight(96)
+    lay.addWidget(txt)
+
+    status_lbl = CaptionLabel("", body)
+    status_lbl.setWordWrap(True)
+    lay.addWidget(status_lbl)
+
+    def _accept_texts(texts: list[str], source_name: str):
+        nonlocal result_entries
+        if not shiboken6.isValid(dlg):
+            return
+        parsed: list[TotpEntryData] = []
+        for t in texts:
+            parsed.extend(parse_import_text(t))
+        if not parsed:
+            status_lbl.setText(f"{source_name}：未识别到有效的 TOTP 二维码或密钥")
+            show_toast("warning", "未识别到令牌", f"{source_name}中未找到有效 TOTP 内容", parent=dlg)
+            return
+        result_entries = parsed
+        dlg.accept()
+
+    capturing = [False]
+
+    def _collect_conceal_targets() -> list[tuple[QWidget, str, float]]:
+        targets: list[tuple[QWidget, str, float]] = []
+        seen: set[int] = set()
+        candidates: list[Optional[QWidget]] = [dlg]
+        if isinstance(parent, QWidget):
+            candidates.append(parent.window())
+        for top in QApplication.topLevelWidgets():
+            if top.objectName() in ("FloatBall", "TrafficCapsule", "TrafficPopover"):
+                candidates.append(top)
+        for w in candidates:
+            if not isinstance(w, QWidget) or id(w) in seen:
+                continue
+            seen.add(id(w))
+            try:
+                if not shiboken6.isValid(w) or not w.isVisible() or w.isMinimized():
+                    continue
+                # QDialog（可能处于 exec() 模态循环）与透明浮窗绝不调用 hide()，避免提前退出 exec() 或触发 WA_DeleteOnClose
+                if isinstance(w, QDialog) or w.testAttribute(Qt.WA_TranslucentBackground):
+                    orig_opacity = float(w.windowOpacity())
+                    fade_anim = getattr(w, "_fade_anim", None)
+                    if fade_anim is not None:
+                        try:
+                            fade_anim.stop()
+                            end_val = fade_anim.endValue()
+                            if end_val is not None:
+                                orig_opacity = float(end_val)
+                        except Exception:
+                            pass
+                    if orig_opacity <= 0.0:
+                        orig_opacity = 1.0
+                    targets.append((w, "opacity", orig_opacity))
+                else:
+                    targets.append((w, "hide", 1.0))
+            except RuntimeError:
+                continue
+        return targets
+
+    def _conceal_windows(targets: list[tuple[QWidget, str, float]]):
+        for w, mode, _orig in targets:
+            try:
+                if not shiboken6.isValid(w):
+                    continue
+                if mode == "opacity":
+                    w.setWindowOpacity(0.0)
+                else:
+                    w.hide()
+            except RuntimeError:
+                pass
+
+    def _restore_windows(targets: list[tuple[QWidget, str, float]]):
+        for w, mode, _orig in reversed(targets):
+            if mode != "hide":
+                continue
+            try:
+                if shiboken6.isValid(w):
+                    w.show()
+            except RuntimeError:
+                pass
+        for w, mode, orig in reversed(targets):
+            if mode != "opacity":
+                continue
+            try:
+                if shiboken6.isValid(w):
+                    w.setWindowOpacity(orig)
+            except RuntimeError:
+                pass
+        try:
+            if shiboken6.isValid(dlg):
+                dlg.raise_()
+                dlg.activateWindow()
+        except RuntimeError:
+            pass
+
+    def _on_screen():
+        if capturing[0]:
+            return
+        capturing[0] = True
+        targets = _collect_conceal_targets()
+        _conceal_windows(targets)
+        QApplication.processEvents()
+
+        def _launch():
+            img: Optional[QImage] = None
+            try:
+                if not shiboken6.isValid(dlg):
+                    return
+                ov = ScreenCaptureOverlay(parent=None)
+                if ov.exec() == QDialog.Accepted and ov.captured_image is not None:
+                    img = ov.captured_image
+            finally:
+                _restore_windows(targets)
+                capturing[0] = False
+
+            if img is not None and shiboken6.isValid(dlg):
+                texts = decode_qr_from_qimage(img)
+                _accept_texts(texts, "屏幕截屏")
+
+        QTimer.singleShot(180, _launch)
+
+    def _on_clip():
+        texts = decode_qr_from_clipboard()
+        _accept_texts(texts, "剪贴板")
+
+    def _on_file():
+        path, _ = QFileDialog.getOpenFileName(
+            dlg, "选择包含二维码的图片", "", "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)"
+        )
+        if not path:
+            return
+        texts = decode_qr_from_file(path)
+        _accept_texts(texts, "本地图片")
+
+    def _on_parse_text():
+        raw = txt.toPlainText().strip()
+        if not raw:
+            show_toast("warning", "内容为空", "请先粘贴链接/密钥，或使用上方扫码按钮", parent=dlg)
+            return
+        _accept_texts([raw], "文本输入")
+
+    btn_screen.clicked.connect(_on_screen)
+    btn_clip.clicked.connect(_on_clip)
+    btn_file.clicked.connect(_on_file)
+
+    dlg.add_content(body, 1)
+    btn_cancel = PushButton("取消", dlg._outer)
+    btn_cancel.clicked.connect(dlg.reject)
+    btn_ok = PrimaryPushButton(FIF.ACCEPT, "解析并导入", dlg._outer)
+    btn_ok.clicked.connect(_on_parse_text)
+    dlg.add_buttons(btn_cancel, btn_ok)
+    dlg.fit_initial_size(520, 340, min_w=460, min_h=300, parent=parent)
+    dlg.disable_auto_default()
+
+    if dlg.exec():
+        return result_entries
+    return []

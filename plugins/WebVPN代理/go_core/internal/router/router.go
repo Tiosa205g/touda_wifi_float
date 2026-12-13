@@ -34,8 +34,9 @@ func (d RouteDecision) String() string {
 }
 
 type Router struct {
-	cfg      config.Config
-	networks []*net.IPNet
+	cfg          config.Config
+	networks     []*net.IPNet
+	localSubnets []*net.IPNet
 }
 
 func New(cfg config.Config) *Router {
@@ -45,7 +46,52 @@ func New(cfg config.Config) *Router {
 			r.networks = append(r.networks, ipNet)
 		}
 	}
+	if cfg.BypassLocalLAN {
+		r.localSubnets = DiscoverLocalLANSubnets()
+	}
 	return r
+}
+
+// NewWithLocalSubnets 供测试与自定义场景显式注入本机局域网网段（遵循 17..30 掩码过滤）。
+func NewWithLocalSubnets(cfg config.Config, localCIDRs []string) *Router {
+	r := &Router{cfg: cfg}
+	for _, cidr := range cfg.ProxyCIDRs {
+		if _, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidr)); err == nil {
+			r.networks = append(r.networks, ipNet)
+		}
+	}
+	if cfg.BypassLocalLAN {
+		for _, cidr := range localCIDRs {
+			if _, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidr)); err == nil {
+				if filtered := filterLocalLANPrefix(ipNet); filtered != nil {
+					r.localSubnets = append(r.localSubnets, filtered)
+				}
+			}
+		}
+	}
+	return r
+}
+
+// IsLocalLAN 判断 host 是否为本机当前物理网卡所在局域网的 IPv4 地址（如家用路由器/NAS/手机热点网关）。
+func (r *Router) IsLocalLAN(host string) bool {
+	if len(r.localSubnets) == 0 {
+		return false
+	}
+	h := strings.TrimRight(strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]"), ".")
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	for _, sub := range r.localSubnets {
+		if sub.Contains(ip4) {
+			return true
+		}
+	}
+	return false
 }
 
 func domainMatches(host, rule string) bool {
@@ -105,6 +151,9 @@ func (r *Router) Decide(host string) RouteDecision {
 	if r.IsEssentialDirect(host) {
 		return RouteBypass
 	}
+	if r.cfg.BypassLocalLAN && r.IsLocalLAN(host) {
+		return RouteBypass
+	}
 	if r.ShouldProxy(host) {
 		return RouteWebVPN
 	}
@@ -129,6 +178,9 @@ func (r *Router) ShouldProxy(host string) bool {
 
 	h := strings.TrimRight(strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]"), ".")
 	if r.IsAlwaysBypass(h) {
+		return false
+	}
+	if r.cfg.BypassLocalLAN && r.IsLocalLAN(h) {
 		return false
 	}
 
@@ -218,6 +270,20 @@ func (r *Router) GeneratePAC(proxyHost string) string {
 		ipExpr = strings.Join(ipChecks, " || ")
 	}
 
+	var localLANChecks []string
+	if r.cfg.BypassLocalLAN {
+		for _, sub := range r.localSubnets {
+			if ip4 := sub.IP.To4(); ip4 != nil && len(sub.Mask) == 4 {
+				maskIP := net.IPv4(sub.Mask[0], sub.Mask[1], sub.Mask[2], sub.Mask[3])
+				localLANChecks = append(localLANChecks, fmt.Sprintf(`isInNet(host, "%s", "%s")`, ip4.String(), maskIP.String()))
+			}
+		}
+	}
+	localLANExpr := "false"
+	if len(localLANChecks) > 0 {
+		localLANExpr = strings.Join(localLANChecks, " || ")
+	}
+
 	bypassJSON, _ := json.Marshal(bypass)
 	domainsJSON, _ := json.Marshal(domains)
 	isAll := mode == config.ModeAll
@@ -248,6 +314,9 @@ function FindProxyForURL(url, host) {
     if (matchDomain(host, bypassDomains)) {
         return "DIRECT";
     }
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && (%s)) {
+        return "DIRECT";
+    }
     if (%v) {
         return "%s";
     }
@@ -260,5 +329,5 @@ function FindProxyForURL(url, host) {
     }
     return "%s";
 }
-`, mode, string(bypassJSON), isAll, proxyTarget, ipExpr, proxyTarget, string(domainsJSON), proxyTarget, directFallback)
+`, mode, string(bypassJSON), localLANExpr, isAll, proxyTarget, ipExpr, proxyTarget, string(domainsJSON), proxyTarget, directFallback)
 }

@@ -64,7 +64,12 @@ class AuroraSkin(BaseFloatSkin):
         painter.setBrush(Qt.NoBrush)
         painter.drawEllipse(ring_rect)
 
-        pct = 100.0 if ctx.wifi_state == "无限流" else (12.0 if ctx.wifi_state == "未登录" else ctx.progress)
+        pct = (
+            100.0 if ctx.wifi_state == "无限流"
+            else 76.0 if ctx.wifi_state == "代理在线"
+            else 28.0 if ctx.wifi_state == "校外"
+            else (12.0 if ctx.wifi_state == "未登录" else ctx.progress)
+        )
         clamped = max(0.0, min(100.0, pct))
         span_deg = -clamped * 3.6
         if abs(span_deg) > 0.5:
@@ -105,14 +110,20 @@ class AuroraSkin(BaseFloatSkin):
                 sub_label = format_remaining_quota(ctx.used_mb, ctx.total_mb) or "在线"
             elif ctx.wifi_state == "无限流":
                 sub_label = "无限流"
+            elif ctx.wifi_state == "代理在线":
+                sub_label = "代理在线"
             else:
                 sub_label = "点击刷新"
         elif ctx.wifi_state == "已登录":
             sub_label = "ONLINE"
+        elif ctx.wifi_state == "代理在线":
+            sub_label = "PROXY"
 
         main_font = QFont(painter.font())
         main_font.setWeight(QFont.Bold)
-        main_font.setPointSizeF(max(9.0, d * (0.28 if label == "∞" else (0.18 if label == "离线" else 0.21))))
+        main_font.setPointSizeF(
+            max(9.0, d * (0.28 if label == "∞" else (0.18 if label in ("离线", "校外") else (0.19 if label == "VPN" else 0.21))))
+        )
         painter.setFont(main_font)
         painter.setPen(QColor(248, 250, 252))
         text_rect = rect.adjusted(0, -d * 0.06 if sub_label else 0, 0, -d * 0.06 if sub_label else 0)

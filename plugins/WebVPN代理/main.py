@@ -53,6 +53,8 @@ _DEFAULT_CFG = {
         'auto_sync_twfid': True,
         'sync_interval_sec': 5,
         'enable_poll_log': True,
+        'auto_switch_off_campus': False,
+        'trust_clash_override': False,
     }
 }
 
@@ -372,6 +374,16 @@ class WebVPNProxyDialog(FramelessDialog):
             '在「仅校内 + 学术」模式下自动通过 WebVPN 访问知网、IEEE、Springer 等学术库',
             sec_color, lambda v: self._post_setting({'include_academic': v}),
         )
+        self.swBypassLan = self._make_switch_row(
+            lay, card, '本机局域网 IP 直连避让',
+            '自动放行当前物理网卡所在局域网网段（避免家用路由器、手机热点网关与本地 NAS 误走 WebVPN）',
+            sec_color, lambda v: self._post_setting({'bypass_local_lan': v}),
+        )
+        self.swAutoOffCampus = self._make_switch_row(
+            lay, card, '校外自动启用系统代理 / 回校自动暂停',
+            '在「自动感知」模式下离开校园网（切流量/宽带）时自动切校内+学术并开启系统代理，回到校园网后自动关闭（避让 Clash/TUN）',
+            sec_color, self._on_toggle_auto_off_campus,
+        )
         self.swLan = self._make_switch_row(
             lay, card, '允许局域网共享连接',
             '监听 0.0.0.0，同一 Wi-Fi 下的手机/平板可配置代理并从网页控制台下载根证书',
@@ -385,6 +397,11 @@ class WebVPNProxyDialog(FramelessDialog):
             lay, card, '通过上游 Clash 代理访问 WebVPN 网关',
             '开启后连接 webvpn.stu.edu.cn 将经下方 HTTP 代理中转；关闭则直接物理网卡直连',
             sec_color, lambda v: self._post_setting({'use_upstream_proxy': v}),
+        )
+        self.swTrustClash = self._make_switch_row(
+            lay, card, '已接入 Clash 扩展脚本（视为代理生效）',
+            '仅使用 Clash 系统代理（未开 Clash TUN）转发 STU-WebVPN 节点时开启，使悬浮球显示 VPN 活跃态并启用智能直开原网址',
+            sec_color, self._on_toggle_trust_clash,
         )
 
         up_row = QHBoxLayout()
@@ -435,6 +452,8 @@ class WebVPNProxyDialog(FramelessDialog):
         self._syncing_ui = True
         try:
             self._set_switch(self.swPollLog, self.plugin.enable_poll_log)
+            self._set_switch(self.swAutoOffCampus, self.plugin.auto_switch_off_campus)
+            self._set_switch(self.swTrustClash, self.plugin.trust_clash_override)
             if not st:
                 exe_ok = PROXY_EXE.exists()
                 self.lblServiceState.setText(
@@ -449,13 +468,13 @@ class WebVPNProxyDialog(FramelessDialog):
                 )
                 self.lblCaState.setText('本地 HTTPS 根证书: 内核未运行')
                 for w in (self.cmbMode, self.swProxy, self.swSysProxy, self.swTun,
-                          self.swDirectPass, self.swAcademic, self.swLan, self.swUpstream,
+                          self.swDirectPass, self.swAcademic, self.swBypassLan, self.swLan, self.swUpstream,
                           self.btnInstallCA, self.btnUninstallCA):
                     w.setEnabled(False)
                 return
 
             for w in (self.cmbMode, self.swProxy, self.swSysProxy, self.swTun,
-                      self.swDirectPass, self.swAcademic, self.swLan, self.swUpstream,
+                      self.swDirectPass, self.swAcademic, self.swBypassLan, self.swLan, self.swUpstream,
                       self.btnInstallCA, self.btnUninstallCA):
                 w.setEnabled(True)
 
@@ -521,6 +540,7 @@ class WebVPNProxyDialog(FramelessDialog):
             self._set_switch(self.swTun, bool(cfg.get('tun_enabled') or tun.get('running') or tun.get('desired_enabled')))
             self._set_switch(self.swDirectPass, bool(cfg.get('direct_passthrough', True)))
             self._set_switch(self.swAcademic, bool(cfg.get('include_academic', True)))
+            self._set_switch(self.swBypassLan, bool(cfg.get('bypass_local_lan', True)))
             self._set_switch(self.swLan, bool(cfg.get('allow_lan')))
             self._set_switch(self.swUpstream, bool(cfg.get('use_upstream_proxy')))
             if not self.txtUpstream.hasFocus():
@@ -593,6 +613,24 @@ class WebVPNProxyDialog(FramelessDialog):
         self._run_action(
             '更新轮询日志设置',
             lambda v=enabled: self.plugin.set_poll_log_enabled(v),
+            refresh_after=False,
+        )
+
+    def _on_toggle_auto_off_campus(self, enabled: bool):
+        if self._syncing_ui:
+            return
+        self._run_action(
+            '更新校外自动切换设置',
+            lambda v=enabled: self.plugin.set_auto_switch_off_campus(v),
+            refresh_after=False,
+        )
+
+    def _on_toggle_trust_clash(self, enabled: bool):
+        if self._syncing_ui:
+            return
+        self._run_action(
+            '更新 Clash 接力生效判定',
+            lambda v=enabled: self.plugin.set_trust_clash_override(v),
             refresh_after=False,
         )
 
@@ -1194,6 +1232,8 @@ class Plugin:
         self._twfid_connected = False
         self._poll_busy = False
         self._stop_requested = False
+        self._auto_switched_on = False
+        self._last_status_sig = None
 
         self._reload_cfg()
         self._data_dir = os.path.join(api.CFG_DIR, 'webvpn_proxy')
@@ -1383,6 +1423,106 @@ class Plugin:
         }
 
     @hook
+    def get_proxy_status(self) -> dict:
+        """向主程序与其他插件提供非阻塞的代理运行与接管状态快照。"""
+        st = self.get_cached_status()
+        if not isinstance(st, dict):
+            return {
+                'plugin_enabled': True,
+                'daemon_running': False,
+                'twfid_valid': bool(getattr(self.api.webvpn, 'twfid', '')),
+                'mode': '',
+                'mode_label': '未运行',
+                'proxy_running': False,
+                'system_proxy_active': False,
+                'tun_running': False,
+                'clash_bridge_active': False,
+                'clash_override_trusted': bool(getattr(self, 'trust_clash_override', False)),
+                'include_academic': True,
+                'proxy_addr': f'127.0.0.1:{self.proxy_port}',
+                'ca_cert_path': os.path.join(self._data_dir, 'ca', 'stu-webvpn-ca.crt'),
+                'ca_installed': False,
+                'local_lan_subnets': [],
+            }
+        cfg = st.get('config') or {}
+        auth = st.get('auth') or {}
+        tun = st.get('tun_status') or {}
+        ca = st.get('ca') or {}
+        mode = str(cfg.get('mode') or 'campus')
+        return {
+            'plugin_enabled': True,
+            'daemon_running': True,
+            'twfid_valid': bool(auth.get('has_twfid') and not auth.get('session_expired')),
+            'mode': mode,
+            'mode_label': _MODE_LABELS.get(mode, mode),
+            'proxy_running': bool(st.get('proxy_running')),
+            'system_proxy_active': bool(st.get('system_proxy_active')),
+            'tun_running': bool(tun.get('running')),
+            'clash_bridge_active': bool(st.get('clash_bridge_active') or tun.get('standby_for_clash')),
+            'clash_override_trusted': bool(getattr(self, 'trust_clash_override', False)),
+            'include_academic': bool(cfg.get('include_academic', True)),
+            'proxy_domains': cfg.get('proxy_domains') or ['stu.edu.cn'],
+            'academic_domains': cfg.get('academic_domains') or [],
+            'bypass_domains': cfg.get('bypass_domains') or [],
+            'proxy_addr': str(st.get('proxy_addr') or f"127.0.0.1:{cfg.get('proxy_port', self.proxy_port)}"),
+            'ca_cert_path': str(ca.get('path') or os.path.join(self._data_dir, 'ca', 'stu-webvpn-ca.crt')),
+            'ca_installed': bool(ca.get('installed')),
+            'local_lan_subnets': st.get('local_lan_subnets') or [],
+        }
+
+    @hook
+    def on_network_env_changed(self, env: dict):
+        """响应主程序校内/校外网络环境变化：校外确保内核与 TWFID 就绪，并按可选开关自动启停系统代理。"""
+        if self._stop_requested:
+            return
+        in_proxy_mode = bool(env.get('in_proxy_mode'))
+        on_campus = bool(env.get('on_campus'))
+
+        if in_proxy_mode:
+            def _ensure_off_campus():
+                st = self.fetch_status()
+                if st is None and (self.auto_start or self.auto_switch_off_campus):
+                    ok, _ = self.start_daemon()
+                    if ok:
+                        st = self.fetch_status()
+                if self.has_webvpn_credentials():
+                    auth = (st or {}).get('auth') or {}
+                    if not (auth.get('has_twfid') and not auth.get('session_expired')):
+                        self.sync_webvpn_login(force=False)
+                if self.auto_switch_off_campus and st is not None:
+                    tun = st.get('tun_status') or {}
+                    occupied = bool(st.get('system_proxy_occupied'))
+                    tun_on = bool(tun.get('running'))
+                    if not tun_on and not occupied:
+                        self.set_mode('campus')
+                        self.update_settings({
+                            'direct_passthrough': True,
+                            'proxy_enabled': True,
+                            'system_proxy': True,
+                        })
+                        self._auto_switched_on = True
+                return True
+
+            _run_bg(_ensure_off_campus, '校外代理环境同步', lambda *_: self._notify_host_network_display())
+        elif on_campus and self.auto_switch_off_campus and self._auto_switched_on:
+            def _revert_on_campus():
+                self._auto_switched_on = False
+                if self.fetch_status() is not None:
+                    self.update_settings({'system_proxy': False})
+                return True
+
+            _run_bg(_revert_on_campus, '回校恢复代理设置', lambda *_: self._notify_host_network_display())
+
+    def _notify_host_network_display(self):
+        parent = getattr(getattr(self, 'api', None), 'parent', None)
+        fn = getattr(parent, 'refresh_network_display', None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    @hook
     def get_guide_section(self, context: dict) -> dict:
         """向主程序「新手引导」第 2 步（WebVPN）提供额外代理配置区块"""
         widget = WebVPNProxyGuideWidget(self, context, parent=context.get('parent'))
@@ -1445,6 +1585,35 @@ class Plugin:
         self.auto_sync_twfid = bool(sec.get('auto_sync_twfid', True))
         self.sync_interval_sec = int(sec.get('sync_interval_sec', 5) or 5)
         self.enable_poll_log = bool(sec.get('enable_poll_log', True))
+        self.auto_switch_off_campus = bool(sec.get('auto_switch_off_campus', False))
+        self.trust_clash_override = bool(sec.get('trust_clash_override', False))
+
+    def set_auto_switch_off_campus(self, enabled: bool) -> tuple[bool, str]:
+        data = _ensure_config()
+        if 'proxy' not in data or not isinstance(data['proxy'], dict):
+            data['proxy'] = {}
+        data['proxy']['auto_switch_off_campus'] = bool(enabled)
+        try:
+            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
+                tomlkit.dump(data, f)
+        except Exception as e:
+            return False, f'保存配置失败: {e}'
+        self.auto_switch_off_campus = bool(enabled)
+        return True, '已开启校外自动启用系统代理 / 回校自动暂停' if enabled else '已关闭校外自动切换'
+
+    def set_trust_clash_override(self, enabled: bool) -> tuple[bool, str]:
+        data = _ensure_config()
+        if 'proxy' not in data or not isinstance(data['proxy'], dict):
+            data['proxy'] = {}
+        data['proxy']['trust_clash_override'] = bool(enabled)
+        try:
+            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
+                tomlkit.dump(data, f)
+        except Exception as e:
+            return False, f'保存配置失败: {e}'
+        self.trust_clash_override = bool(enabled)
+        self._notify_host_network_display()
+        return True, '已将 Clash 扩展脚本接力纳入代理生效判定' if enabled else '已恢复严格系统代理/TUN 接管判定'
 
     def set_poll_log_enabled(self, enabled: bool) -> tuple[bool, str]:
         data = _ensure_config()
@@ -1705,8 +1874,25 @@ class Plugin:
                     self.push_twfid(cur_twfid)
             return st
 
-        def done(_):
+        def done(st):
             self._poll_busy = False
+            sig = None
+            if isinstance(st, dict):
+                cfg = st.get('config') or {}
+                auth = st.get('auth') or {}
+                tun = st.get('tun_status') or {}
+                sig = (
+                    True,
+                    bool(auth.get('has_twfid') and not auth.get('session_expired')),
+                    cfg.get('mode'),
+                    bool(st.get('proxy_running')),
+                    bool(st.get('system_proxy_active')),
+                    bool(tun.get('running')),
+                    bool(st.get('clash_bridge_active') or tun.get('standby_for_clash')),
+                )
+            if sig != self._last_status_sig:
+                self._last_status_sig = sig
+                self._notify_host_network_display()
 
         lvl = logging.DEBUG if self.enable_poll_log else None
         _run_bg(task, 'WebVPN代理轮询', done, log_level=lvl)

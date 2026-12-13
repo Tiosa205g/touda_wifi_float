@@ -27,15 +27,15 @@ class SDK(PluginSDK):
         return {'username': self.api.wifi.name, 'pwd': self.api.wifi.password}
 
     def get_current_account(self) -> dict:
-        """返回当前配置的账号（{'name':xxx,'pwd':xxx}），不一定已登录"""
-        main = self.api.cfg(self.api.MAIN_CFG)
-        current = self.api.cfg(
-            f"{self.api.CFG_DIR}\\account_{main.get('main','current_account',0)}.toml"
+        """返回当前配置的账号（{'name':xxx,'pwd':xxx}），未配置校园网账号时自动回退 WebVPN 账号"""
+        from src.network_mode import resolve_shared_stu_credentials
+
+        name, password, _src = resolve_shared_stu_credentials(
+            self.api.CFG_DIR,
+            self.api.MAIN_CFG,
+            wifi_obj=getattr(self.api, 'wifi', None),
+            webvpn_obj=getattr(self.api, 'webvpn', None),
         )
-        name = current.get('setting', 'name', '')
-        password = base64.b64decode(
-            current.get('setting', 'password', '').encode('utf-8')
-        ).decode('utf-8')
         return {'name': name, 'pwd': password}
 class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     # 登录态缓存有效期（秒）：主程序每次打开右键菜单都会重建插件菜单，
@@ -87,9 +87,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             url_net = f'http://wechat.stu.edu.cn/wechat/stu_netms_service/stu_netms.aspx?openid={openid}'
             menu.add_funcs([
                 {'function':'进入一卡通页面',
-                 'object': (lambda *_, url=url_card: QDesktopServices.openUrl(QUrl(url)))},
+                 'object': (lambda *_, url=url_card: self._open_service_url('一卡通页面', url))},
                 {'function':'进入网络服务页面',
-                 'object': (lambda *_, url=url_net: QDesktopServices.openUrl(QUrl(url)))},
+                 'object': (lambda *_, url=url_net: self._open_service_url('网络服务页面', url))},
                 {'function':'解绑',
                  'object': (lambda *_, name=name: self.unbind_wechat(name))}
             ])
@@ -98,6 +98,21 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             menu.add_func('绑定账号', lambda *_, name=name, pwd=pwd: self.auth_wechat(name,pwd))
         return menu.get_all()
     
+    def _open_service_url(self, title: str, url: str):
+        """校外未开启有效代理时交由主程序智能开链，其余场景直接浏览器打开。"""
+        try:
+            env = self.api.get_network_env() if callable(getattr(self.api, 'get_network_env', None)) else {}
+            pst = self.api.get_proxy_status() if callable(getattr(self.api, 'get_proxy_status', None)) else None
+            if env.get('in_proxy_mode') and not (pst is not None and pst.covers_url(url)):
+                parent = getattr(self.api, 'parent', None)
+                open_fn = getattr(parent, 'open_link_window', None)
+                if callable(open_fn):
+                    open_fn(title, url)
+                    return
+        except Exception:
+            pass
+        QDesktopServices.openUrl(QUrl(url))
+
     def get_encode_openid(self,name:str)->str:
         """获取base64编码后的用户名，并去除等号，用于伪造一个openid并确保安全问题"""
         if not name:
