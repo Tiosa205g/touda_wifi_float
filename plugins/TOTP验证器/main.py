@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Optional
 
 import pluggy
+import shiboken6
 import tomlkit
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,6 +45,7 @@ from qfluentwidgets import (
 from plugin_sdk import PluginMenu, PluginSDK
 from src.totp_utils import (
     ClipboardGuard,
+    TotpClockSync,
     TotpEntryData,
     build_otpauth_uri,
     decrypt_backup_payload,
@@ -51,7 +53,9 @@ from src.totp_utils import (
     dpapi_encrypt,
     encrypt_backup_payload,
     generate_totp,
+    get_totp_now,
     is_expiring_soon,
+    ms_until_next_second,
     normalize_algorithm,
     normalize_secret,
     render_qr_qpixmap,
@@ -74,6 +78,7 @@ _DEFAULT_CFG = {
         "expiring_threshold_sec": 3,
         "show_pinned_in_menu": True,
         "max_menu_entries": 6,
+        "auto_time_sync": True,
     }
 }
 
@@ -620,7 +625,12 @@ class _EntryEditDialog(FramelessDialog):
             self.ed_account.setText(entry.get("account", ""))
             self.ed_group.setText(entry.get("group", "默认"))
             self.cmb_digits.setCurrentIndex(1 if entry.get("digits") == 8 else 0)
-            self.cmb_period.setCurrentIndex(1 if entry.get("period") == 60 else 0)
+            entry_period = max(10, int(entry.get("period") or 30))
+            p_idx = self.cmb_period.findData(entry_period)
+            if p_idx < 0:
+                self.cmb_period.addItem(f"{entry_period} 秒（自定义）", userData=entry_period)
+                p_idx = self.cmb_period.count() - 1
+            self.cmb_period.setCurrentIndex(p_idx)
             alg_idx = {"SHA1": 0, "SHA256": 1, "SHA512": 2}.get(entry.get("algorithm", "SHA1"), 0)
             self.cmb_alg.setCurrentIndex(alg_idx)
             self.chk_pinned.setChecked(bool(entry.get("pinned", False)))
@@ -871,18 +881,20 @@ class _TotpEntryCard(CardWidget):
         btn_row.addStretch(1)
         outer.addLayout(btn_row)
 
-    def refresh_code(self):
+    def refresh_code(self, now: Optional[float] = None):
         if self.entry.get("_unreadable") or not self.entry.get("_secret"):
             self.lbl_code.setText("无法解密")
             self.lbl_remain.setText("请编辑重填或重新导入")
             self.progress.setValue(0)
             return
         try:
+            t = get_totp_now() if now is None else float(now)
             code, remain, period = generate_totp(
                 self.entry["_secret"],
                 digits=self.entry["digits"],
                 period=self.entry["period"],
                 algorithm=self.entry["algorithm"],
+                at_time=t,
             )
             self.lbl_code.setText(_format_code_display(code))
             expiring = is_expiring_soon(remain, self._dialog.plugin.expiring_threshold_sec)
@@ -908,10 +920,16 @@ class _TotpEntryCard(CardWidget):
 class TotpManagerDialog(FramelessDialog):
     """Fluent 风格 TOTP 验证器主管理窗口。"""
 
+    _clock_synced_sig = Signal(dict)
+
     def __init__(self, plugin: "Plugin", parent=None):
         super().__init__(parent, resizable=True)
         self.plugin = plugin
         self._cards: list[_TotpEntryCard] = []
+        self._manual_resync_pending = False
+        self._last_clock_badge_key: Optional[tuple] = None
+        self._clock_listener_registered = False
+        self._clock_synced_sig.connect(self._on_clock_synced_ui)
 
         self.setWindowTitle(f"{PLUGIN_NAME} - 动态口令管理")
         self._title_label.setText(f"{PLUGIN_NAME} · 动态口令管理")
@@ -943,6 +961,18 @@ class TotpManagerDialog(FramelessDialog):
         top_row.addWidget(btn_import)
         top_row.addWidget(btn_add)
         vbox.addLayout(top_row)
+
+        # 时钟校准状态栏
+        clock_row = QHBoxLayout()
+        clock_row.setSpacing(8)
+        self.clock_pill = StatusPill("正在检查时钟校准…", "muted", body)
+        self.btn_resync = TransparentPushButton(FIF.SYNC, "重新校准", body)
+        self.btn_resync.setFixedHeight(26)
+        self.btn_resync.clicked.connect(self._on_resync_clicked)
+        clock_row.addWidget(self.clock_pill)
+        clock_row.addStretch(1)
+        clock_row.addWidget(self.btn_resync)
+        vbox.addLayout(clock_row)
 
         # 卡片滚动区
         self.scroll = QScrollArea(body)
@@ -978,41 +1008,161 @@ class TotpManagerDialog(FramelessDialog):
         self.disable_auto_default()
 
         self._tick_timer = QTimer(self)
-        self._tick_timer.setInterval(1000)
+        self._tick_timer.setSingleShot(True)
+        self._tick_timer.setTimerType(Qt.PreciseTimer)
         self._tick_timer.timeout.connect(self._on_tick)
 
+        self._refresh_clock_banner()
         self._reload_groups()
         self.rebuild_list()
 
+    def _clock_listener(self, status: dict):
+        if not shiboken6.isValid(self):
+            return
+        try:
+            self._clock_synced_sig.emit(status)
+        except RuntimeError:
+            pass
+
+    def _register_clock_listener(self):
+        if not self._clock_listener_registered:
+            TotpClockSync.add_listener(self._clock_listener)
+            self._clock_listener_registered = True
+
+    def _unregister_clock_listener(self):
+        if self._clock_listener_registered:
+            TotpClockSync.remove_listener(self._clock_listener)
+            self._clock_listener_registered = False
+
+    @staticmethod
+    def _format_clock_status(status: dict) -> tuple[str, str, str]:
+        if not status.get("enabled", True):
+            return (
+                "使用本机时钟（未开启网络校准）",
+                "muted",
+                "可在「参数配置」中开启 auto_time_sync 以自动补偿本机时钟偏差",
+            )
+        if status.get("syncing"):
+            return ("正在校准网络时间…", "muted", "正在向 NTP/HTTP 服务器查询标准 UTC 时间")
+        if status.get("synced"):
+            offset = float(status.get("offset_sec", 0.0) or 0.0)
+            source = str(status.get("source") or "网络时间")
+            abs_off = abs(offset)
+            direction = "慢" if offset > 0 else "快"
+            if abs_off < 1.0:
+                return (
+                    "时钟已校准 · 偏差 < 1s",
+                    "success",
+                    f"来源：{source}（本机偏差 {offset:+.2f}s）",
+                )
+            if abs_off < 3.0:
+                return (
+                    f"已自动校准 · 本机{direction} {abs_off:.1f}s",
+                    "info",
+                    f"来源：{source}，TOTP 口令与倒计时已自动按标准 UTC 修正",
+                )
+            return (
+                f"已自动校准 · 本机{direction} {abs_off:.1f}s（建议同步系统时间）",
+                "warning",
+                f"来源：{source}，TOTP 已自动补偿偏差；建议同时在 Windows 设置中开启自动同步时间",
+            )
+        err = str(status.get("error") or "")
+        if err:
+            return (
+                "使用本机时钟（网络校时失败）",
+                "warning",
+                f"校时失败：{err}，点击右侧「重新校准」可重试",
+            )
+        return ("等待网络校时…", "muted", "打开窗口或点击「重新校准」将自动与标准时间对齐")
+
+    def _refresh_clock_banner(self, status: Optional[dict] = None):
+        st = status if status is not None else TotpClockSync.get_status()
+        text, kind, tip = self._format_clock_status(st)
+        key = (text, kind, tip, bool(st.get("syncing")))
+        if key != self._last_clock_badge_key:
+            self._last_clock_badge_key = key
+            self.clock_pill.set_state(text, kind)
+            self.clock_pill.setToolTip(tip)
+            self.btn_resync.setEnabled(not bool(st.get("syncing")))
+
+    def _on_resync_clicked(self):
+        if not self.plugin.auto_time_sync:
+            show_toast(
+                "warning",
+                "未开启网络校准",
+                "请先在「参数配置」中开启 auto_time_sync",
+                parent=self,
+            )
+            return
+        self._manual_resync_pending = True
+        self.btn_resync.setEnabled(False)
+        self._last_clock_badge_key = None
+        self.clock_pill.set_state("正在校准网络时间…", "muted")
+        TotpClockSync.sync_async(force=True)
+
+    def _on_clock_synced_ui(self, status: dict):
+        if not shiboken6.isValid(self):
+            return
+        self._refresh_clock_banner(status)
+        if self.isVisible():
+            self._on_tick()
+        if self._manual_resync_pending and not status.get("syncing"):
+            self._manual_resync_pending = False
+            if status.get("synced"):
+                offset = float(status.get("offset_sec", 0.0) or 0.0)
+                source = str(status.get("source") or "网络时间")
+                if abs(offset) < 1.0:
+                    msg = f"已通过 {source} 校准：本机时钟准确（偏差 {offset:+.2f}s）"
+                else:
+                    direction = "慢" if offset > 0 else "快"
+                    msg = f"已通过 {source} 校准：本机时钟{direction} {abs(offset):.1f}s，TOTP 口令已自动修正"
+                show_toast("success", "时钟校准完成", msg, duration=2800, parent=self)
+            else:
+                err = str(status.get("error") or "无法连接校时服务器")
+                show_toast("warning", "时钟校准失败", f"{err}，当前继续使用本机时钟", duration=2800, parent=self)
+
+    def _schedule_next_tick(self, now: Optional[float] = None):
+        if not self.isVisible():
+            return
+        self._tick_timer.start(ms_until_next_second(now))
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._register_clock_listener()
+        if TotpClockSync.is_enabled() and not TotpClockSync.is_synced():
+            TotpClockSync.sync_async()
         self._on_tick()
-        if not self._tick_timer.isActive():
-            self._tick_timer.start()
 
     def hideEvent(self, event):
         if self._tick_timer.isActive():
             self._tick_timer.stop()
+        self._unregister_clock_listener()
         super().hideEvent(event)
 
     def closeEvent(self, event):
         self._tick_timer.stop()
+        self._unregister_clock_listener()
         super().closeEvent(event)
 
     def accept(self):
         self._tick_timer.stop()
+        self._unregister_clock_listener()
         super().accept()
 
     def reject(self):
         self._tick_timer.stop()
+        self._unregister_clock_listener()
         super().reject()
 
     def _on_tick(self):
+        now = get_totp_now()
         for card in self._cards:
             try:
-                card.refresh_code()
+                card.refresh_code(now=now)
             except RuntimeError:
                 pass
+        self._refresh_clock_banner()
+        self._schedule_next_tick(now)
 
     def _reload_groups(self):
         cur = self.cmb_group.currentData() if self.cmb_group.count() else ""
@@ -1232,6 +1382,9 @@ class Plugin:
         self.sdk = PluginSDK(api, PLUGIN_NAME)
         self._dialog: Optional[TotpManagerDialog] = None
         self._reload_cfg()
+        TotpClockSync.set_enabled(self.auto_time_sync)
+        if self.auto_time_sync:
+            TotpClockSync.sync_async()
 
         vault_path = Path(api.CFG_DIR) / "totp" / "vault.json"
         self.vault = TotpVault(vault_path)
@@ -1255,9 +1408,20 @@ class Plugin:
         self.expiring_threshold_sec = max(1, int(gen.get("expiring_threshold_sec", 3) or 3))
         self.show_pinned_in_menu = bool(gen.get("show_pinned_in_menu", True))
         self.max_menu_entries = max(1, min(20, int(gen.get("max_menu_entries", 6) or 6)))
+        self.auto_time_sync = bool(gen.get("auto_time_sync", True))
 
     def apply_settings(self):
         self._reload_cfg()
+        TotpClockSync.set_enabled(self.auto_time_sync)
+        if self.auto_time_sync:
+            TotpClockSync.sync_async()
+        if self._dialog is not None:
+            try:
+                if self._dialog.isVisible():
+                    self._dialog._refresh_clock_banner()
+                    self._dialog._on_tick()
+            except RuntimeError:
+                self._dialog = None
         self.notify_menu_changed()
 
     def notify_menu_changed(self):

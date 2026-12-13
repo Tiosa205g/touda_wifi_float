@@ -1445,8 +1445,10 @@ class GuideInterface(ScrollArea):
             self.lblOtpPreview.set_state("输入密钥后可实时验证 6 位动态口令", "muted")
             return
         try:
-            code = pyotp.TOTP(key).now()
-            self.lblOtpPreview.set_state(f"当前 6 位口令预览: {code} (格式有效)", "success")
+            from src.totp_utils import generate_totp
+
+            code, remain, _ = generate_totp(key)
+            self.lblOtpPreview.set_state(f"当前 6 位口令预览: {code} ({remain}s，格式有效)", "success")
         except Exception:
             self.lblOtpPreview.set_state("密钥格式似乎有误，请确认是 Base32 字符", "warning")
 

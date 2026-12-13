@@ -10,16 +10,22 @@
 from __future__ import annotations
 
 import base64
+import email.utils
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import secrets
+import socket
+import struct
 import sys
+import threading
 import time
+import urllib.request
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import pyotp
@@ -92,6 +98,385 @@ def normalize_algorithm(alg: str) -> str:
     return v if v in _DIGEST_MAP else "SHA1"
 
 
+_NTP_SERVERS = (
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "cn.pool.ntp.org",
+    "time.windows.com",
+)
+_HTTP_TIME_URLS = (
+    "https://www.baidu.com",
+    "https://www.qq.com",
+    "https://connectivitycheck.gstatic.com/generate_204",
+)
+_NTP_DELTA = 2208988800
+_MIN_VALID_EPOCH = 1_577_836_800.0  # 2020-01-01 00:00:00 UTC
+
+
+def _query_ntp_offset(host: str, timeout: float = 1.2) -> Optional[tuple[float, float]]:
+    """向单个 SNTP 服务器查询 (server_utc - local_wall, rtt_sec)。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            packet = b"\x1b" + 47 * b"\x00"
+            t1 = time.time()
+            m1 = time.monotonic()
+            sock.sendto(packet, (host, 123))
+            data, _ = sock.recvfrom(1024)
+            m4 = time.monotonic()
+            w4 = time.time()
+    except Exception:
+        return None
+
+    if len(data) < 48:
+        return None
+    # 校时瞬间若发生本机时钟大幅跳变，丢弃本次样本
+    if abs((w4 - t1) - (m4 - m1)) > 0.5:
+        return None
+    li = (data[0] >> 6) & 0x3
+    mode = data[0] & 0x7
+    stratum = data[1]
+    if li == 3 or mode != 4 or stratum < 1 or stratum > 15:
+        return None
+
+    t2_sec, t2_frac = struct.unpack("!II", data[32:40])
+    t3_sec, t3_frac = struct.unpack("!II", data[40:48])
+    t2 = (t2_sec - _NTP_DELTA) + (t2_frac / 4294967296.0)
+    t3 = (t3_sec - _NTP_DELTA) + (t3_frac / 4294967296.0)
+    if t2 < _MIN_VALID_EPOCH or t3 < _MIN_VALID_EPOCH:
+        return None
+
+    t4 = t1 + (m4 - m1)
+    offset = ((t2 - t1) + (t3 - t4)) / 2.0
+    delay = (t4 - t1) - (t3 - t2)
+    if delay < -0.1 or delay > 2.0:
+        return None
+    return offset, max(0.0, delay)
+
+
+def _query_http_offset(url: str, timeout: float = 2.5) -> Optional[tuple[float, float]]:
+    """从 HTTP HEAD Date 响应头估算 (server_utc - local_wall, rtt_sec)。"""
+    try:
+        req = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={"User-Agent": "ToudaWiFi/1.0"},
+        )
+        t1 = time.time()
+        m1 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            date_hdr = resp.headers.get("Date")
+        m2 = time.monotonic()
+    except Exception:
+        return None
+
+    if not date_hdr:
+        return None
+    try:
+        srv_ts = email.utils.parsedate_to_datetime(date_hdr).timestamp()
+    except Exception:
+        return None
+    rtt = m2 - m1
+    if srv_ts < _MIN_VALID_EPOCH or rtt < 0.0 or rtt > 3.0:
+        return None
+    # HTTP Date 向下取整到整秒，加 0.5s 做无偏中点补偿
+    offset = (srv_ts + 0.5) - (t1 + rtt / 2.0)
+    return offset, rtt
+
+
+class TotpClockSync:
+    """线程安全的轻量级网络校时器（SNTP 优先，HTTP Date 降级，支持时钟跳变/休眠自愈）。"""
+
+    _lock = threading.RLock()
+    _enabled: bool = True
+    _offset_sec: float = 0.0
+    _synced: bool = False
+    _syncing: bool = False
+    _source: str = ""
+    _last_error: str = ""
+    _last_sync_mono: float = 0.0
+    _last_sync_wall: float = 0.0
+    _last_attempt_mono: float = 0.0
+    _resync_interval_sec: float = 1800.0
+    _fail_cooldown_sec: float = 10.0
+    _listeners: list[Callable[[dict], None]] = []
+    _sync_event = threading.Event()
+    _sync_event.set()
+
+    @classmethod
+    def set_enabled(cls, enabled: bool):
+        with cls._lock:
+            cls._enabled = bool(enabled)
+        cls._notify_listeners()
+
+    @classmethod
+    def is_enabled(cls) -> bool:
+        with cls._lock:
+            return cls._enabled
+
+    @classmethod
+    def is_synced(cls) -> bool:
+        with cls._lock:
+            return cls._synced
+
+    @classmethod
+    def is_syncing(cls) -> bool:
+        with cls._lock:
+            return cls._syncing
+
+    @classmethod
+    def get_status(cls) -> dict:
+        with cls._lock:
+            return {
+                "enabled": cls._enabled,
+                "synced": cls._synced,
+                "syncing": cls._syncing,
+                "offset_sec": cls._offset_sec,
+                "source": cls._source,
+                "error": cls._last_error,
+            }
+
+    @classmethod
+    def add_listener(cls, cb: Callable[[dict], None]):
+        if not callable(cb):
+            return
+        with cls._lock:
+            if cb not in cls._listeners:
+                cls._listeners.append(cb)
+
+    @classmethod
+    def remove_listener(cls, cb: Callable[[dict], None]):
+        with cls._lock:
+            cls._listeners = [fn for fn in cls._listeners if fn != cb]
+
+    @classmethod
+    def _notify_listeners(cls):
+        status = cls.get_status()
+        with cls._lock:
+            callbacks = list(cls._listeners)
+        for cb in callbacks:
+            try:
+                cb(dict(status))
+            except Exception:
+                pass
+
+    @classmethod
+    def reset(cls, *, clear_listeners: bool = False):
+        """重置内部状态（主要用于单元测试隔离）。"""
+        with cls._lock:
+            cls._enabled = True
+            cls._offset_sec = 0.0
+            cls._synced = False
+            cls._syncing = False
+            cls._source = ""
+            cls._last_error = ""
+            cls._last_sync_mono = 0.0
+            cls._last_sync_wall = 0.0
+            cls._last_attempt_mono = 0.0
+            if clear_listeners:
+                cls._listeners.clear()
+            cls._sync_event.set()
+
+    @classmethod
+    def apply_offset(cls, offset_sec: float, source: str = "manual"):
+        """显式应用时钟偏移（offset = server_utc - local_wall）。"""
+        with cls._lock:
+            cls._offset_sec = float(offset_sec)
+            cls._source = str(source or "manual")
+            cls._synced = True
+            cls._last_error = ""
+            cls._last_sync_wall = time.time()
+            cls._last_sync_mono = time.monotonic()
+            cls._last_attempt_mono = cls._last_sync_mono
+        cls._notify_listeners()
+
+    @classmethod
+    def _probe_ntp_parallel(cls, timeout: float = 1.5) -> Optional[tuple[float, str]]:
+        samples: list[tuple[float, float, str]] = []
+        samples_lock = threading.Lock()
+        done = threading.Event()
+        remaining = [len(_NTP_SERVERS)]
+
+        def _worker(host: str):
+            res = _query_ntp_offset(host, timeout=1.2)
+            with samples_lock:
+                if res is not None:
+                    off, rtt = res
+                    samples.append((off, rtt, host))
+                    if len(samples) >= 2:
+                        ordered = sorted(samples, key=lambda x: x[1])
+                        if abs(ordered[0][0] - ordered[1][0]) <= 1.5:
+                            done.set()
+                remaining[0] -= 1
+                if remaining[0] <= 0:
+                    done.set()
+
+        for host in _NTP_SERVERS:
+            t = threading.Thread(target=_worker, args=(host,), daemon=True, name=f"totp-ntp-{host}")
+            t.start()
+
+        done.wait(timeout=timeout)
+        with samples_lock:
+            snap = list(samples)
+        if not snap:
+            return None
+        ordered = sorted(snap, key=lambda x: x[1])
+        if len(ordered) >= 2 and abs(ordered[0][0] - ordered[1][0]) <= 1.5:
+            avg_offset = (ordered[0][0] + ordered[1][0]) / 2.0
+            return avg_offset, f"NTP ({ordered[0][2]})"
+        if len(ordered) >= 3:
+            by_off = sorted(ordered, key=lambda x: x[0])
+            mid = by_off[len(by_off) // 2]
+            return mid[0], f"NTP ({mid[2]})"
+        best = ordered[0]
+        return best[0], f"NTP ({best[2]})"
+
+    @classmethod
+    def sync_now(cls, force: bool = False) -> bool:
+        """同步执行一次网络校时（SNTP 优先，HTTP Date 降级）。"""
+        wait_inflight = False
+        with cls._lock:
+            if not cls._enabled:
+                return False
+            if cls._syncing:
+                wait_inflight = True
+            else:
+                now_mono = time.monotonic()
+                if not force:
+                    if cls._synced and (now_mono - cls._last_sync_mono) < cls._resync_interval_sec:
+                        return True
+                    if cls._last_attempt_mono > 0.0 and (now_mono - cls._last_attempt_mono) < cls._fail_cooldown_sec:
+                        return cls._synced
+                cls._syncing = True
+                cls._last_attempt_mono = now_mono
+                cls._sync_event.clear()
+
+        if wait_inflight:
+            cls._sync_event.wait(timeout=3.0)
+            return cls.is_synced()
+
+        result: Optional[tuple[float, str]] = None
+        try:
+            result = cls._probe_ntp_parallel(timeout=1.5)
+            if result is None:
+                for url in _HTTP_TIME_URLS:
+                    http_res = _query_http_offset(url, timeout=2.5)
+                    if http_res is not None:
+                        host = urlparse(url).netloc or url
+                        result = (http_res[0], f"HTTP ({host})")
+                        break
+
+            with cls._lock:
+                if result is not None:
+                    offset, source = result
+                    cls._offset_sec = float(offset)
+                    cls._source = source
+                    cls._synced = True
+                    cls._last_error = ""
+                    cls._last_sync_wall = time.time()
+                    cls._last_sync_mono = time.monotonic()
+                    if abs(offset) >= 2.0:
+                        direction = "慢" if offset > 0 else "快"
+                        logger.warning(
+                            f"检测到本机系统时钟偏差（{direction} {abs(offset):.2f}s，来源 {source}），TOTP 已自动校准"
+                        )
+                    else:
+                        logger.info(f"TOTP 网络校时完成（偏移 {offset:+.2f}s，来源 {source}）")
+                    ok = True
+                else:
+                    cls._last_error = "NTP 与 HTTP 校时均不可用"
+                    logger.info("TOTP 网络校时暂不可用，继续使用当前时钟")
+                    ok = False
+        except Exception as e:
+            with cls._lock:
+                cls._last_error = str(e)
+            ok = False
+        finally:
+            with cls._lock:
+                cls._syncing = False
+                cls._sync_event.set()
+            cls._notify_listeners()
+        return ok
+
+    @classmethod
+    def sync_async(cls, force: bool = False):
+        """在后台守护线程中异步触发网络校时（自动去重与冷却）。"""
+        with cls._lock:
+            if not cls._enabled or cls._syncing:
+                return
+            now_mono = time.monotonic()
+            if not force:
+                if cls._synced and (now_mono - cls._last_sync_mono) < cls._resync_interval_sec:
+                    return
+                if cls._last_attempt_mono > 0.0 and (now_mono - cls._last_attempt_mono) < cls._fail_cooldown_sec:
+                    return
+        t = threading.Thread(
+            target=cls.sync_now,
+            kwargs={"force": force},
+            daemon=True,
+            name="totp-clock-sync",
+        )
+        t.start()
+
+    @classmethod
+    def ensure_synced(cls, timeout: float = 1.0) -> bool:
+        """确保已完成校时（若尚未同步则触发并限时等待）。"""
+        with cls._lock:
+            if not cls._enabled:
+                return False
+            if cls._synced:
+                return True
+        cls.sync_async(force=False)
+        cls._sync_event.wait(timeout=max(0.05, float(timeout)))
+        return cls.is_synced()
+
+    @classmethod
+    def now(cls) -> float:
+        """返回经网络校时补偿后的 UTC 时间戳（检测系统时钟修正与休眠唤醒）。"""
+        w = time.time()
+        trigger_resync: Optional[bool] = None  # None=不触发, True=force, False=normal
+        with cls._lock:
+            if not cls._enabled or not cls._synced:
+                return w
+            m = time.monotonic()
+            wall_delta = (w - cls._last_sync_wall) - (m - cls._last_sync_mono)
+            if abs(wall_delta) > 2.0:
+                if abs(cls._offset_sec) >= 1.5 and abs(wall_delta - cls._offset_sec) <= 2.0:
+                    # 用户/系统刚刚把本机时钟修正到了真实时间：立即归零旧偏移，防双倍叠加
+                    cls._offset_sec = 0.0
+                    cls._synced = False
+                    cls._last_sync_wall = w
+                    cls._last_sync_mono = m
+                    result_ts = w
+                else:
+                    # 休眠唤醒或其他系统时间跳变：更新锚点，保留当前偏移并后台重校准
+                    cls._last_sync_wall = w
+                    cls._last_sync_mono = m
+                    result_ts = w + cls._offset_sec
+                trigger_resync = True
+            else:
+                if (m - cls._last_sync_mono) >= cls._resync_interval_sec:
+                    trigger_resync = False
+                result_ts = w + cls._offset_sec
+
+        if trigger_resync is not None:
+            cls.sync_async(force=trigger_resync)
+        return result_ts
+
+
+def get_totp_now() -> float:
+    """获取用于 TOTP 计算的校准 UTC 时间戳。"""
+    return TotpClockSync.now()
+
+
+def ms_until_next_second(now: Optional[float] = None, *, min_ms: int = 20) -> int:
+    """计算距离下一个校准整秒边界（+15ms 缓冲）的毫秒数，避免定时器跨秒提前触发。"""
+    t = get_totp_now() if now is None else float(now)
+    frac = t - math.floor(t)
+    delay_ms = int(math.ceil((1.0 - frac) * 1000.0)) + 15
+    return max(min_ms, min(1050, delay_ms))
+
+
 def generate_totp(
     secret: str,
     *,
@@ -99,6 +484,7 @@ def generate_totp(
     period: int = 30,
     algorithm: str = "SHA1",
     at_time: Optional[float] = None,
+    use_clock_sync: bool = True,
 ) -> tuple[str, int, int]:
     """生成 TOTP 动态口令，返回 (code, remaining_sec, period)。"""
     norm_secret = normalize_secret(secret)
@@ -107,9 +493,14 @@ def generate_totp(
     alg = normalize_algorithm(algorithm)
     digest = _DIGEST_MAP[alg]
     totp = pyotp.TOTP(norm_secret, digits=d, interval=p, digest=digest)
-    now = time.time() if at_time is None else float(at_time)
-    code = totp.at(int(now))
-    remain = p - (int(now) % p)
+    if at_time is None:
+        now = get_totp_now() if use_clock_sync else time.time()
+    else:
+        now = float(at_time)
+    now_sec = math.floor(now)
+    counter = max(0, now_sec // p)
+    code = totp.generate_otp(counter)
+    remain = p - (now_sec % p)
     return str(code).zfill(d), int(remain), p
 
 

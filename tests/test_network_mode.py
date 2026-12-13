@@ -331,3 +331,304 @@ def test_probe_campus_network_post_userflux_and_pc_html_fallback():
 
     # 直接验证 _is_stu_portal_response 支持 302 跳转至 a.stu.edu.cn
     assert _is_stu_portal_response(_make_resp(302, headers={"Location": "http://a.stu.edu.cn:80/index.htm"})) is True
+
+
+class _FakeProxyDaemon:
+    """模拟 Go WebVPN 代理内核的 /status、/mode、/settings 与启停状态机。"""
+
+    def __init__(
+        self,
+        *,
+        running: bool = True,
+        mode: str = "campus",
+        direct_passthrough: bool = True,
+        proxy_enabled: bool = True,
+        system_proxy: bool = False,
+        tun_enabled: bool = False,
+        system_proxy_occupied: bool = False,
+    ):
+        self.running = running
+        self.mode = mode
+        self.direct_passthrough = direct_passthrough
+        self.proxy_enabled = proxy_enabled
+        self.system_proxy = system_proxy
+        self.tun_enabled = tun_enabled
+        self.system_proxy_occupied = system_proxy_occupied
+
+    def status(self) -> dict | None:
+        if not self.running:
+            return None
+        return {
+            "config": {
+                "mode": self.mode,
+                "direct_passthrough": self.direct_passthrough,
+                "proxy_enabled": self.proxy_enabled,
+                "system_proxy": self.system_proxy,
+                "tun_enabled": self.tun_enabled,
+            },
+            "auth": {"has_twfid": True, "session_expired": False},
+            "proxy_running": self.proxy_enabled,
+            "system_proxy_active": bool(self.system_proxy and self.proxy_enabled and not self.system_proxy_occupied),
+            "system_proxy_occupied": self.system_proxy_occupied,
+            "tun_status": {
+                "running": self.tun_enabled,
+                "desired_enabled": self.tun_enabled,
+                "standby_for_clash": False,
+            },
+        }
+
+    def post(self, url: str, json: dict | None = None, **_kwargs):
+        resp = MagicMock()
+        if not self.running:
+            raise ConnectionError("daemon stopped")
+        payload = json or {}
+        if url.endswith("/mode"):
+            self.mode = str(payload.get("mode") or self.mode)
+            resp.status_code = 200
+            resp.json.return_value = {"ok": True, "mode": self.mode}
+            return resp
+        if url.endswith("/settings"):
+            if "proxy_enabled" in payload:
+                self.proxy_enabled = bool(payload["proxy_enabled"])
+                if not self.proxy_enabled:
+                    self.system_proxy = False
+            if "system_proxy" in payload:
+                if self.proxy_enabled or not bool(payload["system_proxy"]):
+                    self.system_proxy = bool(payload["system_proxy"])
+            if "direct_passthrough" in payload:
+                self.direct_passthrough = bool(payload["direct_passthrough"])
+            if "tun_enabled" in payload:
+                self.tun_enabled = bool(payload["tun_enabled"])
+            resp.status_code = 200
+            resp.json.return_value = {"ok": True}
+            return resp
+        resp.status_code = 200
+        resp.json.return_value = {"ok": True}
+        return resp
+
+    def get(self, url: str, **_kwargs):
+        resp = MagicMock()
+        if not self.running:
+            raise ConnectionError("daemon stopped")
+        resp.status_code = 200
+        resp.json.return_value = self.status()
+        return resp
+
+
+def _make_webvpn_plugin_for_env_test(monkeypatch, daemon: _FakeProxyDaemon, data_dir: Path, *, auto_start: bool = True):
+    mod = _load_plugin("test_nm_webvpn_proxy", "WebVPN代理/main.py")
+
+    def _sync_run_bg(fn, name, callback=None, log_level=None):
+        res = fn()
+        if callable(callback):
+            callback(res)
+
+    monkeypatch.setattr(mod, "_run_bg", _sync_run_bg)
+
+    plg = mod.Plugin()
+    plg.api = MagicMock()
+    plg.api.webvpn.name = ""
+    plg.api.webvpn.password = ""
+    plg.api.webvpn.key = ""
+    plg.api.parent = None
+    plg.sdk = MagicMock()
+    plg._status_lock = __import__("threading").Lock()
+    plg._daemon_lock = __import__("threading").Lock()
+    plg._stop_requested = False
+    plg._cached_status = None
+    plg._dialog = None
+    plg.control_port = 18119
+    plg.proxy_port = 18118
+    plg.auto_start = auto_start
+    plg.auto_switch_off_campus = True
+    plg._data_dir = str(data_dir)
+    plg._http = MagicMock()
+    plg._http.get.side_effect = daemon.get
+    plg._http.post.side_effect = daemon.post
+    plg._ensure_env_switch_attrs()
+    plg._auto_state_file = str(data_dir / "auto_switch_state.json")
+    plg._load_auto_switch_state()
+
+    def _fake_start_daemon(*, _from_auto: bool = False):
+        daemon.running = True
+        plg.fetch_status()
+        if not _from_auto:
+            plg._mark_manual_proxy_change("start_daemon")
+        return True, "已启动"
+
+    def _fake_stop_daemon(*, _from_auto: bool = False):
+        daemon.running = False
+        plg._set_cached_status(None)
+        if not _from_auto:
+            plg._mark_manual_proxy_change("stop_daemon")
+        return True, "已停止"
+
+    plg.start_daemon = _fake_start_daemon
+    plg.stop_daemon = _fake_stop_daemon
+    return plg
+
+
+def test_webvpn_auto_switch_restores_original_campus_mode_and_switches(monkeypatch):
+    # 1. 校内为「全局模式 + 阻断透传 + 系统代理开」-> 校外自动切校内+学术 -> 回校无手动变动，应完整恢复原状
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(
+            mode="all",
+            direct_passthrough=False,
+            proxy_enabled=True,
+            system_proxy=True,
+        )
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert daemon.mode == "campus"
+        assert daemon.direct_passthrough is True
+        assert daemon.proxy_enabled is True
+        assert daemon.system_proxy is True
+        assert plg._auto_switched_on is True
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "all"
+        assert daemon.direct_passthrough is False
+        assert daemon.proxy_enabled is True
+        assert daemon.system_proxy is True
+        assert plg._auto_switched_on is False
+
+    # 2. 校内为「直连模式 + 本地代理关 + 系统代理关」-> 校外 -> 回校应完整恢复
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(
+            mode="direct",
+            direct_passthrough=True,
+            proxy_enabled=False,
+            system_proxy=False,
+        )
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert daemon.mode == "campus"
+        assert daemon.proxy_enabled is True
+        assert daemon.system_proxy is True
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "direct"
+        assert daemon.proxy_enabled is False
+        assert daemon.system_proxy is False
+
+    # 3. 校内原本就与校外目标一致（campus + direct_passthrough=True + proxy_enabled=True + system_proxy=True）：
+    #    校外不产生多余改动，回校也不会误关原系统代理
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(
+            mode="campus",
+            direct_passthrough=True,
+            proxy_enabled=True,
+            system_proxy=True,
+        )
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert plg._auto_switched_on is False
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "campus"
+        assert daemon.system_proxy is True
+
+
+def test_webvpn_auto_switch_respects_manual_change_in_python_and_web_console(monkeypatch):
+    # 1. 校外期间通过 Python UI/菜单手动切换分流模式 -> 回校保持用户手动选择不覆盖
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(mode="all", direct_passthrough=False, proxy_enabled=True, system_proxy=False)
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert daemon.mode == "campus"
+        assert daemon.system_proxy is True
+
+        ok, _ = plg.set_mode("direct")
+        assert ok is True
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "direct"
+        assert daemon.system_proxy is True
+
+    # 2. 校外期间通过 Python 手动关闭系统代理 -> 回校保持不覆盖
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(mode="all", direct_passthrough=False, proxy_enabled=True, system_proxy=True)
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        ok, _ = plg.update_settings({"system_proxy": False})
+        assert ok is True
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "campus"
+        assert daemon.system_proxy is False
+
+    # 3. 校外期间通过 Go 网页控制台直接修改（未走 Python 方法）-> 回校检测到外部变更不覆盖
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(mode="all", direct_passthrough=False, proxy_enabled=True, system_proxy=False)
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert daemon.mode == "campus"
+
+        # 模拟用户在网页控制台把 mode 改成 direct，随后甚至又改回 campus（经一次轮询捕获）
+        daemon.mode = "direct"
+        plg.fetch_status()
+        daemon.mode = "campus"
+        plg.fetch_status()
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "campus"
+        assert daemon.system_proxy is True
+
+
+def test_webvpn_auto_switch_duplicate_offcampus_and_restart_and_autostart_daemon(monkeypatch):
+    # 1. 校外重复收到 in_proxy_mode=True 不覆盖原校内快照
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(mode="all", direct_passthrough=False, proxy_enabled=True, system_proxy=False)
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        plg.on_network_env_changed({"mode": "proxy_only", "on_campus": False, "in_proxy_mode": True})
+        assert plg._campus_snapshot is not None
+        assert plg._campus_snapshot["mode"] == "all"
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "all"
+        assert daemon.direct_passthrough is False
+        assert daemon.system_proxy is False
+
+    # 2. 跨重启恢复：校外持久化 auto_switch_state.json，重启插件后直接回到校内仍能恢复原校内模式
+    with tempfile.TemporaryDirectory() as td:
+        data_dir = Path(td)
+        daemon = _FakeProxyDaemon(mode="all", direct_passthrough=False, proxy_enabled=True, system_proxy=False)
+        plg1 = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, data_dir)
+        plg1.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert (data_dir / "auto_switch_state.json").exists()
+
+        plg2 = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, data_dir)
+        assert plg2._auto_switched_on is True
+        plg2.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "all"
+        assert daemon.direct_passthrough is False
+        assert daemon.system_proxy is False
+        assert not (data_dir / "auto_switch_state.json").exists()
+
+    # 3. 校内原本内核停止且 auto_start=False：校外自动启动并切换，回校无手动变动时先恢复配置再停止内核
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(
+            running=False,
+            mode="all",
+            direct_passthrough=False,
+            proxy_enabled=True,
+            system_proxy=False,
+        )
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td), auto_start=False)
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert daemon.running is True
+        assert daemon.mode == "campus"
+        assert daemon.system_proxy is True
+
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "in_proxy_mode": False})
+        assert daemon.mode == "all"
+        assert daemon.direct_passthrough is False
+        assert daemon.system_proxy is False
+        assert daemon.running is False

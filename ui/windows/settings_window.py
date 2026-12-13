@@ -949,9 +949,10 @@ class WebVpnInterface(_BaseInterface):
             )
         )
 
-        # 仅在本页可见且密钥有效时运行的 1 秒倒计时刷新器，保证 6 位口令永不过期
+        # 仅在本页可见且密钥有效时运行的整秒对齐精准倒计时刷新器，保证 6 位口令永不过期
         self._otp_timer = QTimer(self)
-        self._otp_timer.setInterval(1000)
+        self._otp_timer.setSingleShot(True)
+        self._otp_timer.setTimerType(Qt.PreciseTimer)
         self._otp_timer.timeout.connect(self._tick_totp_preview)
 
         # 实时动态口令预览行
@@ -1027,6 +1028,13 @@ class WebVpnInterface(_BaseInterface):
 
     def showEvent(self, event):
         super().showEvent(event)
+        try:
+            from src.totp_utils import TotpClockSync
+
+            if TotpClockSync.is_enabled() and not TotpClockSync.is_synced():
+                TotpClockSync.sync_async()
+        except Exception:
+            pass
         self._update_totp_preview(self.editKey.text())
 
     def hideEvent(self, event):
@@ -1046,20 +1054,42 @@ class WebVpnInterface(_BaseInterface):
             if self._otp_timer.isActive():
                 self._otp_timer.stop()
             self.otpPreviewPill.set_state("输入密钥后可实时验证 6 位动态口令", "muted")
+            self.otpPreviewPill.setToolTip("")
             self.btnCopyOtp.setEnabled(False)
             return
         try:
-            code = pyotp.TOTP(key).now()
-            remain = 30 - (int(time.time()) % 30)
+            from src.totp_utils import (
+                TotpClockSync,
+                generate_totp,
+                get_totp_now,
+                ms_until_next_second,
+            )
+
+            now = get_totp_now()
+            code, remain, _ = generate_totp(key, at_time=now)
             kind = "warning" if remain <= 5 else "success"
             self.otpPreviewPill.set_state(f"实时动态口令: {code} ({remain}s)", kind)
+            st = TotpClockSync.get_status()
+            if st.get("synced"):
+                off = float(st.get("offset_sec", 0.0) or 0.0)
+                src = str(st.get("source") or "网络时间")
+                if abs(off) >= 1.0:
+                    direction = "慢" if off > 0 else "快"
+                    self.otpPreviewPill.setToolTip(
+                        f"已通过 {src} 自动校时（本机{direction} {abs(off):.1f}s）"
+                    )
+                else:
+                    self.otpPreviewPill.setToolTip(f"已通过 {src} 校时（偏差 {off:+.2f}s）")
+            else:
+                self.otpPreviewPill.setToolTip("")
             self.btnCopyOtp.setEnabled(True)
-            if self.isVisible() and not self._otp_timer.isActive():
-                self._otp_timer.start()
+            if self.isVisible():
+                self._otp_timer.start(ms_until_next_second(now))
         except Exception:
             if self._otp_timer.isActive():
                 self._otp_timer.stop()
             self.otpPreviewPill.set_state("密钥格式无效，请检查 Base32 字符", "warning")
+            self.otpPreviewPill.setToolTip("")
             self.btnCopyOtp.setEnabled(False)
 
     def _import_totp_key(self):

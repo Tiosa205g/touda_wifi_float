@@ -70,6 +70,13 @@ _MODE_LABELS = {
     'direct': '直连模式',
 }
 
+_TRACKED_MANUAL_SETTING_KEYS = frozenset({
+    'proxy_enabled',
+    'system_proxy',
+    'tun_enabled',
+    'direct_passthrough',
+})
+
 
 def _ensure_config() -> dict:
     """读取或初始化插件 config.toml"""
@@ -380,8 +387,8 @@ class WebVPNProxyDialog(FramelessDialog):
             sec_color, lambda v: self._post_setting({'bypass_local_lan': v}),
         )
         self.swAutoOffCampus = self._make_switch_row(
-            lay, card, '校外自动启用系统代理 / 回校自动暂停',
-            '在「自动感知」模式下离开校园网（切流量/宽带）时自动切校内+学术并开启系统代理，回到校园网后自动关闭（避让 Clash/TUN）',
+            lay, card, '校外自动切换校内代理 / 回校恢复原模式',
+            '离开校园网时自动切为「校内+学术」并开启系统代理（避让 Clash/TUN）；回到校园网后若期间无手动修改，自动恢复原校内代理模式与开关状态',
             sec_color, self._on_toggle_auto_off_campus,
         )
         self.swLan = self._make_switch_row(
@@ -1233,12 +1240,21 @@ class Plugin:
         self._poll_busy = False
         self._quick_action_busy = False
         self._stop_requested = False
-        self._auto_switched_on = False
         self._last_status_sig = None
+        self._env_switch_lock = threading.Lock()
+        self._env_gen = 0
+        self._last_env_in_proxy: Optional[bool] = None
+        self._auto_switched_on = False
+        self._campus_snapshot: Optional[dict] = None
+        self._off_campus_applied_state: Optional[dict] = None
+        self._manual_changed_while_off_campus = False
+        self._in_auto_switch_mutation = False
 
         self._reload_cfg()
         self._data_dir = os.path.join(api.CFG_DIR, 'webvpn_proxy')
         os.makedirs(self._data_dir, exist_ok=True)
+        self._auto_state_file = os.path.join(self._data_dir, 'auto_switch_state.json')
+        self._load_auto_switch_state()
 
         self._callback_srv = _ReloginCallbackServer(
             self._control_token,
@@ -1261,7 +1277,7 @@ class Plugin:
         self._poll_timer.start()
 
         if self.auto_start:
-            _run_bg(self.start_daemon, '启动WebVPN代理内核')
+            _run_bg(lambda: self.start_daemon(_from_auto=True), '启动WebVPN代理内核')
 
         self.sdk.logger_info('插件已加载')
         return True
@@ -1511,48 +1527,314 @@ class Plugin:
             'local_lan_subnets': st.get('local_lan_subnets') or [],
         }
 
+    def _ensure_env_switch_attrs(self):
+        """兼容单测中未调用 start() 直接构造 Plugin() 的场景，按需补齐状态字段。"""
+        if not hasattr(self, '_env_switch_lock'):
+            self._env_switch_lock = threading.Lock()
+        if not hasattr(self, '_env_gen'):
+            self._env_gen = 0
+        if not hasattr(self, '_last_env_in_proxy'):
+            self._last_env_in_proxy = None
+        if not hasattr(self, '_auto_switched_on'):
+            self._auto_switched_on = False
+        if not hasattr(self, '_campus_snapshot'):
+            self._campus_snapshot = None
+        if not hasattr(self, '_off_campus_applied_state'):
+            self._off_campus_applied_state = None
+        if not hasattr(self, '_manual_changed_while_off_campus'):
+            self._manual_changed_while_off_campus = False
+        if not hasattr(self, '_in_auto_switch_mutation'):
+            self._in_auto_switch_mutation = False
+        if not hasattr(self, '_auto_state_file'):
+            self._auto_state_file = ''
+
+    @staticmethod
+    def _extract_switch_state(st: Optional[dict]) -> Optional[dict]:
+        """从内核 /status 响应中提取用于快照与变更比对的核心代理模式状态。"""
+        if not isinstance(st, dict):
+            return None
+        cfg = st.get('config') or {}
+        tun = st.get('tun_status') or {}
+        mode = str(cfg.get('mode') or 'campus').strip().lower()
+        if mode not in ('campus', 'all', 'direct'):
+            mode = 'campus'
+        proxy_enabled = bool(cfg.get('proxy_enabled', st.get('proxy_running', False)))
+        if 'system_proxy_active' in st:
+            system_proxy = bool(st.get('system_proxy_active'))
+        else:
+            system_proxy = bool(cfg.get('system_proxy', False))
+        tun_enabled = bool(cfg.get('tun_enabled') or tun.get('running') or tun.get('desired_enabled'))
+        direct_passthrough = bool(cfg.get('direct_passthrough', True))
+        return {
+            'mode': mode,
+            'direct_passthrough': direct_passthrough,
+            'proxy_enabled': proxy_enabled,
+            'system_proxy': system_proxy,
+            'tun_enabled': tun_enabled,
+        }
+
+    def _save_auto_switch_state(self):
+        self._ensure_env_switch_attrs()
+        path = self._auto_state_file
+        if not path or not self._campus_snapshot or not self._off_campus_applied_state:
+            return
+        try:
+            payload = {
+                'campus_snapshot': self._campus_snapshot,
+                'applied_state': self._off_campus_applied_state,
+            }
+            parent_dir = os.path.dirname(path)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            tmp_path = path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+        except Exception:
+            pass
+
+    def _load_auto_switch_state(self):
+        self._ensure_env_switch_attrs()
+        path = self._auto_state_file
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            snap = data.get('campus_snapshot') if isinstance(data, dict) else None
+            applied = data.get('applied_state') if isinstance(data, dict) else None
+            if isinstance(snap, dict) and isinstance(applied, dict) and snap.get('mode') in ('campus', 'all', 'direct'):
+                self._campus_snapshot = dict(snap)
+                self._off_campus_applied_state = dict(applied)
+                self._auto_switched_on = True
+                self._manual_changed_while_off_campus = False
+        except Exception:
+            pass
+
+    def _remove_auto_switch_state_file(self):
+        path = getattr(self, '_auto_state_file', '')
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+    def _clear_auto_switch_state(self):
+        self._ensure_env_switch_attrs()
+        self._auto_switched_on = False
+        self._campus_snapshot = None
+        self._off_campus_applied_state = None
+        self._manual_changed_while_off_campus = False
+        self._remove_auto_switch_state_file()
+
+    def _mark_manual_proxy_change(self, reason: str = ''):
+        """记录校外期间用户的手动代理变动，取消后续回校自动覆盖。"""
+        self._ensure_env_switch_attrs()
+        if not self._auto_switched_on or self._in_auto_switch_mutation:
+            return
+        self._manual_changed_while_off_campus = True
+        self._auto_switched_on = False
+        self._campus_snapshot = None
+        self._off_campus_applied_state = None
+        self._remove_auto_switch_state_file()
+        sdk = getattr(self, 'sdk', None)
+        if sdk is not None:
+            try:
+                suffix = f' ({reason})' if reason else ''
+                sdk.logger_info(f'检测到校外期间手动调整代理设置{suffix}，回校将保持当前设置不自动覆盖')
+            except Exception:
+                pass
+
+    def _on_env_switch_done(self, *_):
+        self._notify_host_proxy_changed()
+        dlg = getattr(self, '_dialog', None)
+        if dlg is not None:
+            try:
+                if dlg.isVisible():
+                    dlg._refresh_async()
+            except RuntimeError:
+                pass
+
     @hook
     def on_network_env_changed(self, env: dict):
-        """响应主程序校内/校外网络环境变化：校外确保内核与 TWFID 就绪，并按可选开关自动启停系统代理。"""
+        """响应主程序校内/校外网络环境变化：校外按需切换代理并记录校内快照，回校后若无手动变动则完整恢复原校内代理模式。"""
         if self._stop_requested:
             return
         in_proxy_mode = bool(env.get('in_proxy_mode'))
         on_campus = bool(env.get('on_campus'))
 
+        self._ensure_env_switch_attrs()
+        self._env_gen += 1
+        gen = self._env_gen
+
         if in_proxy_mode:
             def _ensure_off_campus():
-                st = self.fetch_status()
-                if st is None and (self.auto_start or self.auto_switch_off_campus):
-                    ok, _ = self.start_daemon()
-                    if ok:
-                        st = self.fetch_status()
-                if self.has_webvpn_credentials():
-                    auth = (st or {}).get('auth') or {}
-                    if not (auth.get('has_twfid') and not auth.get('session_expired')):
-                        self.sync_webvpn_login(force=False)
-                if self.auto_switch_off_campus and st is not None:
-                    tun = st.get('tun_status') or {}
-                    occupied = bool(st.get('system_proxy_occupied'))
-                    tun_on = bool(tun.get('running'))
-                    if not tun_on and not occupied:
-                        self.set_mode('campus')
-                        self.update_settings({
-                            'direct_passthrough': True,
-                            'proxy_enabled': True,
-                            'system_proxy': True,
-                        })
-                        self._auto_switched_on = True
-                return True
+                with self._env_switch_lock:
+                    if self._stop_requested or gen != self._env_gen:
+                        return False
+                    already_off_campus = (self._last_env_in_proxy is True)
+                    self._last_env_in_proxy = True
 
-            _run_bg(_ensure_off_campus, '校外代理环境同步', lambda *_: self._notify_host_network_display())
-        elif on_campus and self.auto_switch_off_campus and self._auto_switched_on:
+                    st = self.fetch_status()
+                    started_by_auto = False
+                    if st is None and (self.auto_start or self.auto_switch_off_campus):
+                        ok, _ = self.start_daemon(_from_auto=True)
+                        if ok:
+                            st = self.fetch_status()
+                            started_by_auto = True
+
+                    if self.has_webvpn_credentials():
+                        auth = (st or {}).get('auth') or {}
+                        if not (auth.get('has_twfid') and not auth.get('session_expired')):
+                            self.sync_webvpn_login(force=False)
+
+                    if (
+                        self.auto_switch_off_campus
+                        and st is not None
+                        and not already_off_campus
+                        and not self._auto_switched_on
+                        and not self._manual_changed_while_off_campus
+                    ):
+                        tun = st.get('tun_status') or {}
+                        cfg = st.get('config') or {}
+                        occupied = bool(st.get('system_proxy_occupied'))
+                        tun_on = bool(
+                            tun.get('running')
+                            or tun.get('standby_for_clash')
+                            or cfg.get('tun_enabled')
+                        )
+                        if not tun_on and not occupied:
+                            before_state = self._extract_switch_state(st)
+                            if before_state is not None:
+                                target_mode = 'campus'
+                                target_settings = {
+                                    'direct_passthrough': True,
+                                    'proxy_enabled': True,
+                                    'system_proxy': True,
+                                }
+                                need_mode = (before_state['mode'] != target_mode)
+                                need_settings = {
+                                    k: v for k, v in target_settings.items()
+                                    if before_state.get(k) != v
+                                }
+                                if need_mode or need_settings or started_by_auto:
+                                    self._in_auto_switch_mutation = True
+                                    try:
+                                        ok_mode = True
+                                        ok_set = True
+                                        if need_mode:
+                                            ok_mode, _ = self.set_mode(target_mode, _from_auto=True)
+                                        if need_settings:
+                                            req_settings = dict(need_settings)
+                                            if req_settings.get('system_proxy'):
+                                                req_settings['proxy_enabled'] = True
+                                            ok_set, _ = self.update_settings(req_settings, _from_auto=True)
+                                        after_st = self.fetch_status()
+                                    finally:
+                                        self._in_auto_switch_mutation = False
+
+                                    applied_state = self._extract_switch_state(after_st)
+                                    if (ok_mode or ok_set or started_by_auto) and applied_state is not None:
+                                        campus_snapshot = dict(before_state)
+                                        campus_snapshot['daemon_started_by_auto'] = started_by_auto
+                                        self._campus_snapshot = campus_snapshot
+                                        self._off_campus_applied_state = applied_state
+                                        self._manual_changed_while_off_campus = False
+                                        self._auto_switched_on = True
+                                        self._save_auto_switch_state()
+                                        sdk = getattr(self, 'sdk', None)
+                                        if sdk is not None:
+                                            sdk.logger_info(
+                                                f"已切换至校外代理模式（已记录原校内状态：{_MODE_LABELS.get(before_state['mode'], before_state['mode'])}，"
+                                                f"本地代理={'开' if before_state['proxy_enabled'] else '关'}，"
+                                                f"系统代理={'开' if before_state['system_proxy'] else '关'}，"
+                                                f"直连透传={'开' if before_state['direct_passthrough'] else '关'}）"
+                                            )
+                    return True
+
+            _run_bg(_ensure_off_campus, '校外代理环境同步', self._on_env_switch_done)
+        elif on_campus:
             def _revert_on_campus():
-                self._auto_switched_on = False
-                if self.fetch_status() is not None:
-                    self.update_settings({'system_proxy': False})
-                return True
+                with self._env_switch_lock:
+                    if self._stop_requested or gen != self._env_gen:
+                        return False
+                    self._last_env_in_proxy = False
 
-            _run_bg(_revert_on_campus, '回校恢复代理设置', lambda *_: self._notify_host_network_display())
+                    if self._manual_changed_while_off_campus:
+                        self._clear_auto_switch_state()
+                        sdk = getattr(self, 'sdk', None)
+                        if sdk is not None:
+                            sdk.logger_info('校外期间存在手动代理调整，回校保持当前代理设置不变')
+                        return True
+
+                    if not (self.auto_switch_off_campus and self._auto_switched_on and self._campus_snapshot):
+                        return True
+
+                    snapshot = dict(self._campus_snapshot)
+                    expected_applied = (
+                        dict(self._off_campus_applied_state)
+                        if self._off_campus_applied_state is not None
+                        else None
+                    )
+
+                    cur_st = self.fetch_status()
+                    if cur_st is None and self.auto_start:
+                        # 兼容开机刚启动内核与首次回校探测并发：等待 start_daemon 释放锁后再查一次
+                        daemon_lock = getattr(self, '_daemon_lock', None)
+                        if daemon_lock is not None:
+                            with daemon_lock:
+                                pass
+                        cur_st = self.fetch_status()
+
+                    if cur_st is None:
+                        self._clear_auto_switch_state()
+                        sdk = getattr(self, 'sdk', None)
+                        if sdk is not None:
+                            sdk.logger_info('代理内核已停止，跳过回校自动恢复')
+                        return True
+
+                    cur_state = self._extract_switch_state(cur_st)
+                    if (
+                        expected_applied is not None
+                        and (cur_state != expected_applied or bool(cur_st.get('system_proxy_occupied')))
+                    ):
+                        self._clear_auto_switch_state()
+                        sdk = getattr(self, 'sdk', None)
+                        if sdk is not None:
+                            sdk.logger_info('检测到代理状态在校外期间已被手动变更，回校保持当前代理设置不变')
+                        return True
+
+                    self._in_auto_switch_mutation = True
+                    try:
+                        if cur_state is None or cur_state['mode'] != snapshot['mode']:
+                            self.set_mode(snapshot['mode'], _from_auto=True)
+
+                        restore_payload = {}
+                        for k in ('direct_passthrough', 'proxy_enabled', 'system_proxy'):
+                            if cur_state is None or cur_state.get(k) != snapshot.get(k):
+                                restore_payload[k] = bool(snapshot.get(k))
+                        if restore_payload.get('system_proxy'):
+                            restore_payload['proxy_enabled'] = True
+                        if restore_payload:
+                            self.update_settings(restore_payload, _from_auto=True)
+
+                        if snapshot.get('daemon_started_by_auto') and not self.auto_start:
+                            self.stop_daemon(_from_auto=True)
+                    finally:
+                        self._in_auto_switch_mutation = False
+
+                    self._clear_auto_switch_state()
+                    sdk = getattr(self, 'sdk', None)
+                    if sdk is not None:
+                        sdk.logger_info(
+                            f"回校已自动恢复原校内代理模式（{_MODE_LABELS.get(snapshot['mode'], snapshot['mode'])}，"
+                            f"本地代理={'开' if snapshot['proxy_enabled'] else '关'}，"
+                            f"系统代理={'开' if snapshot['system_proxy'] else '关'}，"
+                            f"直连透传={'开' if snapshot['direct_passthrough'] else '关'}）"
+                        )
+                    return True
+
+            _run_bg(_revert_on_campus, '回校恢复代理设置', self._on_env_switch_done)
 
     def _notify_host_network_display(self):
         parent = getattr(getattr(self, 'api', None), 'parent', None)
@@ -1703,8 +1985,8 @@ class Plugin:
             self._poll_timer.setInterval(max(self.sync_interval_sec, 2) * 1000)
         if (self.proxy_port, self.control_port) != old_ports and self.get_cached_status() is not None:
             def restart():
-                self.stop_daemon()
-                return self.start_daemon()
+                self.stop_daemon(_from_auto=True)
+                return self.start_daemon(_from_auto=True)
             _run_bg(restart, '重启WebVPN代理内核')
 
     # ── 内部配置与清理 ──
@@ -1732,7 +2014,9 @@ class Plugin:
         except Exception as e:
             return False, f'保存配置失败: {e}'
         self.auto_switch_off_campus = bool(enabled)
-        return True, '已开启校外自动启用系统代理 / 回校自动暂停' if enabled else '已关闭校外自动切换'
+        if not self.auto_switch_off_campus:
+            self._clear_auto_switch_state()
+        return True, '已开启校外自动切换 / 回校自动恢复原代理模式' if enabled else '已关闭校外自动切换'
 
     def set_trust_clash_override(self, enabled: bool) -> tuple[bool, str]:
         data = _ensure_config()
@@ -1857,10 +2141,19 @@ class Plugin:
     def _set_cached_status(self, st: Optional[dict]):
         with self._status_lock:
             self._cached_status = st
+        if (
+            isinstance(st, dict)
+            and getattr(self, '_auto_switched_on', False)
+            and not getattr(self, '_in_auto_switch_mutation', False)
+            and getattr(self, '_off_campus_applied_state', None) is not None
+        ):
+            cur_state = self._extract_switch_state(st)
+            if cur_state != self._off_campus_applied_state or bool(st.get('system_proxy_occupied')):
+                self._mark_manual_proxy_change('external_status_diff')
 
     # ── 守护进程启停 ──
 
-    def start_daemon(self) -> tuple[bool, str]:
+    def start_daemon(self, *, _from_auto: bool = False) -> tuple[bool, str]:
         with self._daemon_lock:
             if self._stop_requested:
                 return False, '插件已停止'
@@ -1903,6 +2196,8 @@ class Plugin:
                     return False, '启动已取消'
                 st = self.fetch_status()
                 if st is not None:
+                    if not _from_auto:
+                        self._mark_manual_proxy_change('start_daemon')
                     self.sdk.logger_info(f'代理内核已启动 (控制面板 http://127.0.0.1:{self.control_port}/)')
                     return True, f'已启动 (控制面板端口 {self.control_port})'
                 if self._proc.poll() is not None:
@@ -1944,7 +2239,7 @@ class Plugin:
                 self._daemon_lock.release()
         self._set_cached_status(None)
 
-    def stop_daemon(self) -> tuple[bool, str]:
+    def stop_daemon(self, *, _from_auto: bool = False) -> tuple[bool, str]:
         with self._daemon_lock:
             try:
                 self._http.post(
@@ -1977,6 +2272,8 @@ class Plugin:
                     time.sleep(0.15)
 
             self._set_cached_status(None)
+            if not _from_auto:
+                self._mark_manual_proxy_change('stop_daemon')
             return True, '代理内核已停止'
 
     # ── HTTP 控制与状态轮询 ──
@@ -2088,24 +2385,28 @@ class Plugin:
         except Exception as e:
             return False, str(e)
 
-    def set_mode(self, mode: str) -> tuple[bool, str]:
+    def set_mode(self, mode: str, *, _from_auto: bool = False) -> tuple[bool, str]:
         try:
             r = self._http.post(self._ctrl_url('/mode'), json={'mode': mode}, timeout=3.0)
             data = r.json()
             if r.status_code == 200 and data.get('ok'):
+                if not _from_auto:
+                    self._mark_manual_proxy_change('set_mode')
                 self.fetch_status()
                 return True, f"已切换为 {_MODE_LABELS.get(mode, mode)}"
             return False, data.get('error', r.text)
         except Exception as e:
             return False, str(e)
 
-    def update_settings(self, payload: dict) -> tuple[bool, str]:
+    def update_settings(self, payload: dict, *, _from_auto: bool = False) -> tuple[bool, str]:
         try:
             timeout = 12.0 if 'tun_enabled' in payload or 'winhttp_proxy' in payload else 4.0
             r = self._http.post(self._ctrl_url('/settings'), json=payload, timeout=timeout)
             data = r.json()
             if r.status_code != 200 or not data.get('ok'):
                 return False, data.get('error', r.text)
+            if not _from_auto and isinstance(payload, dict) and (_TRACKED_MANUAL_SETTING_KEYS & set(payload.keys())):
+                self._mark_manual_proxy_change('update_settings')
             if data.get('elevating'):
                 # 等待提权后的新实例重新上线
                 for _ in range(30):

@@ -225,6 +225,15 @@ if __name__ == "__main__":
     )
     win.attach_plugin_manager(win.pm)
 
+    # 后台触发一次轻量网络校时（若 TOTP 插件已禁用但主程序仍使用 WebVPN TOTP 也可受益）
+    try:
+        from src.totp_utils import TotpClockSync
+
+        if TotpClockSync.is_enabled() and not TotpClockSync.is_synced():
+            TotpClockSync.sync_async()
+    except Exception:
+        pass
+
     win.wifi.state_update.connect(win.tray.profile.onUpdateState)
     win.wifi.state_update.connect(win.on_state_update)
     win.wifi.state_update.connect(

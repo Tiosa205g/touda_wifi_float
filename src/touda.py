@@ -156,15 +156,17 @@ class encrypt:
 
     def gettotpkey(self, key) -> str:
         """
-        获取totp的6位动态口令
+        获取totp的6位动态口令（复用网络校时与统一 Base32 规范化）
         Args:
             key: 生成totp的秘钥
         Returns:
             6位动态口令，失败返回000000
         """
         try:
-            totp = pyotp.TOTP(key)
-            return totp.now()
+            from src.totp_utils import generate_totp
+
+            code, _remain, _period = generate_totp(key)
+            return code
         except Exception:
             logger.exception("gettotpkey 失败")
             return "000000"
@@ -389,6 +391,12 @@ class webvpn(QObject):
             return "认证错误次数过多，被系统锁定"
 
         # 第三步：输入动态口令,需要绑定了数盾otp
+        try:
+            from src.totp_utils import TotpClockSync
+
+            TotpClockSync.ensure_synced(timeout=1.0)
+        except Exception:
+            pass
         passkey = self.encrypt.gettotpkey(self.key)
         url_token = "https://webvpn.stu.edu.cn/auth/token?apiversion=1"
         data_token = {"twfid": twfid, "svpn_inputtoken": passkey}

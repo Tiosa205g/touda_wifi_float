@@ -22,6 +22,7 @@ from src.config import CfgParse
 from src.totp_utils import (
     ClipboardGuard,
     ScreenCaptureOverlay,
+    TotpClockSync,
     build_otpauth_uri,
     decode_qr_from_qimage,
     decrypt_backup_payload,
@@ -29,6 +30,8 @@ from src.totp_utils import (
     dpapi_encrypt,
     encrypt_backup_payload,
     generate_totp,
+    get_totp_now,
+    ms_until_next_second,
     normalize_secret,
     parse_google_migration_uri,
     parse_import_text,
@@ -427,3 +430,162 @@ def test_run_totp_import_dialog_screen_capture_from_modal_and_mainwindow(qapp):
     assert res_cancel == []
     assert mw.isVisible()
     mw.close()
+
+
+def test_generate_totp_rfc6238_and_clock_offset():
+    # RFC 6238 SHA1 标准测试密钥 ("12345678901234567890" 的 Base32 编码)
+    rfc_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    try:
+        TotpClockSync.reset(clear_listeners=True)
+
+        code_59, remain_59, period_59 = generate_totp(rfc_secret, digits=6, period=30, algorithm="SHA1", at_time=59)
+        assert code_59 == "287082"
+        assert remain_59 == 1 and period_59 == 30
+
+        code_1111, remain_1111, _ = generate_totp(rfc_secret, digits=6, period=30, algorithm="SHA1", at_time=1111111109)
+        assert code_1111 == "081804"
+        assert remain_1111 == 1
+
+        # 应用 +28.5s 偏移后，未传 at_time 的 generate_totp 应与 at_time=base+28.5 完全一致
+        # 注：1_700_000_020 % 30 == 10，加 28.5s 后跨入下一个 30s 窗口
+        base_wall = 1_700_000_020.0
+        with patch("src.totp_utils.time.time", return_value=base_wall), patch(
+            "src.totp_utils.time.monotonic", return_value=1000.0
+        ):
+            TotpClockSync.apply_offset(28.5, source="NTP (mock)")
+            synced_code, synced_rem, _ = generate_totp(rfc_secret)
+            expected_code, expected_rem, _ = generate_totp(rfc_secret, at_time=base_wall + 28.5)
+            assert synced_code == expected_code
+            assert synced_rem == expected_rem
+
+            # use_clock_sync=False 忽略偏移，使用原始本机时间
+            raw_code, raw_rem, _ = generate_totp(rfc_secret, use_clock_sync=False)
+            raw_expected, raw_exp_rem, _ = generate_totp(rfc_secret, at_time=base_wall)
+            assert raw_code == raw_expected
+            assert raw_rem == raw_exp_rem
+            assert synced_code != raw_code
+    finally:
+        TotpClockSync.reset(clear_listeners=True)
+
+
+def test_clock_sync_ntp_http_fallback_and_clock_jump_guard():
+    try:
+        TotpClockSync.reset(clear_listeners=True)
+
+        # 1. 多 NTP 样本一致时取均值收敛
+        ntp_map = {
+            "ntp.aliyun.com": (28.48, 0.08),
+            "ntp.tencent.com": (28.52, 0.05),
+            "cn.pool.ntp.org": (28.50, 0.15),
+            "time.windows.com": (28.55, 0.25),
+        }
+        with patch("src.totp_utils._query_ntp_offset", side_effect=lambda h, timeout=1.2: ntp_map.get(h)):
+            ok = TotpClockSync.sync_now(force=True)
+            assert ok is True
+            st = TotpClockSync.get_status()
+            assert st["synced"] is True
+            assert st["source"].startswith("NTP (")
+            assert st["offset_sec"] == pytest.approx(28.50, abs=0.05)
+
+        # 2. NTP 全部失败时自动降级到 HTTP Date
+        TotpClockSync.reset(clear_listeners=True)
+        with patch("src.totp_utils._query_ntp_offset", return_value=None), patch(
+            "src.totp_utils._query_http_offset", return_value=(12.3, 0.08)
+        ):
+            ok = TotpClockSync.sync_now(force=True)
+            assert ok is True
+            st = TotpClockSync.get_status()
+            assert st["synced"] is True
+            assert st["source"].startswith("HTTP (")
+            assert st["offset_sec"] == pytest.approx(12.3, abs=0.01)
+
+        # 3. 模拟用户手动修复 Windows 系统时间（本机时钟突然向前跳变 +28.5s）：应立即归零旧偏移防止双倍叠加
+        TotpClockSync.reset(clear_listeners=True)
+        clock_state = {"wall": 1_700_000_000.0, "mono": 500.0}
+        with patch("src.totp_utils.time.time", side_effect=lambda: clock_state["wall"]), patch(
+            "src.totp_utils.time.monotonic", side_effect=lambda: clock_state["mono"]
+        ), patch.object(TotpClockSync, "sync_async") as mock_resync:
+            TotpClockSync.apply_offset(28.5, source="NTP (mock)")
+            assert get_totp_now() == pytest.approx(1_700_000_028.5)
+
+            # 用户同步系统时间：wall 跳变 +28.5s，mono 仅前进 1s
+            clock_state["wall"] += 29.5
+            clock_state["mono"] += 1.0
+            now_after_fix = get_totp_now()
+            assert now_after_fix == pytest.approx(clock_state["wall"])
+            assert TotpClockSync.get_status()["offset_sec"] == pytest.approx(0.0)
+            mock_resync.assert_called_once_with(force=True)
+
+        # 4. 模拟休眠唤醒（wall 跳变 +3600s，mono 暂停未走）：应保留当前偏移并触发重校准，绝不算成负偏移
+        TotpClockSync.reset(clear_listeners=True)
+        clock_state = {"wall": 1_700_000_000.0, "mono": 500.0}
+        with patch("src.totp_utils.time.time", side_effect=lambda: clock_state["wall"]), patch(
+            "src.totp_utils.time.monotonic", side_effect=lambda: clock_state["mono"]
+        ), patch.object(TotpClockSync, "sync_async") as mock_resync:
+            TotpClockSync.apply_offset(28.5, source="NTP (mock)")
+            clock_state["wall"] += 3600.0
+            now_after_wake = get_totp_now()
+            assert now_after_wake == pytest.approx(clock_state["wall"] + 28.5)
+            assert TotpClockSync.get_status()["offset_sec"] == pytest.approx(28.5)
+            mock_resync.assert_called_once_with(force=True)
+    finally:
+        TotpClockSync.reset(clear_listeners=True)
+
+
+def test_ms_until_next_second_alignment():
+    # 59.015 -> 距离 60.000 还有 985ms，加 15ms 缓冲 = 1000ms
+    assert 1000 <= ms_until_next_second(59.015) <= 1001
+    # 59.750（二进制精确表示）-> 距离 60.000 还有 250ms，加 15ms 缓冲 = 265ms
+    assert ms_until_next_second(59.750) == 265
+    # 59.900 -> 约 115~116ms（含二进制浮点 ceil 裕量）
+    assert 115 <= ms_until_next_second(59.900) <= 116
+    # 60.000 -> 整秒边界，下一次应落在 61.015（1015ms）
+    assert ms_until_next_second(60.000) == 1015
+    # 任意相位下 t + delay_ms/1000 必定严格跨入下一整秒
+    for frac in (0.0, 0.001, 0.25, 0.5, 0.985, 0.999):
+        t = 1_700_000_059.0 + frac
+        delay = ms_until_next_second(t)
+        assert int(t + delay / 1000.0) >= int(t) + 1
+
+
+def test_totp_dialog_clock_banner_precise_timer_and_custom_period(qapp):
+    CfgParse.clear_cache()
+    try:
+        TotpClockSync.reset(clear_listeners=True)
+        TotpClockSync.apply_offset(28.5, source="NTP (ntp.tencent.com)")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            main_toml = tmp / "main.toml"
+            main_toml.write_text("[webvpn]\n", encoding="utf-8")
+
+            class FakeAPI:
+                wifi = None
+                webvpn = None
+                cfg = CfgParse
+                VERSION = "test"
+                CFG_DIR = str(tmp)
+                MAIN_CFG = str(main_toml)
+                LINKS_CFG = str(tmp / "links.toml")
+                logger = MagicMock()
+                app = qapp
+                parent = None
+
+            with patch.object(TotpClockSync, "sync_async"):
+                plg = totp_mod.Plugin()
+                assert plg.start(FakeAPI()) is True
+                entry = plg.vault.add_entry(name="Custom45", secret="JBSWY3DPEHPK3PXP", period=45)
+
+                dlg = totp_mod.TotpManagerDialog(plg)
+                assert dlg._tick_timer.isSingleShot() is True
+                assert dlg._tick_timer.timerType() == Qt.PreciseTimer
+                assert "本机慢 28.5s" in dlg.clock_pill.text()
+                dlg.close()
+
+                # 编辑自定义周期 45s 条目时应完整保留 45s 而不被重置为 30s
+                edit_dlg = totp_mod._EntryEditDialog(entry)
+                assert edit_dlg.cmb_period.currentData() == 45
+                edit_dlg.close()
+                plg.on_disable()
+    finally:
+        TotpClockSync.reset(clear_listeners=True)
