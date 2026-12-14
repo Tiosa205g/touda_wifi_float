@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
@@ -79,7 +80,8 @@ _STU_PORTAL_BODY_MARKERS = (
     "日流量额",
     "当天流量",
     "请求剩余流量时出错",
-    "临时",
+    "临时用户",
+    "不能查看流量信息",
     "上网认证系统",
     "pcauth.js",
     "logic_new.js",
@@ -87,64 +89,230 @@ _STU_PORTAL_BODY_MARKERS = (
 )
 
 
+@dataclass(frozen=True)
+class CampusProbeResult:
+    """校园网探测结果：区分明确校内、明确校外（Cloudflare/非汕大门户）与瞬态超时。"""
+
+    on_campus: bool
+    definite: bool
+    reason: str = ""
+    userflux_body: Optional[str] = None
+    online_hint: Optional[bool] = None
+    online_username: str = ""
+
+
+def _safe_header_str(resp, key: str) -> str:
+    try:
+        headers = getattr(resp, "headers", None)
+        if headers is None:
+            return ""
+        val = headers.get(key)
+        return val if isinstance(val, str) else ""
+    except Exception:
+        return ""
+
+
+def _is_cloudflare_response(resp) -> bool:
+    """判断响应是否明确来自公网 Cloudflare 1.1.1.2。"""
+    server = _safe_header_str(resp, "Server").lower()
+    if "cloudflare" in server:
+        return True
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and 300 <= status < 400:
+        loc = _safe_header_str(resp, "Location").lower()
+        if "one.one.one.one" in loc:
+            return True
+    return False
+
+
+def _parse_online_check_json(resp) -> Optional[dict]:
+    """解析汕大门户 login.php (opr=online_check) 返回的 JSON。"""
+    if _is_cloudflare_response(resp):
+        return None
+    status = getattr(resp, "status_code", None)
+    if not isinstance(status, int) or status != 200:
+        return None
+    raw = getattr(resp, "content", None)
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    try:
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text.startswith("{"):
+            return None
+        data = json.loads(text)
+    except Exception:
+        return None
+    if (
+        isinstance(data, dict)
+        and "success" in data
+        and "online" in data
+        and isinstance(data.get("online"), (int, bool))
+    ):
+        return data
+    return None
+
+
 def _is_stu_portal_response(resp) -> bool:
     """校验响应是否来自汕大校园网认证门户（过滤公网 Cloudflare 1.1.1.2 与外网 Captive Portal）。"""
-    server = (resp.headers.get("Server") or "").lower()
-    if "cloudflare" in server:
+    if _is_cloudflare_response(resp):
         return False
 
-    set_cookie = (resp.headers.get("Set-Cookie") or "").lower()
+    set_cookie = _safe_header_str(resp, "Set-Cookie").lower()
     if "authsessid=" in set_cookie:
         return True
 
-    if 300 <= resp.status_code < 400:
-        loc = (resp.headers.get("Location") or "").lower()
-        return ("a.stu.edu.cn" in loc) or ("/ac_portal/" in loc)
+    status = getattr(resp, "status_code", None)
+    if not isinstance(status, int):
+        return False
 
-    if resp.status_code == 200:
-        body = (resp.content or b"").decode("utf-8", errors="replace")
+    if 300 <= status < 400:
+        loc = _safe_header_str(resp, "Location").lower()
+        return (
+            ("a.stu.edu.cn" in loc)
+            or ("/ac_portal/" in loc)
+            or ("1.1.1.2" in loc and "/index.htm" in loc)
+        )
+
+    if status == 200:
+        if _parse_online_check_json(resp) is not None:
+            return True
+        raw = getattr(resp, "content", None)
+        if not isinstance(raw, (bytes, bytearray)):
+            return False
+        body = raw.decode("utf-8", errors="replace")
         return any(marker in body for marker in _STU_PORTAL_BODY_MARKERS)
 
     return False
 
 
-def probe_campus_network(timeout: float = 2.0) -> bool:
-    """静默、短超时探测校园网认证门户 a.stu.edu.cn 是否直连可达（绕过系统代理）。"""
+def probe_campus_network_detail(timeout: float = 2.0) -> CampusProbeResult:
+    """静默、短超时探测校园网认证门户 a.stu.edu.cn 是否直连可达（绕过系统代理）。
+
+    分三阶段兼顾速度、准确性与无限流阶段丢包容错：
+    1. POST https://a.stu.edu.cn/ac_portal/userflux（单次即可命中并复用正文；命中 Cloudflare 立即判校外）
+    2. GET  https://a.stu.edu.cn/ac_portal/default/pc.html（仅在 Stage 1 返回非 STU 的 HTTP 响应如 403 时兜底）
+    3. 仅当 Stage 1/2 发生网络/TLS 超时时，降级至无 TLS 握手的明文 HTTP 轻探测
+       （online_check -> http://a.stu.edu.cn/ -> http://1.1.1.2/）
+    """
     t = max(0.3, float(timeout or 2.0))
-    req_timeout = (min(1.5, t), t)
+    req_timeout = (min(2.0, t), t)
+    http_timeout = (min(1.5, t), min(2.0, t))
     sess = requests.Session()
     sess.trust_env = False
     sess.verify = False
     try:
-        # 1. 优先 POST /ac_portal/userflux（GET 会返回 403 Forbidden），已登录校园网时单次请求即可命中
-        r = sess.post(
-            "https://a.stu.edu.cn/ac_portal/userflux",
-            timeout=req_timeout,
-            allow_redirects=False,
-        )
-        if _is_stu_portal_response(r):
-            return True
-        if "cloudflare" in (r.headers.get("Server") or "").lower():
-            return False
+        stage1_http = False
+        stage1_err = False
 
-        # 2. 兜底 GET 认证登录页（复用同一长连接，覆盖校内未认证时 userflux 返回 403/空包的场景）
-        r2 = sess.get(
-            "https://a.stu.edu.cn/ac_portal/default/pc.html",
-            timeout=req_timeout,
-            allow_redirects=False,
-        )
-        return _is_stu_portal_response(r2)
-    except requests.exceptions.RequestException as e:
-        logger.debug(f"校园网轻探测不可达（可能处于非校园网环境）: {e}")
-        return False
+        # Stage 1: POST /ac_portal/userflux
+        try:
+            r = sess.post(
+                "https://a.stu.edu.cn/ac_portal/userflux",
+                timeout=req_timeout,
+                allow_redirects=False,
+            )
+            if _is_cloudflare_response(r):
+                return CampusProbeResult(False, True, "cloudflare")
+            if _is_stu_portal_response(r):
+                body = None
+                if getattr(r, "status_code", None) == 200 and isinstance(
+                    getattr(r, "content", None), (bytes, bytearray)
+                ):
+                    body = r.content.decode("utf-8", errors="replace")
+                return CampusProbeResult(True, True, "userflux", userflux_body=body)
+            if isinstance(getattr(r, "status_code", None), int):
+                stage1_http = True
+        except requests.exceptions.RequestException as e:
+            stage1_err = True
+            logger.debug(f"校园网 userflux 轻探测异常，准备降级探测: {e}")
+
+        # Stage 2: 仅当 Stage 1 收到真实 HTTP 响应（如 403/非 STU 跳转）时，兜底 GET 认证登录页
+        stage2_err = False
+        if stage1_http:
+            try:
+                r2 = sess.get(
+                    "https://a.stu.edu.cn/ac_portal/default/pc.html",
+                    timeout=req_timeout,
+                    allow_redirects=False,
+                )
+                if _is_cloudflare_response(r2):
+                    return CampusProbeResult(False, True, "cloudflare")
+                if _is_stu_portal_response(r2):
+                    return CampusProbeResult(True, True, "pc_html")
+                if isinstance(getattr(r2, "status_code", None), int):
+                    return CampusProbeResult(False, True, "non_stu_portal")
+            except requests.exceptions.RequestException as e:
+                stage2_err = True
+                logger.debug(f"校园网 pc.html 兜底探测异常: {e}")
+
+        # Stage 3: 仅当 Stage 1/2 遇到网络/TLS 超时或丢包时，使用无 TLS 开销的明文 HTTP 轻探测
+        if stage1_err or stage2_err:
+            got_non_stu_http = False
+
+            # 3.1 明文 HTTP online_check（约 20~50ms，无 TLS 握手阻塞）
+            try:
+                r_chk = sess.post(
+                    "http://a.stu.edu.cn/ac_portal/login.php",
+                    data={"opr": "online_check"},
+                    timeout=http_timeout,
+                    allow_redirects=False,
+                )
+                if _is_cloudflare_response(r_chk):
+                    return CampusProbeResult(False, True, "cloudflare")
+                parsed = _parse_online_check_json(r_chk)
+                if parsed is not None:
+                    return CampusProbeResult(
+                        True,
+                        True,
+                        "online_check",
+                        online_hint=bool(parsed.get("online")),
+                        online_username=str(parsed.get("username") or "").strip(),
+                    )
+                if _is_stu_portal_response(r_chk):
+                    return CampusProbeResult(True, True, "online_check_portal")
+                if isinstance(getattr(r_chk, "status_code", None), int):
+                    got_non_stu_http = True
+            except requests.exceptions.RequestException as e:
+                logger.debug(f"校园网 HTTP online_check 探测异常: {e}")
+
+            # 3.2 明文 HTTP 根路径跳转
+            for reason_tag, url in (
+                ("http_root", "http://a.stu.edu.cn/"),
+                ("ip_root", "http://1.1.1.2/"),
+            ):
+                try:
+                    r_http = sess.get(
+                        url,
+                        timeout=http_timeout,
+                        allow_redirects=False,
+                    )
+                    if _is_cloudflare_response(r_http):
+                        return CampusProbeResult(False, True, "cloudflare")
+                    if _is_stu_portal_response(r_http):
+                        return CampusProbeResult(True, True, reason_tag)
+                    if isinstance(getattr(r_http, "status_code", None), int):
+                        got_non_stu_http = True
+                except requests.exceptions.RequestException as e:
+                    logger.debug(f"校园网 {reason_tag} 探测异常: {e}")
+
+            if got_non_stu_http:
+                return CampusProbeResult(False, True, "non_stu_portal")
+            return CampusProbeResult(False, False, "timeout")
+
+        return CampusProbeResult(False, False, "unknown")
     except Exception as e:
         logger.debug(f"校园网轻探测异常: {e}")
-        return False
+        return CampusProbeResult(False, False, "error")
     finally:
         try:
             sess.close()
         except Exception:
             pass
+
+
+def probe_campus_network(timeout: float = 2.0) -> bool:
+    """静默、短超时探测校园网认证门户 a.stu.edu.cn 是否直连可达（绕过系统代理）。"""
+    return probe_campus_network_detail(timeout=timeout).on_campus
 
 
 def _domain_matches(host: str, rule: str) -> bool:

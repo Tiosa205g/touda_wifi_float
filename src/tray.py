@@ -7,9 +7,11 @@ from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import QSystemTrayIcon
 from qfluentwidgets import Action, FluentIcon as FIF, SystemTrayMenu
 from src import config
-from ui.windows.settings_window import SettingsWindow
 from src.logging_config import logger
 from ui.components import ProfileCard
+
+# 延迟导入 SettingsWindow：未打开设置窗口时不预加载整个设置/引导模块（保留同名属性兼容单测 patch）
+SettingsWindow = None
 
 
 class TrayMenu(SystemTrayMenu):
@@ -264,7 +266,10 @@ class Tray(QSystemTrayIcon):
             # 传入插件管理器与宿主悬浮球，供「插件」页及设置即时生效使用
             host = self.parent()
             pm = getattr(host, 'pm', None)
-            self._settings_win = SettingsWindow(
+            win_cls = SettingsWindow
+            if win_cls is None:
+                from ui.windows.settings_window import SettingsWindow as win_cls
+            self._settings_win = win_cls(
                 version=self._version, pm=pm, host=host, initial_tab=initial_tab
             )
             # 窗口关闭并删除后，自动将引用置空，避免悬空对象

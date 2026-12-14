@@ -22,7 +22,9 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from ui.components.frameless_dialog import FramelessDialog, _theme_colors
+from src.memory_utils import schedule_memory_reclaim
+from ui.components.frameless_dialog import FramelessDialog
+from ui.theme import get_palette
 from . import config_store
 from .mail_module import MailPageWidget
 from .oa_module import OAPageWidget
@@ -149,20 +151,15 @@ class StuAssistantWindow(FramelessDialog):
         self.switch_to_module(self._current_key)
 
     def _apply_nav_theme(self):
-        dark = isDarkTheme()
-        _, text_c, sec_c, border = _theme_colors()
-        if dark:
-            nav_bg = "rgba(255, 255, 255, 0.04)"
-            btn_hov = "rgba(255, 255, 255, 0.08)"
-            btn_chk = "rgba(56, 189, 248, 0.20)"
-            chk_fg = "#7dd3fc"
-            div_c = "rgba(255, 255, 255, 0.10)"
-        else:
-            nav_bg = "rgba(15, 23, 42, 0.035)"
-            btn_hov = "rgba(15, 23, 42, 0.065)"
-            btn_chk = "rgba(0, 120, 212, 0.13)"
-            chk_fg = "#0067c0"
-            div_c = "rgba(15, 23, 42, 0.10)"
+        p = get_palette()
+        text_c = str(p["text"])
+        sec_c = str(p["subtext"])
+        border = str(p["dialog_border"])
+        nav_bg = str(p["surface_alt"])
+        btn_hov = str(p["list_hover"])
+        btn_chk = str(p["accent_bg"])
+        chk_fg = str(p["accent"])
+        div_c = str(p["divider"])
 
         self._nav_frame.setStyleSheet(
             f"#stuAssistantNav {{ background: {nav_bg}; border: 1px solid {border}; border-radius: 10px; }}"
@@ -182,6 +179,18 @@ class StuAssistantWindow(FramelessDialog):
             f"QPushButton:hover {{ background: {btn_hov}; color: {text_c}; }}"
         )
         self._btn_account.setStyleSheet(acc_ss)
+
+    def _on_theme_changed(self):
+        if getattr(self, "_nav_frame", None) is None:
+            return
+        self._apply_nav_theme()
+        for page in self._pages.values():
+            fn = getattr(page, "refresh_theme", None)
+            if callable(fn):
+                try:
+                    fn()
+                except RuntimeError:
+                    pass
 
     def _ensure_page(self, key: str) -> QWidget:
         if key in self._pages:
@@ -413,6 +422,19 @@ class StuAssistantWindow(FramelessDialog):
                     fn()
                 except Exception:
                     pass
+        # 面板关闭后裁剪大文本缓存至紧凑容量，并延迟回收工作集
+        try:
+            dc = getattr(self.plugin, "_detail_cache", None)
+            if dc is not None:
+                while len(dc) > 4:
+                    dc.popitem(last=False)
+            sc = getattr(self.plugin, "_search_cache", None)
+            if sc is not None:
+                while len(sc) > 2:
+                    sc.popitem(last=False)
+        except Exception:
+            pass
+        schedule_memory_reclaim(300, clear_pixmap_cache=True, trim_working_set=True)
 
     def closeEvent(self, event):
         self._mark_closed()

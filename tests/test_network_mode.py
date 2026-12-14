@@ -640,3 +640,191 @@ def test_webvpn_auto_switch_duplicate_offcampus_and_restart_and_autostart_daemon
         assert daemon.direct_passthrough is False
         assert daemon.system_proxy is False
         assert daemon.running is False
+
+
+def test_probe_campus_network_detail_unlimited_flow_fallback_and_markers():
+    import requests as _req
+    from src.network_mode import probe_campus_network_detail
+
+    # 1. 仅含两字「临时」的校外维护页不得误判为汕大门户；含「临时用户」/「不能查看流量信息」才命中
+    assert _is_stu_portal_response(
+        _make_resp(200, headers={"Server": "nginx"}, content="<html>系统临时维护中</html>".encode("utf-8"))
+    ) is False
+    assert _is_stu_portal_response(
+        _make_resp(
+            200,
+            headers={"Server": "openresty/1.13.6.1"},
+            content="<td>错误信息：临时用户和未登录用户不能查看流量信息！</td>".encode("utf-8"),
+        )
+    ) is True
+
+    # 2. HTTPS userflux TLS 超时 -> 自动降级明文 HTTP online_check -> 明确识别校内在线（无限流）
+    def _post_https_timeout_http_ok(url, **_kwargs):
+        if url.startswith("https://"):
+            raise _req.exceptions.ReadTimeout("TLS handshake timed out")
+        return _make_resp(
+            200,
+            headers={"Server": "openresty/1.13.6.1"},
+            content=b'{"success":true, "online":1, "username":"10.67.44.22"}',
+        )
+
+    sess_fallback = MagicMock()
+    sess_fallback.post.side_effect = _post_https_timeout_http_ok
+    with patch("src.network_mode.requests.Session", return_value=sess_fallback):
+        res = probe_campus_network_detail(timeout=2.0)
+    assert res.on_campus is True
+    assert res.definite is True
+    assert res.reason == "online_check"
+    assert res.online_hint is True
+    assert res.online_username == "10.67.44.22"
+
+    # 3. HTTPS userflux 与 HTTP online_check 均超时 -> 降级 GET http://a.stu.edu.cn/ 302 命中校内
+    sess_root = MagicMock()
+    sess_root.post.side_effect = _req.exceptions.ConnectTimeout("timeout")
+    sess_root.get.return_value = _make_resp(
+        302,
+        headers={
+            "Server": "openresty/1.13.6.1",
+            "Location": "http://a.stu.edu.cn:80/index.htm",
+            "Set-Cookie": "AUTHSESSID=xyz; HttpOnly;Secure;",
+        },
+    )
+    with patch("src.network_mode.requests.Session", return_value=sess_root):
+        res = probe_campus_network_detail(timeout=2.0)
+    assert res.on_campus is True
+    assert res.definite is True
+    assert res.reason == "http_root"
+
+    # 4. Cloudflare 响应 -> definite=True 明确校外
+    sess_cf = MagicMock()
+    sess_cf.post.return_value = _make_resp(
+        301, headers={"Server": "cloudflare", "Location": "https://one.one.one.one/"}
+    )
+    with patch("src.network_mode.requests.Session", return_value=sess_cf):
+        res = probe_campus_network_detail(timeout=2.0)
+    assert res.on_campus is False
+    assert res.definite is True
+    assert res.reason == "cloudflare"
+
+    # 5. 全部探测均超时 -> on_campus=False, definite=False（触发滞回防抖，而非立即误判校外）
+    sess_all_timeout = MagicMock()
+    sess_all_timeout.post.side_effect = _req.exceptions.ReadTimeout("timeout")
+    sess_all_timeout.get.side_effect = _req.exceptions.ReadTimeout("timeout")
+    with patch("src.network_mode.requests.Session", return_value=sess_all_timeout):
+        res = probe_campus_network_detail(timeout=2.0)
+    assert res.on_campus is False
+    assert res.definite is False
+    assert res.reason == "timeout"
+
+
+def test_wifi_unlimited_flow_online_check_prefetch_and_timeout_resilience():
+    import requests as _req
+    from src.touda import wifi
+
+    w = wifi("24user", "pwd")
+    # 认证门户必须绕过系统代理
+    assert w.session.trust_env is False
+
+    # 1. prefetched_html 复用正文，不重复 POST userflux；临时用户 + online_check(online=1) -> 无限流
+    calls = []
+
+    def _post_online_1(url, headers=None, data=None, timeout=None):
+        calls.append((url, data))
+        if "login.php" in url and (data or {}).get("opr") == "online_check":
+            return _make_resp(200, content=b'{"success":true, "online":1, "username":"10.67.44.22"}')
+        raise AssertionError(f"unexpected POST {url}")
+
+    with patch.object(w.session, "post", side_effect=_post_online_1):
+        st = w.getState(
+            quiet=True,
+            prefetched_html="<td>错误信息：临时用户和未登录用户不能查看流量信息！</td>",
+        )
+    assert st.state == "无限流"
+    assert st.total == 999
+    assert w.last_state_ok is True
+    assert len(calls) == 1 and "login.php" in calls[0][0]
+
+    # 2. quiet=True 下全超时不误发「未登录」，保持上次有效状态（无限流）
+    emitted = []
+    w.state_update.connect(emitted.append)
+    with patch.object(w.session, "post", side_effect=_req.exceptions.ReadTimeout("drop")):
+        st_keep = w.getState(quiet=True)
+    assert st_keep.state == "无限流"
+    assert w.last_state_ok is False
+    assert len(emitted) == 0
+
+    # 3. 临时用户提示 + online_check(online=0) -> 精确识别为「未登录」
+    def _post_online_0(url, headers=None, data=None, timeout=None):
+        if "login.php" in url and (data or {}).get("opr") == "online_check":
+            return _make_resp(200, content=b'{"success":true, "online":0, "username":""}')
+        raise AssertionError(f"unexpected POST {url}")
+
+    with patch.object(w.session, "post", side_effect=_post_online_0):
+        st_unauth = w.getState(
+            quiet=True,
+            prefetched_html="<td>错误信息：临时用户和未登录用户不能查看流量信息！</td>",
+        )
+    assert st_unauth.state == "未登录"
+    assert w.last_state_ok is True
+
+    # 4. HTTPS userflux 超时 -> 重试 HTTP userflux 成功
+    seen_urls = []
+
+    def _post_https_fail_http_ok(url, headers=None, data=None, timeout=None):
+        seen_urls.append(url)
+        if url.startswith("https://"):
+            raise _req.exceptions.ReadTimeout("tls stall")
+        if "userflux" in url:
+            return _make_resp(200, content="<td>错误信息：临时用户和未登录用户不能查看流量信息！</td>".encode("utf-8"))
+        return _make_resp(200, content=b'{"success":true, "online":1, "username":"10.67.44.22"}')
+
+    with patch.object(w.session, "post", side_effect=_post_https_fail_http_ok):
+        st_retry = w.getState(quiet=True)
+    assert st_retry.state == "无限流"
+    assert any(u.startswith("http://a.stu.edu.cn/ac_portal/userflux") for u in seen_urls)
+
+
+def test_update_timer_hysteresis_prevents_transient_off_campus_flap(qapp):
+    from src.win_float_ball import Update_timer
+
+    class _FakeHost:
+        def __init__(self):
+            self._on_campus = True
+            self.calls = []
+
+        def get_network_mode(self):
+            return NETWORK_MODE_AUTO
+
+        def set_on_campus_detected(self, flag: bool):
+            self._on_campus = flag
+            self.calls.append(flag)
+
+    host = _FakeHost()
+    timer = Update_timer.__new__(Update_timer)
+    timer._off_campus_ticks = 0
+    timer._consecutive_probe_timeouts = 0
+    timer.parent = lambda: host
+
+    # 已校内时单次瞬态超时：不切校外
+    timer._apply_probe_result("off_campus_timeout", manual=False)
+    assert host._on_campus is True
+    assert host.calls == []
+    assert timer._consecutive_probe_timeouts == 1
+
+    # 中途恢复一次校内：计数清零
+    timer._apply_probe_result("campus", manual=False)
+    assert timer._consecutive_probe_timeouts == 0
+    assert host._on_campus is True
+
+    # 连续两次超时：切校外
+    timer._apply_probe_result("off_campus_timeout", manual=False)
+    assert host._on_campus is True
+    timer._apply_probe_result("off_campus_timeout", manual=False)
+    assert host._on_campus is False
+    assert host.calls[-1] is False
+
+    # 回到校内后，收到明确校外（Cloudflare）应立即切换，无需等待第二次
+    timer._apply_probe_result("campus", manual=False)
+    assert host._on_campus is True
+    timer._apply_probe_result("off_campus_definite", manual=False)
+    assert host._on_campus is False

@@ -853,7 +853,8 @@ class SmartcardLostDialog(FramelessDialog):
         wl.setContentsMargins(14, 10, 14, 10)
         wl.setSpacing(4)
         w_title = StrongBodyLabel('高风险操作提示', warn_card)
-        w_title.setStyleSheet('color: #e11d48; background: transparent;')
+        p = theme_palette()
+        w_title.setStyleSheet(f'color: {p["error_fg"]}; background: transparent;')
         w_desc = CaptionLabel(
             '提交挂失后一卡通将立即冻结消费功能，请确认卡片确已遗失后再输入查询密码执行挂失。',
             warn_card,
@@ -1008,7 +1009,8 @@ class AddMacDialog(FramelessDialog):
             self.editMac.setText(str(mac_val))
 
     def _on_mac_changed(self, txt: str):
-        _, _text, sec, _border = _theme_colors()
+        p = theme_palette()
+        sec = str(p['subtext'])
         if not txt.strip():
             self.lblMacHint.setText('请输入 12 位十六进制 MAC 地址')
             self.lblMacHint.setStyleSheet(f'color: {sec}; background: transparent;')
@@ -1016,10 +1018,10 @@ class AddMacDialog(FramelessDialog):
         norm = normalize_mac(txt)
         if norm:
             self.lblMacHint.setText(f'格式有效，将提交：{norm}')
-            self.lblMacHint.setStyleSheet('color: #10b981; background: transparent;')
+            self.lblMacHint.setStyleSheet(f'color: {p["success_fg"]}; background: transparent;')
         else:
             self.lblMacHint.setText('格式有误，请输入 12 位十六进制地址（如 aa:bb:cc:dd:ee:ff）')
-            self.lblMacHint.setStyleSheet('color: #e11d48; background: transparent;')
+            self.lblMacHint.setStyleSheet(f'color: {p["error_fg"]}; background: transparent;')
 
     def _on_submit(self):
         if self._busy:
@@ -1398,6 +1400,26 @@ class ServicePageWidget(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.on_activated()
+
+    def refresh_theme(self):
+        p = theme_palette()
+        text_c = str(p['text'])
+        sec_c = str(p['subtext'])
+        for lbl in (
+            getattr(self, 'lblUnboundDesc', None),
+            getattr(self, 'lblBalanceTitle', None),
+            getattr(self, 'lblBalanceSub', None),
+            getattr(self, 'lblTxSummary', None),
+            getattr(self, 'lblLlbResult', None),
+        ):
+            if lbl is not None:
+                lbl.setStyleSheet(f'color: {sec_c}; background: transparent;')
+        if getattr(self, 'lblBalanceVal', None) is not None:
+            self.lblBalanceVal.setStyleSheet(
+                f'color: {text_c}; font-size: 24px; font-weight: 700; background: transparent;'
+            )
+        for pill in self.findChildren(StatusPill):
+            pill.refresh_theme()
 
     def dispose(self):
         self._disposed = True
@@ -1812,9 +1834,9 @@ class ServicePageWidget(QWidget):
         def _ok(data: dict):
             recs = data.get('records') or []
             self.tblTx.setRowCount(len(recs))
-            dark = isDarkTheme()
-            inc_c = QColor('#34d399' if dark else '#059669')
-            exp_c = QColor('#f87171' if dark else '#dc2626')
+            p = theme_palette()
+            inc_c = QColor(str(p['success_fg']))
+            exp_c = QColor(str(p['error_fg']))
             for row_i, rec in enumerate(recs):
                 self.tblTx.setItem(row_i, 0, QTableWidgetItem(rec.get('time', '')))
                 amt_item = QTableWidgetItem(rec.get('amount_text', ''))

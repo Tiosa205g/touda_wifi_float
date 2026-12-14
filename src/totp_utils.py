@@ -29,9 +29,7 @@ from typing import Callable, Iterable, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import pyotp
-import segno
 import shiboken6
-import zxingcpp
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -765,6 +763,8 @@ def decode_qr_from_qimage(img: QImage) -> list[str]:
     else:
         packed = b"".join(raw[y * bpl : y * bpl + w] for y in range(h))
     view = memoryview(packed).cast("B", (h, w))
+    import zxingcpp
+
     barcodes = zxingcpp.read_barcodes(
         view,
         formats=zxingcpp.BarcodeFormat.QRCode,
@@ -806,6 +806,8 @@ def decode_qr_from_clipboard() -> list[str]:
 
 def render_qr_qpixmap(text: str, scale: int = 6, border: int = 4) -> QPixmap:
     """使用 segno 纯 Python 生成二维码 QPixmap。"""
+    import segno
+
     qr = segno.make(text, error="m")
     buf = io.BytesIO()
     qr.save(buf, kind="png", scale=max(2, int(scale)), border=max(1, int(border)))
@@ -1088,8 +1090,10 @@ class ScreenCaptureOverlay(QDialog):
         painter.fillRect(self.rect(), QColor(0, 0, 0, 110))
         sel = self._selection_rect()
         if sel.width() > 4 and sel.height() > 4:
+            from ui.theme import get_palette
+
             painter.drawPixmap(sel, self._full_pixmap, self._to_pixmap_rect(sel))
-            painter.setPen(QPen(QColor(56, 189, 248), 2))
+            painter.setPen(QPen(QColor(str(get_palette()["accent"])), 2))
             painter.drawRect(sel)
         else:
             primary = QGuiApplication.primaryScreen()

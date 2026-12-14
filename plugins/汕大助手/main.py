@@ -146,6 +146,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             pass
         try:
             self._search_cache.clear()
+            self._detail_cache.clear()
+            self._power_cache = None
         except Exception:
             pass
 

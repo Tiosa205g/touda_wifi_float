@@ -13,16 +13,18 @@ from qfluentwidgets import (
 )
 from typing import Optional
 
+from ui.theme import (
+    adapt_accent_for_mode,
+    connect_theme_watcher,
+    get_dialog_colors,
+    get_palette,
+    normalize_hex_color,
+)
+
 
 def _theme_colors():
-    """根据当前主题返回 (bg, text, sec, border)"""
-    dark = isDarkTheme()
-    return (
-        "#2a2a2a" if dark else "#ffffff",
-        "#e0e0e0" if dark else "#1f1f1f",
-        "#a0a0a0" if dark else "#666666",
-        "#3b3b3b" if dark else "#d0d0d0",
-    )
+    """根据当前主题与配色方案返回 (bg, text, sec, border)"""
+    return get_dialog_colors()
 
 
 def _remove_native_border(widget: QWidget):
@@ -159,6 +161,7 @@ class FramelessDialog(QDialog):
         self._normal_geo: Optional[QRect] = None
         self._max_btn: Optional[QLabel] = None
         self._close_btn: Optional[QLabel] = None
+        self._title_accent: Optional[QLabel] = None
         self._result_value = False
         self._title_bar: Optional[QWidget] = None
         self._fade_anim: Optional[QPropertyAnimation] = None
@@ -196,6 +199,7 @@ class FramelessDialog(QDialog):
 
         self._setup_theme()
         self._build_title_bar()
+        connect_theme_watcher(self, "refresh_theme")
 
         if self._resizable:
             # WA_Hover 可确保鼠标在子控件上移动时也通知顶层弹窗，避免边缘缩放指针卡死
@@ -203,7 +207,9 @@ class FramelessDialog(QDialog):
             self.setMouseTracking(True)
 
     def _setup_theme(self, radius: int = 12):
-        bg, text, sec, border = _theme_colors()
+        p = get_palette()
+        bg = str(p["dialog_bg"])
+        border = str(p["dialog_border"])
         self._outer.setStyleSheet(f"""
             #fdOuter {{
                 background: {bg};
@@ -211,18 +217,77 @@ class FramelessDialog(QDialog):
                 border-radius: {radius}px;
             }}
         """)
+        if getattr(self, "_title_bar", None) is not None:
+            self._title_bar.setStyleSheet(f"""
+                #fdTitleBar {{
+                    background: {p['titlebar_bg']};
+                    border-bottom: 1px solid {p['titlebar_border']};
+                    border-top-left-radius: {radius}px;
+                    border-top-right-radius: {radius}px;
+                }}
+            """)
+        if getattr(self, "_title_accent", None) is not None:
+            self._title_accent.setStyleSheet(
+                f"background: {p['accent']}; border-radius: 2px;"
+            )
+
+    def _title_btn_style(self) -> str:
+        p = get_palette()
+        return f"""
+            QLabel {{
+                color: {p['subtext']}; background: transparent;
+                border-radius: 14px; font-size: 14px;
+            }}
+            QLabel:hover {{
+                background: {p['close_hover']};
+                color: {p['text']};
+            }}
+        """
+
+    def refresh_theme(self):
+        """响应全局明暗主题与配色方案切换，实时刷新弹窗外框、标题栏与子类内容"""
+        radius = 0 if self._is_maximized else 12
+        self._setup_theme(radius=radius)
+        _, text, _, _ = _theme_colors()
+        if getattr(self, "_title_label", None) is not None:
+            self._title_label.setStyleSheet(
+                f"color: {text}; font-size: 14px; font-weight: bold; background: transparent;"
+            )
+        btn_style = self._title_btn_style()
+        if self._max_btn is not None:
+            self._max_btn.setStyleSheet(btn_style)
+        if self._close_btn is not None:
+            self._close_btn.setStyleSheet(btn_style)
+        self._on_theme_changed()
+
+    def _on_theme_changed(self):
+        """供子类覆写的主题变更刷新钩子"""
+        pass
 
     def _build_title_bar(self):
-        bg, text, sec, border = _theme_colors()
-        dark = isDarkTheme()
+        p = get_palette()
+        text = str(p["text"])
 
         bar = QWidget(self._outer)
         bar.setObjectName("fdTitleBar")
         bar.setFixedHeight(44)
-        bar.setStyleSheet("background: transparent;")
+        bar.setStyleSheet(f"""
+            #fdTitleBar {{
+                background: {p['titlebar_bg']};
+                border-bottom: 1px solid {p['titlebar_border']};
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
+            }}
+        """)
         tb = QHBoxLayout(bar)
         tb.setContentsMargins(16, 2, 12, 0)
-        tb.setSpacing(4)
+        tb.setSpacing(8)
+
+        accent_bar = QLabel(bar)
+        accent_bar.setFixedSize(3, 14)
+        accent_bar.setStyleSheet(f"background: {p['accent']}; border-radius: 2px;")
+        tb.addWidget(accent_bar)
+        self._title_accent = accent_bar
 
         self._title_label = QLabel("提示", bar)
         self._title_label.setStyleSheet(
@@ -231,16 +296,7 @@ class FramelessDialog(QDialog):
         tb.addWidget(self._title_label)
         tb.addStretch(1)
 
-        btn_style = f"""
-            QLabel {{
-                color: {sec}; background: transparent;
-                border-radius: 14px; font-size: 14px;
-            }}
-            QLabel:hover {{
-                background: {"#3a3a3a" if dark else "#e0e0e0"};
-                color: {text};
-            }}
-        """
+        btn_style = self._title_btn_style()
 
         if self._resizable:
             max_btn = QLabel("□", bar)
@@ -725,40 +781,29 @@ class UpdateDialog(FramelessDialog):
 
         vInfo = QVBoxLayout()
         vInfo.setSpacing(4)
-        mainTitle = QLabel("有新版本可用", headerRow)
+        self._release_body = release_body
+        self._main_title = QLabel("有新版本可用", headerRow)
         mtFont = QFont()
         mtFont.setPointSize(18)
         mtFont.setBold(True)
-        mainTitle.setFont(mtFont)
-        mainTitle.setStyleSheet(f"color: {text}; background: transparent;")
-        vInfo.addWidget(mainTitle)
+        self._main_title.setFont(mtFont)
+        vInfo.addWidget(self._main_title)
 
-        verLabel = QLabel(f"{current_version}  →  {latest_tag}", headerRow)
+        self._ver_label = QLabel(f"{current_version}  →  {latest_tag}", headerRow)
         vf = QFont()
         vf.setPointSize(13)
-        verLabel.setFont(vf)
-        verLabel.setStyleSheet(f"color: {sec}; background: transparent;")
-        vInfo.addWidget(verLabel)
+        self._ver_label.setFont(vf)
+        vInfo.addWidget(self._ver_label)
         hr.addLayout(vInfo, 1)
         self.add_content(headerRow, 0)
 
         # 更新说明
-        bodyArea = QTextBrowser(self._outer)
-        bodyArea.setOpenExternalLinks(True)
-        bodyArea.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        bodyArea.setMinimumHeight(180)
-        bodyArea.setStyleSheet(f"""
-            QTextBrowser {{
-                border: 1px solid {border};
-                border-radius: 8px;
-                background: transparent;
-                color: {text};
-                padding: 12px 16px;
-                font-size: 13px;
-            }}
-        """)
-        bodyArea.setHtml(self._format_release_body(release_body, text))
-        self.add_content(bodyArea, 1)
+        self._body_area = QTextBrowser(self._outer)
+        self._body_area.setOpenExternalLinks(True)
+        self._body_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._body_area.setMinimumHeight(180)
+        self._apply_update_theme()
+        self.add_content(self._body_area, 1)
 
         # 按钮
         btnLater = PushButton(FIF.CANCEL, "稍后再说", self._outer)
@@ -768,6 +813,31 @@ class UpdateDialog(FramelessDialog):
         btnDownload.setFixedWidth(110)
         btnDownload.clicked.connect(self._on_download)
         self.add_buttons(btnLater, btnDownload)
+
+    def _apply_update_theme(self):
+        p = get_palette()
+        text = str(p["text"])
+        sec = str(p["subtext"])
+        border = str(p["dialog_border"])
+        accent = str(p["accent"])
+        self._main_title.setStyleSheet(f"color: {text}; background: transparent;")
+        self._ver_label.setStyleSheet(f"color: {sec}; background: transparent;")
+        self._body_area.setStyleSheet(f"""
+            QTextBrowser {{
+                border: 1px solid {border};
+                border-radius: 8px;
+                background: transparent;
+                color: {text};
+                padding: 12px 16px;
+                font-size: 13px;
+                selection-background-color: {accent};
+            }}
+        """)
+        self._body_area.setHtml(self._format_release_body(self._release_body, text))
+
+    def _on_theme_changed(self):
+        if getattr(self, "_body_area", None) is not None:
+            self._apply_update_theme()
 
     def _format_release_body(self, body: str, text_color: str) -> str:
         if not body or not body.strip():
@@ -839,3 +909,201 @@ class UpdateDialog(FramelessDialog):
         import webbrowser
         webbrowser.open(self._download_url)
         self.accept()
+
+
+class AccentColorDialog(FramelessDialog):
+    """独立无边框强调色选取弹窗（兼容设置页、引导页与悬浮球右键菜单，不依赖父窗体尺寸）。"""
+
+    def __init__(
+        self,
+        initial_hex: str = "#0067c0",
+        title: str = "选择自定义强调色",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent=parent, resizable=False, stay_on_top=True)
+        self.setWindowTitle(title)
+        self._title_label.setText(title)
+        self._syncing = False
+        self._color = QColor(normalize_hex_color(initial_hex))
+
+        from qfluentwidgets.components.dialog_box.color_dialog import (
+            BrightnessSlider,
+            ColorCard,
+            HexColorLineEdit,
+            HuePanel,
+        )
+
+        body = QWidget(self._outer)
+        body.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(18, 12, 18, 10)
+        lay.setSpacing(12)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(14)
+
+        self.huePanel = HuePanel(self._color, body)
+        self.huePanel.setFixedSize(230, 230)
+        top_row.addWidget(self.huePanel)
+
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(10)
+
+        self.newColorCard = ColorCard(self._color, body, enableAlpha=False)
+        self.newColorCard.setFixedSize(112, 64)
+        right_col.addWidget(self.newColorCard)
+
+        self._hex_title = QLabel("HEX 色值", body)
+        right_col.addWidget(self._hex_title)
+
+        self.hexEdit = HexColorLineEdit(self._color, body, enableAlpha=False)
+        self.hexEdit.setFixedWidth(112)
+        right_col.addWidget(self.hexEdit)
+
+        self._adapt_title = QLabel("明暗自适应预览", body)
+        right_col.addWidget(self._adapt_title)
+
+        preview_row = QHBoxLayout()
+        preview_row.setContentsMargins(0, 0, 0, 0)
+        preview_row.setSpacing(6)
+        self._lightChip = QLabel("浅色", body)
+        self._lightChip.setAlignment(Qt.AlignCenter)
+        self._lightChip.setFixedSize(53, 24)
+        self._darkChip = QLabel("深色", body)
+        self._darkChip.setAlignment(Qt.AlignCenter)
+        self._darkChip.setFixedSize(53, 24)
+        preview_row.addWidget(self._lightChip)
+        preview_row.addWidget(self._darkChip)
+        right_col.addLayout(preview_row)
+        right_col.addStretch(1)
+
+        top_row.addLayout(right_col)
+        lay.addLayout(top_row)
+
+        self._bright_label = QLabel("亮度调节", body)
+        lay.addWidget(self._bright_label)
+
+        self.brightSlider = BrightnessSlider(self._color, body)
+        lay.addWidget(self.brightSlider)
+
+        self.add_content(body, 1)
+        btn_cancel = PushButton("取消", self)
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = PrimaryPushButton("确定", self)
+        btn_ok.clicked.connect(self.accept)
+        self.add_buttons(btn_cancel, btn_ok)
+
+        self.huePanel.colorChanged.connect(self._on_panel_color_changed)
+        self.brightSlider.colorChanged.connect(self._on_slider_color_changed)
+        self.hexEdit.valueChanged.connect(self._on_hex_changed)
+        self.hexEdit.textChanged.connect(self._on_hex_changed)
+
+        self._apply_dialog_text_theme()
+        self._refresh_preview_chips()
+        self.fit_initial_size(406, 412, min_w=390, min_h=390, parent=parent)
+
+    def selected_hex(self) -> str:
+        return self._color.name(QColor.NameFormat.HexRgb).lower()
+
+    def set_color(self, color: QColor | str):
+        c = QColor(color) if isinstance(color, str) else QColor(color)
+        if not c.isValid():
+            return
+        c.setAlpha(255)
+        self._color = c
+        self._syncing = True
+        try:
+            self.huePanel.setColor(c)
+            self.brightSlider.setColor(c)
+            self.hexEdit.setColor(c)
+            self.newColorCard.setColor(c)
+        finally:
+            self._syncing = False
+        self._refresh_preview_chips()
+
+    def _on_panel_color_changed(self, color: QColor):
+        if self._syncing or not color.isValid():
+            return
+        self._syncing = True
+        try:
+            c = QColor(color)
+            c.setAlpha(255)
+            self._color = c
+            self.brightSlider.setColor(c)
+            self.hexEdit.setColor(c)
+            self.newColorCard.setColor(c)
+        finally:
+            self._syncing = False
+        self._refresh_preview_chips()
+
+    def _on_slider_color_changed(self, color: QColor):
+        if self._syncing or not color.isValid():
+            return
+        self._syncing = True
+        try:
+            c = QColor(color)
+            c.setAlpha(255)
+            self._color = c
+            self.huePanel.setColor(c)
+            self.hexEdit.setColor(c)
+            self.newColorCard.setColor(c)
+        finally:
+            self._syncing = False
+        self._refresh_preview_chips()
+
+    def _on_hex_changed(self, value: str):
+        if self._syncing:
+            return
+        raw = str(value).strip().lstrip("#")
+        if len(raw) != 6:
+            return
+        c = QColor(f"#{raw}")
+        if not c.isValid():
+            return
+        self._syncing = True
+        try:
+            c.setAlpha(255)
+            self._color = c
+            self.huePanel.setColor(c)
+            self.brightSlider.setColor(c)
+            self.newColorCard.setColor(c)
+        finally:
+            self._syncing = False
+        self._refresh_preview_chips()
+
+    def _refresh_preview_chips(self):
+        base = self.selected_hex()
+        light_acc, _, _ = adapt_accent_for_mode(base, dark=False)
+        dark_acc, _, _ = adapt_accent_for_mode(base, dark=True)
+        self._lightChip.setStyleSheet(
+            f"QLabel {{ background: #f8fafc; color: {light_acc}; "
+            f"border: 1px solid {light_acc}; border-radius: 6px; font-size: 11px; font-weight: 600; }}"
+        )
+        self._darkChip.setStyleSheet(
+            f"QLabel {{ background: #1e2430; color: {dark_acc}; "
+            f"border: 1px solid {dark_acc}; border-radius: 6px; font-size: 11px; font-weight: 600; }}"
+        )
+
+    def _apply_dialog_text_theme(self):
+        _, _, sec, _ = _theme_colors()
+        sub_ss = f"color: {sec}; font-size: 12px; background: transparent;"
+        self._hex_title.setStyleSheet(sub_ss)
+        self._adapt_title.setStyleSheet(sub_ss)
+        self._bright_label.setStyleSheet(sub_ss)
+
+    def _on_theme_changed(self):
+        self._apply_dialog_text_theme()
+
+
+def pick_accent_color(
+    initial_hex: str = "#0067c0",
+    parent: Optional[QWidget] = None,
+    title: str = "选择自定义强调色",
+) -> Optional[str]:
+    """弹出强调色选择对话框，确认时返回 #rrggbb，取消返回 None。"""
+    dlg = AccentColorDialog(initial_hex=initial_hex, title=title, parent=parent)
+    if dlg.exec() == QDialog.Accepted:
+        return dlg.selected_hex()
+    return None

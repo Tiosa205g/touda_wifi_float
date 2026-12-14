@@ -272,9 +272,30 @@ class WebVPNProxyDialog(FramelessDialog):
         lay.setSpacing(10)
         hdr = StrongBodyLabel(title, card)
         hdr.setStyleSheet(f'color: {text_color}; font-size: 14px; background: transparent;')
+        if not hasattr(self, '_theme_hdrs'):
+            self._theme_hdrs = []
+        self._theme_hdrs.append(hdr)
         lay.addWidget(hdr)
         self._vbox.addWidget(card)
         return card, lay
+
+    def _on_theme_changed(self):
+        _, text_color, sec_color, _ = _theme_colors()
+        for hdr in getattr(self, '_theme_hdrs', ()):
+            try:
+                hdr.setStyleSheet(f'color: {text_color}; font-size: 14px; background: transparent;')
+            except RuntimeError:
+                pass
+        for lbl in (
+            getattr(self, 'lblTrafficState', None),
+            getattr(self, 'lblAuthState', None),
+            getattr(self, 'lblCaState', None),
+        ):
+            if lbl is not None:
+                try:
+                    lbl.setStyleSheet(f'color: {sec_color}; background: transparent;')
+                except RuntimeError:
+                    pass
 
     def _make_switch_row(self, parent_lay: QVBoxLayout, card: QWidget,
                          title: str, desc: str, sec_color: str,

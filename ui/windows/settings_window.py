@@ -9,23 +9,25 @@ from typing import Dict, List, Optional
 
 import pyotp
 import shiboken6
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
     QListWidget,
     QListWidgetItem,
+    QStackedWidget,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
+from qframelesswindow.titlebar import TitleBarBase
 from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     ComboBox,
     EditableComboBox,
     FluentIcon as FIF,
-    FluentWindow,
     InfoBar,
     LineEdit,
     NavigationItemPosition,
@@ -46,21 +48,44 @@ from qfluentwidgets import (
     setFont,
     setTheme,
 )
+from qfluentwidgets.components.widgets.frameless_window import FramelessWindow
 
 from src.config import CfgParse
 from src.logging_config import is_source, logger
+from src.memory_utils import schedule_memory_reclaim
 from ui.components.frameless_dialog import FramelessDialog
 from ui.components.settings_cards import (
+    AccentColorCard,
+    AccentSwatchDot,
     CollapsibleTipCard,
+    ColorSchemePicker,
     FormFieldRow,
     GuideBanner,
     PageHeader,
     StatusPill,
+    ThemedCardWidget,
+    ThemedSettingCard,
     make_setting_card,
     theme_palette,
 )
 from ui.components.waterball import WaterBall
 from ui.skins import list_skins, reload_custom_skins
+from ui.theme import (
+    DEFAULT_ACCENT_MODE,
+    DEFAULT_COLOR_SCHEME,
+    DEFAULT_CUSTOM_ACCENT,
+    apply_app_theme,
+    get_color_scheme,
+    get_current_accent_mode,
+    get_current_color_scheme_id,
+    get_current_custom_accent,
+    get_current_theme_mode,
+    normalize_accent_mode,
+    normalize_color_scheme,
+    normalize_hex_color,
+    parse_css_color,
+    resolve_effective_accent,
+)
 from ui.windows.guide_interface import GuideInterface, is_first_run_guide_needed
 
 
@@ -120,6 +145,86 @@ def write_b64(s: str) -> str:
         return ""
 
 
+def is_auto_start_enabled() -> bool:
+    """检查当前用户 Windows 开机自启注册表项是否已启用"""
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_READ,
+        )
+        val, _ = winreg.QueryValueEx(key, "ToudaWiFi")
+        winreg.CloseKey(key)
+        if val.startswith('"'):
+            exe_path = val.split('"')[1]
+        else:
+            exe_path = val.split(maxsplit=1)[0]
+        return os.path.exists(exe_path)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def get_app_exe_path() -> str:
+    """获取可执行文件路径（兼容 exe 和 .py 运行模式）"""
+    if is_source():
+        main_py = os.path.join(os.getcwd(), "main.py")
+        if os.path.exists(main_py):
+            return f'"{sys.executable}" "{main_py}"'
+        return sys.executable
+    return sys.executable
+
+
+def set_auto_start_enabled(checked: bool):
+    """写入或删除当前用户 Windows 开机自启注册表项"""
+    key = winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        0,
+        winreg.KEY_SET_VALUE,
+    )
+    try:
+        if checked:
+            winreg.SetValueEx(key, "ToudaWiFi", 0, winreg.REG_SZ, get_app_exe_path())
+        else:
+            try:
+                winreg.DeleteValue(key, "ToudaWiFi")
+            except FileNotFoundError:
+                pass
+    finally:
+        winreg.CloseKey(key)
+
+
+class _AdaptiveSettingCardGroup(SettingCardGroup):
+    """修复 SettingCardGroup 在 QVBoxLayout 中的真实堆叠高度计算，避免高卡片被裁切或与下组重叠。"""
+
+    def _calc_required_height(self, width: Optional[int] = None) -> int:
+        w = width if (width is not None and width > 0) else max(self.width(), 400)
+        title_h = max(24, self.titleLabel.sizeHint().height())
+        cards_h = self.cardLayout.heightForWidth(w)
+        return title_h + 12 + cards_h
+
+    def addSettingCard(self, card: QWidget):
+        super().addSettingCard(card)
+        self.adjustSize()
+
+    def adjustSize(self):
+        h = self._calc_required_height()
+        self.setMinimumHeight(h)
+        self.resize(self.width(), h)
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        base = super().sizeHint()
+        return QSize(base.width(), self._calc_required_height())
+
+    def minimumSizeHint(self) -> QSize:
+        base = super().minimumSizeHint()
+        return QSize(base.width(), self._calc_required_height())
+
+
 class _BaseInterface(ScrollArea):
     """设置子页面基类：统一边距、透明视口与主题刷新钩子"""
 
@@ -155,8 +260,8 @@ class _BaseInterface(ScrollArea):
         return header
 
     def addGroup(self, title: str) -> SettingCardGroup:
-        """创建 Fluent SettingCardGroup 分组容器"""
-        group = SettingCardGroup(title, self.scrollWidget)
+        """创建自适应高度的 Fluent SettingCardGroup 分组容器"""
+        group = _AdaptiveSettingCardGroup(title, self.scrollWidget)
         setFont(group.titleLabel, 15, QFont.Weight.DemiBold)
         self.vLayout.addWidget(group)
         return group
@@ -381,24 +486,7 @@ class GeneralInterface(_BaseInterface):
 
     @staticmethod
     def _is_auto_start_enabled() -> bool:
-        try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0,
-                winreg.KEY_READ,
-            )
-            val, _ = winreg.QueryValueEx(key, "ToudaWiFi")
-            winreg.CloseKey(key)
-            if val.startswith('"'):
-                exe_path = val.split('"')[1]
-            else:
-                exe_path = val.split(maxsplit=1)[0]
-            return os.path.exists(exe_path)
-        except FileNotFoundError:
-            return False
-        except Exception:
-            return False
+        return is_auto_start_enabled()
 
     @staticmethod
     def _is_source() -> bool:
@@ -408,33 +496,16 @@ class GeneralInterface(_BaseInterface):
     @staticmethod
     def _get_app_exe_path() -> str:
         """获取可执行文件路径（兼容 exe 和 .py 运行模式）"""
-        if GeneralInterface._is_source():
-            main_py = os.path.join(os.getcwd(), "main.py")
-            if os.path.exists(main_py):
-                return f'"{sys.executable}" "{main_py}"'
-            return sys.executable
-        return sys.executable
+        return get_app_exe_path()
 
     def toggleAutoStart(self, checked: bool):
         """开关开机自启注册表项"""
         try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0,
-                winreg.KEY_SET_VALUE,
-            )
+            set_auto_start_enabled(checked)
             if checked:
-                exe_path = self._get_app_exe_path()
-                winreg.SetValueEx(key, "ToudaWiFi", 0, winreg.REG_SZ, exe_path)
                 InfoBar.success(title="已开启", content="开机自启已启用", duration=1500, parent=self)
             else:
-                try:
-                    winreg.DeleteValue(key, "ToudaWiFi")
-                except FileNotFoundError:
-                    pass
                 InfoBar.info(title="已关闭", content="开机自启已禁用", duration=1500, parent=self)
-            winreg.CloseKey(key)
         except Exception as e:
             InfoBar.error(title="操作失败", content=str(e), duration=2000, parent=self)
             self.switchAutoStart.setChecked(not checked)
@@ -565,7 +636,7 @@ class SkinInterface(_BaseInterface):
         )
 
         # ── 皮肤预览主卡片 ──
-        heroCard = CardWidget(self.scrollWidget)
+        heroCard = ThemedCardWidget(self.scrollWidget)
         hp = QHBoxLayout(heroCard)
         hp.setContentsMargins(20, 18, 20, 18)
         hp.setSpacing(20)
@@ -663,11 +734,22 @@ class SkinInterface(_BaseInterface):
             make_setting_card(
                 FIF.BRUSH,
                 "应用主题",
-                "切换设置与弹窗的明暗配色模式，默认跟随 Windows 系统设置",
+                "切换设置、弹窗与插件界面的明暗模式，默认跟随 Windows 系统设置",
                 self.cmbTheme,
                 parent=g_theme,
             )
         )
+
+        self.colorSchemePicker = ColorSchemePicker(g_theme)
+        self.colorSchemePicker.schemeSelected.connect(self.applyColorScheme)
+        g_theme.addSettingCard(self.colorSchemePicker)
+        self.registerThemeTarget(self.colorSchemePicker)
+
+        self.accentColorCard = AccentColorCard(g_theme)
+        self.accentColorCard.accentChanged.connect(self.applyAccentColor)
+        g_theme.addSettingCard(self.accentColorCard)
+        self.registerThemeTarget(self.accentColorCard)
+        g_theme.adjustSize()
 
         # ── 贴边与交互 ──
         g_dock = self.addGroup("贴边与隐藏")
@@ -764,6 +846,19 @@ class SkinInterface(_BaseInterface):
             theme_value = str(self.mainCfg.get("ui", "theme", "auto") or "auto").lower()
             self.cmbTheme.setCurrentIndex({"auto": 0, "light": 1, "dark": 2}.get(theme_value, 0))
 
+            scheme_val = normalize_color_scheme(
+                self.mainCfg.get("ui", "color_scheme", DEFAULT_COLOR_SCHEME)
+            )
+            self.colorSchemePicker.set_current_scheme(scheme_val, emit=False)
+
+            accent_mode = normalize_accent_mode(
+                self.mainCfg.get("ui", "accent_mode", DEFAULT_ACCENT_MODE)
+            )
+            custom_accent = normalize_hex_color(
+                self.mainCfg.get("ui", "custom_accent", DEFAULT_CUSTOM_ACCENT)
+            )
+            self.accentColorCard.set_accent_state(accent_mode, custom_accent, emit=False)
+
             snap_raw = self.mainCfg.get("ui", "edge_snap", True)
             snap_on = str(snap_raw).lower() == "true" or snap_raw is True
             self.switchEdgeSnap.setChecked(snap_on)
@@ -844,20 +939,77 @@ class SkinInterface(_BaseInterface):
                 logger.exception("即时更新实时流量显示模式失败")
         InfoBar.success(title="已应用", content=f"实时流量显示: {self.cmbTrafficMode.currentText()}", duration=1200, parent=self)
 
-    def applyTheme(self, *_):
-        idx = self.cmbTheme.currentIndex()
-        val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
-        self.mainCfg.write("ui", "theme", val)
-        t = Theme.AUTO if val == "auto" else (Theme.LIGHT if val == "light" else Theme.DARK)
-        try:
-            setTheme(t)
-        except Exception:
-            pass
+    def applyColorScheme(self, scheme_id: str):
+        norm = normalize_color_scheme(scheme_id)
+        apply_app_theme(color_scheme=norm, cfg=self.mainCfg, save=True)
         try:
             sw = self.window()
             if hasattr(sw, "applyCustomStyleForTheme"):
-                is_dark = t == Theme.DARK or (t == Theme.AUTO and isDarkTheme())
-                sw.applyCustomStyleForTheme(Theme.DARK if is_dark else Theme.LIGHT)
+                sw.applyCustomStyleForTheme(Theme.DARK if isDarkTheme() else Theme.LIGHT)
+        except Exception:
+            pass
+        self.accentColorCard.refresh_theme()
+        scheme = get_color_scheme(norm)
+        acc_mode = get_current_accent_mode()
+        if acc_mode == "system":
+            extra = "（强调色仍由系统强调色覆盖）"
+        elif acc_mode == "custom":
+            extra = f"（强调色仍由自定义 {get_current_custom_accent().upper()} 覆盖）"
+        else:
+            extra = ""
+        InfoBar.success(
+            title="已切换配色",
+            content=f"主题配色已切换为「{scheme.name}」{extra}",
+            duration=1500,
+            parent=self,
+        )
+
+    def applyAccentColor(self, accent_mode: str, custom_accent: str):
+        norm_mode = normalize_accent_mode(accent_mode)
+        norm_hex = normalize_hex_color(custom_accent)
+        apply_app_theme(
+            accent_mode=norm_mode,
+            custom_accent=norm_hex,
+            cfg=self.mainCfg,
+            save=True,
+        )
+        try:
+            sw = self.window()
+            if hasattr(sw, "applyCustomStyleForTheme"):
+                sw.applyCustomStyleForTheme(Theme.DARK if isDarkTheme() else Theme.LIGHT)
+        except Exception:
+            pass
+        if norm_mode == "system":
+            msg = "强调色已切换为跟随 Windows 系统强调色"
+        elif norm_mode == "custom":
+            msg = f"强调色已设置为自定义 {norm_hex.upper()}"
+        else:
+            msg = f"强调色已恢复跟随「{get_color_scheme().name}」默认"
+        InfoBar.success(title="强调色已更新", content=msg, duration=1200, parent=self)
+
+    def refresh_theme(self):
+        cur_mode = get_current_theme_mode()
+        self.cmbTheme.blockSignals(True)
+        try:
+            self.cmbTheme.setCurrentIndex({"auto": 0, "light": 1, "dark": 2}.get(cur_mode, 0))
+        finally:
+            self.cmbTheme.blockSignals(False)
+        self.colorSchemePicker.set_current_scheme(get_current_color_scheme_id(), emit=False)
+        self.accentColorCard.set_accent_state(
+            get_current_accent_mode(),
+            get_current_custom_accent(),
+            emit=False,
+        )
+        super().refresh_theme()
+
+    def applyTheme(self, *_):
+        idx = self.cmbTheme.currentIndex()
+        val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
+        apply_app_theme(theme_mode=val, cfg=self.mainCfg, save=True, set_theme_fn=setTheme)
+        try:
+            sw = self.window()
+            if hasattr(sw, "applyCustomStyleForTheme"):
+                sw.applyCustomStyleForTheme(Theme.DARK if isDarkTheme() else Theme.LIGHT)
         except Exception:
             pass
         InfoBar.success(title="已应用", content=f"主题已切换为 {self.cmbTheme.currentText()}", duration=1200, parent=self)
@@ -880,7 +1032,7 @@ class WebVpnInterface(_BaseInterface):
         self.registerThemeTarget(self.twfidStatusPill)
 
         # ── 凭据编辑卡片 ──
-        formCard = CardWidget(self.scrollWidget)
+        formCard = ThemedCardWidget(self.scrollWidget)
         fl = QVBoxLayout(formCard)
         fl.setContentsMargins(20, 18, 20, 18)
         fl.setSpacing(14)
@@ -1178,7 +1330,7 @@ class AccountsInterface(_BaseInterface):
         self.vLayout.addWidget(self.emptyGuideBanner)
 
         # ── 账号选择卡片 ──
-        selCard = CardWidget(self.scrollWidget)
+        selCard = ThemedCardWidget(self.scrollWidget)
         sl = QVBoxLayout(selCard)
         sl.setContentsMargins(20, 16, 20, 16)
         sl.setSpacing(12)
@@ -1220,7 +1372,7 @@ class AccountsInterface(_BaseInterface):
         self.vLayout.addWidget(selCard)
 
         # ── 凭据编辑卡片 ──
-        editCard = CardWidget(self.scrollWidget)
+        editCard = ThemedCardWidget(self.scrollWidget)
         el = QVBoxLayout(editCard)
         el.setContentsMargins(20, 18, 20, 18)
         el.setSpacing(14)
@@ -1454,7 +1606,7 @@ class LinksInterface(_BaseInterface):
         self.registerThemeTarget(self.linksCountPill)
 
         # ── 类别选择与导入导出工具栏 ──
-        topCard = CardWidget(self.scrollWidget)
+        topCard = ThemedCardWidget(self.scrollWidget)
         tl = QHBoxLayout(topCard)
         tl.setContentsMargins(18, 14, 18, 14)
         tl.setSpacing(12)
@@ -1488,7 +1640,7 @@ class LinksInterface(_BaseInterface):
         sp.setContentsMargins(0, 0, 0, 0)
         sp.setSpacing(14)
 
-        listCard = CardWidget(split)
+        listCard = ThemedCardWidget(split)
         listCard.setMinimumWidth(290)
         ll = QVBoxLayout(listCard)
         ll.setContentsMargins(14, 14, 14, 14)
@@ -1501,7 +1653,7 @@ class LinksInterface(_BaseInterface):
         ll.addWidget(self.linksList, 1)
         sp.addWidget(listCard, 4)
 
-        editCard = CardWidget(split)
+        editCard = ThemedCardWidget(split)
         el = QVBoxLayout(editCard)
         el.setContentsMargins(18, 16, 18, 16)
         el.setSpacing(14)
@@ -1718,7 +1870,7 @@ class PluginsInterface(QWidget):
         root.setSpacing(14)
 
         # ── 左侧：搜索 + 插件列表卡片 ──
-        leftCard = CardWidget(self)
+        leftCard = ThemedCardWidget(self)
         leftCard.setFixedWidth(256)
         lv = QVBoxLayout(leftCard)
         lv.setContentsMargins(12, 12, 12, 12)
@@ -1737,7 +1889,7 @@ class PluginsInterface(QWidget):
         root.addWidget(leftCard)
 
         # ── 右侧：插件详情卡片 ──
-        rightCard = CardWidget(self)
+        rightCard = ThemedCardWidget(self)
         rv = QVBoxLayout(rightCard)
         rv.setContentsMargins(18, 16, 18, 16)
         rv.setSpacing(12)
@@ -1772,9 +1924,7 @@ class PluginsInterface(QWidget):
 
         self.errorLabel = CaptionLabel("", rightCard)
         self.errorLabel.setWordWrap(True)
-        self.errorLabel.setStyleSheet(
-            "color: #ef5350; background: transparent; font-size: 12px;"
-        )
+        self._apply_error_label_style()
         self.errorLabel.hide()
         rv.addWidget(self.errorLabel)
 
@@ -2007,8 +2157,380 @@ class PluginsInterface(QWidget):
         except Exception as e:
             InfoBar.error(title="打开目录失败", content=str(e), parent=self, duration=4000)
 
+    def _apply_error_label_style(self):
+        p = theme_palette()
+        self.errorLabel.setStyleSheet(
+            f"color: {p['error_fg']}; background: transparent; font-size: 12px;"
+        )
 
-class SettingsWindow(FluentWindow):
+    def refresh_theme(self):
+        super().refresh_theme()
+        self._apply_error_label_style()
+
+
+class _SettingsTitleBar(TitleBarBase):
+    """全宽自定义主题标题栏：完整同步语义色板，兼容 Win11 拖拽/双击最大化与 Snap Layout。"""
+
+    TITLE_BAR_HEIGHT = 44
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedHeight(self.TITLE_BAR_HEIGHT)
+
+        self.hBoxLayout = QHBoxLayout(self)
+        self.hBoxLayout.setContentsMargins(14, 0, 0, 0)
+        self.hBoxLayout.setSpacing(8)
+
+        self.accentBar = QWidget(self)
+        self.accentBar.setFixedSize(3, 16)
+        self.hBoxLayout.addWidget(self.accentBar, 0, Qt.AlignVCenter)
+
+        self.iconLabel = QLabel(self)
+        self.iconLabel.setFixedSize(18, 18)
+        self.iconLabel.setStyleSheet("background: transparent;")
+        self.hBoxLayout.addWidget(self.iconLabel, 0, Qt.AlignVCenter)
+
+        self.titleLabel = QLabel(self)
+        title_font = QFont(self.font())
+        title_font.setPointSize(10)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self.titleLabel.setFont(title_font)
+        self.hBoxLayout.addWidget(self.titleLabel, 0, Qt.AlignVCenter)
+
+        self.sectionLabel = QLabel("", self)
+        sec_font = QFont(self.font())
+        sec_font.setPointSize(9)
+        self.sectionLabel.setFont(sec_font)
+        self.hBoxLayout.addWidget(self.sectionLabel, 0, Qt.AlignVCenter)
+
+        self.hBoxLayout.addStretch(1)
+
+        for btn in (self.minBtn, self.maxBtn, self.closeBtn):
+            btn.setFixedSize(46, self.TITLE_BAR_HEIGHT)
+            self.hBoxLayout.addWidget(btn, 0, Qt.AlignRight | Qt.AlignTop)
+
+        win = self.window()
+        win.windowTitleChanged.connect(self.setTitle)
+        win.windowIconChanged.connect(self.setIcon)
+        if win.windowTitle():
+            self.setTitle(win.windowTitle())
+        if not win.windowIcon().isNull():
+            self.setIcon(win.windowIcon())
+
+        self.refresh_theme()
+
+    def setTitle(self, title: str):
+        self.titleLabel.setText(title)
+        self.titleLabel.adjustSize()
+
+    def setIcon(self, icon):
+        self.iconLabel.setPixmap(QIcon(icon).pixmap(18, 18))
+
+    def setSectionTitle(self, label: str):
+        text = f"·  {label}" if label else ""
+        self.sectionLabel.setText(text)
+        self.sectionLabel.setVisible(bool(text))
+
+    def refresh_theme(self):
+        p = theme_palette()
+        fg = QColor(str(p["text"]))
+        hover_bg = parse_css_color(p["close_hover"], fallback="#d4e1f0")
+        pressed_bg = QColor(hover_bg)
+        pressed_bg.setAlpha(min(255, int(hover_bg.alpha() * 1.45) + 12))
+
+        self.accentBar.setStyleSheet(
+            f"background: {p['accent']}; border-radius: 1px;"
+        )
+        self.titleLabel.setStyleSheet(
+            f"color: {p['text']}; background: transparent;"
+        )
+        self.sectionLabel.setStyleSheet(
+            f"color: {p['subtext']}; background: transparent; padding-left: 2px;"
+        )
+
+        for btn in (self.minBtn, self.maxBtn):
+            btn.setNormalColor(fg)
+            btn.setHoverColor(fg)
+            btn.setPressedColor(fg)
+            btn.setNormalBackgroundColor(QColor(0, 0, 0, 0))
+            btn.setHoverBackgroundColor(hover_bg)
+            btn.setPressedBackgroundColor(pressed_bg)
+
+        self.closeBtn.setNormalColor(fg)
+        self.closeBtn.setHoverColor(QColor("#ffffff"))
+        self.closeBtn.setPressedColor(QColor("#ffffff"))
+        self.closeBtn.setNormalBackgroundColor(QColor(0, 0, 0, 0))
+        self.closeBtn.setHoverBackgroundColor(QColor(232, 17, 35))
+        self.closeBtn.setPressedBackgroundColor(QColor(241, 112, 122))
+        self.update()
+
+    def paintEvent(self, event):
+        p = theme_palette()
+        bg = parse_css_color(p["titlebar_solid"], fallback="#edf4fc")
+        border = parse_css_color(p["titlebar_border"], fallback="#d4e1f0")
+        painter = QPainter(self)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(bg)
+        painter.drawRect(self.rect())
+        pen = QPen(border, 1.0)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+
+
+class _SettingsNavItem(QWidget):
+    """全主题自绘侧边栏导航项：支持高亮胶囊、左侧强调色指示条与主题着色图标。"""
+
+    clicked = Signal(str)
+
+    def __init__(self, route_key: str, icon, label: str, parent=None):
+        super().__init__(parent)
+        self.routeKey = route_key
+        self._icon = icon
+        self._label = label
+        self._selected = False
+        self._hovered = False
+        self._pressed = False
+        self.setFixedHeight(38)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(label)
+
+    def setSelected(self, selected: bool):
+        flag = bool(selected)
+        if self._selected != flag:
+            self._selected = flag
+            self.update()
+
+    def isSelected(self) -> bool:
+        return self._selected
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            self.update()
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit(self.routeKey)
+            event.accept()
+            return
+        self._pressed = False
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = theme_palette()
+        painter = QPainter(self)
+        painter.setRenderHints(
+            QPainter.Antialiasing
+            | QPainter.TextAntialiasing
+            | QPainter.SmoothPixmapTransform
+        )
+        if self._pressed:
+            painter.setOpacity(0.82)
+
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        if self._selected:
+            bg = parse_css_color(p["nav_sel_bg"])
+            bd = parse_css_color(p["nav_sel_border"])
+            painter.setBrush(bg)
+            painter.setPen(QPen(bd, 1.0))
+            painter.drawRoundedRect(rect, 8, 8)
+
+            ind = QColor(str(p["nav_indicator"]))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(ind)
+            painter.drawRoundedRect(QRectF(4.0, (self.height() - 18.0) / 2.0, 3.0, 18.0), 1.5, 1.5)
+            fg = QColor(str(p["nav_sel_fg"]))
+        elif self._hovered:
+            bg = parse_css_color(p["nav_hover_bg"])
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(rect, 8, 8)
+            fg = QColor(str(p["text"]))
+        else:
+            fg = QColor(str(p["nav_fg"]))
+
+        icon_rect = QRect(15, (self.height() - 16) // 2, 16, 16)
+        if hasattr(self._icon, "icon"):
+            try:
+                self._icon.icon(color=fg).paint(painter, icon_rect)
+            except Exception:
+                QIcon(self._icon.icon()).paint(painter, icon_rect)
+        elif isinstance(self._icon, QIcon):
+            self._icon.paint(painter, icon_rect)
+
+        font = QFont(self.font())
+        font.setPointSize(10)
+        font.setWeight(QFont.Weight.DemiBold if self._selected else QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(fg)
+        text_rect = QRect(42, 0, max(10, self.width() - 52), self.height())
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self._label)
+
+
+class _SettingsNavBar(QWidget):
+    """全主题左侧导航栏：提供 sidebar_bg 底色、右侧分割线、导航项与底部配色状态条。"""
+
+    schemeBadgeClicked = Signal()
+
+    def __init__(self, parent=None, version: str = ""):
+        super().__init__(parent)
+        self._version = version
+        self._items: dict[str, _SettingsNavItem] = {}
+        self._current_key: Optional[str] = None
+        self.setFixedWidth(204)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 14, 10, 12)
+        root.setSpacing(4)
+
+        self.captionLabel = QLabel("设置导航", self)
+        cap_font = QFont(self.font())
+        cap_font.setPointSize(8)
+        cap_font.setWeight(QFont.Weight.DemiBold)
+        self.captionLabel.setFont(cap_font)
+        self.captionLabel.setContentsMargins(10, 0, 8, 4)
+        root.addWidget(self.captionLabel)
+
+        self._navLayout = QVBoxLayout()
+        self._navLayout.setContentsMargins(0, 0, 0, 0)
+        self._navLayout.setSpacing(4)
+        root.addLayout(self._navLayout)
+
+        root.addStretch(1)
+
+        # 底部轻量配色与版本徽章（点击可直达「外观与皮肤」）
+        self.footerBadge = QWidget(self)
+        self.footerBadge.setObjectName("navFooterBadge")
+        self.footerBadge.setAttribute(Qt.WA_StyledBackground, True)
+        self.footerBadge.setCursor(Qt.PointingHandCursor)
+        self.footerBadge.setToolTip("点击前往「外观与皮肤」切换主题与配色")
+        fl = QHBoxLayout(self.footerBadge)
+        fl.setContentsMargins(10, 8, 10, 8)
+        fl.setSpacing(8)
+
+        self.footerDot = AccentSwatchDot(size=18, parent=self.footerBadge)
+        fl.addWidget(self.footerDot, 0, Qt.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        self.footerSchemeLabel = QLabel("", self.footerBadge)
+        sch_font = QFont(self.font())
+        sch_font.setPointSize(9)
+        sch_font.setWeight(QFont.Weight.DemiBold)
+        self.footerSchemeLabel.setFont(sch_font)
+        self.footerVerLabel = QLabel(version or "", self.footerBadge)
+        ver_font = QFont(self.font())
+        ver_font.setPointSize(8)
+        self.footerVerLabel.setFont(ver_font)
+        text_col.addWidget(self.footerSchemeLabel)
+        text_col.addWidget(self.footerVerLabel)
+        fl.addLayout(text_col, 1)
+
+        self.footerBadge.mousePressEvent = self._on_footer_press
+        root.addWidget(self.footerBadge)
+
+        self.refresh_theme()
+
+    def _on_footer_press(self, event):
+        if event.button() == Qt.LeftButton:
+            self.schemeBadgeClicked.emit()
+            event.accept()
+
+    def addItem(
+        self,
+        routeKey: str,
+        icon,
+        text: str,
+        onClick=None,
+        position=NavigationItemPosition.TOP,
+        tooltip: Optional[str] = None,
+    ) -> _SettingsNavItem:
+        item = _SettingsNavItem(routeKey, icon, text, self)
+        if tooltip:
+            item.setToolTip(tooltip)
+        if callable(onClick):
+            item.clicked.connect(lambda _k, cb=onClick: cb())
+        self._items[routeKey] = item
+        self._navLayout.addWidget(item)
+        return item
+
+    def widget(self, routeKey: str) -> Optional[_SettingsNavItem]:
+        return self._items.get(routeKey)
+
+    def setCurrentItem(self, routeKey: str):
+        self._current_key = routeKey
+        for k, item in self._items.items():
+            item.setSelected(k == routeKey)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        scheme = get_color_scheme()
+        eff = resolve_effective_accent(dark=bool(p["dark"]))
+        self.captionLabel.setStyleSheet(
+            f"color: {p['subtext']}; background: transparent;"
+        )
+        self.footerDot.set_colors(eff["swatch_light"], eff["swatch_dark"])
+        self.footerSchemeLabel.setText(scheme.name)
+        self.footerSchemeLabel.setStyleSheet(
+            f"color: {p['text']}; background: transparent;"
+        )
+        self.footerVerLabel.setStyleSheet(
+            f"color: {p['subtext']}; background: transparent;"
+        )
+        self.footerBadge.setStyleSheet(
+            f"#navFooterBadge {{ background: {p['surface_alt']}; "
+            f"border: 1px solid {p['surface_border']}; border-radius: 10px; }}"
+            f"#navFooterBadge:hover {{ background: {p['nav_hover_bg']}; "
+            f"border: 1px solid {p['accent_border']}; }}"
+        )
+        for item in self._items.values():
+            item.update()
+        self.update()
+
+    def paintEvent(self, event):
+        p = theme_palette()
+        bg = parse_css_color(p["sidebar_bg"], fallback="#edf4fc")
+        border = parse_css_color(p["sidebar_border"], fallback="#d4e1f0")
+        painter = QPainter(self)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(bg)
+        painter.drawRect(self.rect())
+        pen = QPen(border, 1.0)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+
+
+class SettingsWindow(FramelessWindow):
+    _NAV_SPECS = (
+        ("guideInterface", FIF.EDUCATION, "快速上手"),
+        ("generalInterface", FIF.SETTING, "常规"),
+        ("accountsInterface", FIF.PEOPLE, "WiFi 账户"),
+        ("webvpnInterface", FIF.VPN, "WebVPN"),
+        ("skinInterface", FIF.PALETTE, "外观与皮肤"),
+        ("linksInterface", FIF.LINK, "常用链接"),
+        ("pluginsInterface", FIF.DEVELOPER_TOOLS, "插件"),
+    )
+
     def __init__(
         self,
         parent=None,
@@ -2020,7 +2542,19 @@ class SettingsWindow(FluentWindow):
         super().__init__(parent)
         self._version = version
         self._host = host
+        self._pm = pm
+        self._page_instances: dict[str, QWidget] = {}
+        self._nav_labels: dict[str, str] = {k: lbl for k, _, lbl in self._NAV_SPECS}
         ensure_cfg()
+
+        # 立即移除 FramelessWindow 在 Win11 上默认开启的 Mica 材质，由主题色板全权绘制
+        try:
+            self.windowEffect.removeBackgroundEffect(self.winId())
+        except Exception:
+            pass
+        self._resetNativeBackdrop()
+
+        self.setTitleBar(_SettingsTitleBar(self))
         self.setWindowTitle("设置 - Touda WiFi")
         self.setMinimumSize(900, 560)
         self.setResizeEnabled(True)
@@ -2030,71 +2564,45 @@ class SettingsWindow(FluentWindow):
             self.setWindowIcon(QIcon("res/ico/favicon.ico"))
         except Exception:
             pass
-        self.navigationInterface.setReturnButtonVisible(False)
 
-        self.setMicaEffectEnabled(False)
-        self._resetNativeBackdrop()
+        # 顶层垂直布局：上方留出 44px 标题栏高度，下方左侧导航栏 + 右侧页面堆叠容器
+        self._rootLayout = QVBoxLayout(self)
+        self._rootLayout.setContentsMargins(0, _SettingsTitleBar.TITLE_BAR_HEIGHT, 0, 0)
+        self._rootLayout.setSpacing(0)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self.navigationInterface = _SettingsNavBar(self, version=self._version)
+        self.navigationInterface.schemeBadgeClicked.connect(
+            lambda: self.navigate_to("skinInterface")
+        )
+        body.addWidget(self.navigationInterface)
+
+        self.stackedWidget = QStackedWidget(self)
+        self.stackedWidget.setObjectName("settingsStackedWidget")
+        body.addWidget(self.stackedWidget, 1)
+        self._rootLayout.addLayout(body, 1)
+
         from qfluentwidgets.common.config import qconfig
 
         qconfig.themeChangedFinished.connect(self._resetNativeBackdrop)
         qconfig.themeChanged.connect(self._onThemeChanged)
+        qconfig.themeColorChanged.connect(self._onThemeChanged)
 
-        # pages
-        self.guideInterface = GuideInterface(
-            self,
-            version=self._version,
-            config_dir_getter=_get_config_dir,
-            host=self._host,
-            pm=pm,
-        )
-        self.guideInterface.setObjectName("guideInterface")
-        self.generalInterface = GeneralInterface(self, version=self._version, host=self._host)
-        self.generalInterface.setObjectName("generalInterface")
-        self.accountsInterface = AccountsInterface(self, host=self._host)
-        self.accountsInterface.setObjectName("accountsInterface")
-        self.webvpnInterface = WebVpnInterface(self, host=self._host)
-        self.webvpnInterface.setObjectName("webvpnInterface")
-        self.skinInterface = SkinInterface(self, host=self._host)
-        self.skinInterface.setObjectName("skinInterface")
-        self.linksInterface = LinksInterface(self)
-        self.linksInterface.setObjectName("linksInterface")
-        self.pluginsInterface = PluginsInterface(self, pm=pm)
-        self.pluginsInterface.setObjectName("pluginsInterface")
+        # 仅注册左侧导航项，各子页面在首次切入或被外部访问时按需懒加载，显著降低打开峰值内存
+        for route_key, icon, label in self._NAV_SPECS:
+            self.navigationInterface.addItem(
+                routeKey=route_key,
+                icon=icon,
+                text=label,
+                onClick=lambda _c=False, k=route_key: self.navigate_to(k),
+                position=NavigationItemPosition.TOP,
+                tooltip=label,
+            )
 
-        self._pages = (
-            self.guideInterface,
-            self.generalInterface,
-            self.accountsInterface,
-            self.webvpnInterface,
-            self.skinInterface,
-            self.linksInterface,
-            self.pluginsInterface,
-        )
-
-        for w in self._pages:
-            try:
-                w.setAttribute(Qt.WA_NativeWindow, False)
-                w.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
-                vp = w.viewport() if hasattr(w, "viewport") else w
-                vp.setAttribute(Qt.WA_NativeWindow, False)
-            except Exception:
-                pass
-
-        self.addSubInterface(self.guideInterface, FIF.EDUCATION, "快速上手", NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.generalInterface, FIF.SETTING, "常规", NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.accountsInterface, FIF.PEOPLE, "WiFi 账户", NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.webvpnInterface, FIF.VPN, "WebVPN", NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.skinInterface, FIF.PALETTE, "外观与皮肤", NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.linksInterface, FIF.LINK, "常用链接", NavigationItemPosition.TOP, isTransparent=True)
-        self.addSubInterface(self.pluginsInterface, FIF.DEVELOPER_TOOLS, "插件", NavigationItemPosition.TOP, isTransparent=True)
-
-        self.guideInterface.navigateRequested.connect(self.navigate_to)
-        self.guideInterface.configChanged.connect(self._sync_pages_from_config)
-        self.guideInterface.guideFinished.connect(self._on_guide_finished)
-        self.pluginsInterface.pluginsChanged.connect(self._on_plugins_changed)
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
-
-        self.navigationInterface.setExpandWidth(210)
 
         # 决定默认打开页面与引导页导航项可见性：
         # 仅新用户（未完成引导且无主账号）或显式指定进入引导时展示左侧「快速上手」
@@ -2104,15 +2612,19 @@ class SettingsWindow(FluentWindow):
         )
         self.set_guide_nav_visible(show_guide_nav)
 
-        target_page = self.generalInterface
-        if initial_tab:
-            for w in self._pages:
-                if w.objectName() == initial_tab:
-                    target_page = w
-                    break
+        valid_keys = {k for k, _, _ in self._NAV_SPECS}
+        if initial_tab and initial_tab in valid_keys:
+            target_key = initial_tab
         elif need_guide:
-            target_page = self.guideInterface
-        self.stackedWidget.view.setCurrentWidget(target_page, duration=0)
+            target_key = "guideInterface"
+        else:
+            target_key = "generalInterface"
+
+        target_page = self._ensure_page(target_key)
+        self.stackedWidget.setCurrentWidget(target_page)
+        self.navigationInterface.setCurrentItem(target_key)
+        self.titleBar.setSectionTitle(self._nav_labels.get(target_key, ""))
+        self.titleBar.raise_()
 
         try:
             current_theme = Theme.DARK if isDarkTheme() else Theme.LIGHT
@@ -2132,6 +2644,103 @@ class SettingsWindow(FluentWindow):
 
         logger.info("设置窗口初始化完毕")
 
+    def paintEvent(self, event):
+        p = theme_palette()
+        painter = QPainter(self)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(parse_css_color(p["page_bg"], fallback="#f3f6fb"))
+        painter.drawRect(self.rect())
+
+    def switchTo(self, interface: QWidget):
+        self.stackedWidget.setCurrentWidget(interface)
+        key = interface.objectName()
+        self.navigationInterface.setCurrentItem(key)
+        self.titleBar.setSectionTitle(self._nav_labels.get(key, ""))
+
+    def _create_page(self, route_key: str) -> QWidget:
+        if route_key == "guideInterface":
+            page = GuideInterface(
+                self,
+                version=self._version,
+                config_dir_getter=_get_config_dir,
+                host=self._host,
+                pm=self._pm,
+            )
+            page.navigateRequested.connect(self.navigate_to)
+            page.configChanged.connect(self._sync_pages_from_config)
+            page.guideFinished.connect(self._on_guide_finished)
+            return page
+        if route_key == "generalInterface":
+            return GeneralInterface(self, version=self._version, host=self._host)
+        if route_key == "accountsInterface":
+            return AccountsInterface(self, host=self._host)
+        if route_key == "webvpnInterface":
+            return WebVpnInterface(self, host=self._host)
+        if route_key == "skinInterface":
+            return SkinInterface(self, host=self._host)
+        if route_key == "linksInterface":
+            return LinksInterface(self)
+        if route_key == "pluginsInterface":
+            page = PluginsInterface(self, pm=self._pm)
+            page.pluginsChanged.connect(self._on_plugins_changed)
+            return page
+        raise KeyError(f"Unknown settings page: {route_key}")
+
+    def _ensure_page(self, route_key: str) -> QWidget:
+        existing = self._page_instances.get(route_key)
+        if existing is not None:
+            return existing
+        page = self._create_page(route_key)
+        page.setObjectName(route_key)
+        try:
+            page.setAttribute(Qt.WA_StyledBackground, True)
+            page.setAttribute(Qt.WA_NativeWindow, False)
+            page.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+            vp = page.viewport() if hasattr(page, "viewport") else page
+            vp.setAttribute(Qt.WA_NativeWindow, False)
+        except Exception:
+            pass
+        self._page_instances[route_key] = page
+        self.stackedWidget.addWidget(page)
+        if hasattr(page, "refresh_theme"):
+            try:
+                page.refresh_theme()
+            except Exception:
+                pass
+        return page
+
+    @property
+    def _pages(self) -> tuple[QWidget, ...]:
+        return tuple(self._page_instances.values())
+
+    @property
+    def guideInterface(self) -> GuideInterface:
+        return self._ensure_page("guideInterface")  # type: ignore[return-value]
+
+    @property
+    def generalInterface(self) -> GeneralInterface:
+        return self._ensure_page("generalInterface")  # type: ignore[return-value]
+
+    @property
+    def accountsInterface(self) -> AccountsInterface:
+        return self._ensure_page("accountsInterface")  # type: ignore[return-value]
+
+    @property
+    def webvpnInterface(self) -> WebVpnInterface:
+        return self._ensure_page("webvpnInterface")  # type: ignore[return-value]
+
+    @property
+    def skinInterface(self) -> SkinInterface:
+        return self._ensure_page("skinInterface")  # type: ignore[return-value]
+
+    @property
+    def linksInterface(self) -> LinksInterface:
+        return self._ensure_page("linksInterface")  # type: ignore[return-value]
+
+    @property
+    def pluginsInterface(self) -> PluginsInterface:
+        return self._ensure_page("pluginsInterface")  # type: ignore[return-value]
+
     def set_guide_nav_visible(self, visible: bool):
         """控制左侧导航栏中「快速上手」引导页入口的显示/隐藏"""
         try:
@@ -2143,49 +2752,69 @@ class SettingsWindow(FluentWindow):
 
     def _on_guide_finished(self):
         """完成或跳过引导后切回常规页，并隐藏左侧引导页入口"""
-        self.switchTo(self.generalInterface)
+        self.navigate_to("generalInterface")
         self.set_guide_nav_visible(False)
 
     def navigate_to(self, object_name: str):
-        """按 objectName 切换到指定子页面；若目标为引导页则自动恢复其导航项"""
+        """按 objectName 切换到指定子页面（首次切入自动懒加载）；若目标为引导页则自动恢复其导航项"""
+        valid_keys = {k for k, _, _ in self._NAV_SPECS}
+        if object_name not in valid_keys:
+            return
         if object_name == "guideInterface":
             self.set_guide_nav_visible(True)
-            self.guideInterface.sync_plugin_extensions()
-            self.guideInterface.refresh_state()
-        for w in self._pages:
-            if w.objectName() == object_name:
-                self.switchTo(w)
-                return
+        page = self._ensure_page(object_name)
+        if object_name == "guideInterface":
+            page.sync_plugin_extensions()
+            page.refresh_state()
+        self.switchTo(page)
 
     def _sync_pages_from_config(self):
-        """当引导向导修改配置后，同步刷新其他设置页显示"""
+        """当引导向导修改配置后，仅同步刷新已加载的其他设置页显示"""
         try:
-            self.generalInterface.reload_from_config()
-            self.accountsInterface.reload()
-            self.webvpnInterface.load()
-            self.skinInterface._load_config()
+            gi = self._page_instances.get("generalInterface")
+            if gi is not None:
+                gi.reload_from_config()
+            ai = self._page_instances.get("accountsInterface")
+            if ai is not None:
+                ai.reload()
+            wi = self._page_instances.get("webvpnInterface")
+            if wi is not None:
+                wi.load()
+            si = self._page_instances.get("skinInterface")
+            if si is not None:
+                si._load_config()
         except Exception:
             logger.exception("同步设置页状态异常")
 
     def _on_plugins_changed(self):
-        """插件启停后同步刷新新手引导中的插件扩展区块"""
+        """插件启停后同步刷新已加载的新手引导插件扩展区块"""
         try:
-            self.guideInterface.sync_plugin_extensions()
-            self.guideInterface.refresh_state()
+            gi = self._page_instances.get("guideInterface")
+            if gi is not None:
+                gi.sync_plugin_extensions()
+                gi.refresh_state()
         except Exception:
             logger.exception("同步新手引导插件扩展区块异常")
 
     def _on_page_changed(self, _index: int):
         cur = self.stackedWidget.currentWidget()
-        if cur is self.guideInterface:
-            self.guideInterface.sync_plugin_extensions()
-            self.guideInterface.refresh_state()
-        elif cur is self.accountsInterface:
-            self.accountsInterface.reload()
-        elif cur is self.webvpnInterface:
-            self.webvpnInterface.load()
-        elif cur is self.generalInterface:
-            self.generalInterface.reload_from_config()
+        if cur is None:
+            return
+        name = cur.objectName()
+        self.navigationInterface.setCurrentItem(name)
+        if hasattr(self.titleBar, "setSectionTitle"):
+            self.titleBar.setSectionTitle(self._nav_labels.get(name, ""))
+        if name == "guideInterface":
+            cur.sync_plugin_extensions()
+            cur.refresh_state()
+        elif name == "accountsInterface":
+            cur.reload()
+        elif name == "webvpnInterface":
+            cur.load()
+        elif name == "generalInterface":
+            cur.reload_from_config()
+        elif name == "skinInterface":
+            cur._load_config()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2195,38 +2824,52 @@ class SettingsWindow(FluentWindow):
         try:
             from qfluentwidgets.common.config import qconfig
 
-            qconfig.themeChangedFinished.disconnect(self._resetNativeBackdrop)
+            for sig, slot in (
+                (qconfig.themeChangedFinished, self._resetNativeBackdrop),
+                (qconfig.themeChanged, self._onThemeChanged),
+                (qconfig.themeColorChanged, self._onThemeChanged),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
         except Exception:
             pass
         try:
-            from qfluentwidgets.common.config import qconfig
-
-            qconfig.themeChanged.disconnect(self._onThemeChanged)
-        except Exception:
-            pass
-        try:
-            gi = getattr(self, "guideInterface", None)
+            gi = self._page_instances.get("guideInterface")
             if gi is not None and hasattr(gi, "cleanup"):
                 gi.cleanup()
         except Exception:
             pass
-        for ball_owner, attr in (
-            (getattr(self, "skinInterface", None), "skinPreview"),
-            (getattr(self, "guideInterface", None), "previewBall"),
+        for key, attr in (
+            ("skinInterface", "skinPreview"),
+            ("guideInterface", "previewBall"),
         ):
             try:
-                ball = getattr(ball_owner, attr, None)
+                ball = getattr(self._page_instances.get(key), attr, None)
                 if ball is not None:
                     ball.stop_animation()
             except Exception:
                 pass
         try:
-            otp_timer = getattr(getattr(self, "webvpnInterface", None), "_otp_timer", None)
+            otp_timer = getattr(self._page_instances.get("webvpnInterface"), "_otp_timer", None)
             if otp_timer is not None and otp_timer.isActive():
                 otp_timer.stop()
         except Exception:
             pass
+        active_skins = None
+        if self._host is not None and callable(getattr(self._host, "get_skin_id", None)):
+            try:
+                active_skins = (self._host.get_skin_id(),)
+            except Exception:
+                active_skins = None
         super().closeEvent(event)
+        schedule_memory_reclaim(
+            300,
+            active_skin_ids=active_skins,
+            clear_pixmap_cache=True,
+            trim_working_set=True,
+        )
 
     def _onThemeChanged(self, *_):
         try:
@@ -2235,8 +2878,6 @@ class SettingsWindow(FluentWindow):
             pass
 
     def _resetNativeBackdrop(self, *_):
-        if self.isMicaEffectEnabled():
-            return
         try:
             import ctypes
 
@@ -2250,8 +2891,14 @@ class SettingsWindow(FluentWindow):
             pass
 
     def applyCustomStyleForTheme(self, theme: Theme):
-        """只覆盖页面底色、预览舞台和原生 Qt 列表/浏览器控件样式，保留 Fluent 控件原生美感"""
+        """统一同步设置窗口标题栏、侧边栏、页面底色、卡片与列表控件配色"""
         p = theme_palette()
+        self._resetNativeBackdrop()
+        if hasattr(self.titleBar, "refresh_theme"):
+            self.titleBar.refresh_theme()
+        if hasattr(self.navigationInterface, "refresh_theme"):
+            self.navigationInterface.refresh_theme()
+
         pages = (
             "#guideInterface",
             "#generalInterface",
@@ -2269,6 +2916,11 @@ class SettingsWindow(FluentWindow):
         browser_scoped = ", ".join(f"{pg} QTextBrowser" for pg in pages)
 
         custom_style = f"""
+SettingsWindow,
+#settingsStackedWidget {{
+    background-color: {p['page_bg']};
+    border: none;
+}}
 {page_bg_rules} {{
     background-color: {p['page_bg']};
     border: none;
@@ -2277,6 +2929,10 @@ class SettingsWindow(FluentWindow):
     background-color: {p['surface_alt']};
     border: 1px solid {p['surface_border']};
     border-radius: 14px;
+}}
+SettingCardGroup > QLabel {{
+    color: {p['text']};
+    background: transparent;
 }}
 {list_scoped} {{
     background: {p['list_bg']};
@@ -2316,3 +2972,12 @@ class SettingsWindow(FluentWindow):
                     w.refresh_theme()
                 except Exception:
                     pass
+            try:
+                for sc in w.findChildren(ThemedSettingCard):
+                    sc.refresh_theme()
+                for cw in w.findChildren(ThemedCardWidget):
+                    cw.update()
+                w.update()
+            except Exception:
+                pass
+        self.update()

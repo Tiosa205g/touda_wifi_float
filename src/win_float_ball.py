@@ -17,6 +17,7 @@ from ui.skins import list_skins, reload_custom_skins, reload_custom_skins_if_cha
 from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
 from src.logging_config import logger
+from src.memory_utils import schedule_memory_reclaim
 from src.network_mode import (
     NETWORK_MODE_AUTO,
     NETWORK_MODE_CAMPUS_ONLY,
@@ -24,11 +25,25 @@ from src.network_mode import (
     ProxyEffectiveStatus,
     normalize_network_mode,
     probe_campus_network,
+    probe_campus_network_detail,
 )
 from src.totp_utils import ClipboardGuard, generate_totp, is_expiring_soon
 from src.traffic_monitor import TrafficMonitor, TrafficSnapshot
-from ui.components.frameless_dialog import FramelessDialog
+from ui.components.frameless_dialog import FramelessDialog, pick_accent_color
 from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
+from ui.theme import (
+    ACCENT_MODE_OPTIONS,
+    THEME_MODE_OPTIONS,
+    apply_app_theme,
+    get_color_scheme,
+    get_current_accent_mode,
+    get_current_color_scheme_id,
+    get_current_custom_accent,
+    get_current_theme_mode,
+    get_system_accent_color,
+    list_color_schemes,
+    make_color_dot_icon,
+)
 
 
 def _cfg_dir() -> str:
@@ -592,14 +607,9 @@ class FloatBall(QWidget):
         self._traffic_capsule.clicked.connect(self._toggle_traffic_popover)
         self._traffic_capsule.contextMenuRequested.connect(self._open_menu_at_global)
 
-        self._traffic_popover = TrafficPopover(parent=None)
-        self._traffic_popover.set_skin_id(self.ui.waterBall.get_skin_id())
-        self._traffic_popover.hoveredChanged.connect(self._on_traffic_widget_hover)
-        self._traffic_popover.resetRequested.connect(self._on_traffic_reset_requested)
-        self._traffic_popover.proxyModeRequested.connect(self._on_popover_proxy_mode_requested)
-        self._traffic_popover.proxySwitchRequested.connect(self._on_popover_proxy_switch_requested)
-        self._traffic_popover.proxyDaemonRequested.connect(self._on_popover_proxy_daemon_requested)
-        self._traffic_popover.shortcutTriggered.connect(self._on_popover_shortcut_triggered)
+        # 详细流量浮卡改为首次悬停/点击时按需懒创建，减少启动常驻控件与样式内存
+        self._traffic_popover: Optional[TrafficPopover] = None
+        self._last_wifi_summary: str = ""
 
         self._popover_show_timer = QTimer(self)
         self._popover_show_timer.setSingleShot(True)
@@ -798,18 +808,25 @@ class FloatBall(QWidget):
     def _on_adapter_reprobe_timeout(self):
         if self.get_network_mode() != NETWORK_MODE_AUTO:
             return
+
         def _probe():
-            return probe_campus_network(timeout=2.0)
+            res = probe_campus_network_detail(timeout=2.5)
+            if res.on_campus:
+                st = self.wifi.getState(quiet=True, prefetched_html=res.userflux_body)
+                if st.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
+                    self.wifi.login(logout_first=False)
+                return ("campus", st)
+            return ("off_campus", res.definite)
 
         def _done(res):
-            if isinstance(res, Exception):
+            if isinstance(res, Exception) or not isinstance(res, tuple):
                 return
-            is_campus = bool(res)
-            self.set_on_campus_detected(is_campus)
-            if is_campus:
-                timer = getattr(self, "update_timer", None)
-                if timer is not None:
-                    timer.update(manual=False)
+            kind, _payload = res
+            timer = getattr(self, "update_timer", None)
+            if timer is not None:
+                timer._consecutive_probe_timeouts = 0
+                timer._off_campus_ticks = 0
+            self.set_on_campus_detected(kind == "campus")
 
         touda.run_bg(_probe, "网卡变更校园网复检", _done)
 
@@ -845,6 +862,7 @@ class FloatBall(QWidget):
                 summary = "校外网络 · 代理未生效（双击刷新）"
 
             self._last_wifi_tip = tip
+            self._last_wifi_summary = summary
             self._sync_waterball_tooltip()
             pop = getattr(self, "_traffic_popover", None)
             if pop is not None:
@@ -860,11 +878,13 @@ class FloatBall(QWidget):
     def refresh_off_campus_status(self, *, probe_campus: bool = False):
         """校外态双击刷新：后台刷新 WebVPN 登录与代理状态，自动模式下顺带轻探测一次校园网。"""
         def _task():
-            campus_ok = False
             if probe_campus and self.get_network_mode() == NETWORK_MODE_AUTO:
-                campus_ok = probe_campus_network(timeout=2.0)
-                if campus_ok:
-                    return ("campus", True)
+                probe = probe_campus_network_detail(timeout=2.5)
+                if probe.on_campus:
+                    st = self.wifi.getState(quiet=True, prefetched_html=probe.userflux_body)
+                    if st.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
+                        self.wifi.login(logout_first=False)
+                    return ("campus", st)
             if self.webvpn.name and self.webvpn.password:
                 self.webvpn.autoLogin()
             return ("off_campus", bool(self.webvpn.twfid))
@@ -873,8 +893,11 @@ class FloatBall(QWidget):
             if isinstance(res, Exception):
                 return
             if isinstance(res, tuple) and res[0] == "campus":
+                timer = getattr(self, "update_timer", None)
+                if timer is not None:
+                    timer._consecutive_probe_timeouts = 0
+                    timer._off_campus_ticks = 0
                 self.set_on_campus_detected(True)
-                self.update_timer.update(manual=True)
             else:
                 self.refresh_network_display()
 
@@ -882,7 +905,7 @@ class FloatBall(QWidget):
 
     # ── 皮肤与吸边公共控制接口 ──
     def set_skin(self, skin_id: str, *, persist: bool = True):
-        """切换悬浮球皮肤并可选持久化到 main.toml"""
+        """切换悬浮球皮肤并可选持久化到 main.toml，同时释放非激活皮肤缓存"""
         self.ui.waterBall.set_skin(skin_id)
         actual_skin = self.ui.waterBall.get_skin_id()
         cap = getattr(self, "_traffic_capsule", None)
@@ -898,9 +921,62 @@ class FloatBall(QWidget):
                 self.main_cfg.write("ui", "skin", actual_skin)
             except Exception:
                 logger.exception("保存皮肤配置失败")
+        try:
+            from ui.skins import release_unused_skin_resources
+
+            release_unused_skin_resources((actual_skin,))
+        except Exception:
+            pass
 
     def get_skin_id(self) -> str:
         return self.ui.waterBall.get_skin_id()
+
+    def set_color_scheme(self, scheme_id: str, *, persist: bool = True):
+        """切换全局主题配色方案并可选持久化到 main.toml"""
+        cfg = getattr(self, "main_cfg", None) if persist else None
+        apply_app_theme(color_scheme=scheme_id, cfg=cfg, save=persist)
+
+    def get_color_scheme_id(self) -> str:
+        return get_current_color_scheme_id()
+
+    def set_theme_mode(self, mode: str, *, persist: bool = True):
+        """切换全局明暗模式（auto/light/dark）并可选持久化到 main.toml"""
+        cfg = getattr(self, "main_cfg", None) if persist else None
+        apply_app_theme(theme_mode=mode, cfg=cfg, save=persist)
+
+    def get_theme_mode(self) -> str:
+        return get_current_theme_mode()
+
+    def set_accent_color(
+        self,
+        accent_mode: str,
+        custom_accent: Optional[str] = None,
+        *,
+        persist: bool = True,
+    ):
+        """切换全局强调色覆盖模式（scheme/system/custom）与自定义色值，并可选持久化到 main.toml"""
+        cfg = getattr(self, "main_cfg", None) if persist else None
+        apply_app_theme(
+            accent_mode=accent_mode,
+            custom_accent=custom_accent,
+            cfg=cfg,
+            save=persist,
+        )
+
+    def get_accent_mode(self) -> str:
+        return get_current_accent_mode()
+
+    def get_custom_accent(self) -> str:
+        return get_current_custom_accent()
+
+    def _pick_custom_accent_color(self):
+        chosen = pick_accent_color(
+            get_current_custom_accent(),
+            parent=None,
+            title="选择自定义强调色",
+        )
+        if chosen:
+            self.set_accent_color("custom", chosen, persist=True)
 
     def set_edge_snap(self, enabled: bool, *, persist: bool = True):
         """开启/关闭屏幕吸边"""
@@ -1083,6 +1159,15 @@ class FloatBall(QWidget):
             tray.set_traffic_enabled(norm != "off")
         if not _traffic_shows_popover(norm):
             self._hide_traffic_popover()
+            if norm == "off" and isinstance(getattr(self, "_traffic_popover", None), TrafficPopover):
+                pop = self._traffic_popover
+                self._traffic_popover = None
+                try:
+                    pop.close()
+                    pop.deleteLater()
+                except Exception:
+                    pass
+                self._last_traffic_snapshot = None
         cap = getattr(self, "_traffic_capsule", None)
         if cap is not None:
             cap.setCursor(Qt.PointingHandCursor if _traffic_shows_popover(norm) else Qt.ArrowCursor)
@@ -1198,7 +1283,7 @@ class FloatBall(QWidget):
             ):
                 pop = getattr(self, "_traffic_popover", None)
                 t_show = getattr(self, "_popover_show_timer", None)
-                if pop is not None and not pop.isVisible() and t_show is not None:
+                if (pop is None or not pop.isVisible()) and t_show is not None:
                     t_show.start()
         else:
             t_show = getattr(self, "_popover_show_timer", None)
@@ -1314,16 +1399,40 @@ class FloatBall(QWidget):
         if pop.pos() != target:
             pop.move(target)
 
-    def _show_traffic_popover(self):
+    def _ensure_traffic_popover(self) -> Optional[TrafficPopover]:
         pop = getattr(self, "_traffic_popover", None)
+        if pop is not None:
+            return pop
+        if not _traffic_shows_popover(self.get_traffic_display_mode()):
+            return None
+        pop = TrafficPopover(parent=None)
+        wb = getattr(getattr(self, "ui", None), "waterBall", None)
+        if wb is not None and hasattr(wb, "get_skin_id"):
+            pop.set_skin_id(wb.get_skin_id())
+        pop.hoveredChanged.connect(self._on_traffic_widget_hover)
+        pop.resetRequested.connect(self._on_traffic_reset_requested)
+        pop.proxyModeRequested.connect(self._on_popover_proxy_mode_requested)
+        pop.proxySwitchRequested.connect(self._on_popover_proxy_switch_requested)
+        pop.proxyDaemonRequested.connect(self._on_popover_proxy_daemon_requested)
+        pop.shortcutTriggered.connect(self._on_popover_shortcut_triggered)
+        self._traffic_popover = pop
+        self._sync_popover_proxy_controls()
+        summary = getattr(self, "_last_wifi_summary", "")
+        if summary:
+            pop.set_wifi_summary(summary)
+        return pop
+
+    def _show_traffic_popover(self):
         if (
-            pop is None
-            or not _traffic_shows_popover(self.get_traffic_display_mode())
+            not _traffic_shows_popover(self.get_traffic_display_mode())
             or not self.isVisible()
             or self._is_tucked
             or self.__is_dragging
             or self._is_menu_open()
         ):
+            return
+        pop = self._ensure_traffic_popover()
+        if pop is None:
             return
         snap = getattr(self, "_last_traffic_snapshot", None)
         if snap is not None:
@@ -1350,10 +1459,10 @@ class FloatBall(QWidget):
         self._on_menu_closed()
 
     def _toggle_traffic_popover(self):
-        pop = getattr(self, "_traffic_popover", None)
-        if pop is None or not _traffic_shows_popover(self.get_traffic_display_mode()):
+        if not _traffic_shows_popover(self.get_traffic_display_mode()):
             return
-        if pop.isVisible():
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is not None and pop.isVisible():
             self._hide_traffic_popover()
         else:
             self._show_traffic_popover()
@@ -1820,6 +1929,12 @@ class FloatBall(QWidget):
             cap.hide()
         self.ui.waterBall.pause_animation()
         super().hideEvent(event)
+        schedule_memory_reclaim(
+            500,
+            active_skin_ids=(self.get_skin_id(),),
+            clear_pixmap_cache=True,
+            trim_working_set=True,
+        )
 
     @Slot(str)
     def _on_twfid_update(self, twfid: str):
@@ -1869,6 +1984,7 @@ class FloatBall(QWidget):
                     if total > 0 else f"校园网 · 在线{user_part}"
                 )
             self._last_wifi_tip = tip
+            self._last_wifi_summary = summary
             self._sync_waterball_tooltip()
             pop = getattr(self, "_traffic_popover", None)
             if pop is not None:
@@ -2057,9 +2173,13 @@ class FloatBall(QWidget):
                 except Exception:
                     plugins.append((plg.get("name", "?"), "ERROR"))
 
-            # 外观与吸边区：当前皮肤 + 可用皮肤列表 + 吸边设置 + 实时流量显示模式
+            # 外观与吸边区：当前皮肤 + 主题配色 + 强调色 + 明暗模式 + 可用皮肤列表 + 吸边设置 + 实时流量显示模式
             appearance = (
                 self.get_skin_id(),
+                get_current_color_scheme_id(),
+                get_current_accent_mode(),
+                get_current_custom_accent(),
+                get_current_theme_mode(),
                 self._edge_snap_enabled,
                 self._edge_auto_hide,
                 self.get_traffic_display_mode(),
@@ -2123,6 +2243,69 @@ class FloatBall(QWidget):
                 )
             )
         menu.addMenu(skin_sub)
+
+        scheme_sub = MyRoundMenu("主题配色", parent=menu)
+        cur_scheme = get_current_color_scheme_id()
+        for sch in list_color_schemes():
+            prefix = "✓ " if sch.id == cur_scheme else "   "
+            scheme_sub.addAction(
+                Action(
+                    icon=make_color_dot_icon(sch.swatch_light, sch.swatch_dark),
+                    text=f"{prefix}{sch.name}",
+                    triggered=lambda _checked=False, sid=sch.id: self.set_color_scheme(sid, persist=True),
+                )
+            )
+        menu.addMenu(scheme_sub)
+
+        accent_sub = MyRoundMenu("强调色", parent=menu)
+        cur_accent_mode = get_current_accent_mode()
+        cur_custom_hex = get_current_custom_accent()
+        cur_sch_obj = get_color_scheme(cur_scheme)
+        sys_hex = get_system_accent_color(fallback=cur_sch_obj.fluent_color)
+        accent_entries = (
+            (
+                "scheme",
+                "跟随配色默认",
+                make_color_dot_icon(cur_sch_obj.swatch_light, cur_sch_obj.swatch_dark),
+                lambda _checked=False: self.set_accent_color("scheme", persist=True),
+            ),
+            (
+                "system",
+                "跟随系统强调色",
+                make_color_dot_icon(sys_hex),
+                lambda _checked=False: self.set_accent_color("system", persist=True),
+            ),
+            (
+                "custom",
+                f"自定义 ({cur_custom_hex.upper()})",
+                make_color_dot_icon(cur_custom_hex),
+                lambda _checked=False, ch=cur_custom_hex: self.set_accent_color("custom", ch, persist=True),
+            ),
+        )
+        for m_id, label, dot_ic, cb in accent_entries:
+            prefix = "✓ " if m_id == cur_accent_mode else "   "
+            accent_sub.addAction(Action(icon=dot_ic, text=f"{prefix}{label}", triggered=cb))
+        accent_sub.addSeparator()
+        accent_sub.addAction(
+            Action(
+                icon=FIF.PALETTE,
+                text="自定义取色…",
+                triggered=lambda _checked=False: self._pick_custom_accent_color(),
+            )
+        )
+        menu.addMenu(accent_sub)
+
+        mode_sub = MyRoundMenu("明暗模式", parent=menu)
+        cur_mode_val = get_current_theme_mode()
+        for m_id, m_label in THEME_MODE_OPTIONS:
+            prefix = "✓ " if m_id == cur_mode_val else "   "
+            mode_sub.addAction(
+                Action(
+                    text=f"{prefix}{m_label}",
+                    triggered=lambda _checked=False, mv=m_id: self.set_theme_mode(mv, persist=True),
+                )
+            )
+        menu.addMenu(mode_sub)
         menu.addSeparator()
 
         snap_prefix = "✓ " if self._edge_snap_enabled else "   "
@@ -2578,12 +2761,15 @@ class FloatBall(QWidget):
 
 
 class Update_timer(QTimer):
+    _OFF_CAMPUS_TIMEOUT_THRESHOLD = 2
+
     def __init__(self, wifi, parent=None):
         super().__init__(parent=parent)
         self.wifi = wifi
         self._thread = None  # 当前轮询线程引用（防重入）
         self._worker = None
         self._off_campus_ticks = 0
+        self._consecutive_probe_timeouts = 0
         try:
             main = config.CfgParse(os.path.join(os.getcwd(), "config", "main.toml"))
             interval = int(main.get("main", "timer_interval", 60000))
@@ -2592,6 +2778,46 @@ class Update_timer(QTimer):
         self.setInterval(max(interval, 10000))
         self.timeout.connect(self.update)
         self.start()
+
+    def _apply_probe_result(self, kind: str, *, manual: bool = False):
+        """将探测结果应用到宿主状态：明确校外立即切换，已校内遇瞬态超时则滞回防抖。"""
+        host = self.parent()
+        mode = host.get_network_mode() if hasattr(host, "get_network_mode") else NETWORK_MODE_AUTO
+        if mode != NETWORK_MODE_AUTO or not hasattr(host, "set_on_campus_detected"):
+            return
+
+        if kind == "campus":
+            self._consecutive_probe_timeouts = 0
+            self._off_campus_ticks = 0
+            host.set_on_campus_detected(True)
+            return
+
+        if kind == "off_campus_definite":
+            self._consecutive_probe_timeouts = 0
+            self._off_campus_ticks = 0
+            host.set_on_campus_detected(False)
+            return
+
+        if kind == "off_campus_timeout":
+            was_on_campus = getattr(host, "_on_campus", None) is True
+            if was_on_campus and not manual:
+                self._consecutive_probe_timeouts += 1
+                if self._consecutive_probe_timeouts < self._OFF_CAMPUS_TIMEOUT_THRESHOLD:
+                    logger.info(
+                        "校园网探测瞬态超时（%d/%d），暂保持校内状态等待下次复检",
+                        self._consecutive_probe_timeouts,
+                        self._OFF_CAMPUS_TIMEOUT_THRESHOLD,
+                    )
+                    return
+            self._consecutive_probe_timeouts = 0
+            self._off_campus_ticks = 0
+            host.set_on_campus_detected(False)
+            return
+
+        # 兼容旧返回值 "off_campus"
+        self._consecutive_probe_timeouts = 0
+        self._off_campus_ticks = 0
+        host.set_on_campus_detected(False)
 
     def update(self, manual: bool = False):
         """轮询入口：根据网络工作模式执行校园网轮询或校外静默退避。"""
@@ -2627,15 +2853,17 @@ class Update_timer(QTimer):
 
         def do_update():
             if mode == NETWORK_MODE_AUTO:
-                if not probe_campus_network(timeout=2.0):
-                    return ("off_campus", None)
-                state = self.wifi.getState(quiet=True)
-                if state.state == "未登录":
+                probe = probe_campus_network_detail(timeout=2.5)
+                if not probe.on_campus:
+                    kind = "off_campus_definite" if probe.definite else "off_campus_timeout"
+                    return (kind, None)
+                state = self.wifi.getState(quiet=True, prefetched_html=probe.userflux_body)
+                if state.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
                     self.wifi.login(logout_first=False)
                 return ("campus", state)
 
             state = self.wifi.getState()
-            if state.state == "未登录":
+            if state.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
                 self.wifi.login(logout_first=False)
             return ("campus", state)
 
@@ -2643,13 +2871,7 @@ class Update_timer(QTimer):
             if isinstance(res, Exception) or not isinstance(res, tuple):
                 return
             kind, _st = res
-            if mode == NETWORK_MODE_AUTO and hasattr(host, "set_on_campus_detected"):
-                if kind == "off_campus":
-                    self._off_campus_ticks = 0
-                    host.set_on_campus_detected(False)
-                else:
-                    self._off_campus_ticks = 0
-                    host.set_on_campus_detected(True)
+            self._apply_probe_result(kind, manual=manual)
 
         thread, worker = touda.run_bg(do_update, "状态轮询", on_done)
         self._thread = thread

@@ -134,11 +134,11 @@ class AssistantSettingsPage(QScrollArea):
         row_mail_ps.addWidget(self.cmbMailPagesize)
         ml.addLayout(row_mail_ps)
 
-        mail_tip = CaptionLabel(
+        self._mail_tip = CaptionLabel(
             "邮箱默认复用主程序当前校园网/WebVPN 账号（@stu.edu.cn）。", mail_card
         )
-        mail_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
-        ml.addWidget(mail_tip)
+        self._mail_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        ml.addWidget(self._mail_tip)
         lay.addWidget(mail_card)
 
         # ── 卡片 3：水电系统说明与快捷操作 ──
@@ -147,13 +147,13 @@ class AssistantSettingsPage(QScrollArea):
         pl.setContentsMargins(16, 14, 16, 14)
         pl.setSpacing(8)
         pl.addWidget(StrongBodyLabel("水电系统", power_card))
-        p_tip = CaptionLabel(
+        self._power_tip = CaptionLabel(
             "水电系统（http://power.stu.edu.cn/）仅在软件启动预热或打开水电面板时按需刷新，不做后台周期轮询与桌面弹窗提醒。",
             power_card,
         )
-        p_tip.setWordWrap(True)
-        p_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
-        pl.addWidget(p_tip)
+        self._power_tip.setWordWrap(True)
+        self._power_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        pl.addWidget(self._power_tip)
 
         p_btns = QHBoxLayout()
         btn_power_web = PushButton(FIF.GLOBE, "打开水电网页", power_card)
@@ -250,6 +250,11 @@ class AssistantSettingsPage(QScrollArea):
 
         self.plugin.apply_settings()
         show_toast("success", "已保存", "汕大助手设置已生效", parent=self.window(), logger=self.plugin.api.logger)
+
+    def refresh_theme(self):
+        _, _, sec_c, _ = _theme_colors()
+        for lbl in (self._mail_tip, self._power_tip, self.lblNotifyLog):
+            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
 
     def on_activated(self):
         self.load_from_config()

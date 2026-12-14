@@ -85,7 +85,8 @@ class PluginSDK:
                 PrimaryPushButton, PushButton,
                 ListWidget, FluentIcon as FIF,
             )
-            from ui.components.frameless_dialog import _position_dialog, _theme_colors
+            from ui.components.frameless_dialog import _position_dialog
+            from ui.theme import get_palette
 
             dlg = FramelessDialog()
             dlg.setWindowTitle(title)
@@ -93,7 +94,8 @@ class PluginSDK:
             dlg.setFixedSize(412, 432)
             _position_dialog(dlg, None)
 
-            bg, text, _sec, border = _theme_colors()
+            p = get_palette()
+            text = str(p["text"])
 
             lbl = QLabel(prompt, dlg._outer)
             lbl.setWordWrap(True)
@@ -103,7 +105,7 @@ class PluginSDK:
             list_widget = ListWidget(dlg._outer)
             list_widget.addItems(items)
             list_widget.setStyleSheet(
-                f"background: {bg}; color: {text}; border: 1px solid {border}; border-radius: 6px;"
+                f"background: {p['list_bg']}; color: {text}; border: 1px solid {p['list_border']}; border-radius: 6px;"
             )
             dlg.add_content(list_widget, 1)
 
@@ -128,10 +130,11 @@ class PluginSDK:
 # =========================================================================
 
 def _hover_bg_color() -> QColor:
-    """按主题返回悬停行背景色"""
+    """按当前主题与配色方案返回悬停行背景色"""
     try:
-        from qfluentwidgets import isDarkTheme
-        return QColor('#3a3a3a' if isDarkTheme() else '#e3f0ff')
+        from ui.theme import get_palette
+
+        return QColor(str(get_palette()["hover_bg"]))
     except Exception:
         return QColor('#e3f0ff')
 
@@ -223,7 +226,8 @@ class RowHoverTracker(QObject):
     def _paint_row(self, row: int, hover: bool):
         if row is None or row < 0:
             return
-        brush = QBrush(self.hover_color) if hover else QBrush()
+        color = self.hover_color if self._custom_color else _hover_bg_color()
+        brush = QBrush(color) if hover else QBrush()
         for item in self._row_items(row):
             item.setBackground(brush)
 
@@ -284,6 +288,7 @@ class RowHoverStyler(QObject):
                  radius: int = 6):
         super().__init__(row)
         self._row = row
+        self._custom_color = hover_color is not None
         self._color = hover_color or _hover_bg_color()
         self._radius = radius
         self._depth = 0
@@ -303,7 +308,7 @@ class RowHoverStyler(QObject):
         return False
 
     def _apply(self, hover: bool):
-        rgba = self._color.name()
+        rgba = (self._color if self._custom_color else _hover_bg_color()).name()
         if hover:
             self._row.setStyleSheet(
                 f'background: {rgba}; border-radius: {self._radius}px;')
@@ -348,16 +353,16 @@ class _NotifyPopup(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFixedWidth(self._W)
 
-        # ── 主题色（与主程序弹窗一致） ──
-        from ui.components.frameless_dialog import _theme_colors
-        bg, text, sec, border = _theme_colors()
-        try:
-            from qfluentwidgets import isDarkTheme
-            dark = isDarkTheme()
-        except Exception:
-            dark = False
-        hint_color = '#6a9fff' if dark else '#0078D4'
-        close_hover = '#3a3a3a' if dark else '#e0e0e0'
+        # ── 主题色（与主程序主题配色方案完全一致） ──
+        from ui.theme import get_palette
+
+        p = get_palette()
+        bg = str(p["dialog_bg"])
+        text = str(p["text"])
+        sec = str(p["subtext"])
+        border = str(p["dialog_border"])
+        hint_color = str(p["accent"])
+        close_hover = str(p["close_hover"])
 
         # ── 圆角背景卡片 ──
         card = QWidget(self)
@@ -972,6 +977,10 @@ class RichHtmlBrowser(QTextBrowser):
         self._res = {}
         self._res_urls = {}
         self._remote_pending.clear()
+        try:
+            self.document().clear()
+        except Exception:
+            pass
         self.setHtml(f'<div style="color:#8a8a8a;">{_html.escape(msg or "")}</div>')
 
     def show_content(
@@ -986,6 +995,10 @@ class RichHtmlBrowser(QTextBrowser):
         self._res = {}
         self._res_urls = {}
         self._remote_pending.clear()
+        try:
+            self.document().clear()
+        except Exception:
+            pass
         eff_base = self._base_url if base_url is None else base_url
 
         img_datas = []
@@ -1145,8 +1158,19 @@ class RichHtmlBrowser(QTextBrowser):
             except RuntimeError:
                 pass
 
-    def closeEvent(self, event):
+    def release_resources(self):
+        """释放挂起任务、原始图片字节字典及 QTextDocument 内部图像缓存"""
         self.cancel_pending()
+        self._res.clear()
+        self._res_urls.clear()
+        self._remote_bad.clear()
+        try:
+            self.document().clear()
+        except RuntimeError:
+            pass
+
+    def closeEvent(self, event):
+        self.release_resources()
         super().closeEvent(event)
 
     def _schedule_relayout(self):

@@ -57,11 +57,9 @@ def init_config():
 
 def _parse_theme(theme_value: str):
     """将主题字符串(auto/light/dark)转为 Theme 枚举"""
-    from qfluentwidgets import Theme
-    v = str(theme_value or "auto").lower()
-    if v == "auto":
-        return Theme.AUTO
-    return Theme.LIGHT if v == "light" else Theme.DARK
+    from ui.theme import parse_theme_mode
+
+    return parse_theme_mode(theme_value)
 
 
 def _is_admin() -> bool:
@@ -200,23 +198,40 @@ if __name__ == "__main__":
     from src import win_float_ball
     from src.plugin_manager import Manager
     from src.tray import Tray
-    from qfluentwidgets import setTheme
+    from ui.theme import (
+        DEFAULT_ACCENT_MODE,
+        DEFAULT_COLOR_SCHEME,
+        DEFAULT_CUSTOM_ACCENT,
+        apply_app_theme,
+        get_current_accent_mode,
+        get_current_custom_accent,
+    )
 
     app = QApplication()
     app.setQuitOnLastWindowClosed(False)
-    # 根据配置设置主题（自动/浅色/深色）
+    # 根据配置一次性应用主题模式（自动/浅色/深色）、主题配色方案与强调色覆盖
     try:
         cfg = CfgParse(MAIN_CFG)
         theme_value = cfg.get("ui", "theme", "auto")
-        t = _parse_theme(theme_value)
-        setTheme(t)
-        logger.info(f"应用主题设置: {theme_value}")
+        color_scheme = cfg.get("ui", "color_scheme", DEFAULT_COLOR_SCHEME)
+        accent_mode = cfg.get("ui", "accent_mode", DEFAULT_ACCENT_MODE)
+        custom_accent = cfg.get("ui", "custom_accent", DEFAULT_CUSTOM_ACCENT)
+        applied_mode, applied_scheme = apply_app_theme(
+            theme_value,
+            color_scheme,
+            accent_mode=accent_mode,
+            custom_accent=custom_accent,
+        )
+        logger.info(
+            f"应用主题设置: mode={applied_mode}, scheme={applied_scheme}, "
+            f"accent_mode={get_current_accent_mode()}, custom_accent={get_current_custom_accent()}"
+        )
     except Exception:
         pass
     win = win_float_ball.FloatBall(app.primaryScreen().size(), app, VERSION)
     win.setWindowIcon(QIcon("res/ico/favicon.ico"))
-    # 限制 QPixmapCache 大小（默认 10MB → 5MB），减少 bitmap 缓存占用
-    QPixmapCache.setCacheLimit(5120)
+    # 限制 QPixmapCache 大小（默认 10MB → 2MB），减少常驻 bitmap 缓存占用
+    QPixmapCache.setCacheLimit(2048)
 
     win.tray = Tray(win, VERSION)
     win.pm = Manager(
@@ -244,7 +259,11 @@ if __name__ == "__main__":
     win.wifi.flux_update.connect(win.on_flux_update)
 
     # 后台执行校园网登录和 WebVPN 登录，不阻塞 UI（根据网络模式决定是否跳过校园网登录）
-    from src.network_mode import NETWORK_MODE_AUTO, NETWORK_MODE_PROXY_ONLY, probe_campus_network
+    from src.network_mode import (
+        NETWORK_MODE_AUTO,
+        NETWORK_MODE_PROXY_ONLY,
+        probe_campus_network_detail,
+    )
 
     net_mode = win.get_network_mode()
     if net_mode == NETWORK_MODE_PROXY_ONLY:
@@ -253,10 +272,16 @@ if __name__ == "__main__":
         win.pm.notify_network_env_changed(win.get_network_env())
     elif net_mode == NETWORK_MODE_AUTO:
         def _auto_startup_login():
-            if probe_campus_network(timeout=2.0):
-                if win.wifi.name and win.wifi.password:
+            probe = probe_campus_network_detail(timeout=2.5)
+            if probe.on_campus:
+                st = win.wifi.getState(quiet=True, prefetched_html=probe.userflux_body)
+                if (
+                    st.state == "未登录"
+                    and getattr(win.wifi, "last_state_ok", True)
+                    and win.wifi.name
+                    and win.wifi.password
+                ):
                     return ("campus", win.wifi.login(logout_first=False))
-                win.wifi.getState(quiet=True)
                 return ("campus", True)
             return ("off_campus", False)
 
@@ -335,6 +360,22 @@ if __name__ == "__main__":
             QTimer.singleShot(0, lambda: win.tray.open_settings("guideInterface"))
     except Exception:
         logger.exception("检查首次引导状态异常")
+
+    # 启动 15 秒后执行一次轻量级内存回收，释放启动预热期的瞬时页
+    try:
+        from PySide6.QtCore import QTimer
+        from src.memory_utils import reclaim_memory
+
+        QTimer.singleShot(
+            15000,
+            lambda: reclaim_memory(
+                active_skin_ids=(win.get_skin_id(),),
+                clear_pixmap_cache=False,
+                trim_working_set=True,
+            ),
+        )
+    except Exception:
+        pass
 
     try:
         app.exec()

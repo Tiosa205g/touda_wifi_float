@@ -27,6 +27,7 @@ from .base import (
 
 # 180x180 动图全帧内容并集裁剪区域（union bbox: 49,26 -> 137,170）
 _SPRITE_CROP = QRectF(45.0, 22.0, 96.0, 152.0)
+_SPRITE_CROP_INT = QRect(45, 22, 96, 152)
 
 
 def _resolve_gif_path() -> Optional[Path]:
@@ -43,7 +44,6 @@ def _resolve_gif_path() -> Optional[Path]:
 class _FrameEntry:
     __slots__ = (
         "image",
-        "belly_mask",
         "belly_rect",
         "belly_aligned",
         "cropped_mask",
@@ -55,30 +55,24 @@ class _FrameEntry:
     def __init__(
         self,
         image: QImage,
-        belly_mask: QImage,
+        cropped_mask: QImage,
+        belly_aligned: QRect,
         belly_rect: QRectF,
         belly_cx: float,
         belly_cy: float,
         delay_sec: float,
     ):
         self.image = image
-        self.belly_mask = belly_mask
+        self.cropped_mask = cropped_mask
+        self.belly_aligned = belly_aligned
         self.belly_rect = belly_rect
-        aligned = belly_rect.toAlignedRect().intersected(image.rect())
-        if aligned.isEmpty():
-            aligned = QRect(0, 0, min(16, image.width()), min(16, image.height()))
-        self.belly_aligned = aligned
-        self.cropped_mask = belly_mask.copy(aligned)
         self.belly_cx = belly_cx
         self.belly_cy = belly_cy
         self.delay_sec = delay_sec
 
 
-def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, float, float]:
-    """提取下腹浅米色圆肚区域的透明遮罩（直接扫描 ARGB32 字节缓冲，消除逐像素 Qt 封装开销）"""
-    mask = QImage(img.size(), QImage.Format_ARGB32)
-    mask.fill(Qt.transparent)
-
+def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRect, QRectF, float, float]:
+    """提取下腹浅米色圆肚区域的紧致透明遮罩（仅按扫描 ROI 分配临时缓冲并紧致裁剪，消除全图遮罩内存占用）"""
     w, h = img.width(), img.height()
     if frame_idx == 0:
         # 第0帧侧身认真倾听：腹区偏左且带暖色调，收窄扫描范围防止溢出到黄色侧腰
@@ -90,6 +84,11 @@ def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, floa
         y0, y1 = int(h * 0.38), int(h * 0.78)
         max_sat, min_val = 130, 115
 
+    roi_w = max(1, x1 - x0)
+    roi_h = max(1, y1 - y0)
+    roi_mask = QImage(roi_w, roi_h, QImage.Format_ARGB32)
+    roi_mask.fill(Qt.transparent)
+
     sum_x = 0.0
     sum_y = 0.0
     count = 0
@@ -97,13 +96,13 @@ def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, floa
     max_bx, max_by = 0, 0
 
     src_stride = img.bytesPerLine()
-    dst_stride = mask.bytesPerLine()
+    dst_stride = roi_mask.bytesPerLine()
     src_mv = memoryview(img.constBits())
-    dst_mv = memoryview(mask.bits())
+    dst_mv = memoryview(roi_mask.bits())
 
     for y in range(y0, y1):
         row_src = y * src_stride
-        row_dst = y * dst_stride
+        row_dst = (y - y0) * dst_stride
         for x in range(x0, x1):
             off = row_src + (x << 2)
             a = src_mv[off + 3]
@@ -121,7 +120,7 @@ def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, floa
             if b < min_c:
                 min_c = b
             if (max_c - min_c) * 255 <= max_sat * max_c:
-                doff = row_dst + (x << 2)
+                doff = row_dst + ((x - x0) << 2)
                 dst_mv[doff] = 255
                 dst_mv[doff + 1] = 255
                 dst_mv[doff + 2] = 255
@@ -140,7 +139,12 @@ def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, floa
 
     if count == 0:
         fallback = QRectF(w * 0.34, h * 0.42, w * 0.28, h * 0.28)
-        return mask, fallback, fallback.center().x(), fallback.center().y()
+        aligned = fallback.toAlignedRect().intersected(img.rect())
+        if aligned.isEmpty():
+            aligned = QRect(0, 0, min(16, w), min(16, h))
+        empty_mask = QImage(aligned.size(), QImage.Format_ARGB32)
+        empty_mask.fill(Qt.transparent)
+        return empty_mask, aligned, fallback, fallback.center().x(), fallback.center().y()
 
     cx = sum_x / count
     cy = sum_y / count
@@ -150,7 +154,25 @@ def _build_belly_mask(img: QImage, frame_idx: int) -> tuple[QImage, QRectF, floa
         max(12.0, float(max_bx - min_bx + 1)),
         max(12.0, float(max_by - min_by + 1)),
     )
-    return mask, rect, cx, cy
+    aligned = rect.toAlignedRect().intersected(img.rect())
+    if aligned.isEmpty():
+        aligned = QRect(0, 0, min(16, w), min(16, h))
+    # 将局部 ROI 遮罩精确复制到 aligned 坐标尺寸
+    cropped = QImage(aligned.size(), QImage.Format_ARGB32)
+    cropped.fill(Qt.transparent)
+    src_in_roi = QRect(
+        max(0, aligned.left() - x0),
+        max(0, aligned.top() - y0),
+        min(roi_w, aligned.right() - x0 + 1) - max(0, aligned.left() - x0),
+        min(roi_h, aligned.bottom() - y0 + 1) - max(0, aligned.top() - y0),
+    )
+    if not src_in_roi.isEmpty():
+        dst_x = max(0, x0 - aligned.left())
+        dst_y = max(0, y0 - aligned.top())
+        p = QPainter(cropped)
+        p.drawImage(dst_x, dst_y, roi_mask, src_in_roi.x(), src_in_roi.y(), src_in_roi.width(), src_in_roi.height())
+        p.end()
+    return cropped, aligned, rect, cx, cy
 
 
 class NaiwaSkin(BaseFloatSkin):
@@ -169,7 +191,14 @@ class NaiwaSkin(BaseFloatSkin):
         self._hover_active = False
         self._hover_start_time = 0.0
         self._scratch_wave: Optional[QImage] = None
-        self._scratch_comp: Optional[QImage] = None
+
+    def release_resources(self):
+        """切换离开奶蛙皮肤时释放已解码的 GIF 帧与离屏波浪缓冲"""
+        self._frames.clear()
+        self._total_duration = 0.0
+        self._loaded = False
+        self._hover_active = False
+        self._scratch_wave = None
 
     def _ensure_loaded(self):
         if self._loaded:
@@ -191,9 +220,11 @@ class NaiwaSkin(BaseFloatSkin):
             if img.isNull():
                 break
             argb = img.convertToFormat(QImage.Format_ARGB32)
-            mask, rect, cx, cy = _build_belly_mask(argb, idx)
+            cropped_mask, aligned, rect, cx, cy = _build_belly_mask(argb, idx)
+            # 裁剪至有效内容区 (96x152)，剔除四周透明留白以降低 ~55% 像素内存占用
+            cropped_img = argb.copy(_SPRITE_CROP_INT)
             delay_sec = max(0.04, (delay_ms if delay_ms > 0 else 90) / 1000.0)
-            self._frames.append(_FrameEntry(argb, mask, rect, cx, cy, delay_sec))
+            self._frames.append(_FrameEntry(cropped_img, cropped_mask, aligned, rect, cx, cy, delay_sec))
             total += delay_sec
         self._total_duration = total
 
@@ -306,7 +337,7 @@ class NaiwaSkin(BaseFloatSkin):
         painter.save()
         if base_opacity < 1.0:
             painter.setOpacity(base_opacity)
-        painter.drawImage(dst, src, _SPRITE_CROP)
+        painter.drawImage(dst, src)
 
         sx = target_w / _SPRITE_CROP.width()
         sy = target_h / _SPRITE_CROP.height()

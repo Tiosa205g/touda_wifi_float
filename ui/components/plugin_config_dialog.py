@@ -37,6 +37,9 @@ class PluginConfigDialog(FramelessDialog):
         self._cfg_path = cfg_path
         self._on_saved = on_saved
         self._fields = []  # [(section, option, kind, widget)]
+        self._section_headers: list[StrongBodyLabel] = []
+        self._field_labels: list[QLabel] = []
+        self._caption_labels: list[CaptionLabel] = []
         self._updating = False
 
         self.setWindowTitle(f'{plugin_name} - 参数配置')
@@ -76,6 +79,7 @@ class PluginConfigDialog(FramelessDialog):
         if not has_fields:
             empty = CaptionLabel('该插件配置为空，无可编辑参数', self._outer)
             empty.setStyleSheet(f"color: {sec}; background: transparent;")
+            self._caption_labels.append(empty)
             self.add_content(empty, 0)
 
         hint = CaptionLabel(
@@ -83,6 +87,7 @@ class PluginConfigDialog(FramelessDialog):
             self._outer,
         )
         hint.setStyleSheet(f"color: {sec}; background: transparent;")
+        self._caption_labels.append(hint)
         self.add_content(hint, 0)
 
         # ── 按钮行 ──
@@ -112,6 +117,7 @@ class PluginConfigDialog(FramelessDialog):
                 f"color: {text}; font-weight: bold; font-size: 13px;"
                 f" background: transparent;"
             )
+            self._section_headers.append(header)
             vbox.addWidget(header)
             for option in list(table.keys()):
                 value = table[option]
@@ -125,12 +131,24 @@ class PluginConfigDialog(FramelessDialog):
                 label = QLabel(str(option))
                 label.setFixedWidth(160)
                 label.setStyleSheet(f"color: {text}; background: transparent;")
+                self._field_labels.append(label)
                 hl.addWidget(label)
                 hl.addWidget(editor, 1)
                 vbox.addWidget(row)
                 self._fields.append((section, option, kind, editor))
                 has_fields = has_fields or kind != 'other'
         return has_fields
+
+    def _on_theme_changed(self):
+        _, text, sec, _ = _theme_colors()
+        for h in self._section_headers:
+            h.setStyleSheet(
+                f"color: {text}; font-weight: bold; font-size: 13px; background: transparent;"
+            )
+        for lbl in self._field_labels:
+            lbl.setStyleSheet(f"color: {text}; background: transparent;")
+        for cap in self._caption_labels:
+            cap.setStyleSheet(f"color: {sec}; background: transparent;")
 
     @staticmethod
     def _kind_of(value) -> str:

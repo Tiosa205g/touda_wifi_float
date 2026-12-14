@@ -41,14 +41,31 @@ from qfluentwidgets import (
 
 from src.config import CfgParse
 from src.logging_config import is_source, logger
+from ui.components.frameless_dialog import pick_accent_color
 from ui.components.settings_cards import (
+    AccentSwatchDot,
     FormFieldRow,
     PageHeader,
     StatusPill,
+    ThemedCardWidget,
     theme_palette,
 )
 from ui.components.waterball import WaterBall
 from ui.skins import list_skins
+from ui.theme import (
+    ACCENT_MODE_OPTIONS,
+    DEFAULT_ACCENT_MODE,
+    DEFAULT_COLOR_SCHEME,
+    DEFAULT_CUSTOM_ACCENT,
+    apply_app_theme,
+    get_current_accent_mode,
+    get_current_custom_accent,
+    list_color_schemes,
+    normalize_accent_mode,
+    normalize_color_scheme,
+    normalize_hex_color,
+    resolve_effective_accent,
+)
 
 
 def _b64_decode(s: str) -> str:
@@ -383,7 +400,7 @@ class GuideInterface(ScrollArea):
         self.vLayout.addWidget(self.pageHeader)
 
         # ── 欢迎与配置完成度卡片 ──
-        self.heroCard = CardWidget(self.scrollWidget)
+        self.heroCard = ThemedCardWidget(self.scrollWidget)
         hl = QHBoxLayout(self.heroCard)
         hl.setContentsMargins(16, 10, 16, 10)
         hl.setSpacing(14)
@@ -445,7 +462,7 @@ class GuideInterface(ScrollArea):
         self.vLayout.addWidget(stepBar)
 
         # ── 步骤内容卡片 ──
-        self.wizardCard = CardWidget(self.scrollWidget)
+        self.wizardCard = ThemedCardWidget(self.scrollWidget)
         wl = QVBoxLayout(self.wizardCard)
         wl.setContentsMargins(18, 12, 18, 12)
         wl.setSpacing(8)
@@ -918,6 +935,37 @@ class GuideInterface(ScrollArea):
         self.cmbGuideTheme.currentIndexChanged.connect(self._on_guide_theme_changed)
         dispLay.addWidget(FormFieldRow("界面主题", self.cmbGuideTheme, 110, parent=secDisplay))
 
+        self.cmbGuideColorScheme = ComboBox(secDisplay)
+        for sch in list_color_schemes():
+            self.cmbGuideColorScheme.addItem(f"{sch.name} · {sch.description[:12]}", userData=sch.id)
+        try:
+            self.cmbGuideColorScheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbGuideColorScheme.currentIndexChanged.connect(self._on_guide_color_scheme_changed)
+        dispLay.addWidget(FormFieldRow("主题配色", self.cmbGuideColorScheme, 110, parent=secDisplay))
+
+        accentWrap = QWidget(secDisplay)
+        accentWrap.setStyleSheet("background: transparent;")
+        accentLay = QHBoxLayout(accentWrap)
+        accentLay.setContentsMargins(0, 0, 0, 0)
+        accentLay.setSpacing(8)
+        self.cmbGuideAccentMode = ComboBox(accentWrap)
+        for m_id, m_label in ACCENT_MODE_OPTIONS:
+            self.cmbGuideAccentMode.addItem(m_label, userData=m_id)
+        try:
+            self.cmbGuideAccentMode.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbGuideAccentMode.currentIndexChanged.connect(self._on_guide_accent_mode_changed)
+        self._guideAccentDot = AccentSwatchDot(size=20, parent=accentWrap)
+        self.btnGuidePickAccent = PushButton(FIF.PALETTE, "选色", accentWrap)
+        self.btnGuidePickAccent.clicked.connect(self._on_guide_pick_accent)
+        accentLay.addWidget(self.cmbGuideAccentMode, 1)
+        accentLay.addWidget(self._guideAccentDot, 0, Qt.AlignVCenter)
+        accentLay.addWidget(self.btnGuidePickAccent, 0, Qt.AlignVCenter)
+        dispLay.addWidget(FormFieldRow("强调色", accentWrap, 110, parent=secDisplay))
+
         dockSwitches = QGridLayout()
         dockSwitches.setContentsMargins(0, 2, 0, 0)
         dockSwitches.setHorizontalSpacing(24)
@@ -1095,7 +1143,7 @@ class GuideInterface(ScrollArea):
         ]
         self._tipCards: list[CardWidget] = []
         for idx, (icon, t, d) in enumerate(tips):
-            card = CardWidget(page)
+            card = ThemedCardWidget(page)
             cl = QHBoxLayout(card)
             cl.setContentsMargins(14, 12, 14, 12)
             cl.setSpacing(10)
@@ -1242,6 +1290,31 @@ class GuideInterface(ScrollArea):
             self.cmbGuideTheme.setCurrentIndex({"auto": 0, "light": 1, "dark": 2}.get(theme_val, 0))
             self.cmbGuideTheme.blockSignals(False)
 
+            scheme_val = normalize_color_scheme(
+                main_cfg.get("ui", "color_scheme", DEFAULT_COLOR_SCHEME)
+            )
+            self.cmbGuideColorScheme.blockSignals(True)
+            sch_idx = self.cmbGuideColorScheme.findData(scheme_val)
+            self.cmbGuideColorScheme.setCurrentIndex(sch_idx if sch_idx >= 0 else 0)
+            self.cmbGuideColorScheme.blockSignals(False)
+
+            accent_mode = normalize_accent_mode(
+                main_cfg.get("ui", "accent_mode", DEFAULT_ACCENT_MODE)
+            )
+            custom_accent = normalize_hex_color(
+                main_cfg.get("ui", "custom_accent", DEFAULT_CUSTOM_ACCENT)
+            )
+            self.cmbGuideAccentMode.blockSignals(True)
+            acc_idx = self.cmbGuideAccentMode.findData(accent_mode)
+            self.cmbGuideAccentMode.setCurrentIndex(acc_idx if acc_idx >= 0 else 0)
+            self.cmbGuideAccentMode.blockSignals(False)
+            eff_acc = resolve_effective_accent(
+                scheme_id=scheme_val,
+                accent_mode=accent_mode,
+                custom_accent=custom_accent,
+            )
+            self._guideAccentDot.set_colors(eff_acc["swatch_light"], eff_acc["swatch_dark"])
+
             tr_mode = str(main_cfg.get("ui", "traffic_display", "always") or "always").strip().lower()
             self.cmbGuideTraffic.blockSignals(True)
             tr_idx = self.cmbGuideTraffic.findData(tr_mode)
@@ -1275,9 +1348,12 @@ class GuideInterface(ScrollArea):
             self.swGuideSilent.setChecked(silent_on)
             self.swGuideAdmin.setChecked(admin_on)
             self.swGuideAutoUpdate.setChecked(auto_update_on)
-            sw = self.window()
-            if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "_is_auto_start_enabled"):
-                self.swGuideAutoStart.setChecked(sw.generalInterface._is_auto_start_enabled())
+            try:
+                from ui.windows.settings_window import is_auto_start_enabled
+
+                self.swGuideAutoStart.setChecked(is_auto_start_enabled())
+            except Exception:
+                pass
             self.swGuideSnap.blockSignals(False)
             self.swGuideAutoHide.blockSignals(False)
             self.swGuideSilent.blockSignals(False)
@@ -1355,6 +1431,15 @@ class GuideInterface(ScrollArea):
         )
         for sec_box in self._prefSections:
             sec_box.setStyleSheet(pref_qss)
+        if getattr(self, "_guideAccentDot", None) is not None:
+            eff_acc = resolve_effective_accent()
+            self._guideAccentDot.set_colors(eff_acc["swatch_light"], eff_acc["swatch_dark"])
+        if getattr(self, "cmbGuideAccentMode", None) is not None:
+            self.cmbGuideAccentMode.blockSignals(True)
+            acc_idx = self.cmbGuideAccentMode.findData(get_current_accent_mode())
+            if acc_idx >= 0:
+                self.cmbGuideAccentMode.setCurrentIndex(acc_idx)
+            self.cmbGuideAccentMode.blockSignals(False)
         for exts in self._step_extensions.values():
             for ext in exts:
                 sec = ext.get("section")
@@ -1539,11 +1624,61 @@ class GuideInterface(ScrollArea):
         if self._syncing:
             return
         val = "auto" if idx == 0 else ("light" if idx == 1 else "dark")
-        si = getattr(self.window(), "skinInterface", None)
+        sw = self.window()
+        loaded = getattr(sw, "_page_instances", None)
+        si = loaded.get("skinInterface") if isinstance(loaded, dict) else None
         if si is not None and hasattr(si, "cmbTheme"):
             si.cmbTheme.setCurrentIndex(idx)
             return
-        self._main_cfg().write("ui", "theme", val)
+        apply_app_theme(theme_mode=val, cfg=self._main_cfg(), save=True)
+        self.configChanged.emit()
+
+    def _on_guide_color_scheme_changed(self, *_):
+        if self._syncing:
+            return
+        scheme_id = self.cmbGuideColorScheme.currentData()
+        if not scheme_id:
+            return
+        apply_app_theme(color_scheme=str(scheme_id), cfg=self._main_cfg(), save=True)
+        self.configChanged.emit()
+
+    def _on_guide_accent_mode_changed(self, *_):
+        if self._syncing:
+            return
+        mode = self.cmbGuideAccentMode.currentData()
+        if not mode:
+            return
+        apply_app_theme(
+            accent_mode=str(mode),
+            custom_accent=get_current_custom_accent(),
+            cfg=self._main_cfg(),
+            save=True,
+        )
+        eff_acc = resolve_effective_accent()
+        self._guideAccentDot.set_colors(eff_acc["swatch_light"], eff_acc["swatch_dark"])
+        self.configChanged.emit()
+
+    def _on_guide_pick_accent(self):
+        chosen = pick_accent_color(
+            get_current_custom_accent(),
+            parent=self.window(),
+            title="选择自定义强调色",
+        )
+        if not chosen:
+            return
+        apply_app_theme(
+            accent_mode="custom",
+            custom_accent=chosen,
+            cfg=self._main_cfg(),
+            save=True,
+        )
+        self.cmbGuideAccentMode.blockSignals(True)
+        idx = self.cmbGuideAccentMode.findData("custom")
+        if idx >= 0:
+            self.cmbGuideAccentMode.setCurrentIndex(idx)
+        self.cmbGuideAccentMode.blockSignals(False)
+        eff_acc = resolve_effective_accent()
+        self._guideAccentDot.set_colors(eff_acc["swatch_light"], eff_acc["swatch_dark"])
         self.configChanged.emit()
 
     def _on_guide_traffic_mode_changed(self, *_):
@@ -1603,14 +1738,19 @@ class GuideInterface(ScrollArea):
     def _on_guide_autostart_changed(self, checked: bool):
         if self._syncing:
             return
-        sw = self.window()
-        if hasattr(sw, "generalInterface") and hasattr(sw.generalInterface, "switchAutoStart"):
-            sw.generalInterface.switchAutoStart.setChecked(checked)
+        try:
+            from ui.windows.settings_window import is_auto_start_enabled, set_auto_start_enabled
+
+            set_auto_start_enabled(checked)
             self.configChanged.emit()
-            if hasattr(sw.generalInterface, "_is_auto_start_enabled"):
-                self.swGuideAutoStart.blockSignals(True)
-                self.swGuideAutoStart.setChecked(sw.generalInterface._is_auto_start_enabled())
-                self.swGuideAutoStart.blockSignals(False)
+            self.swGuideAutoStart.blockSignals(True)
+            self.swGuideAutoStart.setChecked(is_auto_start_enabled())
+            self.swGuideAutoStart.blockSignals(False)
+        except Exception as e:
+            InfoBar.error(title="操作失败", content=str(e), duration=2000, parent=self)
+            self.swGuideAutoStart.blockSignals(True)
+            self.swGuideAutoStart.setChecked(not checked)
+            self.swGuideAutoStart.blockSignals(False)
 
     def _on_guide_admin_changed(self, checked: bool):
         if self._syncing:

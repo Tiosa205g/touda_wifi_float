@@ -1152,9 +1152,9 @@ class PowerPageWidget(QWidget):
         total_amt = sum(_safe_float(r.get("pay_amount")) for r in filtered)
         self.lblHistCount.setText(f"共 {len(filtered)} 条 · 合计 ¥{total_amt:.2f}")
 
-        dark = isDarkTheme()
-        unpaid_color = QColor("#f87171") if dark else QColor("#dc2626")
-        paid_color = QColor("#34d399") if dark else QColor("#059669")
+        p = theme_palette()
+        unpaid_color = QColor(str(p["error_fg"]))
+        paid_color = QColor(str(p["success_fg"]))
 
         self.tableHistory.setRowCount(len(filtered))
         for r_idx, rec in enumerate(filtered):
@@ -1177,6 +1177,23 @@ class PowerPageWidget(QWidget):
                     elif txt == "已缴费":
                         item.setForeground(QBrush(paid_color))
                 self.tableHistory.setItem(r_idx, c_idx, item)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        sec_c = str(p["subtext"])
+        for lbl in (
+            getattr(self, "lblAccount", None),
+            getattr(self, "lblHistCount", None),
+            getattr(self, "lblCheckSub", None),
+            getattr(self, "lblUnpaidSub", None),
+            getattr(self, "lblLatestSub", None),
+        ):
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        if getattr(self, "pillStatus", None) is not None:
+            self.pillStatus.refresh_theme()
+        if getattr(self, "_data", None) is not None:
+            self._render_history_table()
 
     def dispose(self):
         self._disposed = True

@@ -396,67 +396,45 @@ def _is_dark() -> bool:
 
 def _get_theme_colors():
     """返回 (bg, text, sec, border)"""
-    dark = _is_dark()
-    if dark:
-        return '#1e1e1e', '#e0e0e0', '#888888', '#3b3b3b'
-    return '#f5f9ff', '#1f1f1f', '#666666', '#cce4f7'
+    from ui.theme import get_dialog_colors
+
+    return get_dialog_colors()
 
 
 def _bg_card() -> str:
-    return '#2a2a2a' if _is_dark() else '#ffffff'
+    from ui.theme import get_palette
+
+    return str(get_palette()['dialog_bg'])
 
 
 def _border_color() -> str:
-    return '#3b3b3b' if _is_dark() else '#cce4f7'
+    from ui.theme import get_palette
+
+    return str(get_palette()['dialog_border'])
 
 
 def _text_primary() -> str:
-    return '#e0e0e0' if _is_dark() else '#1f1f1f'
+    from ui.theme import get_palette
+
+    return str(get_palette()['text'])
 
 
 def _text_secondary() -> str:
-    return '#888888' if _is_dark() else '#666666'
+    from ui.theme import get_palette
+
+    return str(get_palette()['subtext'])
 
 
 def _accent_color() -> str:
-    return '#2B88D8' if _is_dark() else '#0078D4'
+    from ui.theme import get_palette
+
+    return str(get_palette()['accent'])
 
 
 def _table_style() -> str:
-    if _is_dark():
-        return f"""
-            QTableWidget {{
-                background: #252525; color: {_text_primary()};
-                border: 1px solid {_border_color()}; border-radius: 6px;
-                gridline-color: #333;
-            }}
-            QTableWidget::item:selected {{ background: {_accent_color()}; color: white; }}
-            QTableWidget::item:hover {{
-                background: #3a3a3a; color: {_text_primary()};
-            }}
-            QTableWidget::indicator {{ width: 0; height: 0; }}
-            QHeaderView::section {{
-                background: #1e1e1e; color: #90CAF9; border: none;
-                padding: 6px; font-weight: bold;
-            }}
-        """
-    else:
-        return f"""
-            QTableWidget {{
-                background: #ffffff; color: {_text_primary()};
-                border: 1px solid {_border_color()}; border-radius: 6px;
-                gridline-color: #e8f0fe;
-            }}
-            QTableWidget::item:selected {{ background: {_accent_color()}; color: white; }}
-            QTableWidget::item:hover {{
-                background: #e3f0ff; color: {_text_primary()};
-            }}
-            QTableWidget::indicator {{ width: 0; height: 0; }}
-            QHeaderView::section {{
-                background: #f0f6ff; color: #0078D4; border: none;
-                padding: 6px; font-weight: bold;
-            }}
-        """
+    from ui.theme import build_table_stylesheet
+
+    return build_table_stylesheet(hide_indicator=True)
 
 
 def _card_style() -> str:
@@ -513,19 +491,34 @@ class _FramelessDialog(QDialog):
 
         # ── 主题 ──
         self._refresh_theme()
+        from ui.theme import connect_theme_watcher
+
+        connect_theme_watcher(self, "_refresh_theme")
 
     def _build_title_bar(self, title):
-        bg, text, sec, border = _get_theme_colors()
-        dark = _is_dark()
+        from ui.theme import get_palette
+
+        p = get_palette()
+        text, sec = str(p["text"]), str(p["subtext"])
 
         bar = QWidget(self._outer)
         bar.setObjectName("plgFdBar")
         bar.setFixedHeight(44)
-        bar.setStyleSheet("background: transparent;")
+        bar.setStyleSheet(
+            f"#plgFdBar {{ background: {p['titlebar_bg']}; "
+            f"border-bottom: 1px solid {p['titlebar_border']}; "
+            f"border-top-left-radius: 12px; border-top-right-radius: 12px; }}"
+        )
 
         tb = QHBoxLayout(bar)
         tb.setContentsMargins(16, 0, 8, 0)
-        tb.setSpacing(0)
+        tb.setSpacing(8)
+
+        accent_bar = QLabel(bar)
+        accent_bar.setFixedSize(3, 14)
+        accent_bar.setStyleSheet(f"background: {p['accent']}; border-radius: 2px;")
+        tb.addWidget(accent_bar)
+        self._title_accent = accent_bar
 
         self._title_label = QLabel(title, bar)
         self._title_label.setStyleSheet(
@@ -544,18 +537,27 @@ class _FramelessDialog(QDialog):
                 border-radius: 14px; font-size: 14px;
             }}
             QLabel:hover {{
-                background: {"#3a3a3a" if dark else "#e0e0e0"};
+                background: {p["close_hover"]};
                 color: {text};
             }}
         """)
         close_btn.mousePressEvent = lambda e: self.reject()
         tb.addWidget(close_btn)
+        self._close_btn = close_btn
 
         self._outerLayout.addWidget(bar)
         self._title_bar = bar
 
     def _refresh_theme(self):
-        bg, text, sec, border = _get_theme_colors()
+        from ui.theme import get_palette
+
+        p = get_palette()
+        bg, text, sec, border = (
+            str(p["dialog_bg"]),
+            str(p["text"]),
+            str(p["subtext"]),
+            str(p["dialog_border"]),
+        )
         self._outer.setStyleSheet(f"""
             #plgFdOuter {{
                 background: {bg};
@@ -564,9 +566,30 @@ class _FramelessDialog(QDialog):
             }}
         """)
         try:
+            if getattr(self, "_title_bar", None) is not None:
+                self._title_bar.setStyleSheet(
+                    f"#plgFdBar {{ background: {p['titlebar_bg']}; "
+                    f"border-bottom: 1px solid {p['titlebar_border']}; "
+                    f"border-top-left-radius: 12px; border-top-right-radius: 12px; }}"
+                )
+            if getattr(self, "_title_accent", None) is not None:
+                self._title_accent.setStyleSheet(
+                    f"background: {p['accent']}; border-radius: 2px;"
+                )
             self._title_label.setStyleSheet(
                 f"color: {text}; font-size: 14px; font-weight: bold; background: transparent;"
             )
+            if getattr(self, "_close_btn", None) is not None:
+                self._close_btn.setStyleSheet(f"""
+                    QLabel {{
+                        color: {sec}; background: transparent;
+                        border-radius: 14px; font-size: 14px;
+                    }}
+                    QLabel:hover {{
+                        background: {p["close_hover"]};
+                        color: {text};
+                    }}
+                """)
         except Exception:
             pass
 
@@ -643,11 +666,18 @@ class _AdapterCard(CardWidget):
         header.addWidget(title)
         header.addStretch()
 
+        from ui.theme import get_palette
+
+        p = get_palette()
         dhcp_badge = BodyLabel('DHCP' if info['dhcp'] else '静态')
+        if info['dhcp']:
+            badge_bg, badge_fg = p['muted_bg'], p['muted_fg']
+        else:
+            badge_bg, badge_fg = p['accent_bg'], p['accent']
         dhcp_badge.setStyleSheet(f'''
-            background-color: {"#d0d0d0" if info['dhcp'] else "#e3dac9"};
+            background-color: {badge_bg};
             border-radius: 4px; padding: 1px 8px; font-size: 11px;
-            color: {"#333" if not info['dhcp'] else "#555"};
+            color: {badge_fg}; font-weight: 600;
         ''')
         header.addWidget(dhcp_badge)
         layout.addLayout(header)
@@ -1061,10 +1091,13 @@ class ScanResultDialog(_FramelessDialog):
             status_text = '● 在线' if alive else '○ 空闲'
             item_status = QTableWidgetItem(status_text)
             item_status.setTextAlignment(Qt.AlignCenter)
+            from ui.theme import get_palette
+
+            p_scan = get_palette()
             if alive:
-                item_status.setForeground(QColor('#888888'))
+                item_status.setForeground(QColor(str(p_scan['muted_fg'])))
             else:
-                item_status.setForeground(QColor('#2e7d32'))
+                item_status.setForeground(QColor(str(p_scan['success_fg'])))
                 available.append(ip)
             self.table.setItem(row, 1, item_status)
 

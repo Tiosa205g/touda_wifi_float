@@ -11,6 +11,7 @@ from .registry import (
     get_registry,
     get_skin,
     list_skins,
+    release_unused_skin_resources,
     reload_custom_skins,
     reload_custom_skins_if_changed,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "get_registry",
     "get_skin",
     "list_skins",
+    "release_unused_skin_resources",
     "reload_custom_skins",
     "reload_custom_skins_if_changed",
 ]

@@ -1,3 +1,4 @@
+import ast
 import pluggy
 import os
 import sys
@@ -134,53 +135,93 @@ def _plugin_id(plugin_root: str, dir_path: str) -> str:
     return rel.replace(os.sep, "/")
 
 
-def discover_plugins(plugin_root: str) -> list[dict]:
+def _load_plugin_module(rec: dict) -> dict:
+    """按需导入单个插件的 main.py，并填充 rec['module'] / rec['cls'] / rec['error']。"""
+    main_py_path = rec['main_py']
+    root = rec['dir']
+    module_name = f"plugin_{root.replace(os.sep, '_')}"
+    rec['error'] = None
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, main_py_path)
+        if not spec or not spec.loader:
+            rec['error'] = '无效的插件文件'
+            return rec
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        if not hasattr(module, "Plugin"):
+            rec['error'] = '未找到 Plugin 类'
+        elif not isinstance(module.Plugin, type):
+            rec['error'] = 'Plugin 不是类'
+        else:
+            rec['module'] = module
+            rec['cls'] = module.Plugin
+            rec['deferred'] = False
+            logger.info(f"已发现插件：{rec['id']}（来自 {main_py_path}）")
+    except Exception as e:
+        rec['error'] = f'导入失败: {e}'
+        logger.info(f"加载插件失败 {main_py_path}：{str(e)}")
+    return rec
+
+
+def _peek_plugin_meta_static(rec: dict) -> tuple[str, str]:
+    """静态 AST 读取禁用插件名称与 readme.md 简介，避免导入未启用插件的模块与依赖。"""
+    name = rec['id']
+    desc = ''
+    try:
+        src_text = open(rec['main_py'], 'r', encoding='utf-8').read()
+        tree = ast.parse(src_text)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == 'PLUGIN_NAME':
+                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                            name = node.value.value.strip() or name
+    except Exception:
+        pass
+    for fname in ('readme.md', 'README.md'):
+        p = os.path.join(rec['dir'], fname)
+        if os.path.isfile(p):
+            try:
+                desc = open(p, 'r', encoding='utf-8').read()
+                break
+            except Exception:
+                pass
+    return name, desc
+
+
+def discover_plugins(plugin_root: str, skip_import_ids: set[str] | None = None) -> list[dict]:
     """
     递归遍历插件根目录下的所有子目录，导入其中的 main.py。
 
-    返回记录列表，每条记录：
-      {'id', 'dir', 'main_py', 'module', 'cls', 'error'}
-    导入失败的插件也会返回（module/cls 为 None，error 说明原因），
-    供管理界面展示。不注册、不启动。
+    当 skip_import_ids 提供时，集合内的已禁用插件跳过 exec_module（标记 deferred=True），
+    减少未启用插件带来的启动耗时与内存占用；启用时再按需动态导入。
     """
     abs_root = os.path.abspath(plugin_root)
     if abs_root not in sys.path:
         sys.path.insert(0, abs_root)
 
+    skip_set = set(skip_import_ids) if skip_import_ids else set()
     records = []
     for root, dirs, files in os.walk(plugin_root):
         if "main.py" not in files:
             continue
         main_py_path = os.path.join(root, "main.py")
+        pid = _plugin_id(plugin_root, root)
         rec = {
-            'id': _plugin_id(plugin_root, root),
+            'id': pid,
             'dir': root,
             'main_py': main_py_path,
             'module': None,
             'cls': None,
             'error': None,
+            'deferred': False,
         }
-        module_name = f"plugin_{root.replace(os.sep, '_')}"
-        try:
-            spec = importlib.util.spec_from_file_location(module_name, main_py_path)
-            if not spec or not spec.loader:
-                rec['error'] = '无效的插件文件'
-                records.append(rec)
-                continue
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-
-            if not hasattr(module, "Plugin"):
-                rec['error'] = '未找到 Plugin 类'
-            elif not isinstance(module.Plugin, type):
-                rec['error'] = 'Plugin 不是类'
-            else:
-                rec['module'] = module
-                rec['cls'] = module.Plugin
-                logger.info(f"已发现插件：{rec['id']}（来自 {main_py_path}）")
-        except Exception as e:
-            rec['error'] = f'导入失败: {e}'
-            logger.info(f"加载插件失败 {main_py_path}：{str(e)}")
+        if pid in skip_set:
+            rec['deferred'] = True
+            records.append(rec)
+            continue
+        _load_plugin_module(rec)
         records.append(rec)
     return records
 
@@ -205,19 +246,19 @@ class Manager:
         self._errors: dict[str, str] = {}
 
         disabled_ids = self._load_disabled_ids()
-        # 加载 plugins 目录下所有子目录中的 main.py 插件
-        for rec in discover_plugins("./plugins"):
+        # 加载 plugins 目录下所有子目录中的 main.py 插件（已禁用插件跳过模块执行，按需懒加载）
+        for rec in discover_plugins("./plugins", skip_import_ids=disabled_ids):
             pid = rec['id']
             self._registry[pid] = rec
+            if pid in disabled_ids:
+                # 用户禁用：不导入模块、不 start，仅静态探测展示名称与简介
+                name, desc = self._probe_meta(rec)
+                self._disabled_meta[pid] = {'name': name, 'description': desc}
+                logger.info(f'插件已被禁用，跳过加载：{pid}')
+                continue
             if rec['cls'] is None:
                 # 导入失败：记录错误，界面可显示
                 self._errors[pid] = rec['error'] or '未知错误'
-                continue
-            if pid in disabled_ids:
-                # 用户禁用：不 start，仅探测展示名称
-                name, desc = self._probe_meta(rec)
-                self._disabled_meta[pid] = {'name': name, 'description': desc}
-                logger.info(f'插件已被禁用，跳过启动：{pid}')
                 continue
             ok, err = self._start_plugin(pid)
             if not ok:
@@ -228,7 +269,9 @@ class Manager:
     # ── 内部：启动/探测 ──
 
     def _probe_meta(self, rec: dict) -> tuple:
-        """未启动的插件探测 get_name/get_description（失败回退目录名）"""
+        """未启动的插件探测名称与简介（延迟导入态优先静态读取，避免加载模块）"""
+        if rec.get('cls') is None:
+            return _peek_plugin_meta_static(rec)
         name, desc = rec['id'], ''
         try:
             inst = rec['cls']()
@@ -244,8 +287,24 @@ class Manager:
             pass
         return name, desc
 
+    def _ensure_plugin_loaded(self, pid: str) -> tuple[bool, str]:
+        """若插件处于延迟跳过导入态，则在启用前动态导入其 main.py。"""
+        rec = self._registry.get(pid)
+        if not rec:
+            return False, '插件不存在'
+        if rec.get('cls') is not None:
+            return True, ''
+        if rec.get('deferred'):
+            _load_plugin_module(rec)
+        if rec.get('cls') is None:
+            return False, rec.get('error') or '插件导入失败'
+        return True, ''
+
     def _start_plugin(self, pid: str) -> tuple:
         """实例化并启动插件，成功后注册进 pluggy。返回 (ok, error_msg)"""
+        ok_load, load_err = self._ensure_plugin_loaded(pid)
+        if not ok_load:
+            return False, load_err
         rec = self._registry.get(pid)
         if not rec or rec['cls'] is None:
             return False, '插件不存在或导入失败'

@@ -170,6 +170,22 @@ class SkinRegistry:
                 return self._custom[skin_id]
         return self._builtin[DEFAULT_SKIN_ID]
 
+    def release_unused_resources(self, active_skin_ids: Iterable[str]) -> int:
+        """释放除 active_skin_ids 之外所有皮肤的解码帧/位图缓存，返回处理的皮肤数量"""
+        keep = {str(s) for s in (active_skin_ids or ()) if s}
+        released = 0
+        for sid, skin in (*self._builtin.items(), *self._custom.items()):
+            if sid in keep:
+                continue
+            fn = getattr(skin, "release_resources", None)
+            if callable(fn):
+                try:
+                    fn()
+                    released += 1
+                except Exception:
+                    pass
+        return released
+
 
 _registry = SkinRegistry()
 
@@ -192,3 +208,7 @@ def reload_custom_skins(search_dirs: Optional[Iterable[Path | str]] = None):
 
 def reload_custom_skins_if_changed(search_dirs: Optional[Iterable[Path | str]] = None) -> bool:
     return _registry.reload_custom_skins_if_changed(search_dirs)
+
+
+def release_unused_skin_resources(active_skin_ids: Iterable[str]) -> int:
+    return _registry.release_unused_resources(active_skin_ids)

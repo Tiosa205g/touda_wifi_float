@@ -2351,6 +2351,514 @@ def test_tray_open_settings_raises_and_activates_window(qapp):
         qapp.processEvents()
 
 
+def test_color_schemes_palette_consistency_and_live_sync(qapp):
+    """验证 8 套主题配色方案完整定义、全局 Fluent 主色联动与各组件实时同步刷新。"""
+    from qfluentwidgets import RoundMenu, Theme, themeColor
+    from qfluentwidgets.common.config import qconfig
+    from ui.components.frameless_dialog import FramelessDialog
+    from ui.components.plugin_config_dialog import PluginConfigDialog
+    from ui.components.profile import ProfileCard
+    from ui.components.traffic_widget import TrafficCapsule, TrafficPopover
+    from ui.theme import (
+        DEFAULT_COLOR_SCHEME,
+        apply_app_theme,
+        build_table_stylesheet,
+        get_color_scheme,
+        get_current_color_scheme_id,
+        get_palette,
+        list_color_schemes,
+        normalize_color_scheme,
+    )
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+
+    schemes = list_color_schemes()
+    scheme_ids = [s.id for s in schemes]
+    assert len(schemes) >= 8
+    for expected in ("ocean", "teal", "emerald", "indigo", "violet", "rose", "amber", "slate"):
+        assert expected in scheme_ids
+    assert normalize_color_scheme("unknown_scheme_xyz") == DEFAULT_COLOR_SCHEME
+
+    required_keys = (
+        "dark", "scheme_id", "scheme_name", "page_bg", "dialog_bg", "dialog_border",
+        "surface", "surface_border", "surface_alt", "text", "subtext",
+        "accent", "accent_bg", "accent_border", "success_fg", "warning_fg", "error_fg",
+        "list_bg", "list_hover", "list_sel", "table_bg", "table_header_bg", "hover_bg",
+    )
+    for sch in schemes:
+        for dark in (False, True):
+            pal = get_palette(dark=dark, scheme_id=sch.id)
+            for k in required_keys:
+                assert k in pal and pal[k] != ""
+            tbl_ss = build_table_stylesheet(dark=dark, scheme_id=sch.id)
+            assert str(pal["table_header_fg"]) in tbl_ss
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        main_toml = tmp_path / "main.toml"
+        main_toml.write_text("[main]\ncurrent_account = 0\n[guide]\ncompleted = true\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text('[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8")
+        plg_toml = tmp_path / "plg.toml"
+        plg_toml.write_text('[general]\ninterval = 10\n', encoding="utf-8")
+
+        card = ProfileCard("res/ico/favicon.ico", "24sanzhang", "24sanzhang@stu.edu.cn", "v1.4.8.5")
+        cap = TrafficCapsule()
+        pop = TrafficPopover()
+        dlg = FramelessDialog()
+        plg_dlg = PluginConfigDialog("测试插件", str(plg_toml))
+        try:
+            apply_app_theme(theme_mode="light", color_scheme="emerald", cfg=CfgParse(str(main_toml)), save=True)
+            qapp.processEvents()
+            assert get_current_color_scheme_id() == "emerald"
+            assert themeColor().name().lower() == get_color_scheme("emerald").fluent_color.lower()
+            assert CfgParse(str(main_toml)).get("ui", "color_scheme") == "emerald"
+            assert CfgParse(str(main_toml)).get("ui", "theme") == "light"
+            emerald_card_ss = card.cardBox.styleSheet()
+            emerald_dlg_ss = dlg._outer.styleSheet()
+
+            apply_app_theme(theme_mode="dark", color_scheme="rose", cfg=CfgParse(str(main_toml)), save=True)
+            qapp.processEvents()
+            assert get_current_color_scheme_id() == "rose"
+            assert qconfig.themeColor.value.name().lower() == get_color_scheme("rose").fluent_color.lower()
+            assert card.cardBox.styleSheet() != emerald_card_ss
+            assert dlg._outer.styleSheet() != emerald_dlg_ss
+            assert get_palette(dark=True, scheme_id="rose")["dialog_bg"] in dlg._outer.styleSheet()
+
+            # FloatBall 右键菜单「外观与吸边」保持 skin_sub 在 _subMenus[0]，并包含「主题配色」「明暗模式」
+            fb = FloatBall.__new__(FloatBall)
+            fb.main_cfg = CfgParse(str(main_toml))
+            fb.ui = MagicMock()
+            fb.ui.waterBall = WaterBall(108)
+            fb.ui.waterBall.pause_animation()
+            fb._edge_snap_enabled = True
+            fb._edge_auto_hide = True
+            fb._appearance_menu = RoundMenu()
+            fb._repopulate_appearance_menu()
+            assert "切换皮肤" in fb._appearance_menu._subMenus[0].title()
+            scheme_menu = next(m for m in fb._appearance_menu._subMenus if "主题配色" in m.title())
+            mode_menu = next(m for m in fb._appearance_menu._subMenus if "明暗模式" in m.title())
+            assert len(scheme_menu.actions()) >= 8
+            assert len(mode_menu.actions()) == 3
+            amber_act = next(a for a in scheme_menu.actions() if "暖阳琥珀" in a.text())
+            amber_act.trigger()
+            assert get_current_color_scheme_id() == "amber"
+            assert CfgParse(str(main_toml)).get("ui", "color_scheme") == "amber"
+            fb.ui.waterBall.stop_animation()
+
+            # SettingsWindow 皮肤页与引导页配色选择器双向同步
+            with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+                win = sw_mod.SettingsWindow(version="v1.4.8.5", pm=None, host=None)
+                try:
+                    # 默认已完成引导，初始仅懒加载 1 个页面（generalInterface）
+                    assert list(win._page_instances.keys()) == ["generalInterface"]
+                    si = win.skinInterface
+                    assert si.colorSchemePicker.current_scheme() == "amber"
+                    si.colorSchemePicker.set_current_scheme("indigo", emit=True)
+                    assert get_current_color_scheme_id() == "indigo"
+                    assert CfgParse(str(main_toml)).get("ui", "color_scheme") == "indigo"
+
+                    gi = win.guideInterface
+                    gi.refresh_state()
+                    assert gi.cmbGuideColorScheme.currentData() == "indigo"
+                    violet_idx = gi.cmbGuideColorScheme.findData("violet")
+                    assert violet_idx >= 0
+                    gi.cmbGuideColorScheme.setCurrentIndex(violet_idx)
+                    assert get_current_color_scheme_id() == "violet"
+                    assert si.colorSchemePicker.current_scheme() == "violet"
+                finally:
+                    win.close()
+                    qapp.processEvents()
+        finally:
+            card.close()
+            cap.close()
+            pop.close()
+            dlg.close()
+            plg_dlg.close()
+            apply_app_theme(
+                theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+                color_scheme=prev_scheme,
+            )
+            qapp.processEvents()
+
+
+def test_memory_optimizations_skins_plugins_browser_and_reclaim(qapp):
+    """验证皮肤帧裁剪/释放、自定义大图缩放、禁用插件跳过导入、RichHtmlBrowser 清理与内存回收。"""
+    import sys
+    from src.memory_utils import reclaim_memory, trim_process_working_set
+    from src.plugin_manager import Manager, discover_plugins
+    from ui.skins import get_skin, release_unused_skin_resources
+    from ui.skins.custom_skin import CustomImageSkin
+
+    # 1. 奶蛙皮肤帧裁剪至 96x152 且不再保留全尺寸 belly_mask，支持 release_resources + 懒重载
+    naiwa = get_skin("naiwa")
+    naiwa._ensure_loaded()
+    assert len(naiwa._frames) > 0
+    f0 = naiwa._frames[0]
+    assert f0.image.width() == 96 and f0.image.height() == 152
+    assert not hasattr(f0, "belly_mask")
+    release_unused_skin_resources(["crystal"])
+    assert len(naiwa._frames) == 0 and naiwa._loaded is False
+    naiwa._ensure_loaded()
+    assert len(naiwa._frames) > 0
+    release_unused_skin_resources(["crystal"])
+
+    # 2. 自定义图片皮肤对超大图片自动等比缩放 <= 384px，且可释放缓存
+    with tempfile.TemporaryDirectory() as td:
+        big_path = Path(td) / "big_4k.png"
+        big_img = QImage(1600, 1200, QImage.Format_ARGB32)
+        big_img.fill(QColor(80, 140, 220))
+        assert big_img.save(str(big_path))
+
+        cskin = CustomImageSkin("custom:big_4k", "big_4k", str(big_path))
+        pm = cskin._get_scaled_pixmap(100, 1.0)
+        assert pm is not None and not pm.isNull()
+        assert cskin._src_pixmap is not None
+        assert max(cskin._src_pixmap.width(), cskin._src_pixmap.height()) <= 384
+        cskin.release_resources()
+        assert cskin._src_pixmap is None and len(cskin._scaled_cache) == 0
+
+    # 3. discover_plugins 跳过已禁用插件的模块执行，启用时按需导入
+    with tempfile.TemporaryDirectory() as td:
+        pdir = Path(td) / "lazy_demo"
+        pdir.mkdir()
+        marker = Path(td) / "executed.flag"
+        (pdir / "readme.md").write_text("演示简介", encoding="utf-8")
+        (pdir / "main.py").write_text(
+            f'from pathlib import Path\n'
+            f'Path({str(marker)!r}).write_text("ran", encoding="utf-8")\n'
+            f'PLUGIN_NAME = "延迟插件"\n'
+            f'class Plugin:\n'
+            f'    def start(self, api): return True\n'
+            f'    def get_name(self): return PLUGIN_NAME\n'
+            f'    def get_description(self): return "desc"\n',
+            encoding="utf-8",
+        )
+        recs = discover_plugins(td, skip_import_ids={"lazy_demo"})
+        assert len(recs) == 1
+        assert recs[0]["deferred"] is True and recs[0]["cls"] is None
+        assert not marker.exists()
+
+        mgr = Manager.__new__(Manager)
+        mgr.api = MagicMock()
+        mgr.pm = MagicMock()
+        mgr._main_cfg = str(Path(td) / "main.toml")
+        Path(mgr._main_cfg).write_text("", encoding="utf-8")
+        mgr._registry = {"lazy_demo": recs[0]}
+        mgr.plugins = []
+        name, desc = mgr._probe_meta(recs[0])
+        assert name == "延迟插件" and desc == "演示简介"
+        assert not marker.exists()
+        mgr._disabled_meta = {"lazy_demo": {"name": name, "description": desc}}
+        mgr._errors = {}
+        ok, err = mgr.set_plugin_enabled("lazy_demo", True)
+        assert ok is True and err == ""
+        assert marker.exists()
+
+    # 4. RichHtmlBrowser.release_resources 清空原始图片缓存
+    plugins_dir = str(Path(__file__).resolve().parents[1] / "plugins")
+    if plugins_dir not in sys.path:
+        sys.path.insert(0, plugins_dir)
+    from plugin_sdk import RichHtmlBrowser
+
+    browser = RichHtmlBrowser()
+    browser._put_res("cid:demo", b"fake-img-bytes")
+    assert len(browser._res) == 1
+    browser.release_resources()
+    assert len(browser._res) == 0 and len(browser._res_urls) == 0
+    browser.close()
+
+    # 5. memory_utils 安全回收与节流
+    res = reclaim_memory(active_skin_ids=["crystal"], clear_pixmap_cache=True, trim_working_set=True, force_trim=True)
+    assert res["pixmap_cleared"] is True
+    # 立即再次非强制修剪应被节流跳过
+    assert trim_process_working_set(min_interval_sec=60.0, force=False) is False
+
+
+def test_accent_override_menu_theming_and_settings_layout(qapp):
+    """验证三层主题模型（强调色覆盖与明暗对比度）、全菜单主题化、设置页无遮挡排版与独立取色弹窗。"""
+    from PySide6.QtGui import QColor
+    from qfluentwidgets import RoundMenu, Theme
+    from qfluentwidgets.common.config import qconfig
+    from qfluentwidgets.components.widgets.combo_box import ComboBoxMenu
+    from src.tray import TrayMenu
+    from src.win_float_ball import FloatBall, MyRoundMenu
+    from ui.components.frameless_dialog import AccentColorDialog, FramelessDialog
+    from ui.theme import (
+        adapt_accent_for_mode,
+        apply_app_theme,
+        get_current_accent_mode,
+        get_current_color_scheme_id,
+        get_current_custom_accent,
+        get_palette,
+        normalize_hex_color,
+    )
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+
+    # 1. 明暗对比度自适应：极端亮黄 / 极深黑 / 纯白在明暗模式下保持合理亮度区间
+    for extreme in ("#ffff00", "#111111", "#ffffff", "#ff4081"):
+        l_acc, _, _ = adapt_accent_for_mode(extreme, dark=False)
+        d_acc, _, d_sel = adapt_accent_for_mode(extreme, dark=True)
+        assert 0.20 <= QColor(l_acc).lightnessF() <= 0.50
+        assert 0.58 <= QColor(d_acc).lightnessF() <= 0.80
+        assert 0.30 <= QColor(d_sel).lightnessF() <= 0.52
+    assert normalize_hex_color("FF4081") == "#ff4081"
+    assert normalize_hex_color("not-a-color", fallback="#123456") == "#123456"
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        main_toml = tmp_path / "main.toml"
+        main_toml.write_text("[main]\ncurrent_account = 0\n[guide]\ncompleted = true\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text('[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8")
+
+        cfg = CfgParse(str(main_toml))
+        r_menu = RoundMenu()
+        my_menu = MyRoundMenu("右键")
+        tray_menu = TrayMenu("托盘")
+        combo_menu = ComboBoxMenu()
+        dlg = FramelessDialog()
+        picker_dlg = AccentColorDialog("#e11d48", parent=None)
+        try:
+            # 2. 自定义强调色覆盖 + 切换预置配色时保持覆盖且依然触发主题刷新
+            apply_app_theme(
+                theme_mode="light",
+                color_scheme="ocean",
+                accent_mode="custom",
+                custom_accent="#e11d48",
+                cfg=cfg,
+                save=True,
+            )
+            qapp.processEvents()
+            assert get_current_accent_mode() == "custom"
+            assert get_current_custom_accent() == "#e11d48"
+            assert cfg.get("ui", "accent_mode") == "custom"
+            assert cfg.get("ui", "custom_accent") == "#e11d48"
+
+            ocean_pal = get_palette(dark=False)
+            assert ocean_pal["accent_mode"] == "custom"
+            assert ocean_pal["dialog_bg"] == "#fafcff"
+
+            # 全部菜单均获得带主题色微染的样式表（不再是中性 rgb(249, 249, 249)）
+            for m in (r_menu, my_menu, tray_menu, combo_menu):
+                ss = m.styleSheet()
+                assert str(ocean_pal["menu_bg"]) in ss
+                assert str(ocean_pal["menu_border"]) in ss
+                assert str(ocean_pal["menu_sel_fg"]) in ss
+
+            # 弹窗标题栏具备主题微染与强调色竖条
+            assert str(ocean_pal["titlebar_bg"]) in dlg._title_bar.styleSheet()
+            assert str(ocean_pal["accent"]) in dlg._title_accent.styleSheet()
+
+            # 仅切换预置配色（保持自定义强调色不变），watcher 和菜单仍必须立即刷新
+            prev_dlg_outer = dlg._outer.styleSheet()
+            apply_app_theme(color_scheme="amber", cfg=cfg, save=True)
+            qapp.processEvents()
+            assert get_current_color_scheme_id() == "amber"
+            assert get_current_accent_mode() == "custom"
+            assert get_current_custom_accent() == "#e11d48"
+            amber_pal = get_palette(dark=False)
+            assert amber_pal["dialog_bg"] == "#fffdf8"
+            assert dlg._outer.styleSheet() != prev_dlg_outer
+            assert "#fffdf8" in my_menu.styleSheet()
+
+            # 3. 独立取色弹窗无父窗体可正常实例化与响应 HEX 变更
+            picker_dlg.hexEdit.setText("22c55e")
+            qapp.processEvents()
+            assert picker_dlg.selected_hex() == "#22c55e"
+
+            # 4. FloatBall 右键「外观与吸边」菜单：切换皮肤仍在 _subMenus[0]、配色带色点图标、含强调色子菜单
+            fb = FloatBall.__new__(FloatBall)
+            fb.main_cfg = cfg
+            fb.ui = MagicMock()
+            fb.ui.waterBall = WaterBall(108)
+            fb.ui.waterBall.pause_animation()
+            fb._edge_snap_enabled = True
+            fb._edge_auto_hide = True
+            fb._appearance_menu = MyRoundMenu("外观与吸边")
+            fb._repopulate_appearance_menu()
+            assert "切换皮肤" in fb._appearance_menu._subMenus[0].title()
+            scheme_sub = next(m for m in fb._appearance_menu._subMenus if "主题配色" in m.title())
+            accent_sub = next(m for m in fb._appearance_menu._subMenus if "强调色" in m.title())
+            assert all(not a.icon().isNull() for a in scheme_sub.actions())
+            assert len(accent_sub.actions()) >= 4
+            sys_act = next(a for a in accent_sub.actions() if "跟随系统" in a.text())
+            sys_act.trigger()
+            qapp.processEvents()
+            assert get_current_accent_mode() == "system"
+            assert cfg.get("ui", "accent_mode") == "system"
+            fb.ui.waterBall.stop_animation()
+
+            # 5. 设置页「界面主题」无遮挡几何验证 + 引导页双向同步
+            with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+                win = sw_mod.SettingsWindow(version="v1.4.8.5", pm=None, host=None)
+                try:
+                    win.resize(960, 680)
+                    si = win.skinInterface
+                    win.navigate_to("skinInterface")
+                    win.show()
+                    qapp.processEvents()
+
+                    g_theme = si.colorSchemePicker.parentWidget()
+                    g_dock = si.switchEdgeSnap.parentWidget().parentWidget()
+                    assert si.colorSchemePicker.height() >= 140
+                    assert si.accentColorCard.height() >= 90
+                    assert si.colorSchemePicker.geometry().bottom() <= g_theme.height()
+                    assert si.accentColorCard.geometry().bottom() <= g_theme.height()
+                    assert g_theme.geometry().bottom() < g_dock.geometry().top()
+
+                    si.accentColorCard.set_accent_state("custom", "#0ea5e9", emit=True)
+                    qapp.processEvents()
+                    assert get_current_accent_mode() == "custom"
+                    assert get_current_custom_accent() == "#0ea5e9"
+
+                    gi = win.guideInterface
+                    gi.refresh_state()
+                    assert gi.cmbGuideAccentMode.currentData() == "custom"
+                    sch_idx = gi.cmbGuideAccentMode.findData("scheme")
+                    assert sch_idx >= 0
+                    gi.cmbGuideAccentMode.setCurrentIndex(sch_idx)
+                    qapp.processEvents()
+                    assert get_current_accent_mode() == "scheme"
+                    assert si.accentColorCard.current_accent_mode() == "scheme"
+                finally:
+                    win.close()
+                    qapp.processEvents()
+        finally:
+            for w in (r_menu, my_menu, tray_menu, combo_menu, dlg, picker_dlg):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            apply_app_theme(
+                theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+                color_scheme=prev_scheme,
+                accent_mode=prev_accent_mode,
+                custom_accent=prev_custom_accent,
+            )
+            qapp.processEvents()
+
+
+def test_settings_window_titlebar_sidebar_page_and_banner_rendered_colors(qapp):
+    """离屏渲染校验设置页标题栏、侧边栏、页面底色与引导横幅像素严格跟随配色方案与强调色。"""
+    import sys
+    from qfluentwidgets import Theme
+    from qfluentwidgets.common.config import qconfig
+    from ui.components.settings_cards import GuideBanner
+    from ui.theme import (
+        apply_app_theme,
+        get_current_accent_mode,
+        get_current_color_scheme_id,
+        get_current_custom_accent,
+        get_palette,
+        parse_css_color,
+    )
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text(
+            "[main]\ncurrent_account = 0\n[guide]\ncompleted = true\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text(
+            '[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8"
+        )
+
+        try:
+            with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+                apply_app_theme(theme_mode="light", color_scheme="amber", accent_mode="scheme")
+                qapp.processEvents()
+                win = sw_mod.SettingsWindow(version="v1.4.8.5", pm=None, host=None)
+                try:
+                    win.resize(1000, 640)
+                    win.show()
+                    qapp.processEvents()
+
+                    for mode, scheme, acc_mode, custom_hex in (
+                        ("light", "amber", "scheme", "#0067c0"),
+                        ("dark", "teal", "scheme", "#0067c0"),
+                        ("dark", "rose", "custom", "#e11d48"),
+                    ):
+                        apply_app_theme(
+                            theme_mode=mode,
+                            color_scheme=scheme,
+                            accent_mode=acc_mode,
+                            custom_accent=custom_hex,
+                        )
+                        qapp.processEvents()
+                        pal = get_palette()
+
+                        img = QImage(win.size(), QImage.Format_ARGB32)
+                        win.render(img)
+
+                        c_title = img.pixelColor(450, 20).name().lower()
+                        c_side = img.pixelColor(24, 420).name().lower()
+                        c_page = img.pixelColor(220, 600).name().lower()
+
+                        assert c_title == str(pal["titlebar_solid"]).lower()
+                        assert c_side == str(pal["sidebar_bg"]).lower()
+                        assert c_page == str(pal["page_bg"]).lower()
+                        assert c_title not in ("#f0f4f9", "#202020")
+                        assert c_side not in ("#f0f4f9", "#202020")
+                finally:
+                    win.close()
+                    qapp.processEvents()
+
+            # 验证 GuideBanner 直接按语义色自绘（不被原生 CardWidget 覆盖为灰白）
+            apply_app_theme(theme_mode="light", color_scheme="ocean", accent_mode="scheme")
+            qapp.processEvents()
+            banner = GuideBanner("提示", "内容", kind="warning")
+            banner.resize(320, 64)
+            b_img = QImage(banner.size(), QImage.Format_ARGB32)
+            b_img.fill(QColor("#ffffff"))
+            banner.render(b_img)
+            px = b_img.pixelColor(160, 8)
+            # warning_bg 为暖黄半透明叠在白底上，R 通道显著高于 B 通道
+            assert px.red() > px.blue() + 15
+            banner.close()
+
+            # 验证 parse_css_color 支持 rgba 浮点与整数 alpha
+            c_float = parse_css_color("rgba(10, 20, 30, 0.5)")
+            assert (c_float.red(), c_float.green(), c_float.blue()) == (10, 20, 30)
+            assert 125 <= c_float.alpha() <= 130
+
+            # 验证水电页 PowerPageWidget.refresh_theme() 在已有数据时不抛 AttributeError
+            assistant_dir = str(Path(__file__).resolve().parents[1] / "plugins" / "汕大助手")
+            if assistant_dir not in sys.path:
+                sys.path.insert(0, assistant_dir)
+            from stu_assistant_core import power_module
+
+            pp = power_module.PowerPageWidget.__new__(power_module.PowerPageWidget)
+            pp._data = {"history": []}
+            called = []
+            pp._render_history_table = lambda: called.append(True)
+            pp.refresh_theme()
+            assert called == [True]
+        finally:
+            apply_app_theme(
+                theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+                color_scheme=prev_scheme,
+                accent_mode=prev_accent_mode,
+                custom_accent=prev_custom_accent,
+            )
+            qapp.processEvents()
+
+
+
 
 
 

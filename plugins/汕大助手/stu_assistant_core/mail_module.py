@@ -48,6 +48,7 @@ from qfluentwidgets import (
 from ui.components.frameless_dialog import (
     FramelessDialog, _position_dialog, _theme_colors,
 )
+from ui.theme import build_table_stylesheet, get_palette
 from src.config import CfgParse
 from src.touda import run_bg
 
@@ -1314,10 +1315,11 @@ class MailPageWidget(QWidget):
         right_l.addWidget(self.cc_label, 0)
 
         self.body_view = _MailBodyView(right_pane)
+        p_init = get_palette()
         self.body_view.setStyleSheet(
             f'QTextBrowser {{ background: #ffffff; color: #1f1f1f;'
             f' border: 1px solid {border}; border-radius: 6px; padding: 8px;'
-            f' selection-background-color: #2B88D8; }}')
+            f' selection-background-color: {p_init["accent"]}; }}')
         right_l.addWidget(self.body_view, 1)
         self.body_view.show_message('邮件正文显示在这里')
 
@@ -1366,39 +1368,45 @@ class MailPageWidget(QWidget):
     # ── 主题 ──
 
     def _table_style(self) -> str:
-        bg, text, sec, border = _theme_colors()
-        try:
-            from qfluentwidgets import isDarkTheme
-            dark = isDarkTheme()
-        except Exception:
-            dark = False
-        if dark:
-            return f"""
-                QTableWidget {{
-                    background: #252525; color: {text};
-                    alternate-background-color: #2d2d2d;
-                    border: 1px solid {border}; border-radius: 6px;
-                    gridline-color: #333;
-                }}
-                QTableWidget::item:selected {{ background: #2B88D8; color: white; }}
-                QHeaderView::section {{
-                    background: #1e1e1e; color: #90CAF9; border: none;
-                    padding: 6px; font-weight: bold;
-                }}
-            """
-        return f"""
-            QTableWidget {{
-                background: #ffffff; color: {text};
-                alternate-background-color: #f5f8fd;
-                border: 1px solid {border}; border-radius: 6px;
-                gridline-color: #e8f0fe;
-            }}
-            QTableWidget::item:selected {{ background: #0078D4; color: white; }}
-            QHeaderView::section {{
-                background: #f0f6ff; color: #0078D4; border: none;
-                padding: 6px; font-weight: bold;
-            }}
-        """
+        return build_table_stylesheet()
+
+    def refresh_theme(self):
+        p = get_palette()
+        text = str(p['text'])
+        sec = str(p['subtext'])
+        border = str(p['dialog_border'])
+        accent = str(p['accent'])
+        self.table.setStyleSheet(self._table_style())
+        self.splitter.setStyleSheet(
+            f'QSplitter::handle {{ background: {border}; }}'
+        )
+        self.subject_label.setStyleSheet(
+            f'color: {text}; font-size: 15px; font-weight: bold; background: transparent;'
+        )
+        self.from_label.setStyleSheet(
+            f'color: {sec}; background: transparent; font-size: 12px;'
+        )
+        self.date_label.setStyleSheet(f'color: {sec}; background: transparent;')
+        self.to_label.setStyleSheet(
+            f'color: {sec}; background: transparent; font-size: 12px;'
+        )
+        self.cc_label.setStyleSheet(
+            f'color: {sec}; background: transparent; font-size: 12px;'
+        )
+        self.att_label.setStyleSheet(
+            f'color: {sec}; background: transparent; font-size: 12px;'
+        )
+        self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
+        self.body_view.setStyleSheet(
+            f'QTextBrowser {{ background: #ffffff; color: #1f1f1f;'
+            f' border: 1px solid {border}; border-radius: 6px; padding: 8px;'
+            f' selection-background-color: {accent}; }}'
+        )
+        for r in range(self.table.rowCount()):
+            subj_it = self.table.item(r, 1)
+            if subj_it is not None:
+                is_unseen = str(subj_it.text() or '').startswith('\u25cf ')
+                self._set_row_seen_style(r, seen=not is_unseen)
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -1426,7 +1434,11 @@ class MailPageWidget(QWidget):
         self._resize_timer.stop()
         self._persist_geometry()
         try:
-            self.body_view.cancel_pending()
+            self.body_view.release_resources()
+        except Exception:
+            pass
+        try:
+            self._msg_cache.clear()
         except Exception:
             pass
 
@@ -1572,7 +1584,11 @@ class MailPageWidget(QWidget):
         self.att_label.setFullText('无附件')
         self.btn_save_att.setEnabled(False)
         try:
-            self.body_view.cancel_pending()
+            self.body_view.release_resources()
+        except Exception:
+            pass
+        try:
+            self._msg_cache.clear()
         except Exception:
             pass
         self._set_header('（正在切换账号…）' if (is_active or defer_load) else '（选择一封邮件查看正文）')
@@ -1676,8 +1692,7 @@ class MailPageWidget(QWidget):
     @staticmethod
     def _unread_color() -> str:
         try:
-            from qfluentwidgets import isDarkTheme
-            return '#ff7d7d' if isDarkTheme() else '#e05252'
+            return str(get_palette()['error_fg'])
         except Exception:
             return '#e05252'
 

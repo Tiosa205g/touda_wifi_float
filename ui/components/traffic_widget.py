@@ -37,6 +37,7 @@ from src.traffic_monitor import (
     format_speed_pill,
 )
 from ui.skins.base import status_palette
+from ui.theme import connect_theme_watcher, get_palette
 
 
 def _is_dark() -> bool:
@@ -49,38 +50,8 @@ def _is_dark() -> bool:
 
 
 def _connect_weak_theme(widget: QWidget, method_name: str):
-    """弱引用绑定 qconfig.themeChanged，避免窗口销毁后触发悬空回调。"""
-    try:
-        from qfluentwidgets.common.config import qconfig
-
-        weak_w = weakref.ref(widget)
-
-        def _cb(*_):
-            obj = weak_w()
-            if obj is None:
-                try:
-                    qconfig.themeChanged.disconnect(_cb)
-                except Exception:
-                    pass
-                return
-            fn = getattr(obj, method_name, None)
-            if callable(fn):
-                fn()
-
-        setattr(widget, "_theme_watch_cb", _cb)
-        qconfig.themeChanged.connect(_cb)
-        widget.destroyed.connect(lambda *_: _disconnect_theme(_cb))
-    except Exception:
-        pass
-
-
-def _disconnect_theme(cb):
-    try:
-        from qfluentwidgets.common.config import qconfig
-
-        qconfig.themeChanged.disconnect(cb)
-    except Exception:
-        pass
+    """弱引用绑定全局明暗主题与配色方案变更，避免窗口销毁后触发悬空回调。"""
+    connect_theme_watcher(widget, method_name)
 
 
 class TrafficSparkline(QWidget):
@@ -608,7 +579,9 @@ class TrafficCapsule(QWidget):
             elif is_aurora:
                 glow_c = QColor(56, 189, 248, 52 if dark else 48)
             else:
-                glow_c = QColor(light_c.red(), light_c.green(), light_c.blue(), 48 if dark else 44)
+                p_cap = get_palette(dark=dark)
+                accent_q = QColor(str(p_cap["card_glow"]))
+                glow_c = QColor(accent_q.red(), accent_q.green(), accent_q.blue(), 50 if dark else 46)
             gr = rect.adjusted(-2.6, -2.0, 2.6, 2.4)
             painter.setBrush(glow_c)
             painter.drawRoundedRect(gr, radius + 2.0, radius + 2.0)
@@ -698,41 +671,49 @@ class TrafficCapsule(QWidget):
                 badge_off_pen = QColor(100, 116, 139, 95)
                 badge_off_bg = QColor(99, 102, 241, 20)
         elif dark:
+            p_cap = get_palette(dark=True)
+            t_r, t_g, t_b = p_cap["card_bg_top"]
+            b_r, b_g, b_b = p_cap["card_bg_bot"]
+            acc_q = QColor(str(p_cap["accent"]))
             a_top = 228 if self._hovered else 210
             a_bot = 242 if self._hovered else 228
-            bg_grad.setColorAt(0.0, QColor(28, 39, 58, a_top))
-            bg_grad.setColorAt(1.0, QColor(11, 17, 30, a_bot))
+            bg_grad.setColorAt(0.0, QColor(t_r, t_g, t_b, a_top))
+            bg_grad.setColorAt(1.0, QColor(b_r, b_g, b_b, a_bot))
             txt_primary = QColor(244, 247, 252, 246)
             txt_zero = QColor(186, 198, 214, 168)
             txt_muted = QColor(148, 163, 184, 195)
-            down_c = QColor(52, 211, 153)
-            up_c = QColor(56, 189, 248)
-            proxy_down_c = QColor(103, 232, 249)
-            proxy_up_c = QColor(196, 181, 253)
+            down_c = QColor(str(p_cap["spark_down"]))
+            up_c = QColor(str(p_cap["spark_up"]))
+            proxy_down_c = QColor(str(p_cap["proxy_down"]))
+            proxy_up_c = QColor(str(p_cap["proxy_up"]))
             sheen_top = QColor(255, 255, 255, 34 if self._hovered else 24)
             sep_mid = QColor(255, 255, 255, 42)
-            badge_run_pen = QColor(103, 232, 249, 115)
-            badge_run_bg = QColor(56, 189, 248, 36)
-            badge_run_fg = QColor(125, 211, 252)
+            badge_run_pen = QColor(acc_q.red(), acc_q.green(), acc_q.blue(), 120)
+            badge_run_bg = QColor(acc_q.red(), acc_q.green(), acc_q.blue(), 38)
+            badge_run_fg = acc_q
             badge_off_pen = QColor(148, 163, 184, 75)
             badge_off_bg = QColor(148, 163, 184, 24)
         else:
+            p_cap = get_palette(dark=False)
+            t_r, t_g, t_b = p_cap["card_bg_top"]
+            b_r, b_g, b_b = p_cap["card_bg_bot"]
+            acc_q = QColor(str(p_cap["accent"]))
             a_top = 246 if self._hovered else 234
             a_bot = 250 if self._hovered else 242
-            bg_grad.setColorAt(0.0, QColor(252, 254, 255, a_top))
-            bg_grad.setColorAt(1.0, QColor(238, 246, 255, a_bot))
+            bg_grad.setColorAt(0.0, QColor(t_r, t_g, t_b, a_top))
+            bg_grad.setColorAt(1.0, QColor(b_r, b_g, b_b, a_bot))
             txt_primary = QColor(15, 23, 42, 246)
             txt_zero = QColor(100, 116, 139, 185)
             txt_muted = QColor(100, 116, 139, 205)
-            down_c = QColor(5, 150, 105)
-            up_c = QColor(2, 132, 199)
-            proxy_down_c = QColor(8, 145, 178)
-            proxy_up_c = QColor(124, 58, 237)
+            down_c = QColor(str(p_cap["spark_down"]))
+            up_c = QColor(str(p_cap["spark_up"]))
+            proxy_down_c = QColor(str(p_cap["proxy_down"]))
+            proxy_up_c = QColor(str(p_cap["proxy_up"]))
             sheen_top = QColor(255, 255, 255, 160 if self._hovered else 125)
             sep_mid = QColor(15, 23, 42, 34)
-            badge_run_pen = QColor(8, 145, 178, 130)
-            badge_run_bg = QColor(14, 165, 233, 28)
-            badge_run_fg = QColor(3, 105, 161)
+            badge_run_pen = QColor(acc_q.red(), acc_q.green(), acc_q.blue(), 130)
+            badge_run_bg = QColor(acc_q.red(), acc_q.green(), acc_q.blue(), 28)
+            badge_run_fg = acc_q
             badge_off_pen = QColor(100, 116, 139, 95)
             badge_off_bg = QColor(15, 23, 42, 18)
 
@@ -1770,26 +1751,29 @@ class TrafficPopover(QWidget):
                 pwr_stop_hov_bg = "rgba(220, 38, 38, 30)"
                 pwr_stop_hov_fg = "#b91c1c"
         elif self._dark:
-            text_pri = "#f1f5f9"
-            text_sec = "#94a3b8"
+            pal = get_palette(dark=True)
+            acc = str(pal["accent"])
+            acc_q = QColor(acc)
+            text_pri = str(pal["text"])
+            text_sec = str(pal["subtext"])
             div_bg = "rgba(255, 255, 255, 24)"
-            pill_bg = "rgba(56, 189, 248, 36)"
-            pill_fg = "#7dd3fc"
+            pill_bg = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 40)"
+            pill_fg = acc
             btn_bg = "rgba(255, 255, 255, 18)"
-            btn_hover = "rgba(255, 255, 255, 34)"
-            down_fg = "#34d399"
-            up_fg = "#38bdf8"
-            p_down_fg = "#22d3ee"
-            p_up_fg = "#c4b5fd"
+            btn_hover = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 36)"
+            down_fg = str(pal["spark_down"])
+            up_fg = str(pal["spark_up"])
+            p_down_fg = str(pal["proxy_down"])
+            p_up_fg = str(pal["proxy_up"])
             direct_bg = "rgba(255, 255, 255, 12)"
             sp_bg = sp_bd = sp_grid = sp_txt = None
-            sys_dc, sys_uc = QColor(16, 185, 129), QColor(56, 189, 248)
-            px_dc, px_uc = QColor(6, 182, 212), QColor(167, 139, 250)
+            sys_dc, sys_uc = QColor(down_fg), QColor(up_fg)
+            px_dc, px_uc = QColor(p_down_fg), QColor(p_up_fg)
             sp_dark = True
             seg_bg = "rgba(255, 255, 255, 12)"
-            seg_bd = "rgba(255, 255, 255, 26)"
-            seg_act_bg = "rgba(56, 189, 248, 62)"
-            seg_act_fg = "#bae6fd"
+            seg_bd = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 44)"
+            seg_act_bg = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 64)"
+            seg_act_fg = acc
             sw_on_bg = "rgba(16, 185, 129, 38)"
             sw_on_fg = "#6ee7b7"
             sw_on_bd = "rgba(52, 211, 153, 68)"
@@ -1800,32 +1784,35 @@ class TrafficPopover(QWidget):
             pill_mut_fg = "#94a3b8"
             pill_err_bg = "rgba(239, 68, 68, 56)"
             pill_err_fg = "#fca5a5"
-            pwr_start_bg = "rgba(56, 189, 248, 58)"
-            pwr_start_fg = "#bae6fd"
-            pwr_start_hov = "rgba(56, 189, 248, 92)"
+            pwr_start_bg = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 60)"
+            pwr_start_fg = acc
+            pwr_start_hov = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 94)"
             pwr_stop_hov_bg = "rgba(239, 68, 68, 52)"
             pwr_stop_hov_fg = "#fecaca"
         else:
+            pal = get_palette(dark=False)
+            acc = str(pal["accent"])
+            acc_q = QColor(acc)
             text_pri = "#0f172a"
             text_sec = "#64748b"
             div_bg = "rgba(15, 23, 42, 18)"
-            pill_bg = "rgba(14, 165, 233, 26)"
-            pill_fg = "#0369a1"
+            pill_bg = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 28)"
+            pill_fg = acc
             btn_bg = "rgba(15, 23, 42, 12)"
-            btn_hover = "rgba(15, 23, 42, 24)"
-            down_fg = "#059669"
-            up_fg = "#0284c7"
-            p_down_fg = "#0891b2"
-            p_up_fg = "#7c3aed"
+            btn_hover = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 26)"
+            down_fg = str(pal["spark_down"])
+            up_fg = str(pal["spark_up"])
+            p_down_fg = str(pal["proxy_down"])
+            p_up_fg = str(pal["proxy_up"])
             direct_bg = "rgba(15, 23, 42, 10)"
             sp_bg = sp_bd = sp_grid = sp_txt = None
-            sys_dc, sys_uc = QColor(16, 185, 129), QColor(56, 189, 248)
-            px_dc, px_uc = QColor(6, 182, 212), QColor(167, 139, 250)
+            sys_dc, sys_uc = QColor(down_fg), QColor(up_fg)
+            px_dc, px_uc = QColor(p_down_fg), QColor(p_up_fg)
             sp_dark = False
             seg_bg = "rgba(15, 23, 42, 10)"
-            seg_bd = "rgba(15, 23, 42, 22)"
-            seg_act_bg = "rgba(14, 165, 233, 44)"
-            seg_act_fg = "#0369a1"
+            seg_bd = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 44)"
+            seg_act_bg = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 46)"
+            seg_act_fg = acc
             sw_on_bg = "rgba(5, 150, 105, 26)"
             sw_on_fg = "#047857"
             sw_on_bd = "rgba(5, 150, 105, 60)"
@@ -1836,9 +1823,9 @@ class TrafficPopover(QWidget):
             pill_mut_fg = "#64748b"
             pill_err_bg = "rgba(220, 38, 38, 28)"
             pill_err_fg = "#b91c1c"
-            pwr_start_bg = "rgba(14, 165, 233, 42)"
-            pwr_start_fg = "#0369a1"
-            pwr_start_hov = "rgba(14, 165, 233, 72)"
+            pwr_start_bg = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 42)"
+            pwr_start_fg = acc
+            pwr_start_hov = f"rgba({acc_q.red()}, {acc_q.green()}, {acc_q.blue()}, 74)"
             pwr_stop_hov_bg = "rgba(220, 38, 38, 28)"
             pwr_stop_hov_fg = "#b91c1c"
 
@@ -2180,13 +2167,16 @@ class TrafficPopover(QWidget):
             painter.setBrush(QBrush(bar_grad))
             painter.drawRect(bar_r)
         else:
+            p_pop = get_palette(dark=self._dark)
+            t_r, t_g, t_b = p_pop["card_bg_top"]
+            b_r, b_g, b_b = p_pop["card_bg_bot"]
             if self._dark:
-                bg_grad.setColorAt(0.0, QColor(28, 38, 56, 244))
-                bg_grad.setColorAt(1.0, QColor(15, 22, 36, 248))
+                bg_grad.setColorAt(0.0, QColor(t_r, t_g, t_b, 244))
+                bg_grad.setColorAt(1.0, QColor(b_r, b_g, b_b, 248))
                 sheen_alpha = 26
             else:
-                bg_grad.setColorAt(0.0, QColor(252, 254, 255, 248))
-                bg_grad.setColorAt(1.0, QColor(240, 247, 255, 244))
+                bg_grad.setColorAt(0.0, QColor(t_r, t_g, t_b, 248))
+                bg_grad.setColorAt(1.0, QColor(b_r, b_g, b_b, 244))
                 sheen_alpha = 150
             painter.setBrush(QBrush(bg_grad))
             painter.drawRoundedRect(body_r, radius, radius)
@@ -2221,12 +2211,18 @@ class TrafficPopover(QWidget):
                 rim_grad.setColorAt(1.0, QColor(139, 92, 246, 135))
                 rim_w = 1.15
         elif self._dark:
-            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 86))
-            rim_grad.setColorAt(1.0, QColor(148, 163, 184, 48))
+            p_rim = get_palette(dark=True)
+            rs_r, rs_g, rs_b = p_rim["card_rim_start"]
+            re_r, re_g, re_b = p_rim["card_rim_end"]
+            rim_grad.setColorAt(0.0, QColor(rs_r, rs_g, rs_b, 92))
+            rim_grad.setColorAt(1.0, QColor(re_r, re_g, re_b, 56))
             rim_w = 1.0
         else:
-            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 210))
-            rim_grad.setColorAt(1.0, QColor(148, 163, 184, 95))
+            p_rim = get_palette(dark=False)
+            rs_r, rs_g, rs_b = p_rim["card_rim_start"]
+            re_r, re_g, re_b = p_rim["card_rim_end"]
+            rim_grad.setColorAt(0.0, QColor(rs_r, rs_g, rs_b, 210))
+            rim_grad.setColorAt(1.0, QColor(re_r, re_g, re_b, 105))
             rim_w = 1.0
         painter.setPen(QPen(QBrush(rim_grad), rim_w))
         painter.setBrush(Qt.NoBrush)

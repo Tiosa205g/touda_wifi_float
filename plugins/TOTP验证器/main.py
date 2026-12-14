@@ -62,7 +62,7 @@ from src.totp_utils import (
     run_totp_import_dialog,
 )
 from ui.components.frameless_dialog import FramelessDialog, _theme_colors, show_toast
-from ui.components.settings_cards import FormFieldRow, StatusPill
+from ui.components.settings_cards import FormFieldRow, StatusPill, theme_palette
 
 PLUGIN_NAME = "TOTP验证器"
 PLUGIN_VERSION = "1.0.0"
@@ -822,6 +822,7 @@ class _TotpEntryCard(CardWidget):
         sub_txt = " · ".join(sub_parts) if sub_parts else f"{self.entry['digits']}位 / {self.entry['period']}s"
         lbl_sub = CaptionLabel(sub_txt, self)
         lbl_sub.setStyleSheet(f"color: {sec_color}; background: transparent;")
+        self._lbl_sub = lbl_sub
         info_col.addWidget(lbl_sub)
         top.addLayout(info_col, 1)
 
@@ -900,7 +901,9 @@ class _TotpEntryCard(CardWidget):
             expiring = is_expiring_soon(remain, self._dialog.plugin.expiring_threshold_sec)
             if expiring:
                 self.lbl_remain.setText(f"即将刷新 ({remain}s)")
-                self.lbl_remain.setStyleSheet("color: #f59e0b; background: transparent; font-weight: 600;")
+                self.lbl_remain.setStyleSheet(
+                    f"color: {theme_palette()['warning_fg']}; background: transparent; font-weight: 600;"
+                )
             else:
                 _, _, sec_color, _ = _theme_colors()
                 self.lbl_remain.setText(f"剩余 {remain}s")
@@ -910,6 +913,13 @@ class _TotpEntryCard(CardWidget):
             self.lbl_code.setText("密钥错误")
             self.lbl_remain.setText("请检查 Base32 格式")
             self.progress.setValue(0)
+
+    def refresh_theme(self):
+        _, text_color, sec_color, _ = _theme_colors()
+        if getattr(self, "_lbl_sub", None) is not None:
+            self._lbl_sub.setStyleSheet(f"color: {sec_color}; background: transparent;")
+        self.lbl_code.setStyleSheet(f"color: {text_color}; background: transparent;")
+        self.update_code()
 
 
 # =========================================================================
@@ -1015,6 +1025,19 @@ class TotpManagerDialog(FramelessDialog):
         self._refresh_clock_banner()
         self._reload_groups()
         self.rebuild_list()
+
+    def _on_theme_changed(self):
+        for card in getattr(self, "_cards", ()):
+            if hasattr(card, "refresh_theme"):
+                try:
+                    card.refresh_theme()
+                except RuntimeError:
+                    pass
+        if getattr(self, "clock_pill", None) is not None:
+            try:
+                self.clock_pill.refresh_theme()
+            except RuntimeError:
+                pass
 
     def _clock_listener(self, status: dict):
         if not shiboken6.isValid(self):

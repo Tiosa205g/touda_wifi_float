@@ -34,6 +34,7 @@ from qfluentwidgets import (
 from ui.components.frameless_dialog import (
     FramelessDialog, _position_dialog, _theme_colors,
 )
+from ui.theme import build_table_stylesheet, get_palette
 from src.config import CfgParse
 from src.touda import run_bg, get_vpn_url
 
@@ -960,39 +961,15 @@ class OAPageWidget(QWidget):
     # ── 主题 ──
 
     def _table_style(self) -> str:
-        bg, text, sec, border = _theme_colors()
-        try:
-            from qfluentwidgets import isDarkTheme
-            dark = isDarkTheme()
-        except Exception:
-            dark = False
-        if dark:
-            return f"""
-                QTableWidget {{
-                    background: #252525; color: {text};
-                    alternate-background-color: #2d2d2d;
-                    border: 1px solid {border}; border-radius: 6px;
-                    gridline-color: #333;
-                }}
-                QTableWidget::item:selected {{ background: #2B88D8; color: white; }}
-                QHeaderView::section {{
-                    background: #1e1e1e; color: #90CAF9; border: none;
-                    padding: 6px; font-weight: bold;
-                }}
-            """
-        return f"""
-            QTableWidget {{
-                background: #ffffff; color: {text};
-                alternate-background-color: #f5f8fd;
-                border: 1px solid {border}; border-radius: 6px;
-                gridline-color: #e8f0fe;
-            }}
-            QTableWidget::item:selected {{ background: #0078D4; color: white; }}
-            QHeaderView::section {{
-                background: #f0f6ff; color: #0078D4; border: none;
-                padding: 6px; font-weight: bold;
-            }}
-        """
+        return build_table_stylesheet()
+
+    def refresh_theme(self):
+        _, _, sec, _ = _theme_colors()
+        self.table.setStyleSheet(self._table_style())
+        if getattr(self, 'status_label', None) is not None:
+            self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
+        if getattr(self, 'page_label', None) is not None:
+            self.page_label.setStyleSheet(f'color: {sec}; background: transparent;')
 
     # ── 快捷键与关闭保护 ──
 
@@ -1722,8 +1699,7 @@ class OAPageWidget(QWidget):
         self._keep_docid = None
         selected_row = 0
         try:
-            from qfluentwidgets import isDarkTheme
-            new_color = QColor('#ff7d7d' if isDarkTheme() else '#e05252')
+            new_color = QColor(str(get_palette()['error_fg']))
         except Exception:
             new_color = QColor('#e05252')
         for row in rows:
@@ -1904,10 +1880,11 @@ class NoticeDetailDialog(FramelessDialog):
             link_handler=self._open_body_link,
             bg_name='oa_img',
         )
+        p_init = get_palette()
         self.body_view.setStyleSheet(
             f'QTextBrowser {{ background: #ffffff; color: #1f1f1f;'
             f' border: 1px solid {border}; border-radius: 6px; padding: 10px;'
-            f' selection-background-color: #2B88D8; }}')
+            f' selection-background-color: {p_init["accent"]}; }}')
         self.body_view.setMinimumHeight(180)
         self.body_view.show_message('正文加载中…')
         self.add_content(self.body_view, 3)
@@ -1963,12 +1940,38 @@ class NoticeDetailDialog(FramelessDialog):
     def reject(self):
         self._closed = True
         self._persist_geometry()
+        try:
+            self.body_view.release_resources()
+        except Exception:
+            pass
         super().reject()
 
     def accept(self):
         self._closed = True
         self._persist_geometry()
+        try:
+            self.body_view.release_resources()
+        except Exception:
+            pass
         super().accept()
+
+    def _on_theme_changed(self):
+        p = get_palette()
+        text = str(p['text'])
+        sec = str(p['subtext'])
+        border = str(p['dialog_border'])
+        accent = str(p['accent'])
+        if getattr(self, 'head_label', None) is not None:
+            self.head_label.setStyleSheet(f'color: {text}; background: transparent;')
+        for lbl in (getattr(self, 'meta_label', None), getattr(self, 'att_label', None), getattr(self, 'status_label', None)):
+            if lbl is not None:
+                lbl.setStyleSheet(f'color: {sec}; background: transparent;')
+        if getattr(self, 'body_view', None) is not None:
+            self.body_view.setStyleSheet(
+                f'QTextBrowser {{ background: #ffffff; color: #1f1f1f;'
+                f' border: 1px solid {border}; border-radius: 6px; padding: 10px;'
+                f' selection-background-color: {accent}; }}'
+            )
 
     # ── 数据加载 ──
 

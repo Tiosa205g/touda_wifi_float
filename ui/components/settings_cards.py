@@ -3,8 +3,9 @@
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
@@ -17,70 +18,82 @@ from qfluentwidgets import (
     CardWidget,
     FluentIcon as FIF,
     IconWidget,
+    PillPushButton,
+    PushButton,
     SettingCard,
     StrongBodyLabel,
     SubtitleLabel,
     ToolButton,
     TransparentPushButton,
-    isDarkTheme,
     setFont,
+)
+
+from ui.theme import (
+    ACCENT_MODE_OPTIONS,
+    ColorScheme,
+    get_color_scheme,
+    get_current_accent_mode,
+    get_current_color_scheme_id,
+    get_current_custom_accent,
+    get_palette,
+    get_system_accent_color,
+    list_color_schemes,
+    normalize_accent_mode,
+    normalize_color_scheme,
+    normalize_hex_color,
+    parse_css_color,
+    resolve_effective_accent,
 )
 
 
 def theme_palette() -> dict:
-    """返回当前主题下的辅助语义色板，统一卡片、状态徽章与引导横幅配色"""
-    dark = isDarkTheme()
-    if dark:
-        return {
-            "dark": True,
-            "page_bg": "#202020",
-            "surface": "rgba(255, 255, 255, 0.05)",
-            "surface_border": "rgba(255, 255, 255, 0.09)",
-            "surface_alt": "rgba(255, 255, 255, 0.03)",
-            "text": "#f3f3f3",
-            "subtext": "#b0b0b0",
-            "accent": "#60cdff",
-            "accent_bg": "rgba(96, 205, 255, 0.14)",
-            "accent_border": "rgba(96, 205, 255, 0.32)",
-            "success_fg": "#6ccb5f",
-            "success_bg": "rgba(108, 203, 95, 0.14)",
-            "success_border": "rgba(108, 203, 95, 0.32)",
-            "warning_fg": "#fce100",
-            "warning_bg": "rgba(252, 225, 0, 0.12)",
-            "warning_border": "rgba(252, 225, 0, 0.30)",
-            "muted_fg": "#9e9e9e",
-            "muted_bg": "rgba(255, 255, 255, 0.07)",
-            "error_fg": "#ff7875",
-            "list_bg": "rgba(255, 255, 255, 0.04)",
-            "list_border": "rgba(255, 255, 255, 0.09)",
-            "list_hover": "rgba(255, 255, 255, 0.08)",
-            "list_sel": "rgba(96, 205, 255, 0.22)",
-        }
-    return {
-        "dark": False,
-        "page_bg": "#f3f6fb",
-        "surface": "rgba(255, 255, 255, 0.85)",
-        "surface_border": "rgba(0, 0, 0, 0.08)",
-        "surface_alt": "rgba(0, 0, 0, 0.025)",
-        "text": "#1a1a1a",
-        "subtext": "#5c6470",
-        "accent": "#0067c0",
-        "accent_bg": "rgba(0, 103, 192, 0.09)",
-        "accent_border": "rgba(0, 103, 192, 0.24)",
-        "success_fg": "#0f7b0f",
-        "success_bg": "rgba(15, 123, 15, 0.10)",
-        "success_border": "rgba(15, 123, 15, 0.25)",
-        "warning_fg": "#9d5d00",
-        "warning_bg": "rgba(247, 178, 0, 0.14)",
-        "warning_border": "rgba(218, 140, 0, 0.30)",
-        "muted_fg": "#6b7280",
-        "muted_bg": "rgba(0, 0, 0, 0.055)",
-        "error_fg": "#c42b1c",
-        "list_bg": "#ffffff",
-        "list_border": "rgba(0, 0, 0, 0.08)",
-        "list_hover": "rgba(0, 103, 192, 0.07)",
-        "list_sel": "rgba(0, 103, 192, 0.14)",
-    }
+    """返回当前主题与配色方案下的语义色板，统一卡片、状态徽章与引导横幅配色"""
+    return get_palette()
+
+
+class ThemedCardWidget(CardWidget):
+    """直接读取全局语义色板绘制背景与边框的 Fluent 卡片，解决原生 CardWidget 忽略 QSS 配色问题。"""
+
+    def __init__(self, parent=None, radius: int = 10):
+        super().__init__(parent)
+        self._card_radius = radius
+        self.setBorderRadius(radius)
+
+    def paintEvent(self, event):
+        p = theme_palette()
+        bg = parse_css_color(p["card_bg"], fallback="#ffffff")
+        bd = parse_css_color(p["card_border"], fallback="#d4e1f0")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(rect, self._card_radius, self._card_radius)
+
+
+class ThemedSettingCard(SettingCard):
+    """直接读取全局语义色板绘制背景、边框与标题/说明文字颜色的标准 SettingCard。"""
+
+    def __init__(self, icon, title: str, content: Optional[str] = None, parent=None):
+        super().__init__(icon, title, content, parent)
+        self.refresh_theme()
+
+    def refresh_theme(self):
+        p = theme_palette()
+        self.titleLabel.setStyleSheet(f"color: {p['text']}; background: transparent;")
+        self.contentLabel.setStyleSheet(f"color: {p['subtext']}; background: transparent;")
+        self.update()
+
+    def paintEvent(self, event):
+        p = theme_palette()
+        bg = parse_css_color(p["card_bg"], fallback="#ffffff")
+        bd = parse_css_color(p["card_border"], fallback="#d4e1f0")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(rect, 8, 8)
 
 
 class StatusPill(QLabel):
@@ -159,7 +172,7 @@ class PageHeader(QWidget):
         self.subtitleLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
 
 
-class GuideBanner(CardWidget):
+class GuideBanner(ThemedCardWidget):
     """页面顶部轻量引导横幅（带图标、说明文案、可选操作按钮）"""
 
     actionClicked = Signal()
@@ -210,20 +223,34 @@ class GuideBanner(CardWidget):
             self._kind = kind
             self.refresh_theme()
 
-    def refresh_theme(self):
+    def _semantic_colors(self) -> tuple[str, str, str]:
         p = theme_palette()
         if self._kind == "warning":
-            bg, bd, fg = p["warning_bg"], p["warning_border"], p["warning_fg"]
-        elif self._kind == "success":
-            bg, bd, fg = p["success_bg"], p["success_border"], p["success_fg"]
-        else:
-            bg, bd, fg = p["accent_bg"], p["accent_border"], p["accent"]
+            return str(p["warning_bg"]), str(p["warning_border"]), str(p["warning_fg"])
+        if self._kind == "success":
+            return str(p["success_bg"]), str(p["success_border"]), str(p["success_fg"])
+        return str(p["accent_bg"]), str(p["accent_border"]), str(p["accent"])
 
+    def paintEvent(self, event):
+        bg_s, bd_s, _fg = self._semantic_colors()
+        bg = parse_css_color(bg_s, fallback="#e8f2fc")
+        bd = parse_css_color(bd_s, fallback="#93c5fd")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(rect, 10, 10)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        bg, bd, fg = self._semantic_colors()
         self.setStyleSheet(
             f"GuideBanner {{ background: {bg}; border: 1px solid {bd}; border-radius: 10px; }}"
         )
         self.titleLabel.setStyleSheet(f"color: {fg}; background: transparent;")
         self.contentLabel.setTextColor(QColor(p["text"]), QColor(p["text"]))
+        self.update()
 
 
 class FormFieldRow(QWidget):
@@ -266,8 +293,13 @@ class FormFieldRow(QWidget):
             hint_row.addWidget(self.hintLabel, 1)
             outer.addLayout(hint_row)
 
+    def refresh_theme(self):
+        if self.hintLabel is not None:
+            p = theme_palette()
+            self.hintLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
 
-class CollapsibleTipCard(CardWidget):
+
+class CollapsibleTipCard(ThemedCardWidget):
     """可展开的新手提示/教程卡片，默认收起或按需展开"""
 
     toggled = Signal(bool)
@@ -370,7 +402,7 @@ def make_setting_card(
     height: int = 72,
 ) -> SettingCard:
     """创建带图标、标题、说明与右侧控件的标准 Fluent SettingCard"""
-    card = SettingCard(icon, title, description, parent)
+    card = ThemedSettingCard(icon, title, description, parent)
     card.setFixedHeight(height)
     setFont(card.titleLabel, 14, QFont.Weight.DemiBold)
     for idx, w in enumerate(right_widgets):
@@ -379,3 +411,421 @@ def make_setting_card(
             card.hBoxLayout.addSpacing(8)
     card.hBoxLayout.addSpacing(16)
     return card
+
+
+class _ColorSwatchDot(QWidget):
+    """双色圆点预览控件（左半浅色主色 + 右半深色主色 + 柔光描边）"""
+
+    def __init__(self, scheme: ColorScheme, parent=None):
+        super().__init__(parent)
+        self._scheme = scheme
+        self.setFixedSize(22, 22)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        r = self.rect().adjusted(2, 2, -2, -2)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(self._scheme.swatch_light))
+        painter.drawPie(r, 90 * 16, 180 * 16)
+        painter.setBrush(QColor(self._scheme.swatch_dark))
+        painter.drawPie(r, -90 * 16, 180 * 16)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 160), 1.2))
+        painter.drawEllipse(r)
+
+
+class _ColorSchemeItem(QWidget):
+    """单个可点击主题配色色卡"""
+
+    clicked = Signal(str)
+
+    def __init__(self, scheme: ColorScheme, parent=None):
+        super().__init__(parent)
+        self.scheme = scheme
+        self._selected = False
+        self._hovered = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setObjectName(f"colorSchemeItem_{scheme.id}")
+        self.setToolTip(f"{scheme.name}：{scheme.description}")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(8)
+
+        self.dot = _ColorSwatchDot(scheme, self)
+        lay.addWidget(self.dot, 0, Qt.AlignVCenter)
+
+        self.nameLabel = BodyLabel(scheme.name, self)
+        setFont(self.nameLabel, 13, QFont.Weight.DemiBold)
+        lay.addWidget(self.nameLabel, 1)
+
+        self.checkLabel = CaptionLabel("✓", self)
+        self.checkLabel.setFixedWidth(14)
+        self.checkLabel.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.checkLabel, 0, Qt.AlignVCenter)
+
+        self.refresh_theme()
+
+    def set_selected(self, selected: bool):
+        flag = bool(selected)
+        if self._selected != flag:
+            self._selected = flag
+            self.refresh_theme()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.refresh_theme()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.refresh_theme()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.scheme.id)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        swatch = self.scheme.swatch_dark if p["dark"] else self.scheme.swatch_light
+        if self._selected:
+            bg = p["accent_bg"]
+            bd = swatch
+            bd_w = 2
+            fg = swatch
+            self.checkLabel.setVisible(True)
+        elif self._hovered:
+            bg = p["list_hover"]
+            bd = p["accent_border"]
+            bd_w = 1
+            fg = p["text"]
+            self.checkLabel.setVisible(False)
+        else:
+            bg = p["surface_alt"]
+            bd = p["surface_border"]
+            bd_w = 1
+            fg = p["text"]
+            self.checkLabel.setVisible(False)
+
+        self.setStyleSheet(
+            f"#{self.objectName()} {{ background: {bg}; border: {bd_w}px solid {bd}; border-radius: 10px; }}"
+        )
+        self.nameLabel.setStyleSheet(f"color: {fg}; background: transparent;")
+        self.checkLabel.setStyleSheet(f"color: {swatch}; font-weight: bold; background: transparent;")
+
+
+class ColorSchemePicker(ThemedCardWidget):
+    """4×2 可视化主题配色方案选择器卡片"""
+
+    schemeSelected = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._current_id = get_current_color_scheme_id()
+        self._items: dict[str, _ColorSchemeItem] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+
+        ic = IconWidget(FIF.PALETTE, self)
+        ic.setFixedSize(18, 18)
+        head.addWidget(ic, 0, Qt.AlignVCenter)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        self.titleLabel = StrongBodyLabel("主题配色方案", self)
+        setFont(self.titleLabel, 14, QFont.Weight.DemiBold)
+        self.descLabel = CaptionLabel("", self)
+        self.descLabel.setWordWrap(True)
+        title_col.addWidget(self.titleLabel)
+        title_col.addWidget(self.descLabel)
+        head.addLayout(title_col, 1)
+
+        self.currentPill = StatusPill("", "info", self)
+        head.addWidget(self.currentPill, 0, Qt.AlignVCenter)
+        root.addLayout(head)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        for idx, scheme in enumerate(list_color_schemes()):
+            item = _ColorSchemeItem(scheme, self)
+            item.clicked.connect(self._on_item_clicked)
+            self._items[scheme.id] = item
+            grid.addWidget(item, idx // 4, idx % 4)
+        root.addLayout(grid)
+
+        self.set_current_scheme(self._current_id, emit=False)
+        self.refresh_theme()
+        self._sync_card_height()
+
+    def _sync_card_height(self):
+        """显式同步卡片高度，避免被 SettingCardGroup 的 ExpandLayout 按初始 30px 裁切。"""
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        target_h = max(164, self.sizeHint().height())
+        if self.height() != target_h or self.minimumHeight() != target_h:
+            self.setFixedHeight(target_h)
+            parent = self.parentWidget()
+            if parent is not None and hasattr(parent, "adjustSize"):
+                try:
+                    parent.adjustSize()
+                    parent.updateGeometry()
+                except Exception:
+                    pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_card_height()
+
+    def _on_item_clicked(self, scheme_id: str):
+        norm = normalize_color_scheme(scheme_id)
+        if norm != self._current_id:
+            self.set_current_scheme(norm, emit=True)
+
+    def current_scheme(self) -> str:
+        return self._current_id
+
+    def set_current_scheme(self, scheme_id: str, *, emit: bool = False):
+        norm = normalize_color_scheme(scheme_id)
+        self._current_id = norm
+        for sid, item in self._items.items():
+            item.set_selected(sid == norm)
+        scheme = get_color_scheme(norm)
+        self.descLabel.setText(f"当前：{scheme.name} — {scheme.description}")
+        self.currentPill.set_state(scheme.name, "info")
+        self._sync_card_height()
+        if emit:
+            self.schemeSelected.emit(norm)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        self.descLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
+        self.currentPill.refresh_theme()
+        for item in self._items.values():
+            item.refresh_theme()
+
+
+class AccentSwatchDot(QWidget):
+    """通用单色/双色强调色圆点预览控件（用于强调色卡片与引导页）。"""
+
+    def __init__(self, light_hex: str = "#0067c0", dark_hex: Optional[str] = None, size: int = 22, parent=None):
+        super().__init__(parent)
+        self._light_hex = normalize_hex_color(light_hex)
+        self._dark_hex = normalize_hex_color(dark_hex) if dark_hex else self._light_hex
+        self.setFixedSize(size, size)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def set_colors(self, light_hex: str, dark_hex: Optional[str] = None):
+        self._light_hex = normalize_hex_color(light_hex)
+        self._dark_hex = normalize_hex_color(dark_hex) if dark_hex else self._light_hex
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        r = self.rect().adjusted(2, 2, -2, -2)
+        painter.setPen(Qt.NoPen)
+        c_light = QColor(self._light_hex)
+        c_dark = QColor(self._dark_hex)
+        if c_light != c_dark:
+            painter.setBrush(c_light)
+            painter.drawPie(r, 90 * 16, 180 * 16)
+            painter.setBrush(c_dark)
+            painter.drawPie(r, -90 * 16, 180 * 16)
+        else:
+            painter.setBrush(c_light)
+            painter.drawEllipse(r)
+        painter.setBrush(Qt.NoBrush)
+        p = theme_palette()
+        rim = QColor(255, 255, 255, 175) if p["dark"] else QColor(15, 23, 42, 70)
+        painter.setPen(QPen(rim, 1.2))
+        painter.drawEllipse(r)
+
+
+class AccentColorCard(ThemedCardWidget):
+    """独立强调色覆盖卡片：支持跟随配色默认 / 跟随系统 / 自定义取色。"""
+
+    accentChanged = Signal(str, str)  # (accent_mode, custom_accent_hex)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._accent_mode = get_current_accent_mode()
+        self._custom_accent = get_current_custom_accent()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+
+        ic = IconWidget(FIF.BRUSH, self)
+        ic.setFixedSize(18, 18)
+        head.addWidget(ic, 0, Qt.AlignVCenter)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        self.titleLabel = StrongBodyLabel("强调色", self)
+        setFont(self.titleLabel, 14, QFont.Weight.DemiBold)
+        self.descLabel = CaptionLabel("", self)
+        self.descLabel.setWordWrap(True)
+        title_col.addWidget(self.titleLabel)
+        title_col.addWidget(self.descLabel)
+        head.addLayout(title_col, 1)
+
+        self.statusPill = StatusPill("", "info", self)
+        head.addWidget(self.statusPill, 0, Qt.AlignVCenter)
+        root.addLayout(head)
+
+        ctrl = QHBoxLayout()
+        ctrl.setContentsMargins(0, 2, 0, 0)
+        ctrl.setSpacing(8)
+
+        self._modeButtons: dict[str, PillPushButton] = {}
+        short_labels = {
+            "scheme": "跟随配色默认",
+            "system": "跟随系统",
+            "custom": "自定义",
+        }
+        for m_id, _full in ACCENT_MODE_OPTIONS:
+            btn = PillPushButton(short_labels.get(m_id, _full), self)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _c=False, mode=m_id: self._on_mode_clicked(mode))
+            ctrl.addWidget(btn)
+            self._modeButtons[m_id] = btn
+
+        ctrl.addStretch(1)
+
+        self.swatchPreview = AccentSwatchDot(size=24, parent=self)
+        ctrl.addWidget(self.swatchPreview, 0, Qt.AlignVCenter)
+
+        self.hexLabel = CaptionLabel("", self)
+        hex_font = QFont("Consolas")
+        hex_font.setPointSize(10)
+        self.hexLabel.setFont(hex_font)
+        ctrl.addWidget(self.hexLabel, 0, Qt.AlignVCenter)
+
+        self.btnPickColor = PushButton(FIF.PALETTE, "选择颜色", self)
+        self.btnPickColor.clicked.connect(self._on_pick_color)
+        ctrl.addWidget(self.btnPickColor, 0, Qt.AlignVCenter)
+        root.addLayout(ctrl)
+
+        self.set_accent_state(self._accent_mode, self._custom_accent, emit=False)
+        self.refresh_theme()
+        self._sync_card_height()
+
+    def _sync_card_height(self):
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        target_h = max(112, self.sizeHint().height())
+        if self.height() != target_h or self.minimumHeight() != target_h:
+            self.setFixedHeight(target_h)
+            parent = self.parentWidget()
+            if parent is not None and hasattr(parent, "adjustSize"):
+                try:
+                    parent.adjustSize()
+                    parent.updateGeometry()
+                except Exception:
+                    pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_card_height()
+
+    def current_accent_mode(self) -> str:
+        return self._accent_mode
+
+    def current_custom_accent(self) -> str:
+        return self._custom_accent
+
+    def _on_mode_clicked(self, mode: str):
+        norm = normalize_accent_mode(mode)
+        if norm != self._accent_mode:
+            self.set_accent_state(norm, self._custom_accent, emit=True)
+        else:
+            # 保持单选选中态不被二次点击取消
+            self._sync_mode_buttons()
+
+    def _on_pick_color(self):
+        from ui.components.frameless_dialog import pick_accent_color
+
+        init_hex = (
+            self._custom_accent
+            if self._accent_mode == "custom"
+            else resolve_effective_accent()["base_hex"]
+        )
+        chosen = pick_accent_color(init_hex, parent=self.window(), title="选择自定义强调色")
+        if chosen:
+            self.set_accent_state("custom", chosen, emit=True)
+
+    def _sync_mode_buttons(self):
+        for m_id, btn in self._modeButtons.items():
+            btn.blockSignals(True)
+            btn.setChecked(m_id == self._accent_mode)
+            btn.blockSignals(False)
+
+    def set_accent_state(
+        self,
+        accent_mode: str,
+        custom_accent: Optional[str] = None,
+        *,
+        emit: bool = False,
+    ):
+        self._accent_mode = normalize_accent_mode(accent_mode)
+        if custom_accent is not None:
+            self._custom_accent = normalize_hex_color(custom_accent, fallback=self._custom_accent)
+        self._sync_mode_buttons()
+        self.refresh_theme()
+        self._sync_card_height()
+        if emit:
+            self.accentChanged.emit(self._accent_mode, self._custom_accent)
+
+    def refresh_theme(self):
+        p = theme_palette()
+        eff = resolve_effective_accent(
+            dark=bool(p["dark"]),
+            accent_mode=self._accent_mode,
+            custom_accent=self._custom_accent,
+        )
+        self.swatchPreview.set_colors(eff["swatch_light"], eff["swatch_dark"])
+        self.hexLabel.setText(eff["base_hex"].upper())
+        self.hexLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
+        self.descLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
+
+        scheme = get_color_scheme()
+        if self._accent_mode == "system":
+            sys_hex = get_system_accent_color().upper()
+            self.descLabel.setText(
+                f"已覆盖为 Windows 系统强调色（{sys_hex}），切换预置配色时仍保持生效"
+            )
+            self.statusPill.set_state("系统覆盖", "info")
+        elif self._accent_mode == "custom":
+            self.descLabel.setText(
+                f"已覆盖为自定义强调色（{self._custom_accent.upper()}），明暗模式自动适配对比度"
+            )
+            self.statusPill.set_state("自定义覆盖", "info")
+        else:
+            self.descLabel.setText(
+                f"跟随当前预置配色「{scheme.name}」默认强调色，也可自由覆盖按钮与高亮色"
+            )
+            self.statusPill.set_state("跟随配色", "muted")
+        self.statusPill.refresh_theme()

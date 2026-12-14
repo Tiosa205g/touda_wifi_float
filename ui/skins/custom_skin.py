@@ -3,11 +3,12 @@
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt, QRectF
+from PySide6.QtCore import QSize, Qt, QRectF
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImageReader,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -29,6 +30,7 @@ class CustomImageSkin(BaseFloatSkin):
     """基于本地图片文件的圆形自定义皮肤"""
 
     has_idle_animation: bool = False
+    _MAX_SOURCE_EDGE = 384
 
     def __init__(self, skin_id: str, name: str, image_path: str, description: str = ""):
         self.metadata = SkinMetadata(
@@ -46,10 +48,30 @@ class CustomImageSkin(BaseFloatSkin):
         self._src_pixmap: Optional[QPixmap] = None
         self._scaled_cache: dict[tuple[int, float], QPixmap] = {}
 
+    def release_resources(self):
+        """释放未使用的自定义皮肤源图与缩放缓存"""
+        self._src_pixmap = None
+        self._scaled_cache.clear()
+
+    def _load_bounded_source(self) -> QPixmap:
+        """读取源图并按最长边 <= 384px 缩放解码，避免 4K 原图常驻几十 MB 内存"""
+        reader = QImageReader(self._image_path)
+        reader.setAutoTransform(True)
+        sz = reader.size()
+        if sz.isValid() and (sz.width() > self._MAX_SOURCE_EDGE or sz.height() > self._MAX_SOURCE_EDGE):
+            scaled_sz = sz.scaled(
+                QSize(self._MAX_SOURCE_EDGE, self._MAX_SOURCE_EDGE),
+                Qt.KeepAspectRatio,
+            )
+            reader.setScaledSize(scaled_sz)
+        img = reader.read()
+        if img.isNull():
+            return QPixmap()
+        return QPixmap.fromImage(img)
+
     def _get_scaled_pixmap(self, target_px: int, dpr: float) -> Optional[QPixmap]:
         if self._src_pixmap is None:
-            pm = QPixmap(self._image_path)
-            self._src_pixmap = pm if not pm.isNull() else QPixmap()
+            self._src_pixmap = self._load_bounded_source()
         if self._src_pixmap.isNull():
             return None
 

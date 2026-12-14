@@ -394,3 +394,7 @@ class BaseFloatSkin:
     ):
         """绘制贴边隐藏时的垂直/水平条状形态"""
         paint_default_docked_bar(painter, bar_rect, edge, ctx)
+
+    def release_resources(self):
+        """释放皮肤内部缓存的位图/帧资源（切换离开该皮肤时调用，后续绘制会自动按需重载）"""
+        pass

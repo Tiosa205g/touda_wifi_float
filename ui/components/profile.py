@@ -1,42 +1,16 @@
-import weakref
-
 from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CaptionLabel, ProgressBar, isDarkTheme, setFont
+from qfluentwidgets import BodyLabel, CaptionLabel, ProgressBar, setFont
 
 from src.touda import wifi
 from src.traffic_monitor import TrafficSnapshot, format_speed
-
-
-def _disconnect_profile_theme(cb):
-    try:
-        from qfluentwidgets.common.config import qconfig
-
-        qconfig.themeChanged.disconnect(cb)
-    except Exception:
-        pass
+from ui.theme import connect_theme_watcher, get_palette
 
 
 def _connect_profile_theme(widget: QWidget):
-    """弱引用监听 qconfig.themeChanged，使托盘卡片在主题切换时立即同步刷新。"""
-    try:
-        from qfluentwidgets.common.config import qconfig
-
-        weak_w = weakref.ref(widget)
-
-        def _cb(*_):
-            obj = weak_w()
-            if obj is None:
-                _disconnect_profile_theme(_cb)
-                return
-            obj.refresh_theme()
-
-        widget._theme_watch_cb = _cb
-        qconfig.themeChanged.connect(_cb)
-        widget.destroyed.connect(lambda *_: _disconnect_profile_theme(_cb))
-    except Exception:
-        pass
+    """弱引用监听全局明暗主题与配色方案切换，使托盘卡片立即同步刷新。"""
+    connect_theme_watcher(widget, "refresh_theme")
 
 
 def _fmt_mib(mib: float) -> str:
@@ -153,27 +127,17 @@ class ProfileCard(QWidget):
         _connect_profile_theme(self)
 
     def refresh_theme(self):
-        dark = isDarkTheme()
-        if dark:
-            card_bg = "rgba(255, 255, 255, 0.06)"
-            card_bd = "rgba(255, 255, 255, 0.10)"
-            avatar_bg = "rgba(255, 255, 255, 0.90)"
-            sub_color = QColor(176, 182, 190)
-            pill_map = {
-                "success": ("#6ccb5f", "rgba(108, 203, 95, 0.16)"),
-                "info": ("#60cdff", "rgba(96, 205, 255, 0.16)"),
-                "muted": ("#b0b0b0", "rgba(255, 255, 255, 0.10)"),
-            }
-        else:
-            card_bg = "rgba(0, 103, 192, 0.045)"
-            card_bd = "rgba(0, 103, 192, 0.12)"
-            avatar_bg = "rgba(255, 255, 255, 0.95)"
-            sub_color = QColor(96, 104, 114)
-            pill_map = {
-                "success": ("#0f7b0f", "rgba(15, 123, 15, 0.12)"),
-                "info": ("#0067c0", "rgba(0, 103, 192, 0.12)"),
-                "muted": ("#6b7280", "rgba(0, 0, 0, 0.07)"),
-            }
+        p = get_palette()
+        dark = bool(p["dark"])
+        card_bg = p["card_bg"] if dark else p["surface_alt"]
+        card_bd = p["dialog_border"] if dark else p["accent_border"]
+        avatar_bg = "rgba(255, 255, 255, 0.90)" if dark else "rgba(255, 255, 255, 0.95)"
+        sub_color = QColor(str(p["subtext"]))
+        pill_map = {
+            "success": (str(p["success_fg"]), str(p["success_bg"])),
+            "info": (str(p["accent"]), str(p["accent_bg"])),
+            "muted": (str(p["muted_fg"]), str(p["muted_bg"])),
+        }
 
         self.cardBox.setStyleSheet(
             f"#trayProfileCardBox {{ background: {card_bg}; border: 1px solid {card_bd}; border-radius: 10px; }}"
@@ -187,19 +151,19 @@ class ProfileCard(QWidget):
             f"QLabel {{ color: {fg}; background: {bg}; border-radius: 9px; "
             f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
         )
-        primary_color = QColor(243, 243, 243) if dark else QColor(26, 26, 26)
+        primary_color = QColor(str(p["text"]))
         self.nameLabel.setTextColor(primary_color, primary_color)
         self.emailLabel.setTextColor(sub_color, sub_color)
         self.versionLabel.setTextColor(sub_color, sub_color)
         self.fluxLabel.setTextColor(sub_color, sub_color)
 
-        tr_bg = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 103, 192, 0.055)"
-        tr_bd = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 103, 192, 0.10)"
+        tr_bg = p["surface_alt"] if dark else p["accent_bg"]
+        tr_bd = p["accent_border"]
         self.trafficBox.setStyleSheet(
             f"#trayTrafficBox {{ background: {tr_bg}; border: 1px solid {tr_bd}; border-radius: 6px; }}"
         )
-        sys_tc = QColor(203, 213, 225) if dark else QColor(30, 41, 59)
-        proxy_tc = QColor(103, 232, 249) if dark else QColor(8, 145, 178)
+        sys_tc = QColor(str(p["text"]))
+        proxy_tc = QColor(str(p["accent"]))
         self.sysTrafficLabel.setTextColor(sys_tc, sys_tc)
         self.proxyTrafficLabel.setTextColor(proxy_tc, proxy_tc)
 

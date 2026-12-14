@@ -1,5 +1,4 @@
 import time
-import weakref
 from typing import Optional
 
 from PySide6.QtCore import Property, QRectF, QSize, Qt, QTimer
@@ -8,14 +7,7 @@ from PySide6.QtWidgets import QWidget
 
 from ui.skins import DEFAULT_SKIN_ID, SkinRenderContext, get_skin
 from ui.skins.base import compute_docked_bar_rect
-
-
-def _is_dark_theme() -> bool:
-    try:
-        from qfluentwidgets import isDarkTheme
-        return bool(isDarkTheme())
-    except Exception:
-        return False
+from ui.theme import connect_theme_watcher, is_dark_theme as _is_dark_theme
 
 
 def _lerp(a: float, b: float, t: float) -> float:
@@ -84,36 +76,12 @@ class WaterBall(QWidget):
 
         self._connect_theme_watcher()
 
+    def _on_theme_updated(self):
+        self._dark_theme = _is_dark_theme()
+        self.update()
+
     def _connect_theme_watcher(self):
-        try:
-            from qfluentwidgets.common.config import qconfig
-
-            weak_self = weakref.ref(self)
-
-            def _on_theme_change(*_):
-                obj = weak_self()
-                if obj is None:
-                    try:
-                        qconfig.themeChanged.disconnect(_on_theme_change)
-                    except Exception:
-                        pass
-                    return
-                obj._dark_theme = _is_dark_theme()
-                obj.update()
-
-            self._theme_cb = _on_theme_change
-            qconfig.themeChanged.connect(_on_theme_change)
-            self.destroyed.connect(lambda *_: self._disconnect_theme_watcher(_on_theme_change))
-        except Exception:
-            self._theme_cb = None
-
-    @staticmethod
-    def _disconnect_theme_watcher(cb):
-        try:
-            from qfluentwidgets.common.config import qconfig
-            qconfig.themeChanged.disconnect(cb)
-        except Exception:
-            pass
+        self._theme_cb = connect_theme_watcher(self, "_on_theme_updated")
 
     def visual_margin(self) -> float:
         """球体主体与展开控件外框之间的留白（用于投影及贴边吸边计算）"""
