@@ -566,9 +566,6 @@ class FloatBall(QWidget):
         self._traffic_display_mode = _normalize_traffic_mode(
             self.main_cfg.get("ui", "traffic_display", "always")
         )
-        self._traffic_show_direct = _parse_bool(
-            self.main_cfg.get("ui", "traffic_show_direct", False), False
-        )
         self._last_wifi_tip = "Touda WiFi · 正在初始化\n左键拖拽 | 双击刷新状态 | 右键菜单"
         self._network_mode: str = normalize_network_mode(
             self.main_cfg.get("network", "mode", NETWORK_MODE_AUTO)
@@ -595,16 +592,14 @@ class FloatBall(QWidget):
         self._traffic_capsule.clicked.connect(self._toggle_traffic_popover)
         self._traffic_capsule.contextMenuRequested.connect(self._open_menu_at_global)
 
-        self._traffic_popover = TrafficPopover(show_direct=self._traffic_show_direct, parent=None)
+        self._traffic_popover = TrafficPopover(parent=None)
         self._traffic_popover.set_skin_id(self.ui.waterBall.get_skin_id())
         self._traffic_popover.hoveredChanged.connect(self._on_traffic_widget_hover)
         self._traffic_popover.resetRequested.connect(self._on_traffic_reset_requested)
-        self._traffic_popover.directToggled.connect(
-            lambda checked: self.set_traffic_show_direct(checked, persist=True)
-        )
         self._traffic_popover.proxyModeRequested.connect(self._on_popover_proxy_mode_requested)
         self._traffic_popover.proxySwitchRequested.connect(self._on_popover_proxy_switch_requested)
         self._traffic_popover.proxyDaemonRequested.connect(self._on_popover_proxy_daemon_requested)
+        self._traffic_popover.shortcutTriggered.connect(self._on_popover_shortcut_triggered)
 
         self._popover_show_timer = QTimer(self)
         self._popover_show_timer.setSingleShot(True)
@@ -987,10 +982,35 @@ class FloatBall(QWidget):
                     controllable = False
         pop.set_proxy_controllable(controllable)
 
+    def refresh_popover_shortcuts(self, pm=None):
+        """从已启用插件聚合悬浮卡片底部快捷入口并同步至 TrafficPopover。"""
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is None or not hasattr(pop, "set_shortcuts"):
+            return
+        mgr = pm if pm is not None else getattr(self, "pm", None)
+        items = []
+        if mgr is not None:
+            getter = getattr(mgr, "get_popover_shortcuts", None)
+            if callable(getter):
+                try:
+                    items = list(getter() or [])
+                except Exception:
+                    items = []
+        pop.set_shortcuts(items)
+        if pop.isVisible():
+            self._position_traffic_popover()
+
+    def _on_popover_shortcut_triggered(self, callback):
+        """点击浮卡快捷入口：立即收起浮卡并异步派发回调，避免阻塞事件栈或被浮卡遮挡。"""
+        self._hide_traffic_popover()
+        if callable(callback):
+            QTimer.singleShot(0, callback)
+
     def attach_plugin_manager(self, pm):
         """绑定插件管理器并启动后台实时流量采集。"""
         self._sync_capsule_proxy_layout(pm)
         self._sync_popover_proxy_controls(pm)
+        self.refresh_popover_shortcuts(pm)
         self._traffic_ready = True
         if self.traffic_monitor is None:
             self.traffic_monitor = TrafficMonitor(pm, interval_sec=1.0, parent=self)
@@ -1035,6 +1055,7 @@ class FloatBall(QWidget):
         """插件启用/禁用后立刻刷新流量监控快照，实时显隐代理流量区。"""
         self._sync_capsule_proxy_layout()
         self._sync_popover_proxy_controls()
+        self.refresh_popover_shortcuts()
         self.refresh_network_display()
         mon = getattr(self, "traffic_monitor", None)
         if mon is not None:
@@ -1068,23 +1089,6 @@ class FloatBall(QWidget):
         self._sync_waterball_tooltip()
         self._sync_traffic_capsule_visibility()
         self._sync_traffic_capsule_geometry()
-
-    def get_traffic_show_direct(self) -> bool:
-        return bool(getattr(self, "_traffic_show_direct", False))
-
-    def set_traffic_show_direct(self, show: bool, *, persist: bool = True):
-        flag = bool(show)
-        self._traffic_show_direct = flag
-        if persist:
-            try:
-                self.main_cfg.write("ui", "traffic_show_direct", flag)
-            except Exception:
-                logger.exception("保存直连透传展开状态失败")
-        pop = getattr(self, "_traffic_popover", None)
-        if pop is not None:
-            pop.set_show_direct(flag)
-            if pop.isVisible():
-                self._position_traffic_popover()
 
     def _sync_waterball_tooltip(self):
         wb = getattr(getattr(self, "ui", None), "waterBall", None)
@@ -1153,6 +1157,7 @@ class FloatBall(QWidget):
             "local": ("set_proxy_enabled", "切换中…"),
             "system_proxy": ("set_system_proxy", "切换中…"),
             "tun": ("set_tun_enabled", "提权中…" if enabled else "关闭中…"),
+            "direct_passthrough": ("set_direct_passthrough", "切换中…"),
         }
         entry = mapping.get(str(kind or ""))
         if entry is None:
@@ -1323,6 +1328,7 @@ class FloatBall(QWidget):
         snap = getattr(self, "_last_traffic_snapshot", None)
         if snap is not None:
             pop.update_snapshot(snap)
+        self.refresh_popover_shortcuts()
         self._position_traffic_popover()
         if not pop.isVisible():
             pop.show()

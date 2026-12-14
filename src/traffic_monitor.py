@@ -164,6 +164,7 @@ class ProxyTrafficSnapshot:
     tun_running: bool = False
     clash_bridge_active: bool = False
     tun_standby_for_clash: bool = False
+    direct_passthrough: bool = True
 
 
 @dataclass(frozen=True)
@@ -496,6 +497,7 @@ class ProxyTrafficSampler:
                     name=name,
                     mode=mode,
                     mode_label=mode_label or "未运行",
+                    direct_passthrough=False,
                 ),
                 tuple(self._hist_down),
                 tuple(self._hist_up),
@@ -540,6 +542,7 @@ class ProxyTrafficSampler:
         tun_enabled = bool(raw.get("tun_enabled", tun_running))
         clash_bridge_active = bool(raw.get("clash_bridge_active", False))
         tun_standby_for_clash = bool(raw.get("tun_standby_for_clash", False))
+        direct_passthrough = bool(raw.get("direct_passthrough", True))
 
         snap = ProxyTrafficSnapshot(
             enabled=True,
@@ -564,6 +567,7 @@ class ProxyTrafficSampler:
             tun_running=tun_running,
             clash_bridge_active=clash_bridge_active,
             tun_standby_for_clash=tun_standby_for_clash,
+            direct_passthrough=direct_passthrough,
         )
         return snap, tuple(self._hist_down), tuple(self._hist_up)
 

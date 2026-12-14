@@ -955,19 +955,6 @@ class GuideInterface(ScrollArea):
             pass
         self.cmbGuideTraffic.currentIndexChanged.connect(self._on_guide_traffic_mode_changed)
         dispLay.addWidget(FormFieldRow("实时网速显示", self.cmbGuideTraffic, 110, parent=secDisplay))
-
-        self.swGuideTrafficDirect = SwitchButton(secDisplay)
-        self.swGuideTrafficDirect.setOnText("开")
-        self.swGuideTrafficDirect.setOffText("关")
-        self.swGuideTrafficDirect.checkedChanged.connect(self._on_guide_traffic_direct_changed)
-        dispLay.addWidget(
-            self._build_switch_cell(
-                "展开直连透传",
-                "悬停代理浮卡默认展开直连流量明细（需启用 WebVPN 代理插件）",
-                self.swGuideTrafficDirect,
-                parent=secDisplay,
-            )
-        )
         lay.addWidget(secDisplay)
 
         # ── 分组 2：启动与后台 ──
@@ -1263,7 +1250,6 @@ class GuideInterface(ScrollArea):
 
             snap_on = _parse_bool(main_cfg.get("ui", "edge_snap", True), True)
             hide_on = _parse_bool(main_cfg.get("ui", "edge_auto_hide", True), True)
-            direct_on = _parse_bool(main_cfg.get("ui", "traffic_show_direct", False), False)
             silent_on = _parse_bool(main_cfg.get("startup", "silent", False), False)
             admin_on = _parse_bool(main_cfg.get("startup", "run_as_admin", False), False)
             auto_update_on = _parse_bool(main_cfg.get("update", "auto_check", True), True)
@@ -1279,7 +1265,6 @@ class GuideInterface(ScrollArea):
 
             self.swGuideSnap.blockSignals(True)
             self.swGuideAutoHide.blockSignals(True)
-            self.swGuideTrafficDirect.blockSignals(True)
             self.swGuideSilent.blockSignals(True)
             self.swGuideAutoStart.blockSignals(True)
             self.swGuideAdmin.blockSignals(True)
@@ -1287,8 +1272,6 @@ class GuideInterface(ScrollArea):
             self.swGuideSnap.setChecked(snap_on)
             self.swGuideAutoHide.setChecked(hide_on)
             self.swGuideAutoHide.setEnabled(snap_on)
-            self.swGuideTrafficDirect.setChecked(direct_on)
-            self.swGuideTrafficDirect.setEnabled(tr_mode in ("always", "hover"))
             self.swGuideSilent.setChecked(silent_on)
             self.swGuideAdmin.setChecked(admin_on)
             self.swGuideAutoUpdate.setChecked(auto_update_on)
@@ -1297,7 +1280,6 @@ class GuideInterface(ScrollArea):
                 self.swGuideAutoStart.setChecked(sw.generalInterface._is_auto_start_enabled())
             self.swGuideSnap.blockSignals(False)
             self.swGuideAutoHide.blockSignals(False)
-            self.swGuideTrafficDirect.blockSignals(False)
             self.swGuideSilent.blockSignals(False)
             self.swGuideAutoStart.blockSignals(False)
             self.swGuideAdmin.blockSignals(False)
@@ -1558,23 +1540,11 @@ class GuideInterface(ScrollArea):
             return
         mode = self.cmbGuideTraffic.currentData() or "always"
         self._main_cfg().write("ui", "traffic_display", mode)
-        self.swGuideTrafficDirect.setEnabled(mode in ("always", "hover"))
         if self._host is not None and hasattr(self._host, "set_traffic_display_mode"):
             try:
                 self._host.set_traffic_display_mode(mode, persist=False)
             except Exception:
                 logger.exception("引导页切换实时流量显示模式失败")
-        self.configChanged.emit()
-
-    def _on_guide_traffic_direct_changed(self, checked: bool):
-        if self._syncing:
-            return
-        self._main_cfg().write("ui", "traffic_show_direct", checked)
-        if self._host is not None and hasattr(self._host, "set_traffic_show_direct"):
-            try:
-                self._host.set_traffic_show_direct(checked, persist=False)
-            except Exception:
-                logger.exception("引导页切换直连透传展开设置失败")
         self.configChanged.emit()
 
     def _on_guide_interval_changed(self, value: int):

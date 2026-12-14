@@ -29,6 +29,22 @@ MAIN_COVERED = {
 }
 
 
+def _collect_local_plugin_modules(plugin_dir: Path) -> set[str]:
+    """收集各插件目录下的本地模块/子包顶层名，避免被误识别为第三方冻结依赖。"""
+    local_mods: set[str] = set()
+    if not plugin_dir.is_dir():
+        return local_mods
+    for entry in plugin_dir.iterdir():
+        if not entry.is_dir() or entry.name in ("__pycache__", "example"):
+            continue
+        for child in entry.iterdir():
+            if child.is_dir() and (child / "__init__.py").exists():
+                local_mods.add(child.name)
+            elif child.is_file() and child.suffix == ".py" and child.stem != "main":
+                local_mods.add(child.stem)
+    return local_mods
+
+
 def scan_plugin_imports(plugin_dir: Path) -> set[str]:
     """Scan all .py files under plugin_dir for full dotted import names.
 
@@ -55,6 +71,8 @@ def scan_plugin_imports(plugin_dir: Path) -> set[str]:
                     for alias in node.names:
                         imports.add(alias.name)  # 完整名：concurrent.futures
                 elif isinstance(node, ast.ImportFrom):
+                    if getattr(node, "level", 0) > 0:
+                        continue
                     if node.module:
                         imports.add(node.module)  # 完整名：PySide6.QtWidgets
 
@@ -80,13 +98,14 @@ def _is_package(mod: str) -> bool:
 
 def main():
     plugin_imports = scan_plugin_imports(PLUGIN_DIR)
+    local_mods = _collect_local_plugin_modules(PLUGIN_DIR)
 
-    # 按「顶层包名」过滤：主程序已静态引入的第三方包、运行时松散文件不进冻结包。
+    # 按「顶层包名」过滤：主程序已静态引入的第三方包、运行时松散文件、插件私有子包不进冻结包。
     # 其余模块（含标准库子包）保留完整点分名，确保 Nuitka 递归包含子模块。
     extra: set[str] = set()
     for mod in plugin_imports:
         top = mod.split(".")[0]
-        if top in MAIN_COVERED or top in ("plugin_sdk", "src", "ui"):
+        if top in MAIN_COVERED or top in ("plugin_sdk", "src", "ui") or top in local_mods:
             continue
         extra.add(mod)
 

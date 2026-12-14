@@ -133,6 +133,9 @@ func TestControlPanelEndpoints(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("GET /traffic status=%d", resp.StatusCode)
 	}
+	if trResp["direct_passthrough"] != false {
+		t.Fatalf("expected direct_passthrough=false in /traffic, got %+v", trResp["direct_passthrough"])
+	}
 	trMap, _ := trResp["traffic"].(map[string]any)
 	if int(trMap["proxy_up_bytes"].(float64)) != 120 ||
 		int(trMap["proxy_down_bytes"].(float64)) != 2048 ||

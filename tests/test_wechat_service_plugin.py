@@ -21,10 +21,17 @@ if str(PLUGINS_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGINS_DIR))
 
 
-def _load_wechat_mod():
+ASSISTANT_DIR = PLUGINS_DIR / "汕大助手"
+if str(ASSISTANT_DIR) not in sys.path:
+    sys.path.insert(0, str(ASSISTANT_DIR))
+
+from stu_assistant_core import service_module as wechat_mod
+
+
+def _load_assistant_mod():
     spec = importlib.util.spec_from_file_location(
-        "test_wechat_service_plugin_mod",
-        str(PLUGINS_DIR / "汕大服务号" / "main.py"),
+        "test_wechat_via_assistant_mod",
+        str(ASSISTANT_DIR / "main.py"),
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -32,7 +39,7 @@ def _load_wechat_mod():
     return mod
 
 
-wechat_mod = _load_wechat_mod()
+assistant_mod = _load_assistant_mod()
 
 
 @pytest.fixture(scope="module")
@@ -299,16 +306,20 @@ def test_wechat_service_fluent_dialog_and_menu(qapp, monkeypatch):
     fake_api.logger = MagicMock()
     fake_api.parent = MagicMock()
 
-    plg = wechat_mod.Plugin()
+    plg = assistant_mod.Plugin()
     plg.api = fake_api
+    plg.api.pm = MagicMock()
     plg.sdk = wechat_mod.SDK(fake_api, wechat_mod.PLUGIN_NAME)
-    plg.client = MagicMock()
+    plg.service_client = MagicMock()
+    plg.client = plg.service_client
     plg.session = MagicMock()
-    plg._login_cache = {"name": "24test", "ok": True, "ts": 9e18}
-    plg._checking_login = False
-    plg._action_busy = False
+    plg._service_login_cache = {"name": "24test", "ok": True, "ts": 9e18}
+    plg._login_cache = plg._service_login_cache
+    plg._oa_new_count = 0
+    plg._mail_unread = 0
+    plg._power_cache = None
     plg._disabled = False
-    plg._dialog = None
+    plg._panel_win = None
 
     plg.client.check_login.return_value = True
     plg.client.fetch_smartcard_balance.return_value = {
@@ -361,19 +372,19 @@ def test_wechat_service_fluent_dialog_and_menu(qapp, monkeypatch):
         ],
     }
 
-    # 1. 菜单项全部为 Fluent 入口，不再包含旧网页入口
+    # 1. 菜单项全部为统一面板原生入口，不再包含旧网页入口
     menu_names = [m["function"] for m in plg.get_menu()]
     assert "进入一卡通页面" not in menu_names
     assert "进入网络服务页面" not in menu_names
-    assert "打开服务号面板" in menu_names
-    assert "一卡通查询与挂失" in menu_names
-    assert "购买流量包" in menu_names
-    assert "WebVPN 业务办理" in menu_names
-    assert "无线 MAC 地址绑定" in menu_names
+    assert "打开汕大助手" in menu_names
+    assert "🏫 服务号" in menu_names
+    assert "⚡ 水电系统" in menu_names
 
-    # 2. 打开主窗口并依次切换 4 个 Fluent 标签页
+    # 2. 打开服务号页面并依次切换 4 个 Fluent 标签页
     prev_theme = qconfig.themeMode.value
-    dlg = wechat_mod.WechatServiceDialog(plg, initial_tab="smartcard")
+    dlg = wechat_mod.ServicePageWidget(plg, initial_tab="smartcard")
+    dlg.resize(840, 650)
+    dlg.on_activated()
     try:
         assert dlg.lblBalanceVal.text() == "¥ 18.88"
         assert dlg.tblTx.rowCount() == 1

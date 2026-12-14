@@ -64,13 +64,7 @@ from ui.components.settings_cards import StatusPill, theme_palette
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-PLUGIN_NAME = '汕大服务号插件'
-PLUGIN_VERSION = '2.0.0'
-PLUGIN_AUTHOR = 'tiosa'
-PLUGIN_PATH = Path(__file__).parent
-
-# 使用与主程序一致的标识
-hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
+from . import PLUGIN_AUTHOR, PLUGIN_NAME, PLUGIN_PATH, PLUGIN_VERSION
 
 WECHAT_BASE = 'http://wechat.stu.edu.cn'
 MAC_BASE = 'http://202.192.149.48'
@@ -1270,15 +1264,16 @@ class DormWifiDialog(FramelessDialog):
 # =========================================================================
 
 
-class WechatServiceDialog(FramelessDialog):
-    """汕大服务号全原生 Fluent 操作窗口（一卡通 / 流量包 / WebVPN / 无线 MAC）。"""
+class ServicePageWidget(QWidget):
+    """汕大服务号全原生 Fluent 页面（一卡通 / 流量包 / WebVPN / 无线 MAC）。"""
 
     _TAB_KEYS = ('smartcard', 'llb', 'vpn', 'mac')
 
-    def __init__(self, plugin: 'Plugin', initial_tab: str = 'smartcard', parent=None):
-        super().__init__(parent, resizable=True)
+    def __init__(self, plugin, initial_tab: str = 'smartcard', parent=None):
+        super().__init__(parent)
         self.plugin = plugin
         self._disposed = False
+        self._initialized = False
         self._busy_count = 0
         self._bound = False
         self._loaded_tabs: set[str] = set()
@@ -1288,19 +1283,15 @@ class WechatServiceDialog(FramelessDialog):
         self._mac_checkin = False
         self._mac_items: list[dict] = []
 
-        self.setWindowTitle('汕大服务号')
-        self._title_label.setText('汕大服务号 · 校园服务中心')
-
         _, text_c, sec_c, _border = _theme_colors()
 
-        root = QWidget(self._outer)
-        root.setStyleSheet('background: transparent;')
-        root_lay = QVBoxLayout(root)
+        self.setStyleSheet('background: transparent;')
+        root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(10)
 
         # ── 顶部账号与绑定状态栏 ──
-        acc_card = CardWidget(root)
+        acc_card = CardWidget(self)
         acc_lay = QHBoxLayout(acc_card)
         acc_lay.setContentsMargins(14, 10, 14, 10)
         acc_lay.setSpacing(10)
@@ -1320,13 +1311,13 @@ class WechatServiceDialog(FramelessDialog):
         root_lay.addWidget(acc_card)
 
         # 轻量顶部加载进度条
-        self.progressBar = IndeterminateProgressBar(root)
+        self.progressBar = IndeterminateProgressBar(self)
         self.progressBar.setFixedHeight(3)
         self.progressBar.setVisible(False)
         root_lay.addWidget(self.progressBar)
 
         # ── 导航条（SegmentedWidget） ──
-        self.pivot = SegmentedWidget(root)
+        self.pivot = SegmentedWidget(self)
         self.pivot.addItem('smartcard', '一卡通', onClick=lambda: self.switch_to_tab('smartcard'))
         self.pivot.addItem('llb', '流量包', onClick=lambda: self.switch_to_tab('llb'))
         self.pivot.addItem('vpn', 'WebVPN 业务', onClick=lambda: self.switch_to_tab('vpn'))
@@ -1334,7 +1325,7 @@ class WechatServiceDialog(FramelessDialog):
         root_lay.addWidget(self.pivot)
 
         # ── 主内容栈（0: 未绑定引导页；1~4: 四个功能页） ──
-        self.stack = QStackedWidget(root)
+        self.stack = QStackedWidget(self)
         self.stack.setStyleSheet('background: transparent;')
 
         self._unbound_page = self._build_unbound_page(sec_c)
@@ -1354,41 +1345,69 @@ class WechatServiceDialog(FramelessDialog):
             self.stack.addWidget(self._tab_widgets[key])
         root_lay.addWidget(self.stack, 1)
 
-        self.add_content(root, 1)
-
-        btn_close = PrimaryPushButton(FIF.CLOSE, '关闭', self._outer)
-        btn_close.setFixedWidth(96)
-        btn_close.clicked.connect(self.accept)
-        self.add_buttons(btn_close)
-
-        self.fit_initial_size(840, 650, min_w=680, min_h=520, parent=parent)
-        self.disable_auto_default()
-
         self.pivot.setCurrentItem(self._current_tab)
         self._sync_account_header()
-        self._init_from_cache_and_refresh()
+
+    def _service_client(self):
+        return getattr(self.plugin, 'service_client', None) or getattr(self.plugin, 'client', None)
+
+    def _get_login_cache(self) -> dict:
+        cache = getattr(self.plugin, '_service_login_cache', None)
+        if isinstance(cache, dict):
+            return cache
+        cache = getattr(self.plugin, '_login_cache', None)
+        return cache if isinstance(cache, dict) else {'name': None, 'ok': False, 'ts': 0.0}
+
+    def _set_login_cache(self, name: str, ok: bool):
+        val = {'name': name, 'ok': bool(ok), 'ts': time.time()}
+        if hasattr(self.plugin, '_service_login_cache'):
+            self.plugin._service_login_cache = val
+        if hasattr(self.plugin, '_login_cache'):
+            self.plugin._login_cache = val
+
+    def _notify_host(self):
+        for fn_name in ('_notify_host_changed', '_notify_menu_refresh'):
+            fn = getattr(self.plugin, fn_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                return
+
+    def _toast_host(self):
+        return self.window() if self.window() is not None else self
 
     # ── 生命周期 ──
 
+    def on_activated(self):
+        if not self._initialized:
+            self._initialized = True
+            self._init_from_cache_and_refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.on_activated()
+
+    def dispose(self):
+        self._disposed = True
+        try:
+            self.progressBar.stop()
+        except Exception:
+            pass
+
     def closeEvent(self, event):
-        self._disposed = True
-        self.progressBar.stop()
+        self.dispose()
         super().closeEvent(event)
-
-    def accept(self):
-        self._disposed = True
-        self.progressBar.stop()
-        super().accept()
-
-    def reject(self):
-        self._disposed = True
-        self.progressBar.stop()
-        super().reject()
 
     # ── 公共工具 ──
 
     def _current_acc(self) -> tuple[str, str, str]:
-        acc = self.plugin.sdk.get_current_account()
+        getter = getattr(self.plugin, 'get_current_account', None)
+        if callable(getter):
+            acc = getter()
+        else:
+            acc = self.plugin.sdk.get_current_account()
         name = str(acc.get('name') or '').strip()
         pwd = str(acc.get('pwd') or '')
         return name, pwd, encode_openid(name)
@@ -1416,7 +1435,7 @@ class WechatServiceDialog(FramelessDialog):
                     if callable(on_err):
                         on_err(res)
                     else:
-                        show_toast('error', f'{label}失败', str(res), parent=self, logger=self.plugin.api.logger)
+                        show_toast('error', f'{label}失败', str(res), parent=self._toast_host(), logger=self.plugin.api.logger)
                     return
                 on_ok(res)
             except RuntimeError:
@@ -1460,9 +1479,10 @@ class WechatServiceDialog(FramelessDialog):
         if not name:
             self._set_bound_state(False)
             return
+        cache = self._get_login_cache()
         cached_ok = bool(
-            self.plugin._login_cache.get('name') == name
-            and self.plugin._login_cache.get('ok')
+            cache.get('name') == name
+            and cache.get('ok')
         )
         if cached_ok:
             self._set_bound_state(True)
@@ -1507,17 +1527,17 @@ class WechatServiceDialog(FramelessDialog):
             return
 
         def _ok(is_bound: bool):
-            self.plugin._login_cache = {'name': name, 'ok': bool(is_bound), 'ts': time.time()}
-            self.plugin._notify_menu_refresh()
+            self._set_login_cache(name, bool(is_bound))
+            self._notify_host()
             self._set_bound_state(bool(is_bound))
             if is_bound:
                 self._ensure_tab_loaded(self._current_tab)
 
         def _err(e):
             self.pillBind.set_state('检测失败', 'error')
-            show_toast('error', '检测登录态失败', str(e), parent=self, logger=self.plugin.api.logger)
+            show_toast('error', '检测登录态失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('检测服务号绑定状态', lambda: self.plugin.client.check_login(name), _ok, _err)
+        self._run_task('检测服务号绑定状态', lambda: self._service_client().check_login(name), _ok, _err)
 
     def _on_bind_action_clicked(self):
         name, pwd, _oid = self._current_acc()
@@ -1530,33 +1550,33 @@ class WechatServiceDialog(FramelessDialog):
             def _ok_unbind(res):
                 ok, msg = res
                 if ok:
-                    self.plugin._login_cache = {'name': name, 'ok': False, 'ts': time.time()}
-                    self.plugin._notify_menu_refresh()
+                    self._set_login_cache(name, False)
+                    self._notify_host()
                     self._loaded_tabs.clear()
                     self._set_bound_state(False)
-                    show_toast('success', '解绑成功', msg, parent=self, logger=self.plugin.api.logger)
+                    show_toast('success', '解绑成功', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
                 else:
-                    show_toast('warning', '解绑失败', msg, parent=self, logger=self.plugin.api.logger)
+                    show_toast('warning', '解绑失败', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
-            self._run_task('解绑汕大服务号', lambda: self.plugin.client.unbind_account(name), _ok_unbind)
+            self._run_task('解绑汕大服务号', lambda: self._service_client().unbind_account(name), _ok_unbind)
         else:
             if not pwd:
-                show_toast('warning', '缺少密码', '请先在设置中配置校园网或 WebVPN 账号密码', parent=self, logger=self.plugin.api.logger)
+                show_toast('warning', '缺少密码', '请先在设置中配置校园网或 WebVPN 账号密码', parent=self._toast_host(), logger=self.plugin.api.logger)
                 return
 
             def _ok_bind(res):
                 ok, msg = res
                 if ok:
-                    self.plugin._login_cache = {'name': name, 'ok': True, 'ts': time.time()}
-                    self.plugin._notify_menu_refresh()
+                    self._set_login_cache(name, True)
+                    self._notify_host()
                     self._loaded_tabs.clear()
                     self._set_bound_state(True)
-                    show_toast('success', '绑定成功', msg, parent=self, logger=self.plugin.api.logger)
+                    show_toast('success', '绑定成功', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
                     self._ensure_tab_loaded(self._current_tab)
                 else:
-                    show_toast('warning', '绑定失败', msg, parent=self, logger=self.plugin.api.logger)
+                    show_toast('warning', '绑定失败', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
-            self._run_task('绑定汕大服务号', lambda: self.plugin.client.bind_account(name, pwd), _ok_bind)
+            self._run_task('绑定汕大服务号', lambda: self._service_client().bind_account(name, pwd), _ok_bind)
 
     # ── UI 构建：未绑定引导页 ──
 
@@ -1568,6 +1588,7 @@ class WechatServiceDialog(FramelessDialog):
         lay.addStretch(1)
 
         card = CardWidget(page)
+        card.setMinimumHeight(170)
         cl = QVBoxLayout(card)
         cl.setContentsMargins(24, 24, 24, 24)
         cl.setSpacing(12)
@@ -1582,6 +1603,7 @@ class WechatServiceDialog(FramelessDialog):
 
         self.btnUnboundBind = PrimaryPushButton(FIF.LINK, '立即绑定当前账号', card)
         self.btnUnboundBind.setFixedWidth(180)
+        self.btnUnboundBind.setMinimumHeight(32)
         self.btnUnboundBind.clicked.connect(self._on_bind_action_clicked)
 
         cl.addWidget(title)
@@ -1711,7 +1733,7 @@ class WechatServiceDialog(FramelessDialog):
             else:
                 self.lblBalanceSub.setText(info.get('raw_text') or '-')
 
-        self._run_task('查询一卡通余额', lambda: self.plugin.client.fetch_smartcard_balance(openid), _ok)
+        self._run_task('查询一卡通余额', lambda: self._service_client().fetch_smartcard_balance(openid), _ok)
 
     def query_smartcard_transactions(self):
         _, _, openid = self._current_acc()
@@ -1722,7 +1744,7 @@ class WechatServiceDialog(FramelessDialog):
         start_d = datetime.date(qd_s.year(), qd_s.month(), qd_s.day())
         end_d = datetime.date(qd_e.year(), qd_e.month(), qd_e.day())
         if start_d > end_d:
-            show_toast('warning', '日期范围有误', '起始日期不能晚于结束日期', parent=self, logger=self.plugin.api.logger)
+            show_toast('warning', '日期范围有误', '起始日期不能晚于结束日期', parent=self._toast_host(), logger=self.plugin.api.logger)
             return
 
         def _ok(data: dict):
@@ -1753,7 +1775,7 @@ class WechatServiceDialog(FramelessDialog):
 
         self._run_task(
             '查询一卡通交易记录',
-            lambda: self.plugin.client.fetch_smartcard_transactions(openid, start_d, end_d),
+            lambda: self._service_client().fetch_smartcard_transactions(openid, start_d, end_d),
             _ok,
         )
 
@@ -1761,7 +1783,7 @@ class WechatServiceDialog(FramelessDialog):
         _, _, openid = self._current_acc()
         if not openid:
             return
-        dlg = SmartcardLostDialog(self.plugin.client, openid, logger=self.plugin.api.logger, parent=self)
+        dlg = SmartcardLostDialog(self._service_client(), openid, logger=self.plugin.api.logger, parent=self)
         dlg.exec()
 
     # ── UI 构建：Tab 2 流量包 ──
@@ -1852,7 +1874,7 @@ class WechatServiceDialog(FramelessDialog):
                 self.llbRadioLayout.addWidget(rb)
                 self._llb_radios.append((rb, pkg))
 
-        self._run_task('加载流量包列表', lambda: self.plugin.client.fetch_llb_packages(openid), _ok)
+        self._run_task('加载流量包列表', lambda: self._service_client().fetch_llb_packages(openid), _ok)
 
     def _on_buy_llb_clicked(self):
         _, _, openid = self._current_acc()
@@ -1860,7 +1882,7 @@ class WechatServiceDialog(FramelessDialog):
             return
         selected = next((pkg for rb, pkg in self._llb_radios if rb.isChecked()), None)
         if not selected:
-            show_toast('warning', '提示', '请先选择要购买的流量包', parent=self, logger=self.plugin.api.logger)
+            show_toast('warning', '提示', '请先选择要购买的流量包', parent=self._toast_host(), logger=self.plugin.api.logger)
             return
         if not FramelessDialog.show_confirm(
             '确认购买流量包',
@@ -1873,16 +1895,16 @@ class WechatServiceDialog(FramelessDialog):
             ok, msg = res
             self.lblLlbResult.setText(msg)
             if ok:
-                show_toast('success', '购买成功', msg, parent=self, logger=self.plugin.api.logger)
+                show_toast('success', '购买成功', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
                 self.refresh_llb_packages()
                 if 'smartcard' in self._loaded_tabs:
                     self.refresh_smartcard_balance()
             else:
-                show_toast('warning', '购买结果', msg, parent=self, logger=self.plugin.api.logger)
+                show_toast('warning', '购买结果', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
         self._run_task(
             '购买流量包',
-            lambda: self.plugin.client.buy_llb_package(openid, selected['value']),
+            lambda: self._service_client().buy_llb_package(openid, selected['value']),
             _ok,
         )
 
@@ -1987,7 +2009,7 @@ class WechatServiceDialog(FramelessDialog):
             return
         self._run_task(
             '查询 WebVPN 状态',
-            lambda: self.plugin.client.fetch_vpn_status(openid),
+            lambda: self._service_client().fetch_vpn_status(openid),
             self._render_vpn_status,
         )
 
@@ -2008,15 +2030,15 @@ class WechatServiceDialog(FramelessDialog):
             ok, msg, parsed = res
             self._render_vpn_status(parsed)
             if ok:
-                show_toast('success', 'WebVPN 业务已办理', msg[:120], duration=4000, parent=self, logger=self.plugin.api.logger)
+                show_toast('success', 'WebVPN 业务已办理', msg[:120], duration=4000, parent=self._toast_host(), logger=self.plugin.api.logger)
             else:
-                show_toast('warning', 'WebVPN 业务提示', msg[:120], duration=4000, parent=self, logger=self.plugin.api.logger)
+                show_toast('warning', 'WebVPN 业务提示', msg[:120], duration=4000, parent=self._toast_host(), logger=self.plugin.api.logger)
 
         def _err(e):
             self.btnApplyVpn.setEnabled(True)
-            show_toast('error', '办理失败', str(e), parent=self, logger=self.plugin.api.logger)
+            show_toast('error', '办理失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('办理 WebVPN 业务', lambda: self.plugin.client.apply_or_extend_vpn(openid), _ok, _err)
+        self._run_task('办理 WebVPN 业务', lambda: self._service_client().apply_or_extend_vpn(openid), _ok, _err)
 
     def _on_unbind_totp_clicked(self):
         _, _, openid = self._current_acc()
@@ -2037,16 +2059,16 @@ class WechatServiceDialog(FramelessDialog):
             ok, msg = res
             self.lblUnbindTotpRes.setText(msg)
             if ok:
-                show_toast('success', '动态口令解绑', msg[:120], duration=4500, parent=self, logger=self.plugin.api.logger)
+                show_toast('success', '动态口令解绑', msg[:120], duration=4500, parent=self._toast_host(), logger=self.plugin.api.logger)
             else:
-                show_toast('warning', '解绑提示', msg[:120], duration=4500, parent=self, logger=self.plugin.api.logger)
+                show_toast('warning', '解绑提示', msg[:120], duration=4500, parent=self._toast_host(), logger=self.plugin.api.logger)
 
         def _err(e):
             self.btnUnbindTotp.setEnabled(True)
             self.lblUnbindTotpRes.setText(f'解绑失败: {e}')
-            show_toast('error', '解绑失败', str(e), parent=self, logger=self.plugin.api.logger)
+            show_toast('error', '解绑失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('解绑 VPN 动态口令', lambda: self.plugin.client.unbind_vpn_totp(openid), _ok, _err)
+        self._run_task('解绑 VPN 动态口令', lambda: self._service_client().unbind_vpn_totp(openid), _ok, _err)
 
     # ── UI 构建：Tab 4 无线 MAC 绑定 ──
 
@@ -2138,13 +2160,13 @@ class WechatServiceDialog(FramelessDialog):
                 cl.addWidget(btn_del)
                 self.tblMac.setCellWidget(idx, 4, cell)
 
-        self._run_task('加载无线 MAC 列表', lambda: self.plugin.client.fetch_mac_data(openid), _ok)
+        self._run_task('加载无线 MAC 列表', lambda: self._service_client().fetch_mac_data(openid), _ok)
 
     def _open_add_mac_dialog(self):
         _, _, openid = self._current_acc()
         if not openid:
             return
-        dlg = AddMacDialog(self.plugin.client, openid, logger=self.plugin.api.logger, parent=self)
+        dlg = AddMacDialog(self._service_client(), openid, logger=self.plugin.api.logger, parent=self)
         if dlg.exec() == QDialog.Accepted:
             self.refresh_mac_list()
 
@@ -2163,18 +2185,18 @@ class WechatServiceDialog(FramelessDialog):
         def _ok(res):
             ok, msg = res
             if ok:
-                show_toast('success', '删除成功', msg, parent=self, logger=self.plugin.api.logger)
+                show_toast('success', '删除成功', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
                 self.refresh_mac_list()
             else:
-                show_toast('warning', '删除失败', msg, parent=self, logger=self.plugin.api.logger)
+                show_toast('warning', '删除失败', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('删除 MAC 绑定', lambda: self.plugin.client.delete_mac(openid, item), _ok)
+        self._run_task('删除 MAC 绑定', lambda: self._service_client().delete_mac(openid, item), _ok)
 
     def _open_dorm_wifi_dialog(self):
         _, _, openid = self._current_acc()
         if not openid:
             return
-        dlg = DormWifiDialog(self.plugin.client, openid, logger=self.plugin.api.logger, parent=self)
+        dlg = DormWifiDialog(self._service_client(), openid, logger=self.plugin.api.logger, parent=self)
         dlg.exec()
 
 
@@ -2183,238 +2205,6 @@ class WechatServiceDialog(FramelessDialog):
 # =========================================================================
 
 
-class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
-    # 登录态缓存有效期（秒）：主程序每次打开右键菜单都会重建插件菜单，
-    # 缓存避免每次都同步请求网络
-    LOGIN_STATE_TTL = 180
 
-    @hook
-    def start(self, api) -> bool:
-        """插件加载时执行，传 api 包含已实例化的 wifi 和 webvpn 类"""
-        self.api = api
-        self.sdk = SDK(self.api, PLUGIN_NAME)
-        self.client = WechatServiceClient(api)
-        self.session = self.client.session
-        self._login_cache = {'name': None, 'ok': False, 'ts': 0.0}
-        self._checking_login = False
-        self._action_busy = False
-        self._disabled = False
-        self._dialog: Optional[WechatServiceDialog] = None
-        QTimer.singleShot(2500, self._warmup_login_cache)
-        return True
 
-    @hook
-    def on_disable(self):
-        self._disabled = True
-        self._close_dialog()
-        self.client.close()
-        self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
-
-    @hook
-    def on_exit(self):
-        self._disabled = True
-        self._close_dialog()
-        self.client.close()
-
-    @hook
-    def get_name(self) -> str:
-        return PLUGIN_NAME
-
-    @hook
-    def get_description(self) -> str:
-        try:
-            with open(PLUGIN_PATH / 'readme.md', encoding='utf-8') as f:
-                return f.read()
-        except Exception as e:
-            self.sdk.logger_error(f'出错啦:{e}')
-            return '汕大服务号 Fluent 操作插件'
-
-    @hook
-    def on_setting(self, *_):
-        self.open_dialog('smartcard')
-
-    @hook
-    def get_menu(self) -> list[dict]:
-        """获取插件的菜单信息（全部以原生 Fluent 界面打开，绝不阻塞右键菜单）"""
-        menu = PluginMenu()
-        acc = self.sdk.get_current_account()
-        name = acc['name']
-        pwd = acc['pwd']
-        if self._is_login_cached(name):
-            menu.add_funcs([
-                {'function': '打开服务号面板', 'object': lambda *_: self.open_dialog('smartcard')},
-                {'function': '一卡通查询与挂失', 'object': lambda *_: self.open_dialog('smartcard')},
-                {'function': '购买流量包', 'object': lambda *_: self.open_dialog('llb')},
-                {'function': 'WebVPN 业务办理', 'object': lambda *_: self.open_dialog('vpn')},
-                {'function': '无线 MAC 地址绑定', 'object': lambda *_: self.open_dialog('mac')},
-                {'function': '解绑账号', 'object': lambda *_, n=name: self._menu_unbind(n)},
-            ])
-        else:
-            menu.add_funcs([
-                {'function': '打开服务号面板', 'object': lambda *_: self.open_dialog('smartcard')},
-                {'function': '绑定账号', 'object': lambda *_, n=name, p=pwd: self.auth_wechat(n, p)},
-            ])
-        return menu.get_all()
-
-    def open_dialog(self, initial_tab: str = 'smartcard'):
-        if self._dialog is not None:
-            try:
-                if self._dialog.isVisible():
-                    self._dialog.switch_to_tab(initial_tab)
-                    self._dialog.raise_()
-                    self._dialog.activateWindow()
-                    return
-            except RuntimeError:
-                self._dialog = None
-
-        dlg = WechatServiceDialog(self, initial_tab=initial_tab, parent=None)
-        self._dialog = dlg
-        dlg.exec()
-        self._dialog = None
-
-    def _close_dialog(self):
-        if self._dialog is not None:
-            try:
-                self._dialog.close()
-            except Exception:
-                pass
-            self._dialog = None
-
-    def get_encode_openid(self, name: str) -> str:
-        """获取 base64 编码后的用户名，并去除等号，用于生成服务号 openid。"""
-        if not name:
-            self.sdk.logger_error('非法用户名')
-            return ''
-        return encode_openid(name)
-
-    def _warmup_login_cache(self):
-        if self._disabled:
-            return
-        name = self.sdk.get_current_account().get('name', '')
-        if name:
-            self._refresh_login_async(name)
-
-    def _notify_menu_refresh(self):
-        parent = getattr(self.api, 'parent', None)
-        fn = getattr(parent, '_refresh_dynamic_menus', None)
-        if callable(fn):
-            try:
-                fn(force=True)
-            except Exception:
-                pass
-
-    def _is_login_cached(self, name: str) -> bool:
-        """仅读内存缓存；缓存缺失或过期时异步触发刷新，避免阻塞菜单弹出"""
-        now = time.time()
-        same_user = (self._login_cache['name'] == name)
-        if same_user and now - self._login_cache['ts'] < self.LOGIN_STATE_TTL:
-            return self._login_cache['ok']
-        if name:
-            self._refresh_login_async(name)
-        return self._login_cache['ok'] if same_user else False
-
-    def _fetch_login_state(self, name: str) -> bool:
-        return self.client.check_login(name)
-
-    def _refresh_login_async(self, name: str):
-        if self._checking_login or not name or self._disabled:
-            return
-        self._checking_login = True
-
-        def job():
-            return self._fetch_login_state(name)
-
-        def on_done(result):
-            self._checking_login = False
-            if self._disabled:
-                return
-            ok = False if isinstance(result, Exception) else bool(result)
-            if isinstance(result, Exception):
-                self.sdk.logger_error(f'查询登录态失败: {result}')
-            prev_name = self._login_cache['name']
-            prev_ok = self._login_cache['ok']
-            self._login_cache = {'name': name, 'ok': ok, 'ts': time.time()}
-            if prev_name != name or prev_ok != ok:
-                self._notify_menu_refresh()
-
-        run_bg(job, '汕大服务号登录态查询', on_done)
-
-    def is_login(self, name: str) -> bool:
-        """同步查询登录态（保留供外部调用）"""
-        now = time.time()
-        if (
-            self._login_cache['name'] == name
-            and now - self._login_cache['ts'] < self.LOGIN_STATE_TTL
-        ):
-            return self._login_cache['ok']
-        ok = False
-        try:
-            ok = self._fetch_login_state(name)
-        except Exception as e:
-            self.sdk.logger_error(f'查询登录态失败: {e}')
-        self._login_cache = {'name': name, 'ok': ok, 'ts': time.time()}
-        return ok
-
-    def _invalidate_login_cache(self):
-        self._login_cache = {'name': None, 'ok': False, 'ts': 0.0}
-
-    def _menu_unbind(self, name: str):
-        if not FramelessDialog.show_confirm('解绑汕大服务号', f'确定要解除账号 {name} 的汕大服务号绑定吗？'):
-            return
-        self.unbind_wechat(name)
-
-    def auth_wechat(self, name: str, pwd: str):
-        """使用 openid 进行登录并绑定（后台执行）"""
-        if self._action_busy:
-            return
-        self._action_busy = True
-
-        def job():
-            return self.client.bind_account(name, pwd)
-
-        def on_done(result):
-            self._action_busy = False
-            if self._disabled:
-                return
-            if isinstance(result, Exception):
-                self.sdk.logger_error(f'绑定请求失败: {result}')
-                self.sdk.show_message(PLUGIN_NAME, f'绑定失败: {result}')
-                return
-            ok, msg = result
-            if ok:
-                self._login_cache = {'name': name, 'ok': True, 'ts': time.time()}
-                self._notify_menu_refresh()
-                self.sdk.show_message(PLUGIN_NAME, msg)
-            else:
-                self._invalidate_login_cache()
-                self.sdk.show_message(PLUGIN_NAME, msg)
-
-        run_bg(job, '汕大服务号绑定', on_done)
-
-    def unbind_wechat(self, name: str):
-        """取消绑定汕大服务号（后台执行）"""
-        if self._action_busy:
-            return
-        self._action_busy = True
-
-        def job():
-            return self.client.unbind_account(name)
-
-        def on_done(result):
-            self._action_busy = False
-            if self._disabled:
-                return
-            if isinstance(result, Exception):
-                self.sdk.logger_error(f'解绑请求失败: {result}')
-                self.sdk.show_message(PLUGIN_NAME, f'解绑失败: {result}')
-                return
-            ok, msg = result
-            if ok:
-                self._login_cache = {'name': name, 'ok': False, 'ts': time.time()}
-                self._notify_menu_refresh()
-                self.sdk.show_message(PLUGIN_NAME, msg)
-            else:
-                self._invalidate_login_cache()
-                self.sdk.show_message(PLUGIN_NAME, msg)
-
-        run_bg(job, '汕大服务号解绑', on_done)
+WechatServiceDialog = ServicePageWidget

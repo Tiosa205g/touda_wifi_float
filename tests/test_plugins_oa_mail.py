@@ -29,17 +29,25 @@ from plugin_sdk import (
 )
 
 
-def _load_plugin_module(mod_name: str, rel_path: str):
-    path = PLUGINS_DIR / rel_path
-    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+ASSISTANT_DIR = PLUGINS_DIR / "汕大助手"
+if str(ASSISTANT_DIR) not in sys.path:
+    sys.path.insert(0, str(ASSISTANT_DIR))
+
+from stu_assistant_core import mail_module as mail_mod, oa_module as oa_mod
+
+
+def _load_assistant_plugin_mod():
+    spec = importlib.util.spec_from_file_location(
+        "test_stu_assistant_main",
+        str(ASSISTANT_DIR / "main.py"),
+    )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-oa_mod = _load_plugin_module("test_oa_plugin", "OA查看/main.py")
-mail_mod = _load_plugin_module("test_mail_plugin", "邮箱/main.py")
+assistant_mod = _load_assistant_plugin_mod()
 
 
 @pytest.fixture(scope="module")
@@ -435,14 +443,42 @@ def test_oa_and_mail_dialogs_never_clip_or_squish_at_init_or_min_size(qapp):
             mail_mod, "PLUGIN_CFG", mail_cfg
         ), patch.object(oa_mod, "run_bg", lambda *a, **kw: None), patch.object(
             mail_mod, "run_bg", lambda *a, **kw: None
+        ), patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), patch(
+            "stu_assistant_core.power_module.run_bg", lambda *a, **kw: None
         ):
+            from stu_assistant_core.panel import StuAssistantWindow
+
+            fake_assistant = assistant_mod.Plugin()
+            fake_assistant.api = MagicMock()
+            fake_assistant.api.parent = MagicMock()
+            fake_assistant.api.pm = MagicMock()
+            fake_assistant.sdk = MagicMock()
+            fake_assistant.oa_client = fake_oa.client
+            fake_assistant.service_client = MagicMock()
+            fake_assistant.power_client = MagicMock()
+            fake_assistant._oa_new_count = 0
+            fake_assistant._mail_unread = 0
+            fake_assistant._service_login_cache = {"name": "24sanzhang", "ok": True, "ts": 9e18}
+            fake_assistant._power_cache = None
+            fake_assistant._panel_win = None
+            fake_assistant._compose_dlgs = []
+            fake_assistant._disabled = False
+            fake_assistant.list_accounts = fake_mail.list_accounts
+            fake_assistant.get_email_address = fake_mail.get_email_address
+
+            win = StuAssistantWindow(fake_assistant, initial_module="oa")
+            try:
+                for mod_key in ("oa", "mail", "service", "power", "settings"):
+                    win.switch_to_module(mod_key)
+                    _assert_no_clip_or_squish(win)
+                    win.resize(win.minimumWidth(), win.minimumHeight())
+                    _assert_no_clip_or_squish(win)
+            finally:
+                win.close()
+
             for dlg in (
-                oa_mod.NoticeViewerDialog(fake_oa),
                 oa_mod.NoticeDetailDialog(fake_oa, {"docid": 48643, "title": "标题"}),
-                oa_mod.SettingDialog(fake_oa),
-                mail_mod.InboxDialog(fake_mail),
                 mail_mod.ComposeDialog(fake_mail),
-                mail_mod.MailSettingDialog(fake_mail),
             ):
                 _assert_no_clip_or_squish(dlg)
                 if getattr(dlg, "_resizable", False):
@@ -489,22 +525,28 @@ def test_mail_mark_read_and_close_non_modal_inbox_clears_ref_without_crash(qapp)
     sub = MyRoundMenu("汕大邮箱助手", parent=parent_menu)
     parent_menu.addMenu(sub)
 
-    plugin = mail_mod.Plugin()
+    plugin = assistant_mod.Plugin()
     plugin.api = MagicMock()
     plugin.api.parent = MagicMock()
     plugin.api.parent._refresh_dynamic_menus.side_effect = (
         lambda force=False: fb._clear_menu_for_rebuild(parent_menu)
     )
+    plugin.api.pm = MagicMock()
     plugin.sdk = MagicMock()
-    plugin._unread = 1
-    plugin._inbox_dlg = None
+    plugin._oa_new_count = 0
+    plugin._mail_unread = 1
+    plugin._power_cache = None
+    plugin._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+    plugin._panel_win = None
     plugin._compose_dlgs = []
 
     with patch.object(mail_mod, "run_bg", lambda *a, **kw: None):
-        plugin.show_inbox()
-        dlg = plugin._inbox_dlg
+        plugin.show_panel("mail")
+        win = plugin._panel_win
+        assert win is not None
+        assert win.isModal() is False
+        dlg = win.get_page("mail")
         assert dlg is not None
-        assert dlg.isModal() is False
 
         dlg._on_loaded({
             "items": [{
@@ -525,13 +567,13 @@ def test_mail_mark_read_and_close_non_modal_inbox_clears_ref_without_crash(qapp)
         })
         qapp.processEvents()
         dlg.mark_read()
-        assert plugin._unread == 0
+        assert plugin._mail_unread == 0
         plugin.api.parent._refresh_dynamic_menus.assert_called()
 
-        dlg.reject()
+        win.reject()
         qapp.processEvents()
         assert dlg._closed is True
-        assert plugin._inbox_dlg is None
+        assert plugin._panel_win is None
     parent_menu.close()
 
 
@@ -564,7 +606,7 @@ def test_oa_viewer_auto_pagesize_follows_window_resize_and_keeps_anchor(qapp):
     with tempfile.TemporaryDirectory() as td:
         oa_cfg = Path(td) / "oa.toml"
         # 模拟旧版配置：已存 pagesize = 20 但无 auto_pagesize 键，仍应默认启用随窗口自适应
-        oa_cfg.write_text("[notice]\npagesize = 20\n", encoding="utf-8")
+        oa_cfg.write_text("[oa]\npagesize = 20\n", encoding="utf-8")
 
         fetch_calls = []
 
@@ -650,10 +692,13 @@ def test_oa_viewer_auto_pagesize_follows_window_resize_and_keeps_anchor(qapp):
             assert page_after == expected_first // ps_shrunk + 1
 
             # 设置页默认选中「自动（随窗口）」，切为固定条数后不再随缩放重载
-            sdlg = oa_mod.SettingDialog(fake_oa)
-            assert sdlg.combo_pagesize.currentIndex() == 0
-            sdlg.combo_pagesize.setCurrentIndex(sdlg.combo_pagesize.findText("50"))
-            sdlg._save()
+            from stu_assistant_core.settings_module import AssistantSettingsPage
+
+            sdlg = AssistantSettingsPage(fake_oa)
+            assert sdlg.cmbOaPagesize.currentIndex() == 0
+            idx_50 = next(i for i in range(sdlg.cmbOaPagesize.count()) if sdlg.cmbOaPagesize.itemData(i) == 50)
+            sdlg.cmbOaPagesize.setCurrentIndex(idx_50)
+            sdlg._on_save()
             sdlg.close()
             assert oa_mod._is_auto_pagesize() is False
             assert oa_mod._get_pagesize() == 50
@@ -748,13 +793,16 @@ def test_mail_inbox_auto_pagesize_follows_window_resize_and_preserves_reading_it
             assert len(list_calls) == 2
 
             # 设置页默认「自动（随窗口）」，可切换固定封数
-            sdlg = mail_mod.MailSettingDialog(fake_mail)
-            assert sdlg.combo_pagesize.currentIndex() == 0
-            sdlg.combo_pagesize.setCurrentIndex(sdlg.combo_pagesize.findText("10"))
-            sdlg._save()
+            from stu_assistant_core.settings_module import AssistantSettingsPage
+
+            sdlg = AssistantSettingsPage(fake_mail)
+            assert sdlg.cmbMailPagesize.currentIndex() == 0
+            idx_15 = next(i for i in range(sdlg.cmbMailPagesize.count()) if sdlg.cmbMailPagesize.itemData(i) == 15)
+            sdlg.cmbMailPagesize.setCurrentIndex(idx_15)
+            sdlg._on_save()
             sdlg.close()
             assert mail_mod._is_auto_pagesize() is False
-            assert mail_mod._get_pagesize() == 10
+            assert mail_mod._get_pagesize() == 15
 
             dlg.close()
 
@@ -863,16 +911,16 @@ def test_oa_cross_page_search_cache_expand_pagination_and_mark_read(qapp):
             assert any(r["docid"] == 60000 - 2600 for r in dlg._search_matches)
             assert len(fetch_calls) == search_calls_after_first + 2  # 第 3、4 批
 
-            # 4) 窗口最小尺寸（640x460）下展开搜索控制条不得裁剪或挤压控件
-            dlg.resize(dlg.minimumWidth(), dlg.minimumHeight())
+            # 4) 最小内容区尺寸（640x460）下展开搜索控制条不得裁剪或挤压控件
+            dlg.resize(640, 460)
             qapp.processEvents()
-            outer_r = dlg._outer.rect()
-            for w in dlg._outer.findChildren(QWidget):
-                if not w.isVisible() or w is dlg._outer:
+            outer_r = dlg.rect()
+            for w in dlg.findChildren(QWidget):
+                if not w.isVisible() or w is dlg:
                     continue
                 if isinstance(w, (QAbstractButton, QComboBox, QLineEdit)):
-                    pos = w.mapTo(dlg._outer, w.rect().topLeft())
-                    br = w.mapTo(dlg._outer, w.rect().bottomRight())
+                    pos = w.mapTo(dlg, w.rect().topLeft())
+                    br = w.mapTo(dlg, w.rect().bottomRight())
                     assert pos.x() >= -1 and pos.y() >= -1
                     assert br.x() <= outer_r.right() + 1 and br.y() <= outer_r.bottom() + 1
                     if isinstance(w, QAbstractButton) and not isinstance(w, ComboBox):

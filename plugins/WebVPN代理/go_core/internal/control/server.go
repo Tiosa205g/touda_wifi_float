@@ -262,6 +262,7 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 		"proxy_running":       proxyRunning,
 		"clash_bridge_active": clashBridgeActive,
 		"tun_running":         tunRunning,
+		"direct_passthrough":  cfg.DirectPassthrough,
 		"traffic":             s.trafficPayload(),
 	})
 }

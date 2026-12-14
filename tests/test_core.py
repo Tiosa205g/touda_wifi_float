@@ -814,6 +814,7 @@ def test_format_bytes_compact_and_proxy_switch_states():
             "tun_running": False,
             "clash_bridge_active": True,
             "tun_standby_for_clash": True,
+            "direct_passthrough": False,
         },
         now=10.0,
     )
@@ -824,6 +825,7 @@ def test_format_bytes_compact_and_proxy_switch_states():
     assert snap.tun_running is False
     assert snap.clash_bridge_active is True
     assert snap.tun_standby_for_clash is True
+    assert snap.direct_passthrough is False
 
     # 兼容旧快照未携带新字段时的回退逻辑
     snap_legacy, _, _ = sampler.sample(
@@ -834,6 +836,7 @@ def test_format_bytes_compact_and_proxy_switch_states():
     assert snap_legacy.proxy_running is True
     assert snap_legacy.system_proxy_active is False
     assert snap_legacy.tun_enabled is False
+    assert snap_legacy.direct_passthrough is True
 
 
 def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
@@ -856,7 +859,7 @@ def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
         "proxy_running": True,
         "system_proxy_active": True,
         "system_proxy_occupied": False,
-        "config": {"mode": "campus", "tun_enabled": True},
+        "config": {"mode": "campus", "tun_enabled": True, "direct_passthrough": True},
         "tun_status": {"running": False, "standby_for_clash": True},
         "traffic": {"up_bytes": 10, "down_bytes": 20},
     }
@@ -868,6 +871,7 @@ def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
             "proxy_running": False,
             "clash_bridge_active": True,
             "tun_running": False,
+            "direct_passthrough": False,
             "traffic": {"proxy_up_bytes": 1, "proxy_down_bytes": 2},
         },
     )
@@ -877,6 +881,20 @@ def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
     assert stats["clash_bridge_active"] is True
     assert stats["tun_enabled"] is True
     assert stats["tun_standby_for_clash"] is True
+    assert stats["direct_passthrough"] is False
+
+    # 当 /traffic 未返回 direct_passthrough（兼容旧版内核）时，回退读取 cached config
+    plg._traffic_http.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "active": True,
+            "mode": "campus",
+            "proxy_running": True,
+            "traffic": {"proxy_up_bytes": 1, "proxy_down_bytes": 2},
+        },
+    )
+    stats_fallback = plg.get_traffic_stats()
+    assert stats_fallback["direct_passthrough"] is True
 
     # 2. control_proxy 与 Manager.control_proxy / has_proxy_controller
     def _sync_run_bg(fn, name, callback=None, log_level=None):
@@ -924,6 +942,12 @@ def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
     monkeypatch.setattr(mod.FramelessDialog, "show_confirm", staticmethod(lambda *a, **k: True))
     assert mgr.control_proxy("set_tun_enabled", True) is True
     plg.update_settings.assert_called_with({"tun_enabled": True})
+
+    # 允许直连透传开关
+    assert mgr.control_proxy("set_direct_passthrough", False) is True
+    plg.update_settings.assert_called_with({"direct_passthrough": False})
+    assert mgr.control_proxy("set_direct_passthrough", True) is True
+    plg.update_settings.assert_called_with({"direct_passthrough": True})
 
     # 启动/停止内核
     assert mgr.control_proxy("start_daemon", True) is True

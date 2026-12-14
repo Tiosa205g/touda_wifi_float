@@ -1,0 +1,682 @@
+"""汕大助手插件 — 统一整合 OA 通知、校园邮箱、汕大服务号与水电费管理系统。"""
+
+from __future__ import annotations
+
+import base64
+from collections import OrderedDict
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import weakref
+import webbrowser
+
+import pluggy
+from PySide6.QtCore import QTimer
+
+PLUGIN_PATH = Path(__file__).resolve().parent
+if str(PLUGIN_PATH) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_PATH))
+
+from plugin_sdk import PluginMenu, PluginSDK, get_notifier
+from src.touda import run_bg
+
+from stu_assistant_core import PLUGIN_AUTHOR, PLUGIN_CFG, PLUGIN_NAME, PLUGIN_VERSION
+from stu_assistant_core import config_store, mail_module, oa_module, power_module, service_module
+from stu_assistant_core.panel import StuAssistantWindow
+
+hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
+
+
+class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
+    SERVICE_LOGIN_TTL = 180
+
+    @hook
+    def start(self, api) -> bool:
+        self.api = api
+        self.sdk = PluginSDK(api, PLUGIN_NAME)
+        self._disabled = False
+
+        # 自动兼容迁移旧版 OA查看 / 邮箱 config.toml
+        try:
+            config_store.migrate_legacy_configs()
+        except Exception as e:
+            self.sdk.logger_error(f"迁移旧插件配置失败: {e}")
+
+        # 四个核心后端客户端
+        self.oa_client = oa_module.OAClient(api.webvpn, api=api)
+        self.service_client = service_module.WechatServiceClient(api)
+        self.power_client = power_module.PowerClient(api)
+
+        # 共享状态与缓存
+        self._oa_polling = False
+        self._oa_new_count = 0
+        self._detail_cache: OrderedDict[int, dict] = OrderedDict()
+        self._search_cache: OrderedDict[str, dict] = OrderedDict()
+
+        self._mail_polling = False
+        self._mail_unread = 0
+        self._compose_dlgs: list = []
+
+        self._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+        self._service_checking = False
+
+        self._power_cache: dict | None = None
+        self._power_warming = False
+
+        self._panel_win: StuAssistantWindow | None = None
+
+        # Windows 置顶通知中枢
+        self.notifier = get_notifier()
+        self.notifier.bind(api)
+
+        # OA & 邮箱后台轮询定时器（水电不做周期轮询与桌面提醒）
+        self._oa_timer = QTimer()
+        self._oa_timer.timeout.connect(self._oa_poll_tick)
+
+        self._mail_timer = QTimer()
+        self._mail_timer.timeout.connect(self._mail_poll_tick)
+
+        self.apply_settings()
+
+        if oa_module._get_poll_minutes() > 0:
+            QTimer.singleShot(3000, self._oa_poll_tick)
+        if mail_module._get_poll_minutes() > 0:
+            QTimer.singleShot(3200, self._mail_poll_tick)
+        QTimer.singleShot(2500, self._warmup_service_login)
+        QTimer.singleShot(3600, self._warmup_power_summary)
+
+        self.sdk.logger_info("汕大助手插件已加载")
+        return True
+
+    def _close_open_windows(self):
+        win = getattr(self, "_panel_win", None)
+        self._panel_win = None
+        if win is not None:
+            try:
+                win.close()
+            except RuntimeError:
+                pass
+        for dlg in list(getattr(self, "_compose_dlgs", ())):
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+        if hasattr(self, "_compose_dlgs"):
+            self._compose_dlgs.clear()
+
+    def _shutdown_resources(self):
+        self._disabled = True
+        for attr in ("_oa_timer", "_mail_timer"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except Exception:
+                    pass
+        self._close_open_windows()
+        for attr in ("oa_client", "service_client", "power_client"):
+            cli = getattr(self, attr, None)
+            if cli is not None:
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+        try:
+            mail_module._close_http_sessions()
+        except Exception:
+            pass
+        try:
+            self._search_cache.clear()
+        except Exception:
+            pass
+
+    @hook
+    def on_disable(self):
+        self._shutdown_resources()
+        self.sdk.logger_info(f"{PLUGIN_NAME}已禁用")
+
+    @hook
+    def on_exit(self):
+        self._shutdown_resources()
+
+    @hook
+    def get_name(self) -> str:
+        return PLUGIN_NAME
+
+    @hook
+    def get_description(self) -> str:
+        try:
+            with open(PLUGIN_PATH / "readme.md", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            return "汕大助手：统一整合 OA 通知、校园邮箱、汕大服务号与水电费管理系统。"
+
+    @hook
+    def on_setting(self, *_):
+        self.show_panel("settings")
+
+    @hook
+    def get_menu(self) -> list[dict]:
+        total_unread = self._oa_new_count + self._mail_unread
+        main_title = f"打开汕大助手（{total_unread} 未读）" if total_unread > 0 else "打开汕大助手"
+        oa_title = f"📋 OA 通知（{self._oa_new_count} 新）" if self._oa_new_count > 0 else "📋 OA 通知"
+        mail_title = f"📬 校园邮箱（{self._mail_unread} 未读）" if self._mail_unread > 0 else "📬 校园邮箱"
+
+        power_title = "⚡ 水电系统"
+        p_sum = (self._power_cache or {}).get("summary") or {}
+        if p_sum.get("unpaid_count", 0) > 0:
+            power_title = f"⚡ 水电系统（{p_sum.get('badge_text', '待缴')}）"
+        elif p_sum.get("check_count", 0) > 0:
+            power_title = f"⚡ 水电系统（{p_sum.get('badge_text', '待核对')}）"
+
+        menu = PluginMenu()
+        menu.add_funcs([
+            {"function": main_title, "object": lambda *_: self.show_panel()},
+            {"function": oa_title, "object": lambda *_: self.show_panel("oa")},
+            {"function": mail_title, "object": lambda *_: self.show_panel("mail")},
+            {"function": "✉️ 写邮件", "object": lambda *_: self.show_compose()},
+            {"function": "🏫 服务号", "object": lambda *_: self.show_panel("service")},
+            {"function": power_title, "object": lambda *_: self.show_panel("power")},
+            {"function": "⚙️ 设置", "object": lambda *_: self.show_panel("settings")},
+        ])
+        return menu.get_all()
+
+    @hook
+    def get_popover_shortcuts(self) -> list[dict]:
+        oa_badge = f"{self._oa_new_count}新" if self._oa_new_count > 0 else ""
+        oa_tone = "warning" if self._oa_new_count > 0 else "default"
+        oa_tip = f"打开 OA 通知公告（当前 {self._oa_new_count} 条新通知）" if self._oa_new_count > 0 else "打开 OA 通知公告"
+
+        mail_badge = f"{self._mail_unread}未读" if self._mail_unread > 0 else ""
+        mail_tone = "accent" if self._mail_unread > 0 else "default"
+        mail_tip = f"打开校园邮箱（当前 {self._mail_unread} 封未读）" if self._mail_unread > 0 else "打开校园邮箱"
+
+        svc_bound = bool(self._service_login_cache.get("ok"))
+        svc_tip = "打开汕大服务号（当前账号已绑定）" if svc_bound else "打开汕大服务号（一卡通 / 流量包 / WebVPN / MAC）"
+
+        p_sum = (self._power_cache or {}).get("summary") or {}
+        p_badge = str(p_sum.get("badge_text") or "")
+        p_tone = str(p_sum.get("badge_tone") or "default")
+        p_tip = str(p_sum.get("tooltip") or "打开水电系统查看账单与待缴信息")
+
+        return [
+            {
+                "id": "oa",
+                "label": "OA",
+                "badge": oa_badge,
+                "tone": oa_tone,
+                "tooltip": oa_tip,
+                "callback": lambda: self.show_panel("oa"),
+            },
+            {
+                "id": "mail",
+                "label": "邮箱",
+                "badge": mail_badge,
+                "tone": mail_tone,
+                "tooltip": mail_tip,
+                "callback": lambda: self.show_panel("mail"),
+            },
+            {
+                "id": "service",
+                "label": "服务号",
+                "badge": "",
+                "tone": "default",
+                "tooltip": svc_tip,
+                "callback": lambda: self.show_panel("service"),
+            },
+            {
+                "id": "power",
+                "label": "水电",
+                "badge": p_badge,
+                "tone": p_tone,
+                "tooltip": p_tip,
+                "callback": lambda: self.show_panel("power"),
+            },
+        ]
+
+    # ── 宿主同步（菜单 + 浮卡快捷条 + 面板侧边栏角标） ──
+
+    def _notify_host_changed(self):
+        parent = getattr(self.api, "parent", None)
+        fn_menu = getattr(parent, "_refresh_dynamic_menus", None)
+        if callable(fn_menu):
+            try:
+                fn_menu(force=True)
+            except Exception:
+                pass
+        pm = getattr(self.api, "pm", None)
+        if pm is not None and callable(getattr(pm, "notify_popover_shortcuts_changed", None)):
+            try:
+                pm.notify_popover_shortcuts_changed()
+            except Exception:
+                pass
+        win = getattr(self, "_panel_win", None)
+        if win is not None:
+            try:
+                if not win._closed:
+                    win.refresh_badges()
+            except RuntimeError:
+                pass
+
+    # ── 统一窗口入口（非模态单实例） ──
+
+    def show_panel(self, module_key: str | None = None, *, open_uid: str | None = None, service_tab: str | None = None):
+        try:
+            existing = self._panel_win
+            if existing is not None:
+                try:
+                    if not existing._closed and existing.isVisible():
+                        if module_key:
+                            existing.switch_to_module(module_key, open_uid=open_uid, service_tab=service_tab)
+                        existing.raise_()
+                        existing.activateWindow()
+                        return
+                except RuntimeError:
+                    self._panel_win = None
+
+            target = module_key or "oa"
+            win = StuAssistantWindow(self, initial_module=target)
+            self._panel_win = win
+            weak_self = weakref.ref(self)
+
+            def _clear_ref(*_a, w=win, ws=weak_self):
+                inst = ws()
+                if inst is not None and inst._panel_win is w:
+                    inst._panel_win = None
+
+            win.finished.connect(_clear_ref)
+            win.destroyed.connect(_clear_ref)
+            if open_uid or service_tab:
+                win.switch_to_module(target, open_uid=open_uid, service_tab=service_tab)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+        except Exception as e:
+            self.sdk.logger_error(f"打开汕大助手面板失败: {e}")
+
+    # ── 共享账号凭据 ──
+
+    def get_current_account(self) -> dict:
+        try:
+            from src.network_mode import resolve_shared_stu_credentials
+
+            name, password, _src = resolve_shared_stu_credentials(
+                self.api.CFG_DIR,
+                self.api.MAIN_CFG,
+                wifi_obj=getattr(self.api, "wifi", None),
+                webvpn_obj=getattr(self.api, "webvpn", None),
+            )
+            return {"name": name, "pwd": password}
+        except Exception as e:
+            self.sdk.logger_error(f"读取当前账号失败: {e}")
+            return {"name": "", "pwd": ""}
+
+    def list_accounts(self) -> list:
+        accounts = []
+        try:
+            for fname in sorted(os.listdir(self.api.CFG_DIR)):
+                m = re.match(r"account_(\d+)\.toml$", fname)
+                if not m:
+                    continue
+                idx = int(m.group(1))
+                try:
+                    cfg = self.api.cfg(os.path.join(self.api.CFG_DIR, fname))
+                    name = str(cfg.get("setting", "name", "") or "").strip()
+                    if not name:
+                        continue
+                    email = name if "@" in name else f"{name}@{mail_module.DEFAULT_SUFFIX}"
+                    accounts.append({"idx": idx, "name": name, "email": email})
+                except Exception:
+                    continue
+            if not accounts:
+                acc = self.get_current_account()
+                name = str(acc.get("name") or "").strip()
+                if name:
+                    email = name if "@" in name else f"{name}@{mail_module.DEFAULT_SUFFIX}"
+                    accounts.append({"idx": -1, "name": name, "email": email})
+        except Exception as e:
+            self.sdk.logger_error(f"列出账号失败: {e}")
+        return accounts
+
+    def get_account_creds(self, idx: int) -> tuple:
+        if int(idx) == -1:
+            return self.get_mail_creds()
+        try:
+            cfg = self.api.cfg(os.path.join(self.api.CFG_DIR, f"account_{idx}.toml"))
+            name = str(cfg.get("setting", "name", "") or "").strip()
+            password = base64.b64decode(
+                str(cfg.get("setting", "password", "") or "").encode("utf-8")
+            ).decode("utf-8")
+            email = name if "@" in name else f"{name}@{mail_module.DEFAULT_SUFFIX}"
+            return email, password
+        except Exception as e:
+            self.sdk.logger_error(f"读取账号 {idx} 凭据失败: {e}")
+            return "", ""
+
+    def get_mail_creds(self) -> tuple:
+        acc = self.get_current_account()
+        name = (acc.get("name") or getattr(self.api.wifi, "name", "") or "").strip()
+        password = acc.get("pwd") or ""
+        if "@" in name:
+            account = name
+        elif name:
+            account = f"{name}@{mail_module.DEFAULT_SUFFIX}"
+        else:
+            account = ""
+        return account, password
+
+    def get_email_address(self) -> str:
+        return self.get_mail_creds()[0]
+
+    def make_client(self) -> mail_module.MailClient:
+        account, password = self.get_mail_creds()
+        return mail_module.MailClient(account, password)
+
+    def make_client_with(self, account: str, password: str) -> mail_module.MailClient:
+        return mail_module.MailClient(account, password)
+
+    # ── OA 支持方法与轮询 ──
+
+    def get_cached_detail(self, docid: int) -> dict | None:
+        key = int(docid)
+        val = self._detail_cache.get(key)
+        if val is not None:
+            self._detail_cache.move_to_end(key)
+        return val
+
+    def put_cached_detail(self, docid: int, detail: dict):
+        key = int(docid)
+        self._detail_cache[key] = detail
+        self._detail_cache.move_to_end(key)
+        while len(self._detail_cache) > oa_module.DETAIL_CACHE_MAX:
+            self._detail_cache.popitem(last=False)
+
+    def set_new_count(self, n: int):
+        n = max(int(n), 0)
+        if n == self._oa_new_count:
+            return
+        self._oa_new_count = n
+        self._notify_host_changed()
+
+    def open_notice_detail(self, docid: int, parent=None, meta: dict = None):
+        try:
+            oa_module._add_read_docid(int(docid))
+            item = dict(meta or {})
+            item["docid"] = int(docid)
+            oa_module.NoticeDetailDialog(self, item, parent=parent).exec()
+        except Exception as e:
+            self.sdk.logger_error(f"打开通知详情失败: {e}")
+
+    def _oa_poll_tick(self):
+        if self._oa_polling or self._disabled:
+            return
+        self._oa_polling = True
+
+        def job():
+            return self.oa_client.fetch_page(1, "-1", oa_module._get_pagesize())
+
+        def done(result):
+            self._oa_polling = False
+            if self._disabled:
+                return
+            if isinstance(result, Exception):
+                self.sdk.logger_error(f"自动检查新 OA 通知失败: {result}")
+                return
+            rows = result.get("rows", [])
+            if not rows:
+                return
+            latest = max(int(r["docid"]) for r in rows)
+
+            notified = oa_module._get_notified()
+            if notified <= 0:
+                oa_module._set_notified(latest)
+                if not oa_module._watermark_initialized():
+                    oa_module._set_watermark(latest)
+                return
+
+            new_rows = [r for r in rows if int(r["docid"]) > notified]
+            wm = oa_module._get_watermark()
+            read_set = oa_module._load_read_set()
+            unread_cnt = sum(
+                1 for r in rows
+                if int(r["docid"]) > wm and int(r["docid"]) not in read_set
+            )
+            self.set_new_count(unread_cnt)
+            if not new_rows:
+                return
+            oa_module._set_notified(latest)
+            self._show_oa_notify(new_rows)
+
+        run_bg(job, "stu_assistant_oa_poll", done, log_level=None)
+
+    def _show_oa_notify(self, new_rows: list):
+        log_entries = []
+        for r in new_rows[:8]:
+            label = r.get("title") or "(无标题)"
+            sub = f"{r.get('dept', '')}  {r.get('date', '')}"
+            log_entries.append({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": label,
+                "sub": sub,
+                "docid": int(r["docid"]),
+                "dept": r.get("dept", ""),
+                "date": r.get("date", ""),
+            })
+        oa_module._append_notify_log(log_entries)
+
+        if len(new_rows) == 1:
+            r = new_rows[0]
+            title = "新 OA 通知"
+            body = f"{(r.get('title') or '')[:60]}\n{r.get('dept', '')} · {r.get('date', '')}"
+        else:
+            title = f"{len(new_rows)} 条新 OA 通知"
+            lines = [f"· {(r.get('title') or '')[:40]}" for r in new_rows[:3]]
+            body = "\n".join(lines)
+            if len(new_rows) > 3:
+                body += f"\n… 等共 {len(new_rows)} 条"
+        self.notifier.notify(title, body, on_click=lambda: self.show_panel("oa"))
+
+    # ── 邮箱支持方法与轮询 ──
+
+    def set_unread(self, n: int):
+        n = max(int(n), 0)
+        if n == self._mail_unread:
+            return
+        self._mail_unread = n
+        self._notify_host_changed()
+
+    def show_compose(self, *args, to: str = "", subject: str = "", body: str = "", cc: str = "", parent=None):
+        try:
+            dlg = mail_module.ComposeDialog(self, to=to, subject=subject, body=body, cc=cc, parent=parent)
+            self._compose_dlgs.append(dlg)
+            weak_self = weakref.ref(self)
+
+            def _remove_ref(*_a, d=dlg, ws=weak_self):
+                inst = ws()
+                if inst is not None and d in inst._compose_dlgs:
+                    inst._compose_dlgs.remove(d)
+
+            dlg.finished.connect(_remove_ref)
+            dlg.destroyed.connect(_remove_ref)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception as e:
+            self.sdk.logger_error(f"打开写邮件失败: {e}")
+
+    def open_webmail(self, *args):
+        try:
+            webbrowser.open(mail_module.WEBMAIL_URL)
+        except Exception as e:
+            self.sdk.logger_error(f"打开网页版邮箱失败: {e}")
+
+    @staticmethod
+    def _newest_iso(baseline_iso, result) -> str:
+        items = (result or {}).get("new") or []
+        if items:
+            return mail_module._iso_utc(items[0].get("iso") or "")
+        return mail_module._iso_utc(baseline_iso or datetime.now(timezone.utc).isoformat())
+
+    def _mail_poll_tick(self):
+        if self._mail_polling or self._disabled:
+            return
+        account, password = self.get_mail_creds()
+        if not account:
+            return
+        self._mail_polling = True
+
+        if mail_module._get_last_account() != account.lower():
+            mail_module._reset_poll_state(account)
+        wm = mail_module._get_last_dt()
+
+        def job():
+            client = mail_module.MailClient(account, password)
+            unseen = client.count_unseen()
+            if wm:
+                new_items = client.fetch_new_headers(wm, limit=8)
+                return {"unseen": unseen, "new": new_items, "baseline": None}
+            latest = client.fetch_new_headers("1970-01-01T00:00:00Z", limit=8)
+            return {
+                "unseen": unseen,
+                "new": [],
+                "baseline": (latest[0]["iso"] if latest else ""),
+                "baseline_items": latest,
+            }
+
+        def done(result):
+            self._mail_polling = False
+            if self._disabled:
+                return
+            if isinstance(result, Exception):
+                self.sdk.logger_error(f"自动检查新邮件失败: {result}")
+                return
+            self.set_unread(result.get("unseen") or 0)
+            baseline = result.get("baseline")
+            if baseline is not None:
+                for it in (result.get("baseline_items") or []):
+                    mail_module._register_notified(mail_module._item_keys(it))
+                if baseline:
+                    mail_module._set_last_dt(self._newest_iso(baseline, result))
+                return
+            new_items = result.get("new") or []
+            if not new_items:
+                return
+            fresh = mail_module._filter_fresh(new_items)
+            mail_module._set_last_dt(self._newest_iso(None, {"new": new_items}))
+            for it in new_items:
+                mail_module._register_notified(mail_module._item_keys(it))
+            if fresh:
+                self._show_mail_notify(fresh)
+
+        run_bg(job, "stu_assistant_mail_poll", done, log_level=None)
+
+    def _show_mail_notify(self, new_items: list):
+        log_entries = []
+        for it in new_items[:8]:
+            uid = str(it.get("uid") or "")
+            label = it.get("subject") or "(无主题)"
+            sub = f"{it.get('from', '')}  {it.get('date', '')}"
+            log_entries.append({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": label,
+                "sub": sub,
+                "uid": uid,
+            })
+        mail_module._append_notify_log(log_entries)
+
+        if len(new_items) == 1:
+            it = new_items[0]
+            uid = str(it.get("uid") or "")
+            title = "新邮件"
+            body = f"{(it.get('subject') or '')[:60]}\n来自 {it.get('from', '')}"
+            on_click = lambda u=uid: self.show_panel("mail", open_uid=u)
+        else:
+            title = f"{len(new_items)} 封新邮件"
+            lines = [f"· {(i.get('subject') or '')[:40]}" for i in new_items[:3]]
+            body = "\n".join(lines)
+            if len(new_items) > 3:
+                body += f"\n… 等共 {len(new_items)} 封"
+            on_click = lambda: self.show_panel("mail")
+        try:
+            self.notifier.notify(title, body, on_click=on_click)
+        except Exception as e:
+            self.sdk.logger_error(f"新邮件通知失败: {e}")
+
+    # ── 服务号登录态预热 ──
+
+    def _warmup_service_login(self):
+        if self._disabled or self._service_checking:
+            return
+        name = str(self.get_current_account().get("name") or "").strip()
+        if not name:
+            return
+        self._service_checking = True
+
+        def job():
+            return self.service_client.check_login(name)
+
+        def done(res):
+            self._service_checking = False
+            if self._disabled:
+                return
+            ok = False if isinstance(res, Exception) else bool(res)
+            self._service_login_cache = {"name": name, "ok": ok, "ts": time.time()}
+            self._notify_host_changed()
+
+        run_bg(job, "stu_assistant_service_login", done, log_level=None)
+
+    # ── 水电系统启动一次性预热（不做定时轮询、不弹桌面通知） ──
+
+    def update_power_cache(self, data: dict):
+        self._power_cache = data
+        self._notify_host_changed()
+
+    def _warmup_power_summary(self):
+        if self._disabled or self._power_warming:
+            return
+        acc = self.get_current_account()
+        name = str(acc.get("name") or "").strip()
+        pwd = str(acc.get("pwd") or "")
+        if not name or not pwd:
+            return
+        self._power_warming = True
+
+        def job():
+            return self.power_client.fetch_overview(name, pwd)
+
+        def done(res):
+            self._power_warming = False
+            if self._disabled or isinstance(res, Exception):
+                return
+            self.update_power_cache(res)
+
+        run_bg(job, "stu_assistant_power_warmup", done, log_level=None)
+
+    # ── 应用设置 ──
+
+    def apply_settings(self):
+        oa_mins = oa_module._get_poll_minutes()
+        self._oa_timer.stop()
+        if oa_mins > 0:
+            self._oa_timer.start(oa_mins * 60 * 1000)
+
+        mail_mins = mail_module._get_poll_minutes()
+        self._mail_timer.stop()
+        if mail_mins > 0:
+            self._mail_timer.start(mail_mins * 60 * 1000)
+
+        win = getattr(self, "_panel_win", None)
+        if win is not None:
+            try:
+                if not win._closed and win.isVisible():
+                    oa_page = win.get_page("oa")
+                    if oa_page is not None:
+                        oa_page.reload()
+                    mail_page = win.get_page("mail")
+                    if mail_page is not None:
+                        mail_page.reload()
+            except RuntimeError:
+                pass

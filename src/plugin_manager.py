@@ -114,6 +114,13 @@ class PluginSpec:
     @hook
     def control_proxy(self, action: str, value=None, on_done=None) -> bool:
         """可选：供主程序浮卡等快捷入口在主线程发起代理模式切换或开关控制"""
+    @hook
+    def get_popover_shortcuts(self) -> list[dict]:
+        """可选：向主程序悬浮卡片底部快捷条注册快捷入口与状态角标。
+
+        每项格式：{'id': str, 'label': str, 'badge': str, 'tone': str,
+        'tooltip': str, 'callback': callable}。
+        """
 
 
 # ── 插件发现 ──
@@ -506,6 +513,50 @@ class Manager:
                             pass
                     return False
         return False
+
+    def get_popover_shortcuts(self) -> list[dict]:
+        """聚合当前已启用插件向悬浮卡片注册的快捷入口列表（单项异常隔离）。"""
+        items: list[dict] = []
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is None or not self.is_valid_func(obj, 'get_popover_shortcuts'):
+                continue
+            try:
+                raw_list = obj.get_popover_shortcuts() or []
+            except Exception:
+                logger.exception(f"获取插件 {plg.get('name', '?')} 浮卡快捷入口失败")
+                continue
+            for raw in raw_list:
+                if not isinstance(raw, dict):
+                    continue
+                cb = raw.get('callback')
+                if not callable(cb):
+                    continue
+                label = str(raw.get('label') or '').strip()
+                if not label:
+                    continue
+                tone = str(raw.get('tone') or 'default').strip().lower()
+                if tone not in ('default', 'accent', 'warning', 'success'):
+                    tone = 'default'
+                items.append({
+                    'id': str(raw.get('id') or label),
+                    'label': label,
+                    'badge': str(raw.get('badge') or '').strip(),
+                    'tone': tone,
+                    'tooltip': str(raw.get('tooltip') or label),
+                    'callback': cb,
+                })
+        return items
+
+    def notify_popover_shortcuts_changed(self):
+        """插件快捷入口或未读/余额摘要变更后通知主程序刷新浮卡快捷条。"""
+        parent = getattr(self.api, 'parent', None)
+        fn = getattr(parent, 'refresh_popover_shortcuts', None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                logger.exception('刷新浮卡快捷入口失败')
 
     def notify_webvpn_key_changed(self, name: str, key: str):
         """主程序保存 WebVPN 密钥后通知 TOTP 插件同步绑定条目。"""

@@ -308,8 +308,6 @@ class Tray(QSystemTrayIcon):
                     ui_updates["edge_auto_hide"] = parent.is_edge_auto_hide_enabled()
                 if hasattr(parent, 'get_traffic_display_mode'):
                     ui_updates["traffic_display"] = parent.get_traffic_display_mode()
-                if hasattr(parent, 'get_traffic_show_direct'):
-                    ui_updates["traffic_show_direct"] = parent.get_traffic_show_direct()
                 if ui_updates:
                     updates["ui"] = ui_updates
                 mainc.write_many(updates, reload_first=False)

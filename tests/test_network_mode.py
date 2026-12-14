@@ -45,9 +45,17 @@ def _load_plugin(mod_name: str, rel: str):
     return mod
 
 
-oa_mod = _load_plugin("test_nm_oa", "OA查看/main.py")
-mail_mod = _load_plugin("test_nm_mail", "邮箱/main.py")
-wechat_mod = _load_plugin("test_nm_wechat", "汕大服务号/main.py")
+ASSISTANT_DIR = PLUGINS_DIR / "汕大助手"
+if str(ASSISTANT_DIR) not in sys.path:
+    sys.path.insert(0, str(ASSISTANT_DIR))
+
+from stu_assistant_core import (
+    mail_module as mail_mod,
+    oa_module as oa_mod,
+    service_module as wechat_mod,
+)
+
+assistant_mod = _load_plugin("test_nm_assistant", "汕大助手/main.py")
 
 
 @pytest.fixture(scope="module")
@@ -135,7 +143,7 @@ def test_resolve_shared_stu_credentials_falls_back_to_webvpn():
         FakeAPI.webvpn.name = "24vpnuser"
         FakeAPI.webvpn.password = "vpn_secret"
 
-        mail_plg = mail_mod.Plugin()
+        mail_plg = assistant_mod.Plugin()
         mail_plg.api = FakeAPI()
         mail_plg.sdk = MagicMock()
         assert mail_plg.get_mail_creds() == ("24vpnuser@stu.edu.cn", "vpn_secret")

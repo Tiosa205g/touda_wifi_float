@@ -37,14 +37,7 @@ from ui.components.frameless_dialog import (
 from src.config import CfgParse
 from src.touda import run_bg, get_vpn_url
 
-PLUGIN_NAME = 'OA通知查看'
-PLUGIN_VERSION = '1.1.0'
-PLUGIN_AUTHOR = 'tiosa'
-PLUGIN_PATH = Path(__file__).parent
-PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
-
-# 使用与主程序一致的标识
-hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
+from . import PLUGIN_AUTHOR, PLUGIN_CFG, PLUGIN_NAME, PLUGIN_PATH, PLUGIN_VERSION
 
 OA_HOST = 'oa.stu.edu.cn'
 OA_BASE = f'http://{OA_HOST}'
@@ -150,20 +143,20 @@ def _set_cfg(section: str, option: str, value):
 
 def _get_watermark() -> int:
     try:
-        return int(_get_cfg('notice', 'watermark_docid', 0))
+        return int(_get_cfg('oa', 'watermark_docid', 0))
     except Exception:
         return 0
 
 
 def _set_watermark(v: int):
-    _set_cfg('notice', 'watermark_docid', int(v))
+    _set_cfg('oa', 'watermark_docid', int(v))
 
 
 def _watermark_initialized() -> bool:
     """水位键是否已写入过（区分「首次运行建基线」与「用户重置为 0」）"""
     try:
         cfg = _load_cfg()
-        return 'watermark_docid' in (cfg.get('notice') or {})
+        return 'watermark_docid' in (cfg.get('oa') or {})
     except Exception:
         return False
 
@@ -171,7 +164,7 @@ def _watermark_initialized() -> bool:
 def _load_read_set() -> set:
     """逐条已读集合：单条查看只记录自身，不推进水位、不波及其他未读"""
     try:
-        raw = _get_cfg('notice', 'read_docids', []) or []
+        raw = _get_cfg('oa', 'read_docids', []) or []
         return {int(x) for x in raw}
     except Exception:
         return set()
@@ -181,7 +174,7 @@ def _save_read_set(s):
     wm = _get_watermark()
     # 水位已覆盖的记录冗余，裁掉；按 docid 保留最新 READ_SET_MAX 条
     items = sorted({int(x) for x in s if int(x) > wm})[-READ_SET_MAX:]
-    _set_cfg('notice', 'read_docids', items)
+    _set_cfg('oa', 'read_docids', items)
 
 
 def _add_read_docid(v: int) -> bool:
@@ -204,7 +197,7 @@ def _is_read(docid: int) -> bool:
 
 def _is_auto_pagesize() -> bool:
     try:
-        val = _get_cfg('notice', 'auto_pagesize', True)
+        val = _get_cfg('oa', 'auto_pagesize', True)
         if isinstance(val, str):
             return val.strip().lower() not in ('0', 'false', 'no', 'off')
         return bool(val)
@@ -214,7 +207,7 @@ def _is_auto_pagesize() -> bool:
 
 def _get_pagesize() -> int:
     try:
-        v = int(_get_cfg('notice', 'pagesize', DEFAULT_PAGESIZE))
+        v = int(_get_cfg('oa', 'pagesize', DEFAULT_PAGESIZE))
         return v if v > 0 else DEFAULT_PAGESIZE
     except Exception:
         return DEFAULT_PAGESIZE
@@ -222,7 +215,7 @@ def _get_pagesize() -> int:
 
 def _get_poll_minutes() -> int:
     try:
-        v = int(_get_cfg('notice', 'poll_minutes', DEFAULT_POLL_MINUTES))
+        v = int(_get_cfg('oa', 'poll_minutes', DEFAULT_POLL_MINUTES))
         return v if v >= 0 else DEFAULT_POLL_MINUTES
     except Exception:
         return DEFAULT_POLL_MINUTES
@@ -230,7 +223,7 @@ def _get_poll_minutes() -> int:
 
 def _get_search_scope() -> int:
     try:
-        v = int(_get_cfg('notice', 'search_scope', DEFAULT_SEARCH_SCOPE))
+        v = int(_get_cfg('oa', 'search_scope', DEFAULT_SEARCH_SCOPE))
         return v if v in _VALID_SEARCH_SCOPES else DEFAULT_SEARCH_SCOPE
     except Exception:
         return DEFAULT_SEARCH_SCOPE
@@ -240,7 +233,7 @@ def _set_search_scope(v: int):
     try:
         iv = int(v)
         if iv in _VALID_SEARCH_SCOPES:
-            _set_cfg('notice', 'search_scope', iv)
+            _set_cfg('oa', 'search_scope', iv)
     except Exception:
         pass
 
@@ -269,19 +262,19 @@ def _save_win_size(key: str, w: int, h: int):
 def _get_notified() -> int:
     """已提醒水位（docid）：仅用于定时提醒去重，与“已读水位”独立"""
     try:
-        return int(_get_cfg('notice', 'notified_docid', 0))
+        return int(_get_cfg('oa', 'notified_docid', 0))
     except Exception:
         return 0
 
 
 def _set_notified(v: int):
-    _set_cfg('notice', 'notified_docid', int(v))
+    _set_cfg('oa', 'notified_docid', int(v))
 
 
 def _load_notify_log() -> list:
     import json
     try:
-        return json.loads(str(_get_cfg('notify', 'log_json', '[]') or '[]'))
+        return json.loads(str(_get_cfg('notify', 'oa_log_json', '[]') or '[]'))
     except Exception:
         return []
 
@@ -291,7 +284,7 @@ def _append_notify_log(entries: list):
     log = _load_notify_log()
     log = list(log) + list(entries)
     log = log[-NOTIFY_LOG_MAX:]
-    _set_cfg('notify', 'log_json', json.dumps(log, ensure_ascii=False))
+    _set_cfg('notify', 'oa_log_json', json.dumps(log, ensure_ascii=False))
 
 
 def _html_to_text(html_str: str) -> str:
@@ -786,9 +779,15 @@ class OAClient:
 # =========================================================================
 # 通知列表对话框
 # =========================================================================
-class NoticeViewerDialog(FramelessDialog):
+def _get_oa_client(plugin):
+    if 'oa_client' in getattr(plugin, '__dict__', {}):
+        return plugin.oa_client
+    return getattr(plugin, 'client', None) or getattr(plugin, 'oa_client', None)
+
+
+class OAPageWidget(QWidget):
     def __init__(self, plugin, parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(parent)
         self.plugin = plugin
         self._closed = False
         self._initial_loaded = False
@@ -827,13 +826,15 @@ class NoticeViewerDialog(FramelessDialog):
         self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
         self._search_timer.timeout.connect(self._on_search_debounce)
 
-        self.setWindowTitle(PLUGIN_NAME)
-        self._title_label.setText('汕大OA通知公告')
+        self.setStyleSheet('background: transparent;')
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(8)
 
         bg, text, sec, border = _theme_colors()
 
         # ── 工具行：发布单位筛选 + 跨页搜索 + 刷新 ──
-        bar = QWidget(self._outer)
+        bar = QWidget(self)
         bar.setStyleSheet('background: transparent;')
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(0, 0, 0, 0)
@@ -864,10 +865,10 @@ class NoticeViewerDialog(FramelessDialog):
         self.btn_refresh.setToolTip('刷新 (F5)')
         self.btn_refresh.clicked.connect(lambda *_: self.reload())
         bl.addWidget(self.btn_refresh)
-        self.add_content(bar, 0)
+        root_lay.addWidget(bar, 0)
 
         # ── 搜索范围与进度控制条（输入关键词时自动展开，不占常规浏览空间） ──
-        self.search_bar = QWidget(self._outer)
+        self.search_bar = QWidget(self)
         self.search_bar.setStyleSheet('background: transparent;')
         sbl = QHBoxLayout(self.search_bar)
         sbl.setContentsMargins(0, 0, 0, 0)
@@ -906,10 +907,10 @@ class NoticeViewerDialog(FramelessDialog):
         sbl.addWidget(self.lbl_coverage, 1)
 
         self.search_bar.setVisible(False)
-        self.add_content(self.search_bar, 0)
+        root_lay.addWidget(self.search_bar, 0)
 
         # ── 表格 ──
-        self.table = QTableWidget(0, 3, self._outer)
+        self.table = QTableWidget(0, 3, self)
         self.table.setHorizontalHeaderLabels(['标题', '发布单位', '发布日期'])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -924,33 +925,37 @@ class NoticeViewerDialog(FramelessDialog):
         # 整行悬停高亮（替代 QSS 单格 ::item:hover）
         install_row_hover(self.table)
         self.table.itemDoubleClicked.connect(lambda *_: self.open_selected())
-        self.add_content(self.table, 1)
+        root_lay.addWidget(self.table, 1)
 
-        hint = CaptionLabel('💡 双击或按回车查看通知详情（支持二维码与图片显示）；红色为未读新通知', self._outer)
+        hint = CaptionLabel('💡 双击或按回车查看通知详情（支持二维码与图片显示）；红色为未读新通知', self)
         hint.setStyleSheet(f'color: {sec}; background: transparent;')
-        self.add_content(hint, 0)
+        root_lay.addWidget(hint, 0)
 
-        # ── 按钮行 ──
-        self.btn_prev = PushButton(FIF.UP, '上一页', self._outer)
+        # ── 底部操作与状态行 ──
+        foot = QWidget(self)
+        foot.setStyleSheet('background: transparent;')
+        fl = QHBoxLayout(foot)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(8)
+        self.btn_prev = PushButton(FIF.UP, '上一页', foot)
         self.btn_prev.clicked.connect(lambda *_: self.goto(self._current_page() - 1))
-        self.btn_next = PushButton(FIF.DOWN, '下一页', self._outer)
+        self.btn_next = PushButton(FIF.DOWN, '下一页', foot)
         self.btn_next.clicked.connect(lambda *_: self.goto(self._current_page() + 1))
-        self.btn_read = PushButton(FIF.ACCEPT, '全部标为已读', self._outer)
+        self.btn_read = PushButton(FIF.ACCEPT, '全部标为已读', foot)
         self.btn_read.clicked.connect(lambda *_: self.mark_read())
-        self.btn_open = PrimaryPushButton(FIF.LINK, '打开详情', self._outer)
+        self.btn_open = PrimaryPushButton(FIF.LINK, '打开详情', foot)
         self.btn_open.clicked.connect(lambda *_: self.open_selected())
-        btn_close = PushButton('关闭', self._outer)
-        btn_close.clicked.connect(self.reject)
-        self.add_buttons(self.btn_prev, self.btn_next, self.btn_read,
-                         self.btn_open, btn_close)
-
-        self.status_label = CaptionLabel('加载中…', self._outer)
+        for _b in (self.btn_prev, self.btn_next, self.btn_read, self.btn_open):
+            _b.setMinimumWidth(max(_b.sizeHint().width(), _b.minimumSizeHint().width()))
+        self.status_label = CaptionLabel('加载中…', foot)
         self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
-        self.add_content(self.status_label, 0)
 
-        w, h = _get_win_size('viewer', 820, 620, min_w=640, min_h=460)
-        self.fit_initial_size(w, h, min_w=640, min_h=460, parent=parent)
-        self.disable_auto_default()
+        fl.addWidget(self.btn_prev)
+        fl.addWidget(self.btn_next)
+        fl.addWidget(self.status_label, 1)
+        fl.addWidget(self.btn_read)
+        fl.addWidget(self.btn_open)
+        root_lay.addWidget(foot, 0)
 
     # ── 主题 ──
 
@@ -1004,8 +1009,7 @@ class NoticeViewerDialog(FramelessDialog):
         super().keyPressEvent(event)
 
     def _persist_geometry(self):
-        if not self._is_maximized:
-            _save_win_size('viewer', self.width(), self.height())
+        pass
 
     def _mark_closed(self):
         if self._closed:
@@ -1015,15 +1019,14 @@ class NoticeViewerDialog(FramelessDialog):
         self._search_timer.stop()
         self._search_token += 1
         self._searching = False
-        self._persist_geometry()
 
-    def reject(self):
+    def dispose(self):
         self._mark_closed()
-        super().reject()
 
-    def accept(self):
-        self._mark_closed()
-        super().accept()
+    def on_activated(self):
+        if not self._initial_loaded:
+            self._initial_loaded = True
+            self.reload()
 
     def closeEvent(self, event):
         self._mark_closed()
@@ -1031,25 +1034,12 @@ class NoticeViewerDialog(FramelessDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self._initial_loaded:
-            self._initial_loaded = True
-            self.reload()
+        self.on_activated()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._initial_loaded and not self._closed and _is_auto_pagesize():
             self._resize_timer.start(200)
-
-    def mouseReleaseEvent(self, event):
-        was_resizing = bool(getattr(self, '_resize_edges', ''))
-        super().mouseReleaseEvent(event)
-        if was_resizing and self._initial_loaded and not self._closed and _is_auto_pagesize():
-            self._resize_timer.start(50)
-
-    def toggle_maximize(self):
-        super().toggle_maximize()
-        if self._initial_loaded and not self._closed and _is_auto_pagesize():
-            self._resize_timer.start(50)
 
     # ── 数据加载 ──
 
@@ -1135,7 +1125,7 @@ class NoticeViewerDialog(FramelessDialog):
         pagesize = self._pagesize
 
         def job():
-            return plugin.client.fetch_page(page, fwdw, pagesize)
+            return _get_oa_client(plugin).fetch_page(page, fwdw, pagesize)
 
         run_bg(
             job,
@@ -1519,7 +1509,7 @@ class NoticeViewerDialog(FramelessDialog):
         plugin = self.plugin
 
         def job():
-            return plugin.client.fetch_page(1, fwdw, SEARCH_HEAD_SYNC_SIZE)
+            return _get_oa_client(plugin).fetch_page(1, fwdw, SEARCH_HEAD_SYNC_SIZE)
 
         run_bg(
             job,
@@ -1569,7 +1559,7 @@ class NoticeViewerDialog(FramelessDialog):
         plugin = self.plugin
 
         def job():
-            return plugin.client.fetch_page(req_page, fwdw, SEARCH_BATCH_SIZE)
+            return _get_oa_client(plugin).fetch_page(req_page, fwdw, SEARCH_BATCH_SIZE)
 
         run_bg(
             job,
@@ -1868,7 +1858,10 @@ class NoticeViewerDialog(FramelessDialog):
                     meta[key] = it.text()
         # 双击打开即自动标记已读
         self._mark_item_read(int(docid))
-        self.plugin.open_notice_detail(docid, parent=self, meta=meta)
+        self.plugin.open_notice_detail(docid, parent=self.window(), meta=meta)
+
+
+NoticeViewerDialog = OAPageWidget
 
 
 # =========================================================================
@@ -1907,7 +1900,7 @@ class NoticeDetailDialog(FramelessDialog):
         self.body_view = RichHtmlBrowser(
             self._outer,
             base_url=OA_BASE + '/',
-            image_fetcher=plugin.client.fetch_image,
+            image_fetcher=_get_oa_client(plugin).fetch_image,
             link_handler=self._open_body_link,
             bg_name='oa_img',
         )
@@ -1993,7 +1986,7 @@ class NoticeDetailDialog(FramelessDialog):
         docid = self.docid
 
         def job():
-            return plugin.client.fetch_detail(docid)
+            return _get_oa_client(plugin).fetch_detail(docid)
 
         run_bg(job, 'oa_detail', self._on_loaded, log_level=None)
 
@@ -2078,7 +2071,7 @@ class NoticeDetailDialog(FramelessDialog):
         plugin = self.plugin
 
         def job():
-            data = plugin.client.download_attachment(fid)
+            data = _get_oa_client(plugin).download_attachment(fid)
             with open(path, 'wb') as f:
                 f.write(data)
             return {'fileid': fid, 'path': path}
@@ -2144,7 +2137,7 @@ class NoticeDetailDialog(FramelessDialog):
         )
 
         def job():
-            return plugin.client.resolve_open_url(target, use_vpn=use_vpn)
+            return _get_oa_client(plugin).resolve_open_url(target, use_vpn=use_vpn)
 
         def done(result):
             self._opening_url = False
@@ -2178,352 +2171,3 @@ class NoticeDetailDialog(FramelessDialog):
 # =========================================================================
 # 设置对话框
 # =========================================================================
-class SettingDialog(FramelessDialog):
-    def __init__(self, plugin, parent=None):
-        super().__init__(parent)
-        self.plugin = plugin
-        self.setWindowTitle('OA通知查看 设置')
-        self._title_label.setText('OA通知查看 设置')
-
-        bg, text, sec, border = _theme_colors()
-
-        body = QWidget(self._outer)
-        body.setStyleSheet('background: transparent;')
-        vl = QVBoxLayout(body)
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(12)
-
-        row = QWidget(body)
-        row.setStyleSheet('background: transparent;')
-        hl = QHBoxLayout(row)
-        hl.setContentsMargins(0, 0, 0, 0)
-        lbl = BodyLabel('每页条数:', row)
-        lbl.setStyleSheet(f'color: {text}; background: transparent;')
-        hl.addWidget(lbl)
-        self.combo_pagesize = ComboBox(row)
-        self.combo_pagesize.addItem('自动（随窗口）')
-        for n in (10, 20, 50):
-            self.combo_pagesize.addItem(str(n))
-        if _is_auto_pagesize():
-            self.combo_pagesize.setCurrentIndex(0)
-        else:
-            cur = str(_get_pagesize())
-            idx = self.combo_pagesize.findText(cur)
-            self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 0)
-        hl.addWidget(self.combo_pagesize)
-        hl.addStretch(1)
-        vl.addWidget(row)
-
-        row2 = QWidget(body)
-        row2.setStyleSheet('background: transparent;')
-        hl2 = QHBoxLayout(row2)
-        hl2.setContentsMargins(0, 0, 0, 0)
-        lbl2 = BodyLabel('新通知自动检查间隔:', row2)
-        lbl2.setStyleSheet(f'color: {text}; background: transparent;')
-        hl2.addWidget(lbl2)
-        self.combo_poll = ComboBox(row2)
-        for label in ('关闭', '5 分钟', '10 分钟', '30 分钟', '60 分钟'):
-            self.combo_poll.addItem(label)
-        self.combo_poll.setCurrentIndex(self._poll_index(_get_poll_minutes()))
-        hl2.addWidget(self.combo_poll)
-        hl2.addStretch(1)
-        vl.addWidget(row2)
-
-        self.btn_reset = PushButton(FIF.DELETE, '重置“新通知”标记', body)
-        self.btn_reset.clicked.connect(self._reset_watermark)
-        vl.addWidget(self.btn_reset)
-
-        tip = CaptionLabel('重置后所有通知将重新标记为新', body)
-        tip.setStyleSheet(f'color: {sec}; background: transparent;')
-        vl.addWidget(tip)
-        vl.addStretch(1)
-
-        self.add_content(body, 1)
-
-        btn_save = PrimaryPushButton(FIF.SAVE, '保存', self._outer)
-        btn_save.clicked.connect(self._save)
-        btn_cancel = PushButton('取消', self._outer)
-        btn_cancel.clicked.connect(self.reject)
-        self.add_buttons(btn_cancel, btn_save)
-        self.fit_initial_size(460, 360, min_w=400, min_h=340, parent=parent)
-
-    def _reset_watermark(self):
-        _set_watermark(0)
-        # 同时清掉逐条已读记录，保证重置后所有通知都恢复“新”状态
-        _set_cfg('notice', 'read_docids', [])
-        self.plugin.sdk.logger_info('新通知水位已重置')
-        self.plugin.sdk.show_message('提示', '已重置“新通知”标记，重新打开列表即可生效。')
-
-    @staticmethod
-    def _poll_index(minutes: int) -> int:
-        mapping = {0: 0, 5: 1, 10: 2, 30: 3, 60: 4}
-        return mapping.get(minutes, 2)
-
-    @staticmethod
-    def _poll_minutes(index: int) -> int:
-        mapping = {0: 0, 1: 5, 2: 10, 3: 30, 4: 60}
-        return mapping.get(index, 10)
-
-    def _save(self):
-        try:
-            if self.combo_pagesize.currentIndex() == 0:
-                _set_cfg('notice', 'auto_pagesize', True)
-            else:
-                _set_cfg('notice', 'auto_pagesize', False)
-                _set_cfg('notice', 'pagesize', int(self.combo_pagesize.currentText()))
-            _set_cfg('notice', 'poll_minutes',
-                     self._poll_minutes(self.combo_poll.currentIndex()))
-        except Exception as e:
-            self.plugin.sdk.logger_error(f'保存设置失败: {e}')
-        self.plugin.apply_settings()
-        self.accept()
-
-
-# =========================================================================
-# Plugin
-# =========================================================================
-class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
-    @hook
-    def start(self, api) -> bool:
-        """插件加载时执行,传api包含已实例化的wifi和webvpn类"""
-        self.api = api
-        self.sdk = PluginSDK(api, PLUGIN_NAME)
-        self.client = OAClient(api.webvpn, api=api)
-        self._polling = False
-        self._new_count = 0
-        self._viewer_dlg = None
-        self._detail_cache: OrderedDict[int, dict] = OrderedDict()
-        self._search_cache: OrderedDict[str, dict] = OrderedDict()
-
-        # Windows 通知中枢（点击通知可追溯到内容）
-        self.notifier = get_notifier()
-        self.notifier.bind(api)
-
-        # 新通知定时检查
-        self._timer = QTimer()
-        self._timer.timeout.connect(self._poll_tick)
-        self.apply_settings()
-        # 软件打开时立即检查一次（自动检查开启时），不等首个轮询周期；
-        # 延迟 3 秒让界面与校园网登录先起步
-        if _get_poll_minutes() > 0:
-            QTimer.singleShot(3000, self._poll_tick)
-
-        self.sdk.logger_info('插件已加载')
-        return True  # 返回true才会视为有效插件
-
-    @hook
-    def on_disable(self):
-        try:
-            self._timer.stop()
-        except Exception:
-            pass
-        try:
-            self.client.close()
-        except Exception:
-            pass
-        try:
-            self._search_cache.clear()
-        except Exception:
-            pass
-        self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
-
-    @hook
-    def on_exit(self):
-        try:
-            self._timer.stop()
-        except Exception:
-            pass
-        try:
-            self.client.close()
-        except Exception:
-            pass
-
-    @hook
-    def get_name(self) -> str:
-        """获取插件名字"""
-        return PLUGIN_NAME
-
-    @hook
-    def get_description(self) -> str:
-        """获取插件描述,支持markdown"""
-        try:
-            with open(PLUGIN_PATH / 'readme.md', encoding='utf-8') as f:
-                return f.read()
-        except Exception as e:
-            self.sdk.logger_error(f'出错啦:{e}')
-
-    @hook
-    def get_menu(self) -> list[dict]:
-        """获取插件的菜单信息"""
-        title = '📋 查看OA通知公告'
-        if self._new_count > 0:
-            title = f'📋 查看OA通知公告（{self._new_count} 新）'
-        menu = PluginMenu()
-        menu.add_funcs([
-            {'function': title, 'object': self.show_viewer},
-            {'function': '⚙️ 设置', 'object': self.on_setting},
-        ])
-        return menu.get_all()
-
-    @hook
-    def on_setting(self):
-        """当设置按钮被点击"""
-        try:
-            SettingDialog(self).exec()
-        except Exception as e:
-            self.sdk.logger_error(f'打开设置失败: {e}')
-
-    # ── 详情缓存 & 未读数同步 ──
-
-    def get_cached_detail(self, docid: int) -> dict | None:
-        key = int(docid)
-        val = self._detail_cache.get(key)
-        if val is not None:
-            self._detail_cache.move_to_end(key)
-        return val
-
-    def put_cached_detail(self, docid: int, detail: dict):
-        key = int(docid)
-        self._detail_cache[key] = detail
-        self._detail_cache.move_to_end(key)
-        while len(self._detail_cache) > DETAIL_CACHE_MAX:
-            self._detail_cache.popitem(last=False)
-
-    def set_new_count(self, n: int):
-        n = max(int(n), 0)
-        if n == self._new_count:
-            return
-        self._new_count = n
-        self._refresh_host_menu()
-
-    def _refresh_host_menu(self):
-        parent = getattr(self.api, 'parent', None)
-        fn = getattr(parent, '_refresh_dynamic_menus', None)
-        if callable(fn):
-            try:
-                fn(force=True)
-            except Exception:
-                pass
-
-    # ── 后台任务（统一复用主程序 run_bg 排队回主线程） ──
-
-    def _run_bg(self, fn, name: str, callback):
-        run_bg(fn, name, callback, log_level=None)
-
-    # ── 定时检查新通知 ──
-
-    def apply_settings(self):
-        """应用配置（重启检查定时器，并同步已打开列表的每页条数）"""
-        minutes = _get_poll_minutes()
-        self._timer.stop()
-        if minutes > 0:
-            self._timer.start(minutes * 60 * 1000)
-        dlg = getattr(self, '_viewer_dlg', None)
-        if dlg is not None:
-            try:
-                if not dlg._closed and dlg.isVisible():
-                    dlg.reload()
-            except RuntimeError:
-                pass
-
-    def _poll_tick(self):
-        if self._polling:
-            return
-        self._polling = True
-
-        def job():
-            return self.client.fetch_page(1, '-1', _get_pagesize())
-
-        def done(result):
-            self._polling = False
-            if isinstance(result, Exception):
-                self.sdk.logger_error(f'自动检查新通知失败: {result}')
-                return
-            rows = result.get('rows', [])
-            if not rows:
-                return
-            latest = max(int(r['docid']) for r in rows)
-
-            notified = _get_notified()
-            if notified <= 0:
-                # 首次：建立提醒基线，不打扰用户（已读水位同时兜底）
-                _set_notified(latest)
-                if not _watermark_initialized():
-                    _set_watermark(latest)
-                return
-
-            new_rows = [r for r in rows if int(r['docid']) > notified]
-            wm = _get_watermark()
-            read_set = _load_read_set()
-            unread_cnt = sum(
-                1 for r in rows
-                if int(r['docid']) > wm and int(r['docid']) not in read_set
-            )
-            self.set_new_count(unread_cnt)
-            if not new_rows:
-                return
-            _set_notified(latest)
-            self._show_notify(new_rows)
-
-        self._run_bg(job, 'oa_poll', done)
-
-    def _show_notify(self, new_rows: list):
-        """新通知 → 通知弹窗（点击直达 OA 通知列表，不标记已读）"""
-        log_entries = []
-        for r in new_rows[:8]:
-            label = r.get('title') or '(无标题)'
-            sub = f"{r.get('dept', '')}  {r.get('date', '')}"
-            log_entries.append({
-                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'title': label,
-                'sub': sub,
-                'docid': int(r['docid']),
-                'dept': r.get('dept', ''),
-                'date': r.get('date', ''),
-            })
-        _append_notify_log(log_entries)
-
-        if len(new_rows) == 1:
-            r = new_rows[0]
-            title = '新 OA 通知'
-            body = f"{(r.get('title') or '')[:60]}\n{r.get('dept', '')} · {r.get('date', '')}"
-        else:
-            title = f'{len(new_rows)} 条新 OA 通知'
-            lines = [f"· {(r.get('title') or '')[:40]}" for r in new_rows[:3]]
-            body = '\n'.join(lines)
-            if len(new_rows) > 3:
-                body += f'\n… 等共 {len(new_rows)} 条'
-        # 点击直达 OA 通知列表（不标记已读，新通知保持红色标记）
-        self.notifier.notify(title, body, on_click=self.show_viewer)
-
-    def open_notice_detail(self, docid: int, parent=None, meta: dict = None):
-        """应用内打开通知详情（图文正文 + 附件下载 + 跳转原页面），自动标记该条已读"""
-        try:
-            _add_read_docid(int(docid))
-            item = dict(meta or {})
-            item['docid'] = int(docid)
-            NoticeDetailDialog(self, item, parent=parent).exec()
-        except Exception as e:
-            self.sdk.logger_error(f'打开通知详情失败: {e}')
-
-    # ── 菜单动作 ──
-
-    def show_viewer(self, *args):
-        try:
-            existing = self._viewer_dlg
-            if existing is not None:
-                try:
-                    if not existing._closed and existing.isVisible():
-                        existing.raise_()
-                        existing.activateWindow()
-                        existing.reload()
-                        return
-                except RuntimeError:
-                    self._viewer_dlg = None
-            dlg = NoticeViewerDialog(self)
-            self._viewer_dlg = dlg
-            dlg.exec()
-            if self._viewer_dlg is dlg:
-                self._viewer_dlg = None
-        except Exception as e:
-            self.sdk.logger_error(f'打开通知列表失败: {e}')

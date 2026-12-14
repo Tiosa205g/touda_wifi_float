@@ -1389,6 +1389,7 @@ class Plugin:
                 'tun_running': False,
                 'clash_bridge_active': False,
                 'tun_standby_for_clash': False,
+                'direct_passthrough': False,
             }
 
         data = None
@@ -1447,6 +1448,10 @@ class Plugin:
         system_proxy_active = bool(cached.get('system_proxy_active')) and proxy_running
         system_proxy_occupied = bool(cached.get('system_proxy_occupied'))
         system_proxy_external = str(cached.get('system_proxy_external') or '')
+        if isinstance(data, dict) and 'direct_passthrough' in data:
+            direct_passthrough = bool(data['direct_passthrough'])
+        else:
+            direct_passthrough = bool(cfg.get('direct_passthrough', True))
 
         total_up = int(tr.get('up_bytes') or 0)
         total_down = int(tr.get('down_bytes') or 0)
@@ -1477,6 +1482,7 @@ class Plugin:
             'tun_running': tun_running,
             'clash_bridge_active': clash_bridge_active,
             'tun_standby_for_clash': tun_standby_for_clash,
+            'direct_passthrough': direct_passthrough,
         }
 
     @hook
@@ -1897,6 +1903,10 @@ class Plugin:
                     return False
             label = 'TUN 模式'
             task = lambda v=enable: self.update_settings({'tun_enabled': v})
+        elif act == 'set_direct_passthrough':
+            enable = bool(value)
+            label = '允许直连透传'
+            task = lambda v=enable: self.update_settings({'direct_passthrough': v})
         elif act == 'start_daemon':
             label = '启动代理内核'
             task = self.start_daemon

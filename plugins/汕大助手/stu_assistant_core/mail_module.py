@@ -51,14 +51,7 @@ from ui.components.frameless_dialog import (
 from src.config import CfgParse
 from src.touda import run_bg
 
-PLUGIN_NAME = '汕大邮箱助手'
-PLUGIN_VERSION = '2.4.0'
-PLUGIN_AUTHOR = 'tiosa'
-PLUGIN_PATH = Path(__file__).parent
-PLUGIN_CFG = PLUGIN_PATH / 'config.toml'
-
-# 使用与主程序一致的标识
-hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
+from . import PLUGIN_AUTHOR, PLUGIN_CFG, PLUGIN_NAME, PLUGIN_PATH, PLUGIN_VERSION
 
 DEFAULT_SUFFIX = 'stu.edu.cn'
 WEBMAIL_URL = 'https://m.stu.edu.cn'
@@ -281,7 +274,7 @@ def _filter_fresh(items: list) -> list:
 
 def _load_notify_log() -> list:
     try:
-        return json.loads(str(_get_cfg('notify', 'log_json', '[]') or '[]'))
+        return json.loads(str(_get_cfg('notify', 'mail_log_json', '[]') or '[]'))
     except Exception:
         return []
 
@@ -290,7 +283,7 @@ def _append_notify_log(entries: list):
     log = _load_notify_log()
     log = list(log) + list(entries)
     log = log[-NOTIFY_LOG_MAX:]
-    _set_cfg('notify', 'log_json', json.dumps(log, ensure_ascii=False))
+    _set_cfg('notify', 'mail_log_json', json.dumps(log, ensure_ascii=False))
 
 
 # =========================================================================
@@ -1132,9 +1125,9 @@ class _MailBodyView(RichHtmlBrowser):
 # =========================================================================
 # 收件箱对话框（多文件夹 + 搜索 + 列表 + 正文 + 回复/转发 + 附件）
 # =========================================================================
-class InboxDialog(FramelessDialog):
+class MailPageWidget(QWidget):
     def __init__(self, plugin, open_uid=None, parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(parent)
         self.plugin = plugin
         self._closed = False
         self._initial_loaded = False
@@ -1160,20 +1153,22 @@ class InboxDialog(FramelessDialog):
         self._resize_timer.setInterval(200)
         self._resize_timer.timeout.connect(self._on_resize_settled)
 
-        self.setWindowTitle(PLUGIN_NAME)
-        self._title_label.setText('汕大邮箱')
+        self.setStyleSheet('background: transparent;')
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(8)
 
         bg, text, sec, border = _theme_colors()
 
         # ── 顶部主工具行（精简为 5 项，宽/窄屏均不拥挤） ──
-        bar = QWidget(self._outer)
+        bar = QWidget(self)
         bar.setStyleSheet('background: transparent;')
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(8)
 
         self.btn_compose = PrimaryPushButton(FIF.SEND, '写邮件', bar)
-        self.btn_compose.clicked.connect(lambda *_: self.plugin.show_compose(parent=self))
+        self.btn_compose.clicked.connect(lambda *_: self.plugin.show_compose(parent=self.window()))
         bl.addWidget(self.btn_compose)
 
         self.combo_folder = ComboBox(bar)
@@ -1201,10 +1196,10 @@ class InboxDialog(FramelessDialog):
         self.btn_web.clicked.connect(lambda *_: webbrowser.open(WEBMAIL_URL))
         bl.addWidget(self.btn_web)
 
-        self.add_content(bar, 0)
+        root_lay.addWidget(bar, 0)
 
         # ── 左右分栏：左侧邮件列表，右侧正文阅读区（可拖动分隔条调整比例） ──
-        self.splitter = QSplitter(Qt.Horizontal, self._outer)
+        self.splitter = QSplitter(Qt.Horizontal, self)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(4)
         self.splitter.setStyleSheet(
@@ -1213,7 +1208,7 @@ class InboxDialog(FramelessDialog):
         # 左：列表操作条 + 邮件列表
         left_pane = QWidget(self.splitter)
         left_pane.setStyleSheet('background: transparent;')
-        left_pane.setMinimumWidth(372)
+        left_pane.setMinimumWidth(360)
         left_l = QVBoxLayout(left_pane)
         left_l.setContentsMargins(0, 0, 4, 0)
         left_l.setSpacing(6)
@@ -1222,7 +1217,7 @@ class InboxDialog(FramelessDialog):
         list_ops.setStyleSheet('background: transparent;')
         lol = QHBoxLayout(list_ops)
         lol.setContentsMargins(0, 0, 0, 0)
-        lol.setSpacing(6)
+        lol.setSpacing(4)
 
         self.btn_read = PushButton(FIF.ACCEPT, '已读', list_ops)
         self.btn_read.setToolTip('将选中邮件标为已读')
@@ -1264,7 +1259,7 @@ class InboxDialog(FramelessDialog):
         # 右：主题 + 回复/转发 / 信头 / 正文 / 附件
         right_pane = QWidget(self.splitter)
         right_pane.setStyleSheet('background: transparent;')
-        right_pane.setMinimumWidth(380)
+        right_pane.setMinimumWidth(196)
         right_l = QVBoxLayout(right_pane)
         right_l.setContentsMargins(6, 0, 0, 0)
         right_l.setSpacing(8)
@@ -1345,10 +1340,10 @@ class InboxDialog(FramelessDialog):
         self.splitter.addWidget(right_pane)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.add_content(self.splitter, 1)
+        root_lay.addWidget(self.splitter, 1)
 
         # ── 翻页 + 状态 ──
-        page_bar = QWidget(self._outer)
+        page_bar = QWidget(self)
         page_bar.setStyleSheet('background: transparent;')
         pl = QHBoxLayout(page_bar)
         pl.setContentsMargins(0, 0, 0, 0)
@@ -1362,18 +1357,10 @@ class InboxDialog(FramelessDialog):
         self.status_label = CaptionLabel('加载中…', page_bar)
         self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
         pl.addWidget(self.status_label, 1)
-        btn_close = PushButton('关闭', page_bar)
-        btn_close.clicked.connect(self.reject)
-        pl.addWidget(btn_close)
-        self.add_content(page_bar, 0)
+        root_lay.addWidget(page_bar, 0)
 
-        w, h = _get_win_size('inbox', 1160, 720, min_w=860, min_h=540)
-        self.fit_initial_size(w, h, min_w=860, min_h=540, parent=parent)
-        left_w = max(372, _get_splitter_left(410))
-        self.splitter.setSizes([left_w, max(380, self.width() - left_w - 80)])
-
-        # 禁止 QDialog 默认按钮抢占回车键（避免搜索框回车误触「写邮件」）
-        self.disable_auto_default()
+        left_w = max(360, _get_splitter_left(410))
+        self.splitter.setSizes([left_w, max(196, 560)])
 
     # ── 主题 ──
 
@@ -1424,14 +1411,12 @@ class InboxDialog(FramelessDialog):
         super().keyPressEvent(event)
 
     def _persist_geometry(self):
-        if not self._is_maximized:
-            _save_win_size('inbox', self.width(), self.height())
-            try:
-                sizes = self.splitter.sizes()
-                if sizes and sizes[0] >= 280:
-                    _save_splitter_left(sizes[0])
-            except Exception:
-                pass
+        try:
+            sizes = self.splitter.sizes()
+            if sizes and sizes[0] >= 280:
+                _save_splitter_left(sizes[0])
+        except Exception:
+            pass
 
     def _mark_closed(self):
         if self._closed:
@@ -1444,13 +1429,13 @@ class InboxDialog(FramelessDialog):
         except Exception:
             pass
 
-    def reject(self):
+    def dispose(self):
         self._mark_closed()
-        super().reject()
 
-    def accept(self):
-        self._mark_closed()
-        super().accept()
+    def on_activated(self):
+        if not self._initial_loaded:
+            self._initial_loaded = True
+            self.reload()
 
     def closeEvent(self, event):
         self._mark_closed()
@@ -1458,25 +1443,12 @@ class InboxDialog(FramelessDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self._initial_loaded:
-            self._initial_loaded = True
-            self.reload()
+        self.on_activated()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._initial_loaded and not self._closed and _is_auto_pagesize():
             self._resize_timer.start(200)
-
-    def mouseReleaseEvent(self, event):
-        was_resizing = bool(getattr(self, '_resize_edges', ''))
-        super().mouseReleaseEvent(event)
-        if was_resizing and self._initial_loaded and not self._closed and _is_auto_pagesize():
-            self._resize_timer.start(50)
-
-    def toggle_maximize(self):
-        super().toggle_maximize()
-        if self._initial_loaded and not self._closed and _is_auto_pagesize():
-            self._resize_timer.start(50)
 
     # ── 文件夹与搜索 ──
 
@@ -2090,6 +2062,9 @@ class InboxDialog(FramelessDialog):
         run_bg(job, 'mail_save_att', done, log_level=None)
 
 
+InboxDialog = MailPageWidget
+
+
 # =========================================================================
 # 写邮件对话框
 # =========================================================================
@@ -2307,503 +2282,3 @@ class ComposeDialog(FramelessDialog):
 # =========================================================================
 # 设置对话框
 # =========================================================================
-class MailSettingDialog(FramelessDialog):
-    def __init__(self, plugin, parent=None):
-        super().__init__(parent)
-        self.plugin = plugin
-        self._closed = False
-        self._testing = False
-        self.setWindowTitle(f'{PLUGIN_NAME} 设置')
-        self._title_label.setText(f'{PLUGIN_NAME} 设置')
-
-        bg, text, sec, border = _theme_colors()
-
-        row1 = QWidget(self._outer)
-        row1.setStyleSheet('background: transparent;')
-        hl1 = QHBoxLayout(row1)
-        hl1.setContentsMargins(0, 0, 0, 0)
-        lbl_poll = BodyLabel('新邮件自动检查间隔:', row1)
-        lbl_poll.setStyleSheet(f'color: {text}; background: transparent;')
-        hl1.addWidget(lbl_poll)
-        self.combo_poll = ComboBox(row1)
-        for label in ('关闭', '1 分钟', '3 分钟', '5 分钟', '10 分钟'):
-            self.combo_poll.addItem(label)
-        self.combo_poll.setCurrentIndex(self._poll_index(_get_poll_minutes()))
-        hl1.addWidget(self.combo_poll)
-        hl1.addStretch(1)
-        self.add_content(row1, 0)
-
-        row2 = QWidget(self._outer)
-        row2.setStyleSheet('background: transparent;')
-        hl2 = QHBoxLayout(row2)
-        hl2.setContentsMargins(0, 0, 0, 0)
-        lbl_ps = BodyLabel('每页显示封数:', row2)
-        lbl_ps.setStyleSheet(f'color: {text}; background: transparent;')
-        hl2.addWidget(lbl_ps)
-        self.combo_pagesize = ComboBox(row2)
-        self.combo_pagesize.addItem('自动（随窗口）')
-        for n in (10, 20, 50):
-            self.combo_pagesize.addItem(str(n))
-        if _is_auto_pagesize():
-            self.combo_pagesize.setCurrentIndex(0)
-        else:
-            idx = self.combo_pagesize.findText(str(_get_pagesize()))
-            self.combo_pagesize.setCurrentIndex(idx if idx >= 0 else 0)
-        hl2.addWidget(self.combo_pagesize)
-        hl2.addStretch(1)
-        self.add_content(row2, 0)
-
-        tip = CaptionLabel(
-            '· 邮箱账号即「校园网账号@stu.edu.cn」，与当前校园网账号一致\n'
-            '· 发件可在「写邮件」里选择账号列表中的任意账号（令牌按账号隔离）\n'
-            '· 密码与令牌仅保存在本机 config 目录中，请勿共享配置目录',
-            self._outer)
-        tip.setWordWrap(True)
-        tip.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        tip.setMinimumHeight(72)
-        tip.setStyleSheet(f'color: {sec}; background: transparent;')
-        self.add_content(tip, 1)
-
-        self.btn_test = PushButton(FIF.LINK, '测试连接', self._outer)
-        self.btn_test.clicked.connect(self._test)
-        btn_save = PrimaryPushButton(FIF.SAVE, '保存', self._outer)
-        btn_save.clicked.connect(self._save)
-        btn_cancel = PushButton('取消', self._outer)
-        btn_cancel.clicked.connect(self.reject)
-        self.add_buttons(self.btn_test, btn_cancel, btn_save)
-        self.fit_initial_size(480, 360, min_w=440, min_h=340, parent=parent)
-        self.disable_auto_default()
-
-    def reject(self):
-        self._closed = True
-        super().reject()
-
-    def accept(self):
-        self._closed = True
-        super().accept()
-
-    def closeEvent(self, event):
-        self._closed = True
-        super().closeEvent(event)
-
-    @staticmethod
-    def _poll_index(minutes: int) -> int:
-        mapping = {0: 0, 1: 1, 3: 2, 5: 3, 10: 4}
-        return mapping.get(minutes, 2)
-
-    @staticmethod
-    def _poll_minutes(index: int) -> int:
-        mapping = {0: 0, 1: 1, 2: 3, 3: 5, 4: 10}
-        return mapping.get(index, 3)
-
-    def _save(self):
-        try:
-            _set_cfg('mail', 'poll_minutes', self._poll_minutes(
-                self.combo_poll.currentIndex()))
-            if self.combo_pagesize.currentIndex() == 0:
-                _set_cfg('mail', 'auto_pagesize', True)
-            else:
-                _set_cfg('mail', 'auto_pagesize', False)
-                _set_cfg('mail', 'pagesize', int(self.combo_pagesize.currentText()))
-        except Exception as e:
-            self.plugin.sdk.logger_error(f'保存邮箱设置失败: {e}')
-        self.plugin.apply_settings()
-        self.accept()
-
-    def _test(self):
-        if self._testing:
-            return
-        self._testing = True
-        self.btn_test.setEnabled(False)
-        self.btn_test.setText('测试中…')
-        plugin = self.plugin
-
-        def job():
-            return plugin.make_client().test_connection()
-
-        def done(result):
-            self._testing = False
-            if self._closed:
-                return
-            try:
-                self.btn_test.setEnabled(True)
-                self.btn_test.setText('测试连接')
-            except RuntimeError:
-                return
-            if isinstance(result, Exception):
-                self.plugin.sdk.show_message('测试连接', f'连接失败：\n{result}', parent=self)
-            else:
-                self.plugin.sdk.show_message(
-                    '测试连接', f'连接成功！\n{result}', parent=self)
-
-        run_bg(job, 'mail_test', done)
-
-
-# =========================================================================
-# Plugin
-# =========================================================================
-class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
-    @hook
-    def start(self, api) -> bool:
-        """插件加载时执行,传api包含已实例化的wifi和webvpn类"""
-        self.api = api
-        self.sdk = PluginSDK(api, PLUGIN_NAME)
-        self._unread = 0
-        self._inbox_dlg = None
-        self._compose_dlgs: list = []
-        self._polling = False
-
-        self.notifier = get_notifier()
-        self.notifier.bind(api)
-
-        self._timer = QTimer()
-        self._timer.timeout.connect(self._poll_tick)
-        self.apply_settings()
-        if _get_poll_minutes() > 0:
-            QTimer.singleShot(3000, self._poll_tick)
-
-        self.sdk.logger_info('插件已加载')
-        return True
-
-    def _close_open_dialogs(self):
-        inbox = getattr(self, '_inbox_dlg', None)
-        self._inbox_dlg = None
-        if inbox is not None:
-            try:
-                inbox.close()
-            except RuntimeError:
-                pass
-        for dlg in list(getattr(self, '_compose_dlgs', ())):
-            try:
-                dlg.close()
-            except RuntimeError:
-                pass
-        if hasattr(self, '_compose_dlgs'):
-            self._compose_dlgs.clear()
-
-    @hook
-    def on_disable(self):
-        try:
-            self._timer.stop()
-        except Exception:
-            pass
-        self._close_open_dialogs()
-        _close_http_sessions()
-        self.sdk.logger_info(f'{PLUGIN_NAME}禁用')
-
-    @hook
-    def on_exit(self):
-        try:
-            self._timer.stop()
-        except Exception:
-            pass
-        self._close_open_dialogs()
-        _close_http_sessions()
-
-    @hook
-    def get_name(self) -> str:
-        """获取插件名字"""
-        return PLUGIN_NAME
-
-    @hook
-    def get_description(self) -> str:
-        """获取插件描述,支持markdown"""
-        try:
-            with open(PLUGIN_PATH / 'readme.md', encoding='utf-8') as f:
-                return f.read()
-        except Exception as e:
-            self.sdk.logger_error(f'出错啦:{e}')
-
-    @hook
-    def get_menu(self) -> list[dict]:
-        """获取插件的菜单信息"""
-        title = '📬 收件箱'
-        if self._unread > 0:
-            title = f'📬 收件箱（{self._unread} 未读）'
-        menu = PluginMenu()
-        menu.add_funcs([
-            {'function': title, 'object': self.show_inbox},
-            {'function': '✉️ 写邮件', 'object': self.show_compose},
-            {'function': '🌐 网页版邮箱', 'object': self.open_webmail},
-            {'function': '⚙️ 设置', 'object': self.on_setting},
-        ])
-        return menu.get_all()
-
-    @hook
-    def on_setting(self):
-        """当设置按钮被点击"""
-        try:
-            MailSettingDialog(self).exec()
-        except Exception as e:
-            self.sdk.logger_error(f'打开设置失败: {e}')
-
-    # ── 账号与客户端 ──
-
-    def apply_settings(self):
-        """应用配置（重启检查定时器，并同步已打开收件箱的每页封数）"""
-        minutes = _get_poll_minutes()
-        self._timer.stop()
-        if minutes > 0:
-            self._timer.start(minutes * 60 * 1000)
-        dlg = getattr(self, '_inbox_dlg', None)
-        if dlg is not None:
-            try:
-                if not dlg._closed and dlg.isVisible():
-                    dlg.reload()
-            except RuntimeError:
-                pass
-
-    def get_current_account(self) -> dict:
-        """读取主程序当前校园网账号，未配置时自动回退 WebVPN 账号（{'name':xxx,'pwd':xxx}）"""
-        try:
-            from src.network_mode import resolve_shared_stu_credentials
-
-            name, password, _src = resolve_shared_stu_credentials(
-                self.api.CFG_DIR,
-                self.api.MAIN_CFG,
-                wifi_obj=getattr(self.api, 'wifi', None),
-                webvpn_obj=getattr(self.api, 'webvpn', None),
-            )
-            return {'name': name, 'pwd': password}
-        except Exception as e:
-            self.sdk.logger_error(f'读取当前账号失败: {e}')
-            return {'name': '', 'pwd': ''}
-
-    def list_accounts(self) -> list:
-        """列出所有校园网账号（无校园网账号时回退列出 WebVPN 账号）：[{'idx', 'name', 'email'}]"""
-        accounts = []
-        try:
-            for fname in sorted(os.listdir(self.api.CFG_DIR)):
-                m = re.match(r'account_(\d+)\.toml$', fname)
-                if not m:
-                    continue
-                idx = int(m.group(1))
-                try:
-                    cfg = self.api.cfg(os.path.join(self.api.CFG_DIR, fname))
-                    name = str(cfg.get('setting', 'name', '') or '').strip()
-                    if not name:
-                        continue
-                    email = name if '@' in name else f'{name}@{DEFAULT_SUFFIX}'
-                    accounts.append({'idx': idx, 'name': name, 'email': email})
-                except Exception:
-                    continue
-            if not accounts:
-                acc = self.get_current_account()
-                name = str(acc.get('name') or '').strip()
-                if name:
-                    email = name if '@' in name else f'{name}@{DEFAULT_SUFFIX}'
-                    accounts.append({'idx': -1, 'name': name, 'email': email})
-        except Exception as e:
-            self.sdk.logger_error(f'列出账号失败: {e}')
-        return accounts
-
-    def get_account_creds(self, idx: int) -> tuple:
-        """读取指定账号凭据：(email, password)，idx=-1 表示回退 WebVPN 账号"""
-        if int(idx) == -1:
-            return self.get_mail_creds()
-        try:
-            cfg = self.api.cfg(
-                os.path.join(self.api.CFG_DIR, f'account_{idx}.toml'))
-            name = str(cfg.get('setting', 'name', '') or '').strip()
-            password = base64.b64decode(
-                str(cfg.get('setting', 'password', '') or '').encode('utf-8')
-            ).decode('utf-8')
-            email = name if '@' in name else f'{name}@{DEFAULT_SUFFIX}'
-            return email, password
-        except Exception as e:
-            self.sdk.logger_error(f'读取账号 {idx} 凭据失败: {e}')
-            return '', ''
-
-    def get_mail_creds(self) -> tuple:
-        """返回 (account, password)：校园网账号即邮箱账号，密码相同"""
-        acc = self.get_current_account()
-        name = (acc.get('name') or self.api.wifi.name or '').strip()
-        password = acc.get('pwd') or ''
-        if '@' in name:
-            account = name
-        elif name:
-            account = f'{name}@{DEFAULT_SUFFIX}'
-        else:
-            account = ''
-        return account, password
-
-    def get_email_address(self) -> str:
-        return self.get_mail_creds()[0]
-
-    def make_client(self) -> MailClient:
-        account, password = self.get_mail_creds()
-        return MailClient(account, password)
-
-    def make_client_with(self, account: str, password: str) -> MailClient:
-        """用指定凭据创建邮件客户端（发信选账号用）"""
-        return MailClient(account, password)
-
-    def set_unread(self, n: int):
-        n = max(int(n), 0)
-        if n == self._unread:
-            return
-        self._unread = n
-        parent = getattr(self.api, 'parent', None)
-        fn = getattr(parent, '_refresh_dynamic_menus', None)
-        if callable(fn):
-            try:
-                fn(force=True)
-            except Exception:
-                pass
-
-    # ── 后台任务 ──
-
-    def _run_bg(self, fn, name: str, callback):
-        run_bg(fn, name, callback, log_level=None)
-
-    # ── 定时检查新邮件 ──
-
-    def _poll_tick(self):
-        if self._polling:
-            return
-        account, password = self.get_mail_creds()
-        if not account:
-            return
-        self._polling = True
-
-        # 账号切换时重置轮询水位与去重集合，防止跨账号误报或漏报
-        if _get_last_account() != account.lower():
-            _reset_poll_state(account)
-        wm = _get_last_dt()
-
-        def job():
-            client = MailClient(account, password)
-            unseen = client.count_unseen()
-            if wm:
-                new_items = client.fetch_new_headers(wm, limit=8)
-                return {'unseen': unseen, 'new': new_items, 'baseline': None}
-            latest = client.fetch_new_headers('1970-01-01T00:00:00Z', limit=8)
-            return {'unseen': unseen, 'new': [],
-                    'baseline': (latest[0]['iso'] if latest else ''),
-                    'baseline_items': latest}
-
-        def done(result):
-            self._polling = False
-            if isinstance(result, Exception):
-                self.sdk.logger_error(f'自动检查新邮件失败: {result}')
-                return
-            self.set_unread(result.get('unseen') or 0)
-            baseline = result.get('baseline')
-            if baseline is not None:
-                for it in (result.get('baseline_items') or []):
-                    _register_notified(_item_keys(it))
-                if baseline:
-                    _set_last_dt(self._newest_iso(baseline, result))
-                return
-            new_items = result.get('new') or []
-            if not new_items:
-                return
-            fresh = _filter_fresh(new_items)
-            _set_last_dt(self._newest_iso(None, {'new': new_items}))
-            for it in new_items:
-                _register_notified(_item_keys(it))
-            if fresh:
-                self._show_notify(fresh)
-
-        self._run_bg(job, 'mail_poll', done)
-
-    @staticmethod
-    def _newest_iso(baseline_iso, result) -> str:
-        items = (result or {}).get('new') or []
-        if items:
-            return _iso_utc(items[0].get('iso') or '')
-        return _iso_utc(baseline_iso or datetime.now(timezone.utc).isoformat())
-
-    def _show_notify(self, new_items: list):
-        """新邮件 → 自绘置顶通知（点击直达收件箱）"""
-        log_entries = []
-        for it in new_items[:8]:
-            uid = str(it.get('uid') or '')
-            label = it.get('subject') or '(无主题)'
-            sub = f"{it.get('from', '')}  {it.get('date', '')}"
-            log_entries.append({
-                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'title': label,
-                'sub': sub,
-                'uid': uid,
-            })
-        _append_notify_log(log_entries)
-
-        if len(new_items) == 1:
-            it = new_items[0]
-            uid = str(it.get('uid') or '')
-            title = '新邮件'
-            body = (f"{(it.get('subject') or '')[:60]}\n"
-                    f"来自 {it.get('from', '')}")
-            on_click = lambda u=uid: self.show_inbox(open_uid=u)
-        else:
-            title = f'{len(new_items)} 封新邮件'
-            lines = [f"· {(i.get('subject') or '')[:40]}" for i in new_items[:3]]
-            body = '\n'.join(lines)
-            if len(new_items) > 3:
-                body += f'\n… 等共 {len(new_items)} 封'
-            on_click = lambda: self.show_inbox()
-        try:
-            self.notifier.notify(title, body, on_click=on_click)
-        except Exception as e:
-            self.sdk.logger_error(f'新邮件通知失败: {e}')
-
-    # ── 菜单动作 ──
-
-    def show_inbox(self, *args, open_uid=None):
-        try:
-            existing = self._inbox_dlg
-            if existing is not None:
-                try:
-                    if not existing._closed and existing.isVisible():
-                        existing.focus_and_open(open_uid=open_uid)
-                        return
-                except RuntimeError:
-                    self._inbox_dlg = None
-            dlg = InboxDialog(self, open_uid=open_uid)
-            self._inbox_dlg = dlg
-            weak_self = weakref.ref(self)
-
-            def _clear_ref(*_a, d=dlg, ws=weak_self):
-                inst = ws()
-                if inst is not None and inst._inbox_dlg is d:
-                    inst._inbox_dlg = None
-
-            dlg.finished.connect(_clear_ref)
-            dlg.destroyed.connect(_clear_ref)
-            # 使用非模态 show()，避免嵌套 exec() 事件循环阻塞悬浮球/托盘/通知，
-            # 也彻底避免菜单项或通知弹窗回调仍在 C++ 栈帧时因菜单重建触发悬垂对象闪退
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
-        except Exception as e:
-            self.sdk.logger_error(f'打开收件箱失败: {e}')
-
-    def show_compose(self, *args, to: str = '', subject: str = '',
-                     body: str = '', cc: str = '', parent=None):
-        try:
-            dlg = ComposeDialog(self, to=to, subject=subject, body=body,
-                                cc=cc, parent=parent)
-            if not hasattr(self, '_compose_dlgs'):
-                self._compose_dlgs = []
-            self._compose_dlgs.append(dlg)
-            weak_self = weakref.ref(self)
-
-            def _remove_ref(*_a, d=dlg, ws=weak_self):
-                inst = ws()
-                if inst is not None and d in inst._compose_dlgs:
-                    inst._compose_dlgs.remove(d)
-
-            dlg.finished.connect(_remove_ref)
-            dlg.destroyed.connect(_remove_ref)
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
-        except Exception as e:
-            self.sdk.logger_error(f'打开写邮件失败: {e}')
-
-    def open_webmail(self, *args):
-        try:
-            webbrowser.open(WEBMAIL_URL)
-        except Exception as e:
-            self.sdk.logger_error(f'打开网页版邮箱失败: {e}')

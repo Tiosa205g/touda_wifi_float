@@ -992,18 +992,13 @@ def test_traffic_capsule_popover_and_sparkline_render(qapp):
     assert not img_c2.isNull()
     cap.close()
 
-    pop = TrafficPopover(show_direct=False)
+    pop = TrafficPopover()
     pop.update_snapshot(snap_no_proxy)
     assert pop.proxyContainer.isHidden() is True
     pop.update_snapshot(snap_with_proxy)
     assert pop.proxyContainer.isHidden() is False
-    assert pop.lblDirectDetail.isHidden() is True
-
-    toggled = []
-    pop.directToggled.connect(toggled.append)
-    pop.btnDirectToggle.click()
-    assert toggled == [True]
     assert pop.lblDirectDetail.isHidden() is False
+    assert not hasattr(pop, "btnDirectToggle")
     assert "直连透传" in pop.lblDirectDetail.text()
 
     resets = []
@@ -1066,7 +1061,6 @@ def test_float_ball_capsule_position_and_menu_traffic_persistence(qapp):
         fb._edge_snap_enabled = True
         fb._edge_auto_hide = True
         fb._traffic_display_mode = "always"
-        fb._traffic_show_direct = False
         fb._appearance_menu = RoundMenu()
 
         # 常规位置：胶囊视觉上沿紧贴球体视觉下沿（含 6px 投影留白）
@@ -1109,13 +1103,10 @@ def test_settings_window_traffic_display_live_apply(qapp):
             fake_host.set_traffic_display_mode.assert_called_with("hover", persist=False)
             assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "hover"
 
-            si.switchTrafficDirect.setChecked(True)
-            fake_host.set_traffic_show_direct.assert_called_with(True, persist=False)
-            assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_show_direct") is True
-
             idx_off = si.cmbTrafficMode.findData("off")
             si.cmbTrafficMode.setCurrentIndex(idx_off)
-            assert si.switchTrafficDirect.isEnabled() is False
+            fake_host.set_traffic_display_mode.assert_called_with("off", persist=False)
+            assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "off"
 
             win.close()
             qapp.processEvents()
@@ -1168,7 +1159,7 @@ def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
     # 2. TrafficPopover 在浅色与深色模式下均具备显著皮肤材质差异（含星环极光浅/深适配）
     for dark_flag in (False, True):
         with patch("ui.components.traffic_widget._is_dark", return_value=dark_flag):
-            pop = TrafficPopover(show_direct=False)
+            pop = TrafficPopover()
             pop.update_snapshot(snap)
             pop_body = {}
             pop_top = {}
@@ -1672,13 +1663,12 @@ def test_theme_moved_to_skin_interface_and_guide_full_preferences(qapp):
                 assert CfgParse(str(tmp_path / "main.toml")).get("ui", "theme") == "dark"
                 assert mock_set_theme.called
 
-                # 实时网速显示模式联动与直连透传禁用态
+                # 实时网速显示模式联动
                 off_idx = gi.cmbGuideTraffic.findData("off")
                 assert off_idx >= 0
                 gi.cmbGuideTraffic.setCurrentIndex(off_idx)
                 fake_host.set_traffic_display_mode.assert_called_with("off", persist=False)
                 assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "off"
-                assert gi.swGuideTrafficDirect.isEnabled() is False
                 assert win.skinInterface.cmbTrafficMode.currentData() == "off"
 
                 # 状态检查间隔联动
@@ -1703,15 +1693,13 @@ def test_theme_moved_to_skin_interface_and_guide_full_preferences(qapp):
                     assert CfgParse(str(tmp_path / "main.toml")).get("startup", "run_as_admin") is True
                     assert win.generalInterface.switchAdmin.isChecked() is True
 
-                # 仅网速胶囊模式联动与直连透传禁用态
+                # 仅网速胶囊模式联动
                 cap_idx = gi.cmbGuideTraffic.findData("capsule")
                 assert cap_idx >= 0
                 gi.cmbGuideTraffic.setCurrentIndex(cap_idx)
                 fake_host.set_traffic_display_mode.assert_called_with("capsule", persist=False)
                 assert CfgParse(str(tmp_path / "main.toml")).get("ui", "traffic_display") == "capsule"
-                assert gi.swGuideTrafficDirect.isEnabled() is False
                 assert win.skinInterface.cmbTrafficMode.currentData() == "capsule"
-                assert win.skinInterface.switchTrafficDirect.isEnabled() is False
 
                 # 第 3 步表单左对齐（状态检查间隔输入框不再居中漂浮）
                 win.resize(920, 960)
@@ -1805,7 +1793,6 @@ def test_float_ball_capsule_only_traffic_mode(qapp):
         fb._edge_snap_enabled = True
         fb._edge_auto_hide = True
         fb._traffic_display_mode = "always"
-        fb._traffic_show_direct = False
         fb._traffic_ready = True
         fb._is_tucked = False
         fb._FloatBall__is_dragging = False
@@ -1956,6 +1943,7 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
         system_proxy_active: bool = False,
         tun_enabled: bool = False,
         tun_running: bool = False,
+        direct_passthrough: bool = True,
         direct_down_bps: float = 0.0,
         direct_up_bps: float = 0.0,
         direct_total_down: int = 0,
@@ -1983,6 +1971,7 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
                 system_proxy_active=system_proxy_active,
                 tun_enabled=tun_enabled,
                 tun_running=tun_running,
+                direct_passthrough=direct_passthrough,
             ),
             history_down=(0.0, 128_000.0, 256_000.0),
             history_up=(0.0, 16_000.0, 32_000.0),
@@ -1991,10 +1980,11 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
         )
 
     prev_mode = qconfig.themeMode.value
-    pop = TrafficPopover(show_direct=True)
+    pop = TrafficPopover()
     try:
-        # 1. 直连透传在零速与极大速率/累计下始终保持单行且浮卡总高不抖动
+        # 1. 直连透传常显，在零速与极大速率/累计下始终保持单行且浮卡总高不抖动
         assert pop.lblDirectDetail.wordWrap() is False
+        assert pop.lblDirectDetail.isHidden() is False
         pop.update_snapshot(_make_snap(direct_down_bps=0.0, direct_up_bps=0.0))
         pop.adjustSize()
         h_zero = pop.height()
@@ -2035,12 +2025,22 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
         assert pop.btnProxyLocal.isEnabled() is False
         assert pop.btnProxySystem.isEnabled() is False
         assert pop.btnProxyTun.isEnabled() is False
+        assert pop.btnProxyDirect.isEnabled() is False
+        assert pop.btnProxyDirect.isChecked() is False
+        assert pop.lblDirectDetail.isHidden() is False
         pop.btnProxyPower.click()
         assert daemon_reqs == [True]
 
-        # 3. 内核运行中：切换模式与开关代理
+        # 3. 内核运行中：切换模式与开关代理（含允许直连透传）
         pop.update_snapshot(
-            _make_snap(running=True, mode="campus", proxy_running=True, system_proxy_active=False, tun_enabled=False)
+            _make_snap(
+                running=True,
+                mode="campus",
+                proxy_running=True,
+                system_proxy_active=False,
+                tun_enabled=False,
+                direct_passthrough=True,
+            )
         )
         assert pop.btnProxyPower.text() == "停止"
         assert pop.btnModeCampus.isChecked() is True
@@ -2048,6 +2048,9 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
         assert pop.btnProxyLocal.isChecked() is True
         assert pop.btnProxySystem.isChecked() is False
         assert pop.btnProxyTun.isChecked() is False
+        assert pop.btnProxyDirect.isChecked() is True
+        assert "允许直连透传" in pop.btnProxyDirect.text()
+        assert "已开启" in pop.lblDirectDetail.toolTip()
 
         # 点击已激活模式不重复发射，点击其他模式发射 proxyModeRequested
         pop.btnModeCampus.click()
@@ -2059,9 +2062,30 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
         pop.btnProxyLocal.click()
         pop.btnProxySystem.click()
         pop.btnProxyTun.click()
-        assert switch_reqs == [("local", False), ("system_proxy", True), ("tun", True)]
+        pop.btnProxyDirect.click()
+        assert switch_reqs == [
+            ("local", False),
+            ("system_proxy", True),
+            ("tun", True),
+            ("direct_passthrough", False),
+        ]
         assert pop.btnProxySystem.isChecked() is False
         assert pop.btnProxyTun.isChecked() is False
+        assert pop.btnProxyDirect.isChecked() is True
+
+        # 后端确认关闭直连透传后，开关取消勾选且 tooltip 显示已阻断
+        pop.update_snapshot(
+            _make_snap(
+                running=True,
+                mode="campus",
+                proxy_running=True,
+                direct_passthrough=False,
+            )
+        )
+        assert pop.btnProxyDirect.isChecked() is False
+        assert "已阻断" in pop.lblDirectDetail.toolTip()
+        pop.btnProxyDirect.click()
+        assert switch_reqs[-1] == ("direct_passthrough", True)
 
         pop.btnProxyPower.click()
         assert daemon_reqs == [True, False]
@@ -2118,10 +2142,119 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
         fb._on_popover_proxy_switch_requested("tun", True)
         assert pop._proxy_action_busy is False
 
-        # 6. 全皮肤 × 深浅色离屏渲染验证
+        # 5d. 允许直连透传开关正确分发 set_direct_passthrough
+        fb.pm.control_proxy.reset_mock()
+        fb.pm.control_proxy.side_effect = _sync_ctrl
+        fb._on_popover_proxy_switch_requested("direct_passthrough", False)
+        assert fb.pm.control_proxy.call_args.args == ("set_direct_passthrough",)
+        assert fb.pm.control_proxy.call_args.kwargs["value"] is False
+        assert pop._proxy_action_busy is False
+
+        # 6. 全皮肤 × 深浅色离屏渲染验证 & 2×2 按钮无文本截断
         pop.update_snapshot(
-            _make_snap(running=True, mode="all", proxy_running=True, system_proxy_active=True, tun_enabled=False)
+            _make_snap(
+                running=True,
+                mode="all",
+                proxy_running=True,
+                system_proxy_active=True,
+                tun_enabled=False,
+                direct_passthrough=True,
+            )
         )
+        for theme in (Theme.DARK, Theme.LIGHT):
+            setTheme(theme)
+            qapp.processEvents()
+            for sid in ("crystal", "aurora", "naiwa"):
+                pop.set_skin_id(sid)
+                pop.adjustSize()
+                assert (
+                    pop.btnProxyDirect.fontMetrics().horizontalAdvance(pop.btnProxyDirect.text())
+                    <= pop.btnProxyDirect.width() - 8
+                )
+                img = QImage(pop.size(), QImage.Format_ARGB32)
+                img.fill(Qt.transparent)
+                pop.render(img)
+                assert not img.isNull()
+    finally:
+        pop.close()
+        setTheme(prev_mode)
+        qapp.processEvents()
+
+
+def test_traffic_popover_dual_column_layout_and_shortcuts(qapp):
+    """悬浮卡片在启用代理时自动展开为横向双栏，并在底部支持 1×4 / 2×2 插件快捷入口条。"""
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.plugin_manager import Manager
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficPopover
+
+    snap_single = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=32_000.0, down_bps=256_000.0, session_up_bytes=1024, session_down_bytes=2048),
+        active_adapters=("WLAN",),
+        proxy=None,
+        history_down=(0.0, 128_000.0, 256_000.0),
+        history_up=(0.0, 16_000.0, 32_000.0),
+    )
+    snap_dual = TrafficSnapshot(
+        timestamp=2.0,
+        system=TrafficRate(up_bps=32_000.0, down_bps=256_000.0, session_up_bytes=1024, session_down_bytes=2048),
+        active_adapters=("WLAN",),
+        proxy=ProxyTrafficSnapshot(
+            enabled=True,
+            running=True,
+            active=True,
+            mode="campus",
+            mode_label="校内+学术",
+            proxy_up_bps=4096.0,
+            proxy_down_bps=65_536.0,
+            proxy_running=True,
+            direct_passthrough=True,
+        ),
+        history_down=(0.0, 128_000.0, 256_000.0),
+        history_up=(0.0, 16_000.0, 32_000.0),
+        proxy_history_down=(0.0, 32_768.0, 65_536.0),
+        proxy_history_up=(0.0, 2048.0, 4096.0),
+    )
+
+    prev_mode = qconfig.themeMode.value
+    pop = TrafficPopover()
+    try:
+        # 1. 无代理：单栏 308px，竖向分隔线隐藏
+        pop.update_snapshot(snap_single)
+        pop.adjustSize()
+        assert pop.is_dual_mode() is False
+        assert pop.width() == TrafficPopover._CARD_WIDTH_SINGLE
+        assert pop.columnDivider.isHidden() is True
+        assert pop.shortcutContainer.isHidden() is True
+
+        # 2. 有代理：展开双栏 584px，竖向分隔线显示，总高度紧凑（< 360px）
+        pop.update_snapshot(snap_dual)
+        pop.adjustSize()
+        assert pop.is_dual_mode() is True
+        assert pop.width() == TrafficPopover._CARD_WIDTH_DUAL
+        assert pop.columnDivider.isHidden() is False
+        assert pop.height() < 360
+
+        # 3. 注入 4 个快捷入口：双栏排成 1×4，单栏自动折成 2×2
+        clicked = []
+        shortcuts = [
+            {"id": "oa", "label": "OA", "badge": "2新", "tone": "warning", "tooltip": "OA", "callback": lambda: clicked.append("oa")},
+            {"id": "mail", "label": "邮箱", "badge": "3未读", "tone": "accent", "tooltip": "邮箱", "callback": lambda: clicked.append("mail")},
+            {"id": "service", "label": "服务号", "badge": "", "tone": "default", "tooltip": "服务号", "callback": lambda: clicked.append("service")},
+            {"id": "power", "label": "水电", "badge": "已结清", "tone": "success", "tooltip": "水电", "callback": lambda: clicked.append("power")},
+        ]
+        pop.set_shortcuts(shortcuts)
+        pop.adjustSize()
+        assert pop.shortcutContainer.isHidden() is False
+        assert len(pop._shortcut_buttons) == 4
+        # 双栏下第 4 个按钮位于第 0 行第 3 列
+        pos_dual = pop._shortcut_grid.getItemPosition(pop._shortcut_grid.indexOf(pop._shortcut_buttons[3][0]))
+        assert pos_dual[:2] == (0, 3)
+
+        # 三皮肤 × 深浅色离屏渲染验证
         for theme in (Theme.DARK, Theme.LIGHT):
             setTheme(theme)
             qapp.processEvents()
@@ -2132,6 +2265,40 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
                 img.fill(Qt.transparent)
                 pop.render(img)
                 assert not img.isNull()
+
+        # 切回单栏：第 4 个按钮自动折到第 1 行第 1 列（2×2）
+        pop.update_snapshot(snap_single)
+        pop.adjustSize()
+        assert pop.is_dual_mode() is False
+        pos_single = pop._shortcut_grid.getItemPosition(pop._shortcut_grid.indexOf(pop._shortcut_buttons[3][0]))
+        assert pos_single[:2] == (1, 1)
+
+        # 4. FloatBall 点击快捷入口：收起浮卡并异步派发回调
+        fb = FloatBall.__new__(FloatBall)
+        fb._traffic_popover = pop
+        fb._hide_traffic_popover = MagicMock()
+        pop.shortcutTriggered.connect(fb._on_popover_shortcut_triggered)
+        pop._shortcut_buttons[0][0].click()
+        qapp.processEvents()
+        fb._hide_traffic_popover.assert_called_once()
+        assert clicked == ["oa"]
+
+        # 5. 清空快捷入口自动隐藏快捷区
+        pop.set_shortcuts([])
+        assert pop.shortcutContainer.isHidden() is True
+
+        # 6. Manager.get_popover_shortcuts 异常隔离
+        mgr = Manager.__new__(Manager)
+        bad_plg = MagicMock()
+        bad_plg.get_popover_shortcuts.side_effect = RuntimeError("boom")
+        good_plg = MagicMock()
+        good_plg.get_popover_shortcuts.return_value = shortcuts[:2]
+        mgr.plugins = [
+            {"id": "bad", "name": "Bad", "object": bad_plg},
+            {"id": "good", "name": "Good", "object": good_plg},
+        ]
+        res = mgr.get_popover_shortcuts()
+        assert [x["id"] for x in res] == ["oa", "mail"]
     finally:
         pop.close()
         setTheme(prev_mode)
