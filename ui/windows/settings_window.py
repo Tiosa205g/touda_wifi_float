@@ -1120,6 +1120,8 @@ class WebVpnInterface(_BaseInterface):
         pm = getattr(self._host, "pm", None) or getattr(self.window(), "_pm", None)
         if pm is not None and hasattr(pm, "notify_webvpn_key_changed"):
             pm.notify_webvpn_key_changed(name, key)
+        if pm is not None and hasattr(pm, "notify_account_changed"):
+            pm.notify_account_changed({"index": -1, "name": name, "source": "webvpn", "reconnecting": False})
         InfoBar.success(title="已保存", content="WebVPN 设置已保存并立即生效", duration=1500, parent=self)
 
     def copyTwfid(self):
@@ -1327,6 +1329,19 @@ class AccountsInterface(_BaseInterface):
         InfoBar.success(title="已添加", content=f"已创建 account_{idx}.toml", duration=1500, parent=self)
         self.reload()
 
+    def _notify_account_changed(self, idx: int, name: str, source: str = "wifi"):
+        pm = getattr(self._host, "pm", None) or getattr(self.window(), "_pm", None)
+        if pm is not None and hasattr(pm, "notify_account_changed"):
+            try:
+                pm.notify_account_changed({
+                    "index": int(idx),
+                    "name": str(name or ""),
+                    "source": str(source or "wifi"),
+                    "reconnecting": False,
+                })
+            except Exception:
+                logger.exception("通知插件账号变更失败")
+
     def saveEdit(self):
         if self.combo.count() == 0:
             InfoBar.error(title="无账号", content="请先添加账号", duration=1500, parent=self)
@@ -1345,6 +1360,7 @@ class AccountsInterface(_BaseInterface):
                 from src.touda import wifi as WifiCls
 
                 WifiCls.update_config(new_name, new_pwd)
+                self._notify_account_changed(int(idx), new_name)
         except Exception:
             pass
         InfoBar.success(title="已保存", content="账号信息已保存", duration=1200, parent=self)
@@ -1369,6 +1385,16 @@ class AccountsInterface(_BaseInterface):
                     cur = int(self.mainCfg.get("main", "current_account", 0))
                     if cur == idx:
                         self.mainCfg.write("main", "current_account", 0)
+                        acc0_path = os.path.join(_get_config_dir(), "account_0.toml")
+                        acc0_name, acc0_pwd = "", ""
+                        if os.path.exists(acc0_path):
+                            acc0_cfg = CfgParse(acc0_path)
+                            acc0_name = str(acc0_cfg.get("setting", "name", "") or "").strip()
+                            acc0_pwd = read_b64(str(acc0_cfg.get("setting", "password", "") or ""))
+                        from src.touda import wifi as WifiCls
+
+                        WifiCls.update_config(acc0_name, acc0_pwd)
+                        self._notify_account_changed(0, acc0_name)
                 except Exception:
                     pass
                 InfoBar.success(title="已删除", content=base, duration=1200, parent=self)
@@ -1384,6 +1410,7 @@ class AccountsInterface(_BaseInterface):
             return
         self.mainCfg.write("main", "current_account", int(idx))
         switched_live = False
+        acc_name = ""
         try:
             acc_cfg = CfgParse(self._account_map[idx])
             acc_name = str(acc_cfg.get("setting", "name", "") or "").strip()
@@ -1400,6 +1427,8 @@ class AccountsInterface(_BaseInterface):
                     switched_live = True
         except Exception:
             logger.exception("即时切换校园网账号失败")
+        if not switched_live:
+            self._notify_account_changed(int(idx), acc_name)
         msg = (
             f"当前账号已切换为 {idx} 号并正在后台重连"
             if switched_live

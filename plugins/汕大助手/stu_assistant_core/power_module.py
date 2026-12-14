@@ -506,6 +506,15 @@ class PowerClient:
             except Exception:
                 pass
 
+    def reset_session(self):
+        """切换账号或改密时清空水电系统 SSO 会话与登录用户标记。"""
+        with self._lock:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._logged_user = ""
+
     def _request_proxies(self) -> Optional[dict]:
         api = self.api
         if api is None:
@@ -677,8 +686,11 @@ class PowerPageWidget(QWidget):
         self._disposed = False
         self._busy = False
         self._loaded = False
+        self._account_gen = 0
         self._data: Optional[dict] = None
         self._history_all: list[dict] = []
+
+        _, _text_c, sec_c, _border = _theme_colors()
 
         self.setStyleSheet("background: transparent;")
         root_lay = QVBoxLayout(self)
@@ -692,6 +704,8 @@ class PowerPageWidget(QWidget):
         top_lay.setSpacing(8)
 
         self.lblTitle = StrongBodyLabel("水电费管理", top_card)
+        self.lblAccount = CaptionLabel("", top_card)
+        self.lblAccount.setStyleSheet(f"color: {sec_c}; background: transparent;")
         self.pillStatus = StatusPill("未加载", "muted", top_card)
         self.btnRefresh = PrimaryPushButton(FIF.SYNC, "刷新", top_card)
         self.btnRefresh.clicked.connect(lambda *_: self.refresh_data(force=True))
@@ -705,6 +719,7 @@ class PowerPageWidget(QWidget):
             _b.setMinimumWidth(max(_b.sizeHint().width(), _b.minimumSizeHint().width()))
 
         top_lay.addWidget(self.lblTitle)
+        top_lay.addWidget(self.lblAccount)
         top_lay.addWidget(self.pillStatus)
         top_lay.addStretch(1)
         top_lay.addWidget(self.btnSelfPayWeb)
@@ -747,6 +762,8 @@ class PowerPageWidget(QWidget):
 
         self.pivot.setCurrentItem("history")
         self.stack.setCurrentWidget(self._history_page)
+
+        self._sync_account_header()
 
         # 若插件启动预热已有缓存，先秒展示
         cached = getattr(self.plugin, "_power_cache", None)
@@ -913,10 +930,59 @@ class PowerPageWidget(QWidget):
         except Exception as e:
             self.plugin.sdk.logger_error(f"打开水电网页失败: {e}")
 
+    def _sync_account_header(self):
+        name = ""
+        getter = getattr(self.plugin, "get_current_account", None)
+        if callable(getter):
+            try:
+                acc = getter()
+                if isinstance(acc, dict):
+                    name = str(acc.get("name") or "").strip()
+            except Exception:
+                name = ""
+        self.lblAccount.setText(f"· {name}" if name else "")
+
     def on_activated(self):
-        """切入水电标签时按需拉取（有缓存也自动刷新或首次加载）。"""
+        """切入水电标签时按需拉取（有当前账号预热缓存则秒展示，否则请求最新数据）。"""
+        self._sync_account_header()
         if not self._loaded:
-            self.refresh_data(force=False)
+            cached = getattr(self.plugin, "_power_cache", None)
+            cache_gen = getattr(self.plugin, "_power_cache_gen", None)
+            cur_gen = getattr(self.plugin, "_account_gen", 0)
+            if isinstance(cached, dict) and cached.get("summary") and (cache_gen is None or cache_gen == cur_gen):
+                self._loaded = True
+                self._apply_data(cached)
+            else:
+                self.refresh_data(force=False)
+
+    def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
+        """主程序账号切换后清空旧账号水电缓存与表格，按需重新查询。"""
+        self._account_gen += 1
+        self._set_busy(False)
+        self._loaded = False
+        self._data = None
+        self._history_all = []
+        self._sync_account_header()
+
+        self.lblCheckVal.setText("—")
+        self.lblCheckSub.setText("切换账号后刷新中…" if (is_active or defer_load) else "点击刷新获取最新水电信息")
+        self.lblUnpaidVal.setText("—")
+        self.lblUnpaidSub.setText("切换账号后刷新中…" if (is_active or defer_load) else "点击刷新获取最新水电信息")
+        self.lblLatestVal.setText("—")
+        self.lblLatestSub.setText("切换账号后刷新中…" if (is_active or defer_load) else "点击刷新获取最新水电信息")
+        self.tableMeters.setRowCount(0)
+        self.tableSelfPay.setRowCount(0)
+        self.tableHistory.setRowCount(0)
+        self.lblHistCount.setText("")
+        self.lblPendingEmpty.setVisible(True)
+        self.pendingContent.setVisible(False)
+
+        if is_active and not defer_load:
+            self.refresh_data(force=True)
+        elif defer_load:
+            self.pillStatus.set_state("切换账号中…", "muted")
+        else:
+            self.pillStatus.set_state("未加载", "muted")
 
     def _set_busy(self, busy: bool):
         self._busy = bool(busy)
@@ -933,9 +999,10 @@ class PowerPageWidget(QWidget):
             return
         if not force and self._loaded and self._data is not None:
             return
+        self._sync_account_header()
         acc = self.plugin.get_current_account()
-        name = str(acc.get("name") or "").strip()
-        pwd = str(acc.get("pwd") or "")
+        name = str(acc.get("name") or "").strip() if isinstance(acc, dict) else ""
+        pwd = str(acc.get("pwd") or "") if isinstance(acc, dict) else ""
         if not name or not pwd:
             self.pillStatus.set_state("未配置账号", "warning")
             self.lblCheckVal.setText("未配置")
@@ -944,6 +1011,7 @@ class PowerPageWidget(QWidget):
             self.lblCheckSub.setText("请先在主程序「设置与引导」配置校园网或 WebVPN 账号")
             return
 
+        gen = self._account_gen
         self._set_busy(True)
         self.pillStatus.set_state("查询中…", "muted")
 
@@ -951,7 +1019,7 @@ class PowerPageWidget(QWidget):
             return self.plugin.power_client.fetch_overview(name, pwd)
 
         def _done(res):
-            if self._disposed:
+            if self._disposed or gen != self._account_gen:
                 return
             try:
                 self._set_busy(False)

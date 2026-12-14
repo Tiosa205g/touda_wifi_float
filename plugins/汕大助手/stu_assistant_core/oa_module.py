@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     PushButton, PrimaryPushButton, ToolButton, ComboBox, LineEdit,
-    BodyLabel, CaptionLabel, StrongBodyLabel, FluentIcon as FIF,
+    BodyLabel, CaptionLabel, StrongBodyLabel, IconWidget, FluentIcon as FIF,
 )
 
 from ui.components.frameless_dialog import (
@@ -927,7 +927,7 @@ class OAPageWidget(QWidget):
         self.table.itemDoubleClicked.connect(lambda *_: self.open_selected())
         root_lay.addWidget(self.table, 1)
 
-        hint = CaptionLabel('💡 双击或按回车查看通知详情（支持二维码与图片显示）；红色为未读新通知', self)
+        hint = CaptionLabel('双击或按回车查看通知详情（支持二维码与图片显示）；红色为未读新通知', self)
         hint.setStyleSheet(f'color: {sec}; background: transparent;')
         root_lay.addWidget(hint, 0)
 
@@ -2035,7 +2035,11 @@ class NoticeDetailDialog(FramelessDialog):
             hl.setContentsMargins(8, 2, 8, 2)
             hl.setSpacing(8)
 
-            name = CaptionLabel(f"📎 {att['filename']}", row)
+            att_icon = IconWidget(FIF.DOCUMENT, row)
+            att_icon.setFixedSize(14, 14)
+            hl.addWidget(att_icon, 0, Qt.AlignVCenter)
+
+            name = CaptionLabel(att['filename'], row)
             name.setStyleSheet(f'color: {text}; background: transparent;')
             name.setToolTip(att['filename'])
             hl.addWidget(name, 1)

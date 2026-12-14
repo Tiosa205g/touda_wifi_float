@@ -34,7 +34,7 @@ from PySide6.QtGui import QFont, QColor, QMouseEvent
 
 from qfluentwidgets import (
     PushButton, PrimaryPushButton, ComboBox, LineEdit,
-    PasswordLineEdit, StrongBodyLabel, BodyLabel, FluentIcon as FIF,
+    PasswordLineEdit, StrongBodyLabel, BodyLabel, IconWidget, FluentIcon as FIF,
     InfoBar, CardWidget, InfoBarPosition, SpinBox, SwitchButton,
     CaptionLabel, ToolButton, ProgressBar, isDarkTheme,
 )
@@ -831,10 +831,9 @@ class AdminRequiredDialog(_FramelessDialog):
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(10)
 
-        icon = BodyLabel('🛡️')
-        icon.setStyleSheet('font-size: 32px; background: transparent;')
-        icon.setAlignment(Qt.AlignCenter)
-        lay.addWidget(icon)
+        icon = IconWidget(FIF.CERTIFICATE, card)
+        icon.setFixedSize(32, 32)
+        lay.addWidget(icon, 0, Qt.AlignHCenter)
 
         msg = BodyLabel(f'{reason}需要管理员权限，\n当前程序未以管理员身份运行。')
         msg.setWordWrap(True)
@@ -958,9 +957,10 @@ class ScanResultDialog(_FramelessDialog):
         info_card.setStyleSheet(_card_style())
         info_layout = QHBoxLayout(info_card)
         info_layout.setContentsMargins(12, 8, 12, 8)
+        info_layout.setSpacing(8)
 
-        icon_label = BodyLabel('📡')
-        icon_label.setStyleSheet('font-size: 20px; margin-right: 8px;')
+        icon_label = IconWidget(FIF.WIFI, info_card)
+        icon_label.setFixedSize(20, 20)
         info_layout.addWidget(icon_label)
 
         info_text = StrongBodyLabel(
@@ -997,7 +997,7 @@ class ScanResultDialog(_FramelessDialog):
         self.table.itemDoubleClicked.connect(self._on_row_double_click)
         self._content_layout.addWidget(self.table, stretch=1)
 
-        hint = CaptionLabel('💡 双击空闲 IP 可直接填入并应用')
+        hint = CaptionLabel('双击空闲 IP 可直接填入并应用')
         hint.setStyleSheet(f'color: {_text_secondary()};')
         self._content_layout.addWidget(hint)
 
@@ -1058,7 +1058,7 @@ class ScanResultDialog(_FramelessDialog):
             item_ip.setTextAlignment(Qt.AlignCenter)
             self.table.setItem(row, 0, item_ip)
 
-            status_text = '🟢 在线' if alive else '⚪ 空闲'
+            status_text = '● 在线' if alive else '○ 空闲'
             item_status = QTableWidgetItem(status_text)
             item_status.setTextAlignment(Qt.AlignCenter)
             if alive:
@@ -1449,13 +1449,18 @@ class DdnsConfigDialog(_FramelessDialog):
                 return
             try:
                 if isinstance(result, Exception):
-                    self.status_label.setText('❌ 连接失败')
+                    self.status_label.setText('连接失败')
+                    self.status_label.setStyleSheet('color: #e05252; background: transparent;')
                     self.status_detail.setText(str(result)[:100])
                 elif result:
-                    self.status_label.setText('✅ 连接成功')
+                    ok_c = '#4ade80' if isDarkTheme() else '#2e7d32'
+                    self.status_label.setText('连接成功')
+                    self.status_label.setStyleSheet(f'color: {ok_c}; background: transparent;')
                     self.status_detail.setText(f'找到 {len(result)} 条 DNS 记录')
                 else:
-                    self.status_label.setText('✅ 连接成功（无记录）')
+                    ok_c = '#4ade80' if isDarkTheme() else '#2e7d32'
+                    self.status_label.setText('连接成功（无记录）')
+                    self.status_label.setStyleSheet(f'color: {ok_c}; background: transparent;')
                     self.status_detail.setText('域名验证通过，但没有找到当前类型的记录')
             finally:
                 try:
@@ -1557,7 +1562,7 @@ class DdnsStatusDialog(_FramelessDialog):
     def _refresh_status(self):
         ddns = _get_ddns_config()
         if not ddns.get('access_key_id') or not ddns.get('domain'):
-            self.cfg_text.setText('⚠ DDNS 未配置，请先在配置中设置阿里云信息')
+            self.cfg_text.setText('DDNS 未配置，请先在配置中设置阿里云信息')
             self.btn_update.setEnabled(False)
             return
 
@@ -1738,12 +1743,12 @@ class Plugin:
     def get_menu(self) -> list[dict]:
         menu = PluginMenu()
         menu.add_funcs([
-            {'function': '📋 查看网络信息', 'object': self.show_network_info},
-            {'function': '📡 扫描当前网段', 'object': self.scan_subnet},
-            {'function': '🔧 手动设置IP', 'object': self.manual_set_ip},
-            {'function': '🔄 恢复DHCP', 'object': self.revert_dhcp},
-            {'function': '🌐 DDNS 配置', 'object': self.ddns_config},
-            {'function': '🌐 DDNS 状态与同步', 'object': self.ddns_status},
+            {'function': '查看网络信息', 'object': self.show_network_info},
+            {'function': '扫描当前网段', 'object': self.scan_subnet},
+            {'function': '手动设置IP', 'object': self.manual_set_ip},
+            {'function': '恢复DHCP', 'object': self.revert_dhcp},
+            {'function': 'DDNS 配置', 'object': self.ddns_config},
+            {'function': 'DDNS 状态与同步', 'object': self.ddns_status},
         ])
         return menu.get_all()
 

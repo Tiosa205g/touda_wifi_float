@@ -1131,6 +1131,7 @@ class MailPageWidget(QWidget):
         self.plugin = plugin
         self._closed = False
         self._initial_loaded = False
+        self._account_gen = 0
         self._loading = False
         self._pending_goto = None
         self._inflight_uids: set[str] = set()
@@ -1541,6 +1542,49 @@ class MailPageWidget(QWidget):
         self._pagesize = self._calc_pagesize()
         self.goto(self._page)
 
+    def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
+        """主程序账号切换后清空旧账号邮件缓存与视图，并按需重新拉取。"""
+        self._account_gen += 1
+        self._resize_timer.stop()
+        self._loading = False
+        self._pending_goto = None
+        self._open_uid_target = None
+        self._preserve_uid = None
+        self._msg_cache.clear()
+        self._inflight_uids.clear()
+        self._items = []
+        self._current_msg = None
+        self._page = 1
+        self._total_pages = 1
+        self._total = 0
+        self._unseen = 0
+        self._search_query = ''
+
+        try:
+            self.edit_search.blockSignals(True)
+            self.edit_search.setText('')
+        finally:
+            self.edit_search.blockSignals(False)
+
+        self.table.setRowCount(0)
+        self.btn_reply.setEnabled(False)
+        self.btn_forward.setEnabled(False)
+        self.att_label.setFullText('无附件')
+        self.btn_save_att.setEnabled(False)
+        try:
+            self.body_view.cancel_pending()
+        except Exception:
+            pass
+        self._set_header('（正在切换账号…）' if (is_active or defer_load) else '（选择一封邮件查看正文）')
+        self.body_view.show_message('正在切换账号…' if (is_active or defer_load) else '邮件正文显示在这里')
+
+        if is_active and not defer_load:
+            self._initial_loaded = True
+            self.reload()
+        else:
+            self._initial_loaded = False
+            self._set_status('正在切换账号…' if defer_load else '已切换账号，切入后自动加载')
+
     def goto(self, page: int):
         page_ = max(int(page), 1)
         if self._loading:
@@ -1558,15 +1602,16 @@ class MailPageWidget(QWidget):
 
         plugin = self.plugin
         pagesize = self._pagesize
+        gen = self._account_gen
 
         def job():
             return plugin.make_client().list_messages(
                 page_, pagesize, folder=folder, search=search)
 
-        run_bg(job, 'mail_list', self._on_loaded, log_level=None)
+        run_bg(job, 'mail_list', lambda res, g=gen: self._on_loaded(res, _gen=g), log_level=None)
 
-    def _on_loaded(self, result):
-        if self._closed:
+    def _on_loaded(self, result, *, _gen: int | None = None):
+        if self._closed or (_gen is not None and _gen != self._account_gen):
             return
         self._loading = False
 
@@ -1607,12 +1652,22 @@ class MailPageWidget(QWidget):
             self.goto(page_)
 
     def _refresh_status_text(self):
+        email = ''
+        getter = getattr(self.plugin, 'get_email_address', None)
+        if callable(getter):
+            try:
+                raw = getter()
+                if isinstance(raw, str):
+                    email = raw.strip()
+            except Exception:
+                email = ''
+        prefix = f'{email} · ' if email else ''
         if self._search_query:
             self._set_status(
-                f'{self._folder_label()}搜索“{self._search_query}” · 找到 {self._total} 封')
+                f'{prefix}{self._folder_label()}搜索“{self._search_query}” · 找到 {self._total} 封')
         else:
             self._set_status(
-                f'{self._folder_label()} · 第 {self._page} / {self._total_pages} 页'
+                f'{prefix}{self._folder_label()} · 第 {self._page} / {self._total_pages} 页'
                 f' · 共 {self._total} 封 · 未读 {self._unseen}')
 
     # 行内未读标记：● 前缀 + 加粗 + 主题红字（三保险，防 QSS/选中态吞色）
@@ -1662,7 +1717,7 @@ class MailPageWidget(QWidget):
             from_item = QTableWidgetItem(self._short_addr(peer_raw))
             subject_raw = str(it.get('subject', ''))
             if it.get('has_attachments'):
-                subject_display = f'📎 {subject_raw}'
+                subject_display = f'[附件] {subject_raw}'
             else:
                 subject_display = subject_raw
             subj_item = QTableWidgetItem(subject_display)
@@ -1774,16 +1829,19 @@ class MailPageWidget(QWidget):
         self.btn_save_att.setEnabled(False)
 
         plugin = self.plugin
+        gen = self._account_gen
 
         def job():
             return plugin.make_client().fetch_message(uid)
 
         def done(result):
-            self._on_fetched(uid, result)
+            self._on_fetched(uid, result, _gen=gen)
 
         run_bg(job, 'mail_read', done, log_level=None)
 
-    def _on_fetched(self, uid: str, result):
+    def _on_fetched(self, uid: str, result, *, _gen: int | None = None):
+        if _gen is not None and _gen != self._account_gen:
+            return
         self._inflight_uids.discard(uid)
         if self._closed:
             return

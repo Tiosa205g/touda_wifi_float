@@ -2410,6 +2410,31 @@ class FloatBall(QWidget):
                 )
             menu.addMenu(linkType)
 
+    def _notify_account_changed(
+        self,
+        index: int,
+        name: str,
+        *,
+        source: str = "wifi",
+        reconnecting: bool = False,
+        wifi_ok: bool | None = None,
+    ):
+        pm = getattr(self, "pm", None)
+        if pm is None or not hasattr(pm, "notify_account_changed"):
+            return
+        payload = {
+            "index": int(index),
+            "name": str(name or ""),
+            "source": str(source or "wifi"),
+            "reconnecting": bool(reconnecting),
+        }
+        if wifi_ok is not None:
+            payload["wifi_ok"] = bool(wifi_ok)
+        try:
+            pm.notify_account_changed(payload)
+        except Exception:
+            logger.exception("广播账号切换通知失败")
+
     def change_account(self, name, password, index, *args):
         """
         切换账号：放入后台线程执行，避免阻塞 UI
@@ -2433,11 +2458,26 @@ class FloatBall(QWidget):
 
             # 先保存当前账号索引，确保重启后使用新账号（无论登录是否成功）
             try:
-                main.write("main", "current_account", index)
+                main.write("main", "current_account", int(index))
+            except Exception:
+                pass
+
+            # 立即同步内存中的校园网凭据，供插件即时读取新账号
+            try:
+                touda.wifi.update_config(name, password)
             except Exception:
                 pass
 
             self._dynamic_spec = None
+
+            env = self.get_network_env() if hasattr(self, "get_network_env") else {}
+            reconnecting = bool(env.get("on_campus", True) and not env.get("in_proxy_mode", False))
+            self._notify_account_changed(
+                int(index),
+                str(name or ""),
+                source="wifi",
+                reconnecting=reconnecting,
+            )
 
             def do_switch():
                 return self.wifi.change_account(name, password)
@@ -2451,6 +2491,19 @@ class FloatBall(QWidget):
                 else:
                     reason = getattr(self.wifi, "last_error", "") or f"已设为默认账号 {name}"
                     logger.warning(f"切换账号失败，但账号配置已保存，重启后将使用新账号：{reason}")
+                if reconnecting:
+                    self._notify_account_changed(
+                        int(index),
+                        str(name or ""),
+                        source="wifi",
+                        reconnecting=False,
+                        wifi_ok=ok,
+                    )
+                if getattr(self, "_cached_menu", None) is not None and hasattr(self, "_refresh_dynamic_menus"):
+                    try:
+                        self._refresh_dynamic_menus(force=True)
+                    except Exception:
+                        pass
 
             # 使用 run_bg 通过主线程 _CallbackRelay 队列化回调，确保主线程安全
             thread, worker = touda.run_bg(do_switch, "切换账号", on_finished)

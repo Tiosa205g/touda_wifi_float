@@ -1982,10 +1982,11 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
     prev_mode = qconfig.themeMode.value
     pop = TrafficPopover()
     try:
-        # 1. 直连透传常显，在零速与极大速率/累计下始终保持单行且浮卡总高不抖动
+        # 1. 直连透传位于实时网络流量下方，在零速与极大速率/累计下始终保持单行且浮卡总高不抖动
         assert pop.lblDirectDetail.wordWrap() is False
-        assert pop.lblDirectDetail.isHidden() is False
+        assert pop.lblDirectDetail.parentWidget() is pop.sysContainer
         pop.update_snapshot(_make_snap(direct_down_bps=0.0, direct_up_bps=0.0))
+        assert pop.lblDirectDetail.isHidden() is False
         pop.adjustSize()
         h_zero = pop.height()
         assert pop.lblDirectDetail.height() <= 24
@@ -2222,20 +2223,34 @@ def test_traffic_popover_dual_column_layout_and_shortcuts(qapp):
     prev_mode = qconfig.themeMode.value
     pop = TrafficPopover()
     try:
-        # 1. 无代理：单栏 308px，竖向分隔线隐藏
+        # 1. 无代理：单栏 308px，竖向分隔线、直连透传条与代理开关条隐藏
         pop.update_snapshot(snap_single)
         pop.adjustSize()
         assert pop.is_dual_mode() is False
         assert pop.width() == TrafficPopover._CARD_WIDTH_SINGLE
         assert pop.columnDivider.isHidden() is True
+        assert pop.lblDirectDetail.isHidden() is True
+        assert pop.proxyControlsBox.isHidden() is True
         assert pop.shortcutContainer.isHidden() is True
 
-        # 2. 有代理：展开双栏 584px，竖向分隔线显示，总高度紧凑（< 360px）
+        # 2. 有代理：展开 50/50 对称双栏 600px，左右波形与底部条严格等高，1×4 代理开关同排无截断
         pop.update_snapshot(snap_dual)
+        pop.show()
         pop.adjustSize()
+        qapp.processEvents()
         assert pop.is_dual_mode() is True
         assert pop.width() == TrafficPopover._CARD_WIDTH_DUAL
         assert pop.columnDivider.isHidden() is False
+        assert pop.lblDirectDetail.isHidden() is False
+        assert pop.proxyControlsBox.isHidden() is False
+        assert pop.lblDirectDetail.parentWidget() is pop.sysContainer
+        assert pop.lblDirectDetail.y() > pop.sysSparkline.y() > pop.lblTitle.y()
+        assert pop.sysSparkline.height() == pop.proxySparkline.height()
+        assert pop.lblDirectDetail.height() == pop._modeSegFrame.height()
+        sw_btns = (pop.btnProxyLocal, pop.btnProxySystem, pop.btnProxyTun, pop.btnProxyDirect)
+        assert len({b.y() for b in sw_btns}) == 1
+        for b in sw_btns:
+            assert b.fontMetrics().horizontalAdvance(b.text()) <= b.width() - 8
         assert pop.height() < 360
 
         # 3. 注入 4 个快捷入口：双栏排成 1×4，单栏自动折成 2×2
@@ -2302,6 +2317,37 @@ def test_traffic_popover_dual_column_layout_and_shortcuts(qapp):
     finally:
         pop.close()
         setTheme(prev_mode)
+        qapp.processEvents()
+
+
+def test_tray_open_settings_raises_and_activates_window(qapp):
+    """托盘 open_settings 新建与复用设置窗口时均须置前并激活（最小化时先还原）。"""
+    from PySide6.QtWidgets import QWidget
+    from src.tray import Tray
+
+    host = QWidget()
+    tray = Tray(parent=host, version="v1.4.8.5")
+    try:
+        fake_win = MagicMock()
+        fake_win.isVisible.return_value = True
+        fake_win.isMinimized.return_value = False
+        with patch("src.tray.SettingsWindow", return_value=fake_win):
+            tray.open_settings("accountsInterface")
+            fake_win.show.assert_called_once()
+            fake_win.raise_.assert_called_once()
+            fake_win.activateWindow.assert_called_once()
+
+            # 复用已最小化的设置窗：先 showNormal，再切页并置前激活
+            fake_win.isMinimized.return_value = True
+            tray.open_settings("webvpnInterface")
+            fake_win.navigate_to.assert_called_once_with("webvpnInterface")
+            fake_win.showNormal.assert_called_once()
+            assert fake_win.raise_.call_count == 2
+            assert fake_win.activateWindow.call_count == 2
+    finally:
+        tray.menu.close()
+        tray.hide()
+        host.close()
         qapp.processEvents()
 
 

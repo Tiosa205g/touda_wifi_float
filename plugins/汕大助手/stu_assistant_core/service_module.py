@@ -353,6 +353,15 @@ class WechatServiceClient:
             except Exception:
                 pass
 
+    def reset_session(self):
+        """切换账号时清空服务号会话 Cookie 与无线 MAC 鉴权缓存。"""
+        with self._lock:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
+
     def _request_proxies(self) -> Optional[dict]:
         """校外代理模式下若本地代理已监听且未开启 TUN，显式走本地代理端口。"""
         api = self.api
@@ -1274,6 +1283,7 @@ class ServicePageWidget(QWidget):
         self.plugin = plugin
         self._disposed = False
         self._initialized = False
+        self._account_gen = 0
         self._busy_count = 0
         self._bound = False
         self._loaded_tabs: set[str] = set()
@@ -1422,10 +1432,11 @@ class ServicePageWidget(QWidget):
             self.progressBar.setVisible(False)
 
     def _run_task(self, label: str, fn, on_ok, on_err=None):
+        gen = self._account_gen
         self._set_busy(1)
 
         def _done(res):
-            if self._disposed:
+            if self._disposed or gen != self._account_gen:
                 return
             try:
                 self._set_busy(-1)
@@ -1442,6 +1453,57 @@ class ServicePageWidget(QWidget):
                 pass
 
         run_bg(fn, label, _done)
+
+    def _reset_view_for_account_switch(self):
+        """清空 4 个功能页的旧账号展示数据，避免切换瞬间串显旧账号信息。"""
+        self.lblBalanceVal.setText('¥ --.--')
+        self.lblBalanceSub.setText('过渡金额: -')
+        self.lblTxSummary.setText('点击「查询」加载交易记录')
+        self.tblTx.setRowCount(0)
+
+        self.lblLlbBalance.setText('一卡通余额：正在查询…')
+        self.lblLlbResult.setText('')
+        for rb, _pkg in list(self._llb_radios):
+            try:
+                rb.setParent(None)
+                rb.deleteLater()
+            except RuntimeError:
+                pass
+        self._llb_radios.clear()
+        self._llb_group = None
+
+        self.pillVpnExpiry.set_state('查询中…', 'muted')
+        self.lblVpnStatus.setText('正在查询 WebVPN 有效期状态…')
+        self.lblUnbindTotpRes.setText('')
+
+        self.lblMacNotice.setText('正在加载无线 MAC 绑定须知…')
+        self.pillMacCount.set_state('已绑定 0 台', 'info')
+        self.btnDormWifi.setVisible(False)
+        self._mac_checkin = False
+        self._mac_items = []
+        self.tblMac.setRowCount(0)
+
+    def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
+        """主程序账号切换后重置服务号绑定态与各子页数据。"""
+        self._account_gen += 1
+        self._busy_count = 0
+        try:
+            self.progressBar.stop()
+            self.progressBar.setVisible(False)
+        except Exception:
+            pass
+        self._bound = False
+        self._loaded_tabs.clear()
+        self._reset_view_for_account_switch()
+        self._sync_account_header()
+        if is_active and not defer_load:
+            self._initialized = True
+            self._init_from_cache_and_refresh()
+        else:
+            self._initialized = False
+            if defer_load:
+                self.pillBind.set_state('切换账号中…', 'muted')
+                self.stack.setCurrentWidget(self._unbound_page)
 
     def _sync_account_header(self):
         name, _pwd, _oid = self._current_acc()

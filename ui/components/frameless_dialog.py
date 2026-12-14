@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QWidget, QTextBrowser, QGraphicsDropShadowEffect, QAbstractButton,
 )
 from qfluentwidgets import (
-    PrimaryPushButton, PushButton, InfoBar,
+    PrimaryPushButton, PushButton, InfoBar, IconWidget,
     FluentIcon as FIF, isDarkTheme,
 )
 from typing import Optional
@@ -146,9 +146,10 @@ class FramelessDialog(QDialog):
     _OUTER_RESIZE_MARGIN = 6
     _NORMAL_MARGINS = (16, 10, 16, 16)
 
-    def __init__(self, parent=None, resizable: bool = False):
+    def __init__(self, parent=None, resizable: bool = False, stay_on_top: bool = True):
         super().__init__(parent)
         self._resizable = bool(resizable)
+        self._stay_on_top = bool(stay_on_top)
         self._is_dragging = False
         self._drag_pos = QPoint()
         self._resize_edges = ""
@@ -162,10 +163,12 @@ class FramelessDialog(QDialog):
         self._title_bar: Optional[QWidget] = None
         self._fade_anim: Optional[QPropertyAnimation] = None
 
-        # WindowStaysOnTopHint：悬浮球本身是置顶窗（Tool+Topmost），
-        # 弹窗不置顶会被它遮住；置顶后新建弹窗经 raise_/activateWindow 处于最上层
-        self.setWindowFlags(
-            Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        # 默认置顶（小弹窗不被悬浮球遮挡）；大工作台窗口可设 stay_on_top=False 以保持普通 Z 序
+        if self._stay_on_top:
+            self.setWindowFlags(
+                Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+        else:
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setObjectName("framelessDialog")
@@ -716,10 +719,9 @@ class UpdateDialog(FramelessDialog):
         hr.setContentsMargins(0, 0, 0, 0)
         hr.setSpacing(12)
 
-        iconLabel = QLabel("📦", headerRow)
-        iconFont = QFont("Segoe UI Emoji", 36)
-        iconLabel.setFont(iconFont)
-        hr.addWidget(iconLabel)
+        iconLabel = IconWidget(FIF.UPDATE, headerRow)
+        iconLabel.setFixedSize(36, 36)
+        hr.addWidget(iconLabel, 0, Qt.AlignVCenter)
 
         vInfo = QVBoxLayout()
         vInfo.setSpacing(4)

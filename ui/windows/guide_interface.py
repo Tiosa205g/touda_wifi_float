@@ -1409,6 +1409,12 @@ class GuideInterface(ScrollArea):
                     timer.update(manual=False)
             except Exception:
                 pass
+            pm = self._pm or getattr(self._host, "pm", None)
+            if pm is not None and hasattr(pm, "notify_account_changed"):
+                try:
+                    pm.notify_account_changed({"index": 0, "name": name, "source": "wifi", "reconnecting": False})
+                except Exception:
+                    pass
         InfoBar.success(title="已保存", content=f"校园网账号 {name} 已保存", duration=1500, parent=self)
         self.configChanged.emit()
         self.refresh_state()
@@ -1498,6 +1504,11 @@ class GuideInterface(ScrollArea):
         pm = self._pm or getattr(self._host, "pm", None)
         if pm is not None and hasattr(pm, "notify_webvpn_key_changed"):
             pm.notify_webvpn_key_changed(name, key)
+        if pm is not None and hasattr(pm, "notify_account_changed"):
+            try:
+                pm.notify_account_changed({"index": -1, "name": name, "source": "webvpn", "reconnecting": False})
+            except Exception:
+                pass
         if show_success_toast:
             InfoBar.success(title="已保存", content="WebVPN 配置已保存", duration=1500, parent=self)
         self.configChanged.emit()

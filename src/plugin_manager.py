@@ -112,6 +112,9 @@ class PluginSpec:
     def on_network_env_changed(self, env: dict):
         """可选：当主程序网络环境（校内/校外/网络模式）变化时收到通知"""
     @hook
+    def on_account_changed(self, account: dict):
+        """可选：当主程序当前激活账号切换或凭据更新时收到通知（不含明文密码）"""
+    @hook
     def control_proxy(self, action: str, value=None, on_done=None) -> bool:
         """可选：供主程序浮卡等快捷入口在主线程发起代理模式切换或开关控制"""
     @hook
@@ -577,6 +580,17 @@ class Manager:
                     obj.on_network_env_changed(dict(env))
                 except Exception:
                     logger.exception(f"通知插件 {plg.get('name', '?')} 网络环境变化失败")
+
+    def notify_account_changed(self, account: dict | None = None):
+        """当前激活账号切换或凭据更新时广播通知支持该钩子的插件。"""
+        payload = dict(account or {})
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'on_account_changed'):
+                try:
+                    obj.on_account_changed(dict(payload))
+                except Exception:
+                    logger.exception(f"通知插件 {plg.get('name', '?')} 账号切换失败")
 
     def shutdown(self):
         """程序退出时调用所有插件的 on_exit 钩子，释放插件持有的资源"""

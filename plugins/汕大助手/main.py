@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from datetime import datetime, timezone
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -33,11 +34,21 @@ hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
 class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     SERVICE_LOGIN_TTL = 180
 
+    def __init__(self):
+        self._account_gen = 0
+        self._account_sig: tuple[str, str] | None = None
+        self._account_reload_timer: QTimer | None = None
+        self._pending_account_reload = False
+        self._power_cache_gen = 0
+
     @hook
     def start(self, api) -> bool:
         self.api = api
         self.sdk = PluginSDK(api, PLUGIN_NAME)
         self._disabled = False
+        self._account_gen = 0
+        self._power_cache_gen = 0
+        self._pending_account_reload = False
 
         # 自动兼容迁移旧版 OA查看 / 邮箱 config.toml
         try:
@@ -79,6 +90,11 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._mail_timer = QTimer()
         self._mail_timer.timeout.connect(self._mail_poll_tick)
 
+        self._account_sig = self._compute_account_sig()
+        self._account_reload_timer = QTimer()
+        self._account_reload_timer.setSingleShot(True)
+        self._account_reload_timer.timeout.connect(self._run_account_reload)
+
         self.apply_settings()
 
         if oa_module._get_poll_minutes() > 0:
@@ -109,7 +125,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def _shutdown_resources(self):
         self._disabled = True
-        for attr in ("_oa_timer", "_mail_timer"):
+        for attr in ("_oa_timer", "_mail_timer", "_account_reload_timer"):
             t = getattr(self, attr, None)
             if t is not None:
                 try:
@@ -162,25 +178,25 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     def get_menu(self) -> list[dict]:
         total_unread = self._oa_new_count + self._mail_unread
         main_title = f"打开汕大助手（{total_unread} 未读）" if total_unread > 0 else "打开汕大助手"
-        oa_title = f"📋 OA 通知（{self._oa_new_count} 新）" if self._oa_new_count > 0 else "📋 OA 通知"
-        mail_title = f"📬 校园邮箱（{self._mail_unread} 未读）" if self._mail_unread > 0 else "📬 校园邮箱"
+        oa_title = f"OA 通知（{self._oa_new_count} 新）" if self._oa_new_count > 0 else "OA 通知"
+        mail_title = f"校园邮箱（{self._mail_unread} 未读）" if self._mail_unread > 0 else "校园邮箱"
 
-        power_title = "⚡ 水电系统"
+        power_title = "水电系统"
         p_sum = (self._power_cache or {}).get("summary") or {}
         if p_sum.get("unpaid_count", 0) > 0:
-            power_title = f"⚡ 水电系统（{p_sum.get('badge_text', '待缴')}）"
+            power_title = f"水电系统（{p_sum.get('badge_text', '待缴')}）"
         elif p_sum.get("check_count", 0) > 0:
-            power_title = f"⚡ 水电系统（{p_sum.get('badge_text', '待核对')}）"
+            power_title = f"水电系统（{p_sum.get('badge_text', '待核对')}）"
 
         menu = PluginMenu()
         menu.add_funcs([
             {"function": main_title, "object": lambda *_: self.show_panel()},
             {"function": oa_title, "object": lambda *_: self.show_panel("oa")},
             {"function": mail_title, "object": lambda *_: self.show_panel("mail")},
-            {"function": "✉️ 写邮件", "object": lambda *_: self.show_compose()},
-            {"function": "🏫 服务号", "object": lambda *_: self.show_panel("service")},
+            {"function": "写邮件", "object": lambda *_: self.show_compose()},
+            {"function": "服务号", "object": lambda *_: self.show_panel("service")},
             {"function": power_title, "object": lambda *_: self.show_panel("power")},
-            {"function": "⚙️ 设置", "object": lambda *_: self.show_panel("settings")},
+            {"function": "设置", "object": lambda *_: self.show_panel("settings")},
         ])
         return menu.get_all()
 
@@ -378,6 +394,156 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     def make_client_with(self, account: str, password: str) -> mail_module.MailClient:
         return mail_module.MailClient(account, password)
 
+    # ── 账号切换双向联动 ──
+
+    def _compute_account_sig(self) -> tuple[str, str]:
+        acc = self.get_current_account()
+        if not isinstance(acc, dict):
+            return ("", "")
+        name = str(acc.get("name") or "").strip().lower()
+        pwd = str(acc.get("pwd") or "")
+        pwd_hash = hashlib.sha256(pwd.encode("utf-8")).hexdigest() if pwd else ""
+        return (name, pwd_hash)
+
+    @hook
+    def on_account_changed(self, account: dict | None = None):
+        """主程序切换当前激活账号或修改当前账号凭据时同步重置并刷新汕大助手。"""
+        if getattr(self, "_disabled", False):
+            return
+        info = account if isinstance(account, dict) else {}
+        reconnecting = bool(info.get("reconnecting", False))
+        new_sig = self._compute_account_sig()
+        old_sig = getattr(self, "_account_sig", None)
+        sig_changed = (new_sig != old_sig)
+
+        if not sig_changed:
+            if not reconnecting and getattr(self, "_pending_account_reload", False):
+                self._pending_account_reload = False
+                timer = getattr(self, "_account_reload_timer", None)
+                if timer is not None:
+                    timer.stop()
+                self._run_account_reload()
+            return
+
+        old_name = old_sig[0] if isinstance(old_sig, tuple) and len(old_sig) >= 1 else ""
+        self._account_sig = new_sig
+        self._account_gen = int(getattr(self, "_account_gen", 0)) + 1
+
+        for attr in ("service_client", "power_client"):
+            cli = getattr(self, attr, None)
+            reset_fn = getattr(cli, "reset_session", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
+
+        new_email, _ = self.get_mail_creds()
+        try:
+            if new_email:
+                if old_name and new_sig[0] == old_name:
+                    mail_module._invalidate_token("graph", new_email, clear_refresh=True)
+                    mail_module._invalidate_token("rest", new_email, clear_refresh=True)
+                if mail_module._get_last_account() != new_email.lower():
+                    mail_module._reset_poll_state(new_email)
+        except Exception:
+            pass
+
+        self._mail_polling = False
+        self._service_checking = False
+        self._power_warming = False
+
+        self._mail_unread = 0
+        self._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+        self._power_cache = None
+
+        self._notify_host_changed()
+        win = getattr(self, "_panel_win", None)
+        if win is not None:
+            try:
+                if not win._closed:
+                    win.on_account_changed(defer_load=reconnecting)
+            except RuntimeError:
+                pass
+
+        timer = getattr(self, "_account_reload_timer", None)
+        if reconnecting and timer is not None:
+            self._pending_account_reload = True
+            timer.start(2500)
+        else:
+            self._pending_account_reload = False
+            if timer is not None:
+                timer.stop()
+            self._run_account_reload()
+
+    def _run_account_reload(self):
+        if getattr(self, "_disabled", False):
+            return
+        self._pending_account_reload = False
+        win = getattr(self, "_panel_win", None)
+        active_key = None
+        if win is not None:
+            try:
+                if not win._closed and win.isVisible():
+                    active_key = win.current_module()
+                    win.reload_active_account_page()
+            except RuntimeError:
+                active_key = None
+
+        if mail_module._get_poll_minutes() > 0 and active_key != "mail":
+            self._mail_poll_tick()
+        if active_key != "service":
+            self._warmup_service_login()
+        if active_key != "power":
+            self._warmup_power_summary()
+
+    def switch_host_account(self, idx: int) -> bool:
+        """从汕大助手侧栏发起主程序账号切换（双向联动校园网与汕大助手）。"""
+        try:
+            idx = int(idx)
+            acc_path = os.path.join(self.api.CFG_DIR, f"account_{idx}.toml")
+            if not os.path.exists(acc_path):
+                return False
+            cfg = self.api.cfg(acc_path)
+            name = str(cfg.get("setting", "name", "") or "").strip()
+            pwd_raw = str(cfg.get("setting", "password", "") or "")
+            password = base64.b64decode(pwd_raw.encode("utf-8")).decode("utf-8") if pwd_raw else ""
+            if not name:
+                return False
+
+            parent = getattr(self.api, "parent", None)
+            change_fn = getattr(parent, "change_account", None)
+            if callable(change_fn) and password:
+                change_fn(name, password, idx)
+                return True
+
+            if getattr(self.api, "MAIN_CFG", ""):
+                self.api.cfg(self.api.MAIN_CFG).write("main", "current_account", idx)
+            try:
+                from src.touda import wifi as WifiCls
+                WifiCls.update_config(name, password)
+            except Exception:
+                pass
+            pm = getattr(self.api, "pm", None)
+            if pm is not None and callable(getattr(pm, "notify_account_changed", None)):
+                pm.notify_account_changed({
+                    "index": idx,
+                    "name": name,
+                    "source": "wifi",
+                    "reconnecting": False,
+                })
+            else:
+                self.on_account_changed({
+                    "index": idx,
+                    "name": name,
+                    "source": "wifi",
+                    "reconnecting": False,
+                })
+            return True
+        except Exception as e:
+            self.sdk.logger_error(f"切换主程序账号 {idx} 失败: {e}")
+            return False
+
     # ── OA 支持方法与轮询 ──
 
     def get_cached_detail(self, docid: int) -> dict | None:
@@ -526,6 +692,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         account, password = self.get_mail_creds()
         if not account:
             return
+        gen = getattr(self, "_account_gen", 0)
         self._mail_polling = True
 
         if mail_module._get_last_account() != account.lower():
@@ -547,6 +714,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             }
 
         def done(result):
+            if gen != getattr(self, "_account_gen", 0):
+                return
             self._mail_polling = False
             if self._disabled:
                 return
@@ -613,12 +782,15 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         name = str(self.get_current_account().get("name") or "").strip()
         if not name:
             return
+        gen = getattr(self, "_account_gen", 0)
         self._service_checking = True
 
         def job():
             return self.service_client.check_login(name)
 
         def done(res):
+            if gen != getattr(self, "_account_gen", 0):
+                return
             self._service_checking = False
             if self._disabled:
                 return
@@ -632,6 +804,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def update_power_cache(self, data: dict):
         self._power_cache = data
+        self._power_cache_gen = getattr(self, "_account_gen", 0)
         self._notify_host_changed()
 
     def _warmup_power_summary(self):
@@ -642,12 +815,15 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         pwd = str(acc.get("pwd") or "")
         if not name or not pwd:
             return
+        gen = getattr(self, "_account_gen", 0)
         self._power_warming = True
 
         def job():
             return self.power_client.fetch_overview(name, pwd)
 
         def done(res):
+            if gen != getattr(self, "_account_gen", 0):
+                return
             self._power_warming = False
             if self._disabled or isinstance(res, Exception):
                 return

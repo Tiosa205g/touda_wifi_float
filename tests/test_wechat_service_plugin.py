@@ -372,13 +372,17 @@ def test_wechat_service_fluent_dialog_and_menu(qapp, monkeypatch):
         ],
     }
 
-    # 1. 菜单项全部为统一面板原生入口，不再包含旧网页入口
+    # 1. 菜单项全部为统一面板原生入口，不含旧网页入口与多余 emoji
     menu_names = [m["function"] for m in plg.get_menu()]
     assert "进入一卡通页面" not in menu_names
     assert "进入网络服务页面" not in menu_names
     assert "打开汕大助手" in menu_names
-    assert "🏫 服务号" in menu_names
-    assert "⚡ 水电系统" in menu_names
+    assert "服务号" in menu_names
+    assert "水电系统" in menu_names
+    assert all(
+        not any(ord(ch) >= 0x1F300 or ch in "⚡✉⚙" for ch in name)
+        for name in menu_names
+    )
 
     # 2. 打开服务号页面并依次切换 4 个 Fluent 标签页
     prev_theme = qconfig.themeMode.value

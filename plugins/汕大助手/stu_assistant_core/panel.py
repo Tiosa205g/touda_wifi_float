@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -15,7 +16,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    Action,
     FluentIcon as FIF,
+    RoundMenu,
     isDarkTheme,
 )
 
@@ -55,9 +58,9 @@ class _NavButton(QPushButton):
 
     def _refresh_text(self):
         if self._badge:
-            self.setText(f"  {self._base_label}  ({self._badge})")
+            self.setText(f" {self._base_label} ({self._badge})")
         else:
-            self.setText(f"  {self._base_label}")
+            self.setText(f" {self._base_label}")
 
 
 class StuAssistantWindow(FramelessDialog):
@@ -71,7 +74,7 @@ class StuAssistantWindow(FramelessDialog):
     )
 
     def __init__(self, plugin, initial_module: str = "oa", parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._closed = False
         self._current_key = initial_module if initial_module in ("oa", "mail", "service", "power", "settings") else "oa"
@@ -90,7 +93,7 @@ class StuAssistantWindow(FramelessDialog):
         # ── 左侧导航栏 ──
         self._nav_frame = QFrame(root)
         self._nav_frame.setObjectName("stuAssistantNav")
-        self._nav_frame.setFixedWidth(148)
+        self._nav_frame.setFixedWidth(176)
         nav_lay = QVBoxLayout(self._nav_frame)
         nav_lay.setContentsMargins(8, 10, 8, 10)
         nav_lay.setSpacing(6)
@@ -102,6 +105,21 @@ class StuAssistantWindow(FramelessDialog):
             self._nav_buttons[key] = btn
 
         nav_lay.addStretch(1)
+
+        # 当前账号指示与快捷切换入口（与主程序账号切换双向联动）
+        self._account_raw_name = ""
+        self._btn_account = QPushButton(self._nav_frame)
+        self._btn_account.setObjectName("stuAssistantAccountBtn")
+        self._btn_account.setCursor(Qt.PointingHandCursor)
+        self._btn_account.setFocusPolicy(Qt.NoFocus)
+        self._btn_account.setFixedHeight(34)
+        self._btn_account.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        try:
+            self._btn_account.setIcon(FIF.PEOPLE.icon())
+        except Exception:
+            pass
+        self._btn_account.clicked.connect(self._open_account_menu)
+        nav_lay.addWidget(self._btn_account)
 
         self._nav_divider = QFrame(self._nav_frame)
         self._nav_divider.setFixedHeight(1)
@@ -126,6 +144,7 @@ class StuAssistantWindow(FramelessDialog):
         self.fit_initial_size(w, h, min_w=980, min_h=600, parent=parent)
         self.disable_auto_default()
 
+        self.refresh_account_display()
         self.refresh_badges()
         self.switch_to_module(self._current_key)
 
@@ -157,6 +176,12 @@ class StuAssistantWindow(FramelessDialog):
         )
         for btn in self._nav_buttons.values():
             btn.setStyleSheet(btn_ss)
+        acc_ss = (
+            f"QPushButton {{ text-align: left; padding: 0 10px; border: none; border-radius: 7px; "
+            f"color: {sec_c}; background: transparent; font-size: 12px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {btn_hov}; color: {text_c}; }}"
+        )
+        self._btn_account.setStyleSheet(acc_ss)
 
     def _ensure_page(self, key: str) -> QWidget:
         if key in self._pages:
@@ -206,6 +231,153 @@ class StuAssistantWindow(FramelessDialog):
     def get_page(self, key: str) -> Optional[QWidget]:
         return self._pages.get(key)
 
+    def _sync_nav_width(self):
+        """根据导航按钮文本与选中态粗体宽度自适应左侧栏，避免未读括号被裁切。"""
+        base_min = 176
+        max_cap = 240
+        max_btn_w = base_min - 16
+
+        bold_font = QFont(self.font())
+        bold_font.setPixelSize(13)
+        bold_font.setWeight(QFont.Weight.Bold)
+        fm_bold = QFontMetrics(bold_font)
+
+        for btn in self._nav_buttons.values():
+            txt = btn.text()
+            fm_cur = QFontMetrics(btn.font())
+            text_w = max(fm_cur.horizontalAdvance(txt), fm_bold.horizontalAdvance(txt))
+            # 图标(16) + 图标间距(8) + 按钮左右内边距(20) + 富余防裁切(14) = 58
+            req_btn = max(text_w + 58, btn.sizeHint().width(), btn.minimumSizeHint().width())
+            if req_btn > max_btn_w:
+                max_btn_w = req_btn
+
+        target = min(max_cap, max(base_min, max_btn_w + 16))
+        if self._nav_frame.width() != target:
+            self._nav_frame.setFixedWidth(target)
+        self._apply_account_btn_text(target)
+
+    def _apply_account_btn_text(self, nav_width: Optional[int] = None):
+        w = int(nav_width or self._nav_frame.width() or 176)
+        raw = self._account_raw_name or "未配置账号"
+        avail = max(48, w - 16 - 56)
+        acc_font = QFont(self._btn_account.font())
+        acc_font.setPixelSize(12)
+        elided = QFontMetrics(acc_font).elidedText(raw, Qt.ElideRight, avail)
+        self._btn_account.setText(f" {elided}")
+        if self._account_raw_name:
+            self._btn_account.setToolTip(
+                f"当前账号：{self._account_raw_name}\n点击切换主程序账号（同步校园网与汕大助手）"
+            )
+        else:
+            self._btn_account.setToolTip("尚未配置主程序账号\n点击前往管理或切换账号")
+
+    def refresh_account_display(self):
+        name = ""
+        getter = getattr(self.plugin, "get_current_account", None)
+        if callable(getter):
+            try:
+                acc = getter()
+                if isinstance(acc, dict):
+                    name = str(acc.get("name") or "").strip()
+            except Exception:
+                name = ""
+        self._account_raw_name = name
+        self._sync_nav_width()
+
+    def _open_account_menu(self):
+        menu = RoundMenu(parent=self)
+        accounts = []
+        lister = getattr(self.plugin, "list_accounts", None)
+        if callable(lister):
+            try:
+                raw_list = lister()
+                if isinstance(raw_list, list):
+                    accounts = [a for a in raw_list if isinstance(a, dict) and int(a.get("idx", -1)) >= 0]
+            except Exception:
+                accounts = []
+
+        cur_name = (self._account_raw_name or "").strip().lower()
+        cur_idx = None
+        try:
+            api = getattr(self.plugin, "api", None)
+            main_cfg_path = getattr(api, "MAIN_CFG", "") if api is not None else ""
+            if isinstance(main_cfg_path, str) and main_cfg_path:
+                from src.config import CfgParse
+                cur_idx = int(CfgParse(main_cfg_path).get("main", "current_account", 0) or 0)
+        except Exception:
+            cur_idx = None
+
+        if accounts:
+            for acc in accounts:
+                idx = int(acc["idx"])
+                name = str(acc.get("name") or "").strip()
+                is_cur = (cur_idx is not None and idx == cur_idx) or (
+                    cur_idx is None and bool(cur_name) and name.lower() == cur_name
+                )
+                label = f"✓ {name} (当前)" if is_cur else f"   切换为 {name}"
+                act = Action(FIF.PEOPLE, label)
+                if is_cur:
+                    act.setEnabled(False)
+                else:
+                    act.triggered.connect(lambda _c=False, i=idx: self._switch_account_to(i))
+                menu.addAction(act)
+        else:
+            empty_act = Action(FIF.PEOPLE, "暂无可切换账号")
+            empty_act.setEnabled(False)
+            menu.addAction(empty_act)
+
+        parent_host = getattr(getattr(self.plugin, "api", None), "parent", None)
+        tray = getattr(parent_host, "tray", None)
+        open_settings = getattr(tray, "open_settings", None)
+        if callable(open_settings):
+            menu.addSeparator()
+            manage_act = Action(FIF.SETTING, "管理账号…")
+            manage_act.triggered.connect(
+                lambda *_, fn=open_settings: QTimer.singleShot(0, lambda: fn("accountsInterface"))
+            )
+            menu.addAction(manage_act)
+
+        pos = self._btn_account.mapToGlobal(QPoint(0, 0))
+        menu.exec(pos)
+
+    def _switch_account_to(self, idx: int):
+        switcher = getattr(self.plugin, "switch_host_account", None)
+        if callable(switcher):
+            switcher(int(idx))
+
+    def on_account_changed(self, defer_load: bool = False):
+        """主程序账号切换时同步侧栏账号展示、角标与各已加载模块页。"""
+        self.refresh_account_display()
+        self.refresh_badges()
+        for key in ("mail", "service", "power"):
+            page = self._pages.get(key)
+            if page is None:
+                continue
+            fn = getattr(page, "on_account_changed", None)
+            if callable(fn):
+                try:
+                    fn(is_active=(key == self._current_key), defer_load=defer_load)
+                except RuntimeError:
+                    pass
+
+    def reload_active_account_page(self):
+        """延迟重连结束后触发当前激活的账号相关页面加载新账号数据。"""
+        page = self._pages.get(self._current_key)
+        if page is None:
+            return
+        try:
+            if self._current_key == "mail":
+                if hasattr(page, "on_activated"):
+                    page.on_activated()
+            elif self._current_key == "service":
+                if hasattr(page, "on_activated"):
+                    page.on_activated()
+            elif self._current_key == "power":
+                if hasattr(page, "refresh_data"):
+                    page.refresh_data(force=True)
+        except RuntimeError:
+            pass
+
     def refresh_badges(self):
         oa_new = int(getattr(self.plugin, "_oa_new_count", 0) or 0)
         mail_unread = int(getattr(self.plugin, "_mail_unread", 0) or 0)
@@ -222,6 +394,8 @@ class StuAssistantWindow(FramelessDialog):
             self._nav_buttons["power"].set_badge(f"{checks}待核对")
         else:
             self._nav_buttons["power"].set_badge("")
+
+        self._sync_nav_width()
 
     def _persist_geometry(self):
         if not self._is_maximized:

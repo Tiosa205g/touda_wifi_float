@@ -250,6 +250,8 @@ class Tray(QSystemTrayIcon):
                 if win.isVisible():
                     if initial_tab and hasattr(win, 'navigate_to'):
                         win.navigate_to(initial_tab)
+                    if win.isMinimized():
+                        win.showNormal()
                     win.raise_()
                     win.activateWindow()
                     return
@@ -275,6 +277,8 @@ class Tray(QSystemTrayIcon):
             except Exception:
                 pass
             self._settings_win.show()
+            self._settings_win.raise_()
+            self._settings_win.activateWindow()
         except Exception as e:
             logger.exception(f"打开设置窗口失败: {e}")
 

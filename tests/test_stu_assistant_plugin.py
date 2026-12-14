@@ -353,3 +353,257 @@ def test_gen_nuitka_plugin_deps_excludes_local_subpackage():
     imports = mod.scan_plugin_imports(PLUGINS_DIR)
     assert "bs4" in imports
     assert "concurrent.futures" in imports
+
+
+def test_stu_assistant_nav_badges_never_clip_closing_paren(qapp):
+    """存在大量未读/待核对消息时，左侧导航栏自动扩宽，括号及角标在选中粗体态下完整显示不截断。"""
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    plg = assistant_mod.Plugin()
+    plg.api = MagicMock()
+    plg.api.parent = MagicMock()
+    plg.api.pm = MagicMock()
+    plg.sdk = MagicMock()
+    plg.oa_client = MagicMock()
+    plg.service_client = MagicMock()
+    plg.power_client = MagicMock()
+    plg._oa_new_count = 18
+    plg._mail_unread = 128
+    plg._service_login_cache = {"name": "24very_long_username_demo", "ok": True, "ts": 9e18}
+    plg._power_cache = {
+        "summary": {
+            "check_count": 1,
+            "check_total": 45.0,
+            "unpaid_count": 0,
+            "unpaid_total": 0.0,
+            "badge_text": "1 待核对",
+            "badge_tone": "warning",
+            "tooltip": "有 1 期待核对",
+        }
+    }
+    plg._panel_win = None
+    plg._compose_dlgs = []
+    plg._disabled = False
+    plg.get_current_account = lambda: {"name": "24very_long_username_demo", "pwd": "pwd"}
+
+    bold_font = QFont()
+    bold_font.setPixelSize(13)
+    bold_font.setWeight(QFont.Weight.Bold)
+    fm_bold = QFontMetrics(bold_font)
+
+    with patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None):
+        win = StuAssistantWindow(plg, initial_module="oa")
+        win.show()
+        qapp.processEvents()
+        try:
+            for key in ("oa", "mail", "service", "power", "settings"):
+                win.switch_to_module(key)
+                qapp.processEvents()
+                for bkey, btn in win._nav_buttons.items():
+                    assert btn.width() >= btn.minimumSizeHint().width()
+                    assert btn.width() >= fm_bold.horizontalAdvance(btn.text()) + 36, (
+                        f"nav button {bkey!r} text {btn.text()!r} too narrow: {btn.width()}"
+                    )
+            assert win._nav_buttons["oa"].text().endswith("(18新)")
+            assert win._nav_buttons["mail"].text().endswith("(128)")
+            assert win._nav_buttons["power"].text().endswith("(1待核对)")
+
+            # 切换为待缴状态后同样完整显示
+            plg._power_cache["summary"]["unpaid_count"] = 2
+            win.refresh_badges()
+            qapp.processEvents()
+            pbtn = win._nav_buttons["power"]
+            assert pbtn.text().endswith("(2待缴)")
+            assert pbtn.width() >= fm_bold.horizontalAdvance(pbtn.text()) + 36
+        finally:
+            win.close()
+            qapp.processEvents()
+
+
+def test_account_switch_linkage_with_stu_assistant(qapp):
+    """主程序账号切换广播、汕大助手会话/缓存/UI联动、过期回调丢弃、两阶段重连与侧栏反向切换。"""
+    import base64
+    from src.config import CfgParse
+    from src.plugin_manager import Manager
+
+    # 1. Manager.notify_account_changed 异常隔离
+    mgr = Manager.__new__(Manager)
+    seen = []
+    bad_plg = MagicMock()
+    bad_plg.on_account_changed.side_effect = RuntimeError("boom")
+    good_plg = MagicMock()
+    good_plg.on_account_changed.side_effect = lambda acc: seen.append(acc)
+    mgr.plugins = [
+        {"id": "bad", "name": "Bad", "object": bad_plg},
+        {"id": "good", "name": "Good", "object": good_plg},
+    ]
+    mgr.notify_account_changed({"index": 1, "name": "24acc1", "source": "wifi", "reconnecting": False})
+    assert len(seen) == 1 and seen[0]["name"] == "24acc1"
+
+    # 2. 汕大助手响应 on_account_changed：清理旧会话/缓存、丢弃过期回调、同步打开的面板
+    with tempfile.TemporaryDirectory() as td:
+        cfg_dir = Path(td)
+        (cfg_dir / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        p0 = base64.b64encode(b"pwd0").decode("ascii")
+        p1 = base64.b64encode(b"pwd1").decode("ascii")
+        (cfg_dir / "account_0.toml").write_text(f'[setting]\nname = "24acc0"\npassword = "{p0}"\n', encoding="utf-8")
+        (cfg_dir / "account_1.toml").write_text(f'[setting]\nname = "24acc1"\npassword = "{p1}"\n', encoding="utf-8")
+
+        CfgParse.clear_cache()
+        fake_api = MagicMock()
+        fake_api.CFG_DIR = str(cfg_dir)
+        fake_api.MAIN_CFG = str(cfg_dir / "main.toml")
+        fake_api.cfg = CfgParse
+        fake_api.wifi = MagicMock(name="wifi")
+        fake_api.wifi.name = "24acc0"
+        fake_api.wifi.password = "pwd0"
+        fake_api.webvpn = MagicMock(name="webvpn")
+        fake_api.webvpn.name = ""
+        fake_api.webvpn.password = ""
+        fake_api.parent = MagicMock()
+        fake_api.pm = MagicMock()
+
+        plg = assistant_mod.Plugin()
+        plg.api = fake_api
+        plg.sdk = MagicMock()
+        plg.oa_client = MagicMock()
+        plg.service_client = MagicMock()
+        plg.power_client = MagicMock()
+        plg._oa_new_count = 1
+        plg._mail_unread = 7
+        plg._mail_polling = False
+        plg._service_checking = False
+        plg._power_warming = False
+        plg._service_login_cache = {"name": "24acc0", "ok": True, "ts": 9e18}
+        plg._power_cache = {
+            "summary": {
+                "unpaid_count": 1,
+                "unpaid_total": 9.0,
+                "check_count": 0,
+                "check_total": 0.0,
+                "badge_text": "待缴 ¥9.00",
+                "badge_tone": "warning",
+                "tooltip": "",
+            }
+        }
+        plg._panel_win = None
+        plg._compose_dlgs = []
+        plg._disabled = False
+        plg._account_sig = plg._compute_account_sig()
+        plg._account_reload_timer = MagicMock()
+
+        captured_bg = []
+
+        def _capture_bg(fn, name, callback=None, log_level=None):
+            captured_bg.append((name, fn, callback))
+
+        with patch.object(assistant_mod, "run_bg", _capture_bg), \
+             patch("stu_assistant_core.oa_module.run_bg", _capture_bg), \
+             patch("stu_assistant_core.mail_module.run_bg", _capture_bg), \
+             patch("stu_assistant_core.service_module.run_bg", _capture_bg), \
+             patch("stu_assistant_core.power_module.run_bg", _capture_bg):
+            # 启动一个旧账号的邮箱轮询（挂起中）
+            plg._mail_poll_tick()
+            assert len(captured_bg) == 1
+            old_mail_cb = captured_bg[0][2]
+
+            # 打开面板并加载服务号 & 水电页
+            plg.show_panel("service")
+            win = plg._panel_win
+            assert win is not None
+            try:
+                assert "24acc0" in win._btn_account.toolTip()
+                svc_page = win.get_page("service")
+                svc_page.lblBalanceVal.setText("¥ 99.99")
+                win.switch_to_module("power")
+                pwr_page = win.get_page("power")
+                assert "24acc0" in pwr_page.lblAccount.text()
+                captured_bg.clear()
+
+                # 模拟主程序切换到 account_1（阶段 1：校园网重连中 reconnecting=True）
+                CfgParse(str(cfg_dir / "main.toml")).write("main", "current_account", 1)
+                plg.on_account_changed({"index": 1, "name": "24acc1", "source": "wifi", "reconnecting": True})
+
+                assert plg._account_gen == 1
+                assert plg._mail_unread == 0
+                assert plg._power_cache is None
+                assert plg._service_login_cache["ok"] is False
+                plg.service_client.reset_session.assert_called_once()
+                plg.power_client.reset_session.assert_called_once()
+                assert "24acc1" in win._btn_account.toolTip()
+                assert "24acc1" in pwr_page.lblAccount.text()
+                assert svc_page.lblBalanceVal.text() == "¥ --.--"
+                assert plg._pending_account_reload is True
+                plg._account_reload_timer.start.assert_called_once()
+
+                # 旧账号的挂起回调迟到，必须被丢弃，不能覆盖新账号的 _mail_unread
+                old_mail_cb({"unseen": 99, "new": [], "baseline": ""})
+                assert plg._mail_unread == 0
+
+                # 阶段 2：重连完成 reconnecting=False -> 立即触发新账号加载
+                plg.on_account_changed({"index": 1, "name": "24acc1", "source": "wifi", "reconnecting": False})
+                assert plg._pending_account_reload is False
+                assert len(captured_bg) >= 1
+
+                # 3. 从侧栏反向发起切换回 0 号账号 -> 调用宿主 change_account
+                ok = plg.switch_host_account(0)
+                assert ok is True
+                fake_api.parent.change_account.assert_called_once_with("24acc0", "pwd0", 0)
+            finally:
+                win.close()
+                qapp.processEvents()
+
+
+def test_plugin_menus_contain_no_excessive_emojis():
+    """汕大助手与切换静态IP菜单项不再包含多余彩色 emoji。"""
+    ip_spec = importlib.util.spec_from_file_location(
+        "test_switch_ip_mod",
+        str(PLUGINS_DIR / "切换ip" / "main.py"),
+    )
+    assert ip_spec and ip_spec.loader
+    ip_mod = importlib.util.module_from_spec(ip_spec)
+    ip_spec.loader.exec_module(ip_mod)
+
+    ip_plg = ip_mod.Plugin()
+    for item in ip_plg.get_menu():
+        txt = item["function"]
+        assert not any(ord(ch) >= 0x1F300 or ch in "⚡✉⚙⚠" for ch in txt), f"unexpected emoji in {txt!r}"
+
+
+def test_stu_assistant_window_does_not_force_stay_on_top(qapp):
+    """汕大助手大工作台不强制置顶，避免遮挡设置界面与浏览器；通用 FramelessDialog 默认仍置顶。"""
+    from PySide6.QtCore import Qt
+    from ui.components.frameless_dialog import FramelessDialog
+
+    small_dlg = FramelessDialog()
+    try:
+        assert bool(small_dlg.windowFlags() & Qt.WindowStaysOnTopHint) is True
+    finally:
+        small_dlg.close()
+
+    plg = assistant_mod.Plugin()
+    plg.api = MagicMock()
+    plg.api.parent = MagicMock()
+    plg.api.pm = MagicMock()
+    plg.sdk = MagicMock()
+    plg.oa_client = MagicMock()
+    plg.service_client = MagicMock()
+    plg.power_client = MagicMock()
+    plg._oa_new_count = 0
+    plg._mail_unread = 0
+    plg._service_login_cache = {"name": "", "ok": False, "ts": 0.0}
+    plg._power_cache = None
+    plg._panel_win = None
+    plg._compose_dlgs = []
+    plg._disabled = False
+
+    with patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None):
+        win = StuAssistantWindow(plg, initial_module="oa")
+        try:
+            assert bool(win.windowFlags() & Qt.WindowStaysOnTopHint) is False
+        finally:
+            win.close()
+            qapp.processEvents()

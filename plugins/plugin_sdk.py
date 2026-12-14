@@ -376,10 +376,16 @@ class _NotifyPopup(QWidget):
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(8)
 
-        icon = QLabel('\U0001F514', trow)
-        icon.setStyleSheet('background: transparent; font-size: 14px;')
-        icon.setFixedWidth(24)
-        tl.addWidget(icon)
+        try:
+            from qfluentwidgets import FluentIcon as _FIF, IconWidget as _IconWidget
+            icon = _IconWidget(_FIF.RINGER, trow)
+            icon.setFixedSize(16, 16)
+        except Exception:
+            icon = QLabel('', trow)
+            icon.setFixedSize(8, 8)
+            icon.setStyleSheet(
+                f'background: {hint_color}; border-radius: 4px;')
+        tl.addWidget(icon, 0, Qt.AlignVCenter)
 
         title_lbl = QLabel(str(title)[:80], trow)
         title_lbl.setStyleSheet(

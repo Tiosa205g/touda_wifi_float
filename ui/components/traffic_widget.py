@@ -955,8 +955,8 @@ class TrafficPopover(QWidget):
 
     _CARD_WIDTH = 308
     _CARD_WIDTH_SINGLE = 308
-    _CARD_WIDTH_DUAL = 584
-    _LEFT_COL_DUAL_WIDTH = 244
+    _CARD_WIDTH_DUAL = 600
+    _LEFT_COL_DUAL_WIDTH = 266
     _MODE_ITEMS: tuple[tuple[str, str, str, int], ...] = (
         ("campus", "校内+学术", "仅校内系统与学术资源走 WebVPN（推荐）", 4),
         ("all", "全局", "除绕过名单外全部 Web 流量走 WebVPN", 3),
@@ -1028,10 +1028,10 @@ class TrafficPopover(QWidget):
         self._card.setObjectName("trafficPopoverCard")
         self._card.setFrameShape(QFrame.NoFrame)
         card_lay = QVBoxLayout(self._card)
-        card_lay.setContentsMargins(14, 12, 14, 11)
-        card_lay.setSpacing(8)
+        card_lay.setContentsMargins(15, 13, 15, 12)
+        card_lay.setSpacing(9)
 
-        # ── 主内容区：无代理时单栏，启用代理时横向双栏（左本机流量 / 右 WebVPN 代理） ──
+        # ── 主内容区：无代理时单栏，启用代理时 50/50 严格对齐的横向双栏（左本机流量 / 右 WebVPN 代理） ──
         main_row = QHBoxLayout()
         main_row.setContentsMargins(0, 0, 0, 0)
         main_row.setSpacing(12)
@@ -1040,9 +1040,9 @@ class TrafficPopover(QWidget):
         self.sysContainer.setStyleSheet("background: transparent;")
         sys_lay = QVBoxLayout(self.sysContainer)
         sys_lay.setContentsMargins(0, 0, 0, 0)
-        sys_lay.setSpacing(8)
+        sys_lay.setSpacing(7)
 
-        # ── 顶部栏：标题 + 活动网卡徽章 + 重置按钮 ──
+        # ── 左栏第 1 行：标题 + 活动网卡徽章 + 重置按钮 ──
         hdr = QHBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(6)
@@ -1052,7 +1052,7 @@ class TrafficPopover(QWidget):
         self.btnReset = QPushButton("重置", self.sysContainer)
         self.btnReset.setCursor(Qt.PointingHandCursor)
         self.btnReset.setFocusPolicy(Qt.NoFocus)
-        self.btnReset.setFixedHeight(20)
+        self.btnReset.setFixedHeight(22)
         self.btnReset.clicked.connect(self.resetRequested.emit)
         hdr.addWidget(self.lblTitle)
         hdr.addWidget(self.lblAdapter)
@@ -1060,7 +1060,7 @@ class TrafficPopover(QWidget):
         hdr.addWidget(self.btnReset)
         sys_lay.addLayout(hdr)
 
-        # ── 本机流量数值双列 ──
+        # ── 左栏第 2 行：本机流量数值双列 ──
         sys_row = QHBoxLayout()
         sys_row.setContentsMargins(0, 0, 0, 0)
         sys_row.setSpacing(10)
@@ -1087,14 +1087,26 @@ class TrafficPopover(QWidget):
         sys_row.addLayout(up_col, 1)
         sys_lay.addLayout(sys_row)
 
-        # ── 本机 30 秒迷你波形（双栏时自动纵向舒展平衡左右列高） ──
+        # ── 左栏第 3 行：本机 30 秒迷你波形（与右栏代理波形等高对齐） ──
         self.sysSparkline = TrafficSparkline(
             down_color=QColor(16, 185, 129),
             up_color=QColor(56, 189, 248),
-            height=42,
+            height=50,
             parent=self.sysContainer,
         )
-        sys_lay.addWidget(self.sysSparkline, 1)
+        sys_lay.addWidget(self.sysSparkline)
+
+        # ── 左栏第 4 行：直连透传流量明细（启用代理时显示在实时网络流量下方，与右栏模式条等高） ──
+        self.lblDirectDetail = QLabel(self._direct_detail_raw_text, self.sysContainer)
+        direct_font = QFont("Microsoft YaHei UI")
+        direct_font.setPixelSize(10)
+        self.lblDirectDetail.setFont(direct_font)
+        self.lblDirectDetail.setWordWrap(False)
+        self.lblDirectDetail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.lblDirectDetail.setFixedHeight(24)
+        self.lblDirectDetail.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.lblDirectDetail.setVisible(False)
+        sys_lay.addWidget(self.lblDirectDetail)
         main_row.addWidget(self.sysContainer, 1)
 
         # ── 双栏竖向分隔线（仅代理可见时显示） ──
@@ -1104,16 +1116,17 @@ class TrafficPopover(QWidget):
         self.proxyDivider = self.columnDivider
         main_row.addWidget(self.columnDivider)
 
-        # ── 代理流量区块（仅当代理插件启用时显示，位于右栏） ──
+        # ── 右栏：WebVPN 代理流量与分流模式（与左栏 4 行严格水平对齐） ──
         self.proxyContainer = QWidget(self._card)
         self.proxyContainer.setStyleSheet("background: transparent;")
         p_lay = QVBoxLayout(self.proxyContainer)
         p_lay.setContentsMargins(0, 0, 0, 0)
-        p_lay.setSpacing(6)
+        p_lay.setSpacing(7)
 
+        # ── 右栏第 1 行：代理标题 + 状态胶囊 + 内核启停按钮 ──
         p_hdr = QHBoxLayout()
         p_hdr.setContentsMargins(0, 0, 0, 0)
-        p_hdr.setSpacing(5)
+        p_hdr.setSpacing(6)
         self.lblProxyTitle = QLabel("WebVPN 代理", self.proxyContainer)
         self.lblProxyMode = QLabel("未运行", self.proxyContainer)
         self.lblProxyMode.setAlignment(Qt.AlignCenter)
@@ -1121,7 +1134,7 @@ class TrafficPopover(QWidget):
         self.btnProxyPower = QPushButton("启动内核", self.proxyContainer)
         self.btnProxyPower.setCursor(Qt.PointingHandCursor)
         self.btnProxyPower.setFocusPolicy(Qt.NoFocus)
-        self.btnProxyPower.setFixedHeight(20)
+        self.btnProxyPower.setFixedHeight(22)
         self.btnProxyPower.clicked.connect(self._on_proxy_power_clicked)
 
         p_hdr.addWidget(self.lblProxyTitle)
@@ -1130,84 +1143,7 @@ class TrafficPopover(QWidget):
         p_hdr.addWidget(self.btnProxyPower)
         p_lay.addLayout(p_hdr)
 
-        # ── 代理快捷控制区：模式切换 + 代理开关 ──
-        self.proxyControlsBox = QWidget(self.proxyContainer)
-        self.proxyControlsBox.setStyleSheet("background: transparent;")
-        ctrl_lay = QVBoxLayout(self.proxyControlsBox)
-        ctrl_lay.setContentsMargins(0, 0, 0, 0)
-        ctrl_lay.setSpacing(5)
-
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(6)
-        self.lblModeKey = QLabel("模式", self.proxyControlsBox)
-        self.lblModeKey.setFixedWidth(24)
-        self._modeSegFrame = QFrame(self.proxyControlsBox)
-        self._modeSegFrame.setObjectName("proxyModeSegFrame")
-        self._modeSegFrame.setFrameShape(QFrame.NoFrame)
-        seg_lay = QHBoxLayout(self._modeSegFrame)
-        seg_lay.setContentsMargins(2, 2, 2, 2)
-        seg_lay.setSpacing(2)
-
-        self._mode_buttons: dict[str, QPushButton] = {}
-        for key, text, tip, stretch in self._MODE_ITEMS:
-            btn = QPushButton(text, self._modeSegFrame)
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setFocusPolicy(Qt.NoFocus)
-            btn.setFixedHeight(20)
-            btn.setToolTip(tip)
-            btn.clicked.connect(lambda _checked=False, m=key: self._on_mode_btn_clicked(m))
-            seg_lay.addWidget(btn, stretch)
-            self._mode_buttons[key] = btn
-        self.btnModeCampus = self._mode_buttons["campus"]
-        self.btnModeAll = self._mode_buttons["all"]
-        self.btnModeDirect = self._mode_buttons["direct"]
-
-        mode_row.addWidget(self.lblModeKey)
-        mode_row.addWidget(self._modeSegFrame, 1)
-        ctrl_lay.addLayout(mode_row)
-
-        sw_row = QHBoxLayout()
-        sw_row.setContentsMargins(0, 0, 0, 0)
-        sw_row.setSpacing(6)
-        self.lblSwitchKey = QLabel("开关", self.proxyControlsBox)
-        self.lblSwitchKey.setFixedWidth(24)
-        self.lblSwitchKey.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        sw_grid = QGridLayout()
-        sw_grid.setContentsMargins(0, 0, 0, 0)
-        sw_grid.setHorizontalSpacing(5)
-        sw_grid.setVerticalSpacing(5)
-        sw_grid.setColumnStretch(0, 1)
-        sw_grid.setColumnStretch(1, 1)
-
-        self.btnProxyLocal = QPushButton("本地代理", self.proxyControlsBox)
-        self.btnProxySystem = QPushButton("系统代理", self.proxyControlsBox)
-        self.btnProxyTun = QPushButton("TUN 网卡", self.proxyControlsBox)
-        self.btnProxyDirect = QPushButton("允许直连透传", self.proxyControlsBox)
-        for idx, (kind, btn) in enumerate((
-            ("local", self.btnProxyLocal),
-            ("system_proxy", self.btnProxySystem),
-            ("tun", self.btnProxyTun),
-            ("direct_passthrough", self.btnProxyDirect),
-        )):
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setFocusPolicy(Qt.NoFocus)
-            btn.setFixedHeight(22)
-            btn.setMinimumWidth(0)
-            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            btn.clicked.connect(
-                lambda _checked=False, k=kind, b=btn: self._on_switch_btn_clicked(k, b)
-            )
-            sw_grid.addWidget(btn, idx // 2, idx % 2)
-
-        sw_row.addWidget(self.lblSwitchKey)
-        sw_row.addLayout(sw_grid, 1)
-        ctrl_lay.addLayout(sw_row)
-
-        p_lay.addWidget(self.proxyControlsBox)
-
+        # ── 右栏第 2 行：代理流量数值双列（与左栏本机速率同高对齐） ──
         p_row = QHBoxLayout()
         p_row.setContentsMargins(0, 0, 0, 0)
         p_row.setSpacing(10)
@@ -1234,27 +1170,74 @@ class TrafficPopover(QWidget):
         p_row.addLayout(p_up_col, 1)
         p_lay.addLayout(p_row)
 
+        # ── 右栏第 3 行：代理 30 秒迷你波形（与左栏等高 50px） ──
         self.proxySparkline = TrafficSparkline(
             down_color=QColor(6, 182, 212),
             up_color=QColor(167, 139, 250),
-            height=34,
+            height=50,
             parent=self.proxyContainer,
         )
         p_lay.addWidget(self.proxySparkline)
 
-        self.lblDirectDetail = QLabel(self._direct_detail_raw_text, self.proxyContainer)
-        direct_font = QFont("Microsoft YaHei UI")
-        direct_font.setPixelSize(10)
-        self.lblDirectDetail.setFont(direct_font)
-        self.lblDirectDetail.setWordWrap(False)
-        self.lblDirectDetail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.lblDirectDetail.setFixedHeight(22)
-        self.lblDirectDetail.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        p_lay.addWidget(self.lblDirectDetail)
+        # ── 右栏第 4 行：分流模式 3 段式切换条（与左栏直连透传条等高 24px） ──
+        self._modeSegFrame = QFrame(self.proxyContainer)
+        self._modeSegFrame.setObjectName("proxyModeSegFrame")
+        self._modeSegFrame.setFrameShape(QFrame.NoFrame)
+        self._modeSegFrame.setFixedHeight(24)
+        seg_lay = QHBoxLayout(self._modeSegFrame)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(2)
+
+        self._mode_buttons: dict[str, QPushButton] = {}
+        for key, text, tip, stretch in self._MODE_ITEMS:
+            btn = QPushButton(text, self._modeSegFrame)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFixedHeight(20)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _checked=False, m=key: self._on_mode_btn_clicked(m))
+            seg_lay.addWidget(btn, stretch)
+            self._mode_buttons[key] = btn
+        self.btnModeCampus = self._mode_buttons["campus"]
+        self.btnModeAll = self._mode_buttons["all"]
+        self.btnModeDirect = self._mode_buttons["direct"]
+        p_lay.addWidget(self._modeSegFrame)
 
         self.proxyContainer.setVisible(False)
         main_row.addWidget(self.proxyContainer, 1)
         card_lay.addLayout(main_row)
+
+        # ── 全宽 1×4 代理开关通栏（仅双栏且可控时显示，与底部 1×4 快捷入口严格四列对齐） ──
+        self.proxyControlsBox = QWidget(self._card)
+        self.proxyControlsBox.setStyleSheet("background: transparent;")
+        sw_lay = QHBoxLayout(self.proxyControlsBox)
+        sw_lay.setContentsMargins(0, 0, 0, 0)
+        sw_lay.setSpacing(6)
+
+        self.btnProxyLocal = QPushButton("本地代理", self.proxyControlsBox)
+        self.btnProxySystem = QPushButton("系统代理", self.proxyControlsBox)
+        self.btnProxyTun = QPushButton("TUN 网卡", self.proxyControlsBox)
+        self.btnProxyDirect = QPushButton("允许直连透传", self.proxyControlsBox)
+        for kind, btn in (
+            ("local", self.btnProxyLocal),
+            ("system_proxy", self.btnProxySystem),
+            ("tun", self.btnProxyTun),
+            ("direct_passthrough", self.btnProxyDirect),
+        ):
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFixedHeight(25)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.clicked.connect(
+                lambda _checked=False, k=kind, b=btn: self._on_switch_btn_clicked(k, b)
+            )
+            sw_lay.addWidget(btn, 1)
+
+        self.proxyControlsBox.setVisible(False)
+        card_lay.addWidget(self.proxyControlsBox)
 
         # ── 底部通栏插件快捷入口条（由插件通过 get_popover_shortcuts 动态注册） ──
         self.shortcutDivider = QFrame(self._card)
@@ -1326,9 +1309,15 @@ class TrafficPopover(QWidget):
 
     def set_proxy_controllable(self, controllable: bool):
         flag = bool(controllable)
-        changed = (self._proxy_controllable != flag) or (self.proxyControlsBox.isVisible() != flag)
+        show_switches = bool(self._dual_mode and flag)
+        changed = (
+            (self._proxy_controllable != flag)
+            or (self.proxyControlsBox.isVisible() != show_switches)
+            or (self._modeSegFrame.isVisible() != flag)
+        )
         self._proxy_controllable = flag
-        self.proxyControlsBox.setVisible(flag)
+        self.proxyControlsBox.setVisible(show_switches)
+        self._modeSegFrame.setVisible(flag)
         self.btnProxyPower.setVisible(flag)
         self._sync_proxy_controls()
         if changed:
@@ -1359,31 +1348,37 @@ class TrafficPopover(QWidget):
             self.lblProxyMode.setToolTip("")
         self._sync_proxy_controls()
 
+    def _left_col_width(self) -> int:
+        if self._dual_mode:
+            return self._LEFT_COL_DUAL_WIDTH
+        return max(120, self._CARD_WIDTH_SINGLE - 12 - 30)
+
     def _right_col_width(self) -> int:
         if self._dual_mode:
-            # 584 - outer(12) - card_margins(28) - left(244) - divider(1) - 2*spacing(24) = 275
+            # 600 - outer(12) - card_margins(30) - left(266) - divider(1) - 2*spacing(24) = 267
             return max(
                 180,
-                self._CARD_WIDTH_DUAL - 12 - 28 - self._LEFT_COL_DUAL_WIDTH - 1 - 24,
+                self._CARD_WIDTH_DUAL - 12 - 30 - self._LEFT_COL_DUAL_WIDTH - 1 - 24,
             )
-        return max(120, self._CARD_WIDTH_SINGLE - 12 - 28)
+        return max(120, self._CARD_WIDTH_SINGLE - 12 - 30)
 
     def _set_dual_mode(self, dual: bool) -> bool:
         flag = bool(dual)
-        changed = (self._dual_mode != flag) or (self.columnDivider.isVisible() != flag)
+        show_switches = bool(flag and self._proxy_controllable)
+        changed = (
+            (self._dual_mode != flag)
+            or (self.columnDivider.isVisible() != flag)
+            or (self.proxyControlsBox.isVisible() != show_switches)
+        )
         self._dual_mode = flag
         self.columnDivider.setVisible(flag)
+        self.proxyControlsBox.setVisible(show_switches)
         if flag:
             self.sysContainer.setFixedWidth(self._LEFT_COL_DUAL_WIDTH)
-            self.sysSparkline.setMinimumHeight(42)
-            self.sysSparkline.setMaximumHeight(16777215)
-            self.sysSparkline.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self.setFixedWidth(self._CARD_WIDTH_DUAL)
         else:
             self.sysContainer.setMinimumWidth(0)
             self.sysContainer.setMaximumWidth(16777215)
-            self.sysSparkline.setFixedHeight(42)
-            self.sysSparkline.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             self.setFixedWidth(self._CARD_WIDTH_SINGLE)
         if changed and self._shortcut_buttons:
             self._layout_shortcuts()
@@ -1431,7 +1426,7 @@ class TrafficPopover(QWidget):
             btn.setObjectName(f"popoverShortcut_{meta['id']}")
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFocusPolicy(Qt.NoFocus)
-            btn.setFixedHeight(24)
+            btn.setFixedHeight(26)
             btn.setMinimumWidth(0)
             btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             btn.setToolTip(meta["tooltip"])
@@ -1469,7 +1464,7 @@ class TrafficPopover(QWidget):
         self._direct_detail_raw_text = raw
         self._direct_detail_tooltip = str(tooltip or raw)
         self.lblDirectDetail.setToolTip(self._direct_detail_tooltip)
-        avail = max(80, self._right_col_width() - 16)
+        avail = max(80, self._left_col_width() - 16)
         fm = self.lblDirectDetail.fontMetrics()
         shown = fm.elidedText(raw, Qt.ElideRight, avail) if fm.horizontalAdvance(raw) > avail else raw
         self.lblDirectDetail.setText(shown)
@@ -1641,10 +1636,10 @@ class TrafficPopover(QWidget):
                 seg_bd = "rgba(245, 198, 66, 50)"
                 seg_act_bg = "rgba(250, 204, 21, 78)"
                 seg_act_fg = "#fef08a"
-                sw_on_bg = "rgba(16, 185, 129, 44)"
+                sw_on_bg = "rgba(16, 185, 129, 40)"
                 sw_on_fg = "#6ee7b7"
-                sw_on_bd = "rgba(52, 211, 153, 120)"
-                sw_off_bd = "rgba(245, 198, 66, 36)"
+                sw_on_bd = "rgba(52, 211, 153, 72)"
+                sw_off_bd = "rgba(245, 198, 66, 26)"
                 pill_act_bg = "rgba(16, 185, 129, 48)"
                 pill_act_fg = "#6ee7b7"
                 pill_mut_bg = "rgba(255, 244, 206, 20)"
@@ -1680,10 +1675,10 @@ class TrafficPopover(QWidget):
                 seg_bd = "rgba(186, 134, 22, 62)"
                 seg_act_bg = "rgba(245, 158, 11, 86)"
                 seg_act_fg = "#713f12"
-                sw_on_bg = "rgba(5, 150, 105, 36)"
+                sw_on_bg = "rgba(5, 150, 105, 30)"
                 sw_on_fg = "#047857"
-                sw_on_bd = "rgba(5, 150, 105, 115)"
-                sw_off_bd = "rgba(186, 134, 22, 48)"
+                sw_on_bd = "rgba(5, 150, 105, 66)"
+                sw_off_bd = "rgba(186, 134, 22, 32)"
                 pill_act_bg = "rgba(5, 150, 105, 34)"
                 pill_act_fg = "#047857"
                 pill_mut_bg = "rgba(124, 90, 36, 22)"
@@ -1720,10 +1715,10 @@ class TrafficPopover(QWidget):
                 seg_bd = "rgba(56, 189, 248, 44)"
                 seg_act_bg = "rgba(56, 189, 248, 66)"
                 seg_act_fg = "#bae6fd"
-                sw_on_bg = "rgba(16, 185, 129, 44)"
+                sw_on_bg = "rgba(16, 185, 129, 40)"
                 sw_on_fg = "#6ee7b7"
-                sw_on_bd = "rgba(52, 211, 153, 120)"
-                sw_off_bd = "rgba(125, 211, 252, 30)"
+                sw_on_bd = "rgba(52, 211, 153, 72)"
+                sw_off_bd = "rgba(125, 211, 252, 22)"
                 pill_act_bg = "rgba(16, 185, 129, 46)"
                 pill_act_fg = "#6ee7b7"
                 pill_mut_bg = "rgba(148, 163, 184, 28)"
@@ -1759,10 +1754,10 @@ class TrafficPopover(QWidget):
                 seg_bd = "rgba(99, 102, 241, 42)"
                 seg_act_bg = "rgba(14, 165, 233, 46)"
                 seg_act_fg = "#0369a1"
-                sw_on_bg = "rgba(5, 150, 105, 32)"
+                sw_on_bg = "rgba(5, 150, 105, 28)"
                 sw_on_fg = "#047857"
-                sw_on_bd = "rgba(5, 150, 105, 110)"
-                sw_off_bd = "rgba(99, 102, 241, 30)"
+                sw_on_bd = "rgba(5, 150, 105, 62)"
+                sw_off_bd = "rgba(99, 102, 241, 22)"
                 pill_act_bg = "rgba(5, 150, 105, 30)"
                 pill_act_fg = "#047857"
                 pill_mut_bg = "rgba(100, 116, 139, 22)"
@@ -1795,10 +1790,10 @@ class TrafficPopover(QWidget):
             seg_bd = "rgba(255, 255, 255, 26)"
             seg_act_bg = "rgba(56, 189, 248, 62)"
             seg_act_fg = "#bae6fd"
-            sw_on_bg = "rgba(16, 185, 129, 44)"
+            sw_on_bg = "rgba(16, 185, 129, 38)"
             sw_on_fg = "#6ee7b7"
-            sw_on_bd = "rgba(52, 211, 153, 120)"
-            sw_off_bd = "rgba(255, 255, 255, 24)"
+            sw_on_bd = "rgba(52, 211, 153, 68)"
+            sw_off_bd = "rgba(255, 255, 255, 18)"
             pill_act_bg = "rgba(16, 185, 129, 46)"
             pill_act_fg = "#6ee7b7"
             pill_mut_bg = "rgba(148, 163, 184, 28)"
@@ -1831,10 +1826,10 @@ class TrafficPopover(QWidget):
             seg_bd = "rgba(15, 23, 42, 22)"
             seg_act_bg = "rgba(14, 165, 233, 44)"
             seg_act_fg = "#0369a1"
-            sw_on_bg = "rgba(5, 150, 105, 30)"
+            sw_on_bg = "rgba(5, 150, 105, 26)"
             sw_on_fg = "#047857"
-            sw_on_bd = "rgba(5, 150, 105, 108)"
-            sw_off_bd = "rgba(15, 23, 42, 20)"
+            sw_on_bd = "rgba(5, 150, 105, 60)"
+            sw_off_bd = "rgba(15, 23, 42, 16)"
             pill_act_bg = "rgba(5, 150, 105, 28)"
             pill_act_fg = "#047857"
             pill_mut_bg = "rgba(100, 116, 139, 22)"
@@ -1849,7 +1844,7 @@ class TrafficPopover(QWidget):
 
         self._card.setStyleSheet("#trafficPopoverCard { background: transparent; border: none; }")
         self.lblTitle.setStyleSheet(f"color: {text_pri}; font-size: 13px; font-weight: 700; background: transparent;")
-        self.lblProxyTitle.setStyleSheet(f"color: {text_pri}; font-size: 12px; font-weight: 700; background: transparent;")
+        self.lblProxyTitle.setStyleSheet(f"color: {text_pri}; font-size: 13px; font-weight: 700; background: transparent;")
         pill_ss = (
             f"QLabel {{ color: {pill_fg}; background: {pill_bg}; border-radius: 8px; "
             f"padding: 1px 7px; font-size: 10px; font-weight: 600; }}"
@@ -1894,10 +1889,6 @@ class TrafficPopover(QWidget):
             f"QPushButton:disabled {{ color: {pill_mut_fg}; background: {pill_mut_bg}; }}"
         )
 
-        key_ss = f"color: {text_sec}; font-size: 10px; font-weight: 600; background: transparent;"
-        self.lblModeKey.setStyleSheet(key_ss)
-        self.lblSwitchKey.setStyleSheet(key_ss)
-
         self._modeSegFrame.setStyleSheet(
             f"#proxyModeSegFrame {{ background: {seg_bg}; border: 1px solid {seg_bd}; border-radius: 7px; }}"
         )
@@ -1921,10 +1912,10 @@ class TrafficPopover(QWidget):
         for btn in (self.btnProxyLocal, self.btnProxySystem, self.btnProxyTun, self.btnProxyDirect):
             btn.setStyleSheet(sw_btn_ss)
 
-        warn_bg = "rgba(245, 158, 11, 44)" if self._dark else "rgba(245, 158, 11, 32)"
+        warn_bg = "rgba(245, 158, 11, 36)" if self._dark else "rgba(245, 158, 11, 26)"
         warn_fg = "#fde047" if self._dark else "#b45309"
-        warn_bd = "rgba(251, 191, 36, 115)" if self._dark else "rgba(217, 119, 6, 95)"
-        warn_hov = "rgba(245, 158, 11, 68)" if self._dark else "rgba(245, 158, 11, 52)"
+        warn_bd = "rgba(251, 191, 36, 72)" if self._dark else "rgba(217, 119, 6, 60)"
+        warn_hov = "rgba(245, 158, 11, 58)" if self._dark else "rgba(245, 158, 11, 44)"
         self._shortcut_styles = {
             "default": (
                 f"QPushButton {{ color: {text_pri}; background: {btn_bg}; border: 1px solid {sw_off_bd}; "
@@ -1956,11 +1947,10 @@ class TrafficPopover(QWidget):
         self.lblProxyUpTitle.setStyleSheet(f"color: {p_up_fg}; font-size: 10px; font-weight: 600; background: transparent;")
 
         val_ss = f"color: {text_pri}; font-size: 15px; font-weight: 700; background: transparent;"
-        pval_ss = f"color: {text_pri}; font-size: 14px; font-weight: 700; background: transparent;"
         self.lblSysDownVal.setStyleSheet(val_ss)
         self.lblSysUpVal.setStyleSheet(val_ss)
-        self.lblProxyDownVal.setStyleSheet(pval_ss)
-        self.lblProxyUpVal.setStyleSheet(pval_ss)
+        self.lblProxyDownVal.setStyleSheet(val_ss)
+        self.lblProxyUpVal.setStyleSheet(val_ss)
 
         self.lblSysDownTot.setStyleSheet(sub_ss)
         self.lblSysUpTot.setStyleSheet(sub_ss)
@@ -1969,7 +1959,7 @@ class TrafficPopover(QWidget):
         self.lblFooter.setStyleSheet(sub_ss)
         self.lblDirectDetail.setStyleSheet(
             f"color: {text_sec}; background: {direct_bg}; border-radius: 6px; "
-            f"padding: 2px 7px; font-size: 10px;"
+            f"padding: 2px 8px; font-size: 10px;"
         )
 
         self.columnDivider.setStyleSheet(f"background: {div_bg}; border: none;")
@@ -2018,8 +2008,12 @@ class TrafficPopover(QWidget):
 
         proxy = snap.proxy
         has_proxy = proxy is not None and proxy.enabled
-        vis_changed = self.proxyContainer.isVisible() != has_proxy
+        vis_changed = (
+            (self.proxyContainer.isVisible() != has_proxy)
+            or (self.lblDirectDetail.isVisible() != has_proxy)
+        )
         self.proxyContainer.setVisible(has_proxy)
+        self.lblDirectDetail.setVisible(has_proxy)
         layout_changed = self._set_dual_mode(has_proxy)
         if has_proxy and proxy is not None:
             self._proxy_daemon_running = bool(proxy.running)
@@ -2062,6 +2056,12 @@ class TrafficPopover(QWidget):
 
         if vis_changed or layout_changed:
             self.adjustSize()
+            if self.layout() is not None:
+                self.layout().activate()
+            if self._card.layout() is not None:
+                self._card.layout().activate()
+            if self.proxyControlsBox.layout() is not None:
+                self.proxyControlsBox.layout().activate()
 
     def paintEvent(self, event):
         painter = QPainter(self)
