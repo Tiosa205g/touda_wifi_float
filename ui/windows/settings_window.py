@@ -85,6 +85,7 @@ from ui.theme import (
     normalize_hex_color,
     parse_css_color,
     resolve_effective_accent,
+    tint_icon_pixmap,
 )
 from ui.windows.guide_interface import GuideInterface, is_first_run_guide_needed
 
@@ -2185,6 +2186,8 @@ class _SettingsTitleBar(TitleBarBase):
         self.accentBar.setFixedSize(3, 16)
         self.hBoxLayout.addWidget(self.accentBar, 0, Qt.AlignVCenter)
 
+        self._raw_icon = QIcon()
+
         self.iconLabel = QLabel(self)
         self.iconLabel.setFixedSize(18, 18)
         self.iconLabel.setStyleSheet("background: transparent;")
@@ -2224,7 +2227,18 @@ class _SettingsTitleBar(TitleBarBase):
         self.titleLabel.adjustSize()
 
     def setIcon(self, icon):
-        self.iconLabel.setPixmap(QIcon(icon).pixmap(18, 18))
+        self._raw_icon = QIcon(icon)
+        self._refresh_title_icon()
+
+    def _refresh_title_icon(self):
+        if self._raw_icon.isNull():
+            return
+        p = theme_palette()
+        pm = tint_icon_pixmap(self._raw_icon, str(p["text"]), size=18, scale=2)
+        if not pm.isNull():
+            self.iconLabel.setPixmap(pm)
+        else:
+            self.iconLabel.setPixmap(self._raw_icon.pixmap(18, 18))
 
     def setSectionTitle(self, label: str):
         text = f"·  {label}" if label else ""
@@ -2247,6 +2261,7 @@ class _SettingsTitleBar(TitleBarBase):
         self.sectionLabel.setStyleSheet(
             f"color: {p['subtext']}; background: transparent; padding-left: 2px;"
         )
+        self._refresh_title_icon()
 
         for btn in (self.minBtn, self.maxBtn):
             btn.setNormalColor(fg)

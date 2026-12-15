@@ -3,12 +3,13 @@ import os
 import sys
 import weakref
 from PySide6.QtCore import QMargins, QPoint, QRect, Qt
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QCursor, QGuiApplication, QIcon
 from PySide6.QtWidgets import QSystemTrayIcon
 from qfluentwidgets import Action, FluentIcon as FIF, SystemTrayMenu
 from src import config
 from src.logging_config import logger
 from ui.components import ProfileCard
+from ui.theme import is_windows_taskbar_dark, make_tinted_icon
 
 # 延迟导入 SettingsWindow：未打开设置窗口时不预加载整个设置/引导模块（保留同名属性兼容单测 patch）
 SettingsWindow = None
@@ -139,7 +140,9 @@ class Tray(QSystemTrayIcon):
     def __init__(self, parent=None, version: str = "v1.0.0"):
         super().__init__(parent=parent)
         self._version = version
-        self.setIcon(parent.windowIcon())
+        self._icon_path = "res/ico/favicon.ico"
+        self._theme_icon_cbs: list[tuple[object, object]] = []
+        self.refresh_tray_icon()
         self.setToolTip('Touda WiFi')
 
         # 必须先创建 menu，因为 ProfileCard 需要以 menu 为 parent
@@ -167,6 +170,65 @@ class Tray(QSystemTrayIcon):
         self._cleaned_up = False
         self._last_traffic = None
         self._traffic_enabled = True
+        self._connect_icon_theme_watchers()
+
+    def _connect_icon_theme_watchers(self):
+        """弱引用监听系统色彩方案与全局主题变更，实时刷新任务栏托盘图标深浅反色。"""
+        weak_self = weakref.ref(self)
+
+        def _on_changed(*_):
+            obj = weak_self()
+            if obj is None:
+                return
+            try:
+                obj.refresh_tray_icon()
+            except RuntimeError:
+                pass
+
+        try:
+            hints = QGuiApplication.styleHints()
+            sig = getattr(hints, "colorSchemeChanged", None)
+            if sig is not None:
+                sig.connect(_on_changed)
+                self._theme_icon_cbs.append((sig, _on_changed))
+        except Exception:
+            pass
+        try:
+            from qfluentwidgets.common.config import qconfig
+
+            qconfig.themeChanged.connect(_on_changed)
+            self._theme_icon_cbs.append((qconfig.themeChanged, _on_changed))
+        except Exception:
+            pass
+
+    def _disconnect_icon_theme_watchers(self):
+        for sig, cb in list(getattr(self, "_theme_icon_cbs", ())):
+            try:
+                sig.disconnect(cb)
+            except Exception:
+                pass
+        if hasattr(self, "_theme_icon_cbs"):
+            self._theme_icon_cbs.clear()
+
+    def refresh_tray_icon(self):
+        """按 Windows 任务栏深浅色自适应重着色系统托盘图标。"""
+        dark_tb = is_windows_taskbar_dark()
+        tint_color = "#ffffff" if dark_tb else "#1a1f2c"
+        src = None
+        if os.path.exists(self._icon_path):
+            src = self._icon_path
+        else:
+            parent = self.parent()
+            if parent is not None and not parent.windowIcon().isNull():
+                src = parent.windowIcon()
+        if src is not None:
+            tinted = make_tinted_icon(src, tint_color)
+            if not tinted.isNull():
+                self.setIcon(tinted)
+                return
+        parent = self.parent()
+        if parent is not None and not parent.windowIcon().isNull():
+            self.setIcon(parent.windowIcon())
 
     def _sync_profile_card_size(self):
         """当 ProfileCard 高度变化时同步 SystemTrayMenu 列表项与视图尺寸，避免裁切或出现滚动。"""
@@ -212,6 +274,7 @@ class Tray(QSystemTrayIcon):
 
     def onMenuShow(self):
         self.menu.setFocus()
+        self.refresh_tray_icon()
         self.profile.refresh_theme()
         parent = self.parent()
         if parent is not None:
@@ -220,7 +283,11 @@ class Tray(QSystemTrayIcon):
                 self._traffic_enabled = mode_fn() != "off"
             hidden = parent.isHidden()
             self.actToggleBall.setText("显示悬浮球" if hidden else "隐藏悬浮球")
-            self.actToggleBall.setIcon(FIF.VIEW.icon() if hidden else FIF.HIDE.icon())
+            self.actToggleBall.setIcon(FIF.VIEW if hidden else FIF.HIDE)
+        try:
+            self.menu.view.viewport().update()
+        except Exception:
+            pass
         self.profile.onUpdateTraffic(self._last_traffic, enabled=self._traffic_enabled)
         self._sync_profile_card_size()
 
@@ -292,6 +359,7 @@ class Tray(QSystemTrayIcon):
         if self._cleaned_up:
             return
         self._cleaned_up = True
+        self._disconnect_icon_theme_watchers()
 
         parent = self.parent()
         if parent is not None:

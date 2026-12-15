@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtGui import QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -34,11 +34,12 @@ from .settings_module import AssistantSettingsPage
 
 
 class _NavButton(QPushButton):
-    """左侧边栏单模块导航按钮（支持动态未读/状态角标文本）。"""
+    """左侧边栏单模块导航按钮（支持动态未读/状态角标文本与明暗主题图标着色）。"""
 
     def __init__(self, key: str, icon, label: str, parent=None):
         super().__init__(parent)
         self.nav_key = key
+        self._fluent_icon = icon
         self._base_label = label
         self._badge = ""
         self.setCheckable(True)
@@ -46,11 +47,22 @@ class _NavButton(QPushButton):
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedHeight(38)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        try:
-            self.setIcon(icon.icon())
-        except Exception:
-            pass
+        self.refresh_icon()
         self._refresh_text()
+
+    def refresh_icon(self, color: str | QColor | None = None):
+        if self._fluent_icon is None or not hasattr(self._fluent_icon, "icon"):
+            return
+        try:
+            if color is not None:
+                self.setIcon(self._fluent_icon.icon(color=QColor(color)))
+            else:
+                self.setIcon(self._fluent_icon.icon())
+        except Exception:
+            try:
+                self.setIcon(self._fluent_icon.icon())
+            except Exception:
+                pass
 
     def set_badge(self, badge: str):
         text = str(badge or "").strip()
@@ -179,6 +191,22 @@ class StuAssistantWindow(FramelessDialog):
             f"QPushButton:hover {{ background: {btn_hov}; color: {text_c}; }}"
         )
         self._btn_account.setStyleSheet(acc_ss)
+        self._refresh_nav_icons()
+
+    def _refresh_nav_icons(self):
+        p = get_palette()
+        text_c = str(p["text"])
+        sec_c = str(p["subtext"])
+        chk_fg = str(p["accent"])
+        for btn in self._nav_buttons.values():
+            btn.refresh_icon(chk_fg if btn.isChecked() else text_c)
+        try:
+            self._btn_account.setIcon(FIF.PEOPLE.icon(color=QColor(sec_c)))
+        except Exception:
+            try:
+                self._btn_account.setIcon(FIF.PEOPLE.icon())
+            except Exception:
+                pass
 
     def _on_theme_changed(self):
         if getattr(self, "_nav_frame", None) is None:
@@ -221,6 +249,7 @@ class StuAssistantWindow(FramelessDialog):
         self._current_key = key
         for k, btn in self._nav_buttons.items():
             btn.setChecked(k == key)
+        self._refresh_nav_icons()
 
         page = self._ensure_page(key)
         self.stack.setCurrentWidget(page)

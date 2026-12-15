@@ -308,35 +308,98 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
     assert "待缴 ¥18.50" in menu_items[5]["function"]
 
     shortcuts = plg.get_popover_shortcuts()
-    assert [s["id"] for s in shortcuts] == ["oa", "mail", "service", "power"]
-    assert shortcuts[0]["badge"] == "2新"
-    assert shortcuts[1]["badge"] == "3未读"
-    assert shortcuts[3]["badge"] == "待缴 ¥18.50"
+    assert len(shortcuts) == 1
+    assert shortcuts[0]["id"] == "stu_assistant"
+    assert shortcuts[0]["label"] == "汕大助手"
+    assert shortcuts[0]["badge"] == "5·待缴"
+    assert shortcuts[0]["tone"] == "warning"
+    assert "OA 通知：2 条新通知" in shortcuts[0]["tooltip"]
+    assert "校园邮箱：3 封未读" in shortcuts[0]["tooltip"]
+    assert "待缴 ¥18.50" in shortcuts[0]["tooltip"]
 
-    # 3. 统一侧边栏窗口：非模态单实例 + 切换模块 + 角标同步
+    # 仅有未读无待缴时切换为 accent 与纯数字角标；全部清空后无角标
+    plg._power_cache = None
+    sc_unread = plg.get_popover_shortcuts()
+    assert sc_unread[0]["badge"] == "5"
+    assert sc_unread[0]["tone"] == "accent"
+
+    plg._oa_new_count = 0
+    plg._mail_unread = 0
+    sc_clean = plg.get_popover_shortcuts()
+    assert sc_clean[0]["badge"] == ""
+    assert sc_clean[0]["tone"] == "default"
+
+    # 恢复测试数据验证侧边栏与明暗切换图标着色
+    plg._oa_new_count = 2
+    plg._mail_unread = 3
+    plg._power_cache = {
+        "summary": {
+            "check_count": 0,
+            "unpaid_count": 1,
+            "unpaid_total": 18.5,
+            "badge_text": "待缴 ¥18.50",
+            "badge_tone": "warning",
+            "tooltip": "有 1 笔待缴",
+        }
+    }
+
+    def _icon_avg_luma(qicon) -> float:
+        img = qicon.pixmap(16, 16).toImage()
+        tot = cnt = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 20:
+                    tot += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                    cnt += 1
+        return tot / cnt if cnt else -1.0
+
+    # 3. 统一侧边栏窗口：非模态单实例 + 切换模块 + 角标同步 + 明暗切换图标刷新
+    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+
+    prev_theme = qconfig.themeMode.value
     with patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None):
-        plg.show_panel("oa")
-        win = plg._panel_win
-        assert isinstance(win, StuAssistantWindow)
-        assert win.isModal() is False
-        assert win.current_module() == "oa"
-        assert "2新" in win._nav_buttons["oa"].text()
-        assert "3" in win._nav_buttons["mail"].text()
-        assert "1待缴" in win._nav_buttons["power"].text()
+        try:
+            setTheme(Theme.LIGHT)
+            qapp.processEvents()
+            plg.show_panel("oa")
+            win = plg._panel_win
+            assert isinstance(win, StuAssistantWindow)
+            assert win.isModal() is False
+            assert win.current_module() == "oa"
+            assert "2新" in win._nav_buttons["oa"].text()
+            assert "3" in win._nav_buttons["mail"].text()
+            assert "1待缴" in win._nav_buttons["power"].text()
 
-        plg.show_panel("power")
-        assert plg._panel_win is win
-        assert win.current_module() == "power"
+            light_mail_luma = _icon_avg_luma(win._nav_buttons["mail"].icon())
+            light_acc_luma = _icon_avg_luma(win._btn_account.icon())
+            assert light_mail_luma < 120.0
+            assert light_acc_luma < 140.0
 
-        plg.show_panel("settings")
-        assert win.current_module() == "settings"
+            setTheme(Theme.DARK)
+            qapp.processEvents()
+            dark_mail_luma = _icon_avg_luma(win._nav_buttons["mail"].icon())
+            dark_acc_luma = _icon_avg_luma(win._btn_account.icon())
+            assert dark_mail_luma > 180.0
+            assert dark_acc_luma > 150.0
 
-        win.close()
-        qapp.processEvents()
-        assert plg._panel_win is None
+            plg.show_panel("power")
+            assert plg._panel_win is win
+            assert win.current_module() == "power"
+
+            plg.show_panel("settings")
+            assert win.current_module() == "settings"
+
+            win.close()
+            qapp.processEvents()
+            assert plg._panel_win is None
+        finally:
+            setTheme(prev_theme)
+            qapp.processEvents()
 
 
 def test_gen_nuitka_plugin_deps_excludes_local_subpackage():

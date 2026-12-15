@@ -2253,23 +2253,54 @@ def test_traffic_popover_dual_column_layout_and_shortcuts(qapp):
             assert b.fontMetrics().horizontalAdvance(b.text()) <= b.width() - 8
         assert pop.height() < 360
 
-        # 3. 注入 4 个快捷入口：双栏排成 1×4，单栏自动折成 2×2
+        # 3. 注入右下角面板入口：位于 lblFooter 右侧同行（双栏/单栏均在右下角），不再有旧 4 按钮网格
+        from qfluentwidgets import FluentIcon as FIF
+
         clicked = []
         shortcuts = [
-            {"id": "oa", "label": "OA", "badge": "2新", "tone": "warning", "tooltip": "OA", "callback": lambda: clicked.append("oa")},
-            {"id": "mail", "label": "邮箱", "badge": "3未读", "tone": "accent", "tooltip": "邮箱", "callback": lambda: clicked.append("mail")},
-            {"id": "service", "label": "服务号", "badge": "", "tone": "default", "tooltip": "服务号", "callback": lambda: clicked.append("service")},
-            {"id": "power", "label": "水电", "badge": "已结清", "tone": "success", "tooltip": "水电", "callback": lambda: clicked.append("power")},
+            {
+                "id": "stu_assistant",
+                "label": "汕大助手",
+                "icon": FIF.APPLICATION,
+                "badge": "5·待缴",
+                "tone": "warning",
+                "tooltip": "打开汕大助手工作台",
+                "callback": lambda: clicked.append("stu_assistant"),
+            },
         ]
         pop.set_shortcuts(shortcuts)
         pop.adjustSize()
+        qapp.processEvents()
         assert pop.shortcutContainer.isHidden() is False
-        assert len(pop._shortcut_buttons) == 4
-        # 双栏下第 4 个按钮位于第 0 行第 3 列
-        pos_dual = pop._shortcut_grid.getItemPosition(pop._shortcut_grid.indexOf(pop._shortcut_buttons[3][0]))
-        assert pos_dual[:2] == (0, 3)
+        assert not hasattr(pop, "shortcutDivider")
+        assert len(pop._shortcut_buttons) == 1
+        panel_btn = pop._shortcut_buttons[0][0]
+        assert panel_btn.text() == "汕大助手 · 5·待缴"
+        assert not panel_btn.icon().isNull()
+        assert pop.shortcutContainer.x() > pop.lblFooter.x()
+        assert abs(pop.shortcutContainer.y() - pop.lblFooter.y()) <= 16
 
-        # 三皮肤 × 深浅色离屏渲染验证
+        # 三皮肤 × 深浅色离屏渲染验证 + 按钮图标明暗同步
+        def _btn_icon_luma(btn) -> float:
+            img = btn.icon().pixmap(16, 16).toImage()
+            tot = cnt = 0
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    c = img.pixelColor(x, y)
+                    if c.alpha() > 20:
+                        tot += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                        cnt += 1
+            return tot / cnt if cnt else -1.0
+
+        setTheme(Theme.LIGHT)
+        qapp.processEvents()
+        pop.set_skin_id("crystal")
+        light_btn_luma = _btn_icon_luma(panel_btn)
+        setTheme(Theme.DARK)
+        qapp.processEvents()
+        dark_btn_luma = _btn_icon_luma(panel_btn)
+        assert dark_btn_luma > light_btn_luma + 60.0
+
         for theme in (Theme.DARK, Theme.LIGHT):
             setTheme(theme)
             qapp.processEvents()
@@ -2281,39 +2312,40 @@ def test_traffic_popover_dual_column_layout_and_shortcuts(qapp):
                 pop.render(img)
                 assert not img.isNull()
 
-        # 切回单栏：第 4 个按钮自动折到第 1 行第 1 列（2×2）
+        # 切回单栏：按钮仍紧贴卡片右下角且位于 lblFooter 右侧
         pop.update_snapshot(snap_single)
         pop.adjustSize()
+        qapp.processEvents()
         assert pop.is_dual_mode() is False
-        pos_single = pop._shortcut_grid.getItemPosition(pop._shortcut_grid.indexOf(pop._shortcut_buttons[3][0]))
-        assert pos_single[:2] == (1, 1)
+        assert pop.shortcutContainer.x() > pop.lblFooter.x()
 
         # 4. FloatBall 点击快捷入口：收起浮卡并异步派发回调
         fb = FloatBall.__new__(FloatBall)
         fb._traffic_popover = pop
         fb._hide_traffic_popover = MagicMock()
         pop.shortcutTriggered.connect(fb._on_popover_shortcut_triggered)
-        pop._shortcut_buttons[0][0].click()
+        panel_btn.click()
         qapp.processEvents()
         fb._hide_traffic_popover.assert_called_once()
-        assert clicked == ["oa"]
+        assert clicked == ["stu_assistant"]
 
-        # 5. 清空快捷入口自动隐藏快捷区
+        # 5. 清空快捷入口自动隐藏右下角按钮容器
         pop.set_shortcuts([])
         assert pop.shortcutContainer.isHidden() is True
 
-        # 6. Manager.get_popover_shortcuts 异常隔离
+        # 6. Manager.get_popover_shortcuts 异常隔离与 icon 字段透传
         mgr = Manager.__new__(Manager)
         bad_plg = MagicMock()
         bad_plg.get_popover_shortcuts.side_effect = RuntimeError("boom")
         good_plg = MagicMock()
-        good_plg.get_popover_shortcuts.return_value = shortcuts[:2]
+        good_plg.get_popover_shortcuts.return_value = shortcuts
         mgr.plugins = [
             {"id": "bad", "name": "Bad", "object": bad_plg},
             {"id": "good", "name": "Good", "object": good_plg},
         ]
         res = mgr.get_popover_shortcuts()
-        assert [x["id"] for x in res] == ["oa", "mail"]
+        assert [x["id"] for x in res] == ["stu_assistant"]
+        assert res[0]["icon"] is FIF.APPLICATION
     finally:
         pop.close()
         setTheme(prev_mode)
@@ -2856,6 +2888,168 @@ def test_settings_window_titlebar_sidebar_page_and_banner_rendered_colors(qapp):
                 custom_accent=prev_custom_accent,
             )
             qapp.processEvents()
+
+
+def test_theme_switch_icons_consistency_across_menus_tray_and_titlebar(qapp):
+    """明暗切换与状态切换时，右键菜单、托盘菜单/任务栏图标及设置窗标题栏图标须保持正确反色。"""
+    import tempfile
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QWidget
+    from qfluentwidgets import FluentIcon as FIF, Theme
+    from qfluentwidgets.common.config import qconfig
+    from src.config import CfgParse
+    from src.tray import Tray
+    from src.win_float_ball import FloatBall
+    from ui.theme import (
+        apply_app_theme,
+        get_current_accent_mode,
+        get_current_color_scheme_id,
+        get_current_custom_accent,
+    )
+    from ui.windows.settings_window import SettingsWindow
+
+    def _pixmap_avg_luma(pm) -> float:
+        img = pm.toImage()
+        tot = cnt = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 20:
+                    tot += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                    cnt += 1
+        return tot / cnt if cnt else -1.0
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+
+    try:
+        # 1. FloatBall 右键菜单（静态项 + WebVPN 子菜单 + 动态子菜单）：浅 -> 深 -> 浅图标亮度同步翻转
+        apply_app_theme(theme_mode="light", color_scheme="ocean", accent_mode="scheme")
+        qapp.processEvents()
+
+        with tempfile.TemporaryDirectory() as td:
+            main_cfg_path = os.path.join(td, "main.toml")
+            links_cfg_path = os.path.join(td, "links.toml")
+            acc_cfg_path = os.path.join(td, "account_0.toml")
+            for p_file in (main_cfg_path, links_cfg_path, acc_cfg_path):
+                Path(p_file).touch()
+            CfgParse(main_cfg_path).write("main", "current_account", 0)
+            CfgParse(links_cfg_path).write("汕大", "官网", "https://www.stu.edu.cn/")
+            acc_cfg = CfgParse(acc_cfg_path)
+            acc_cfg.write("setting", "name", "24sanzhang")
+            acc_cfg.write("setting", "password", "MTIzNDU2")
+
+            fb = FloatBall.__new__(FloatBall)
+            fb.main_cfg = CfgParse(main_cfg_path)
+            fb.pm = MagicMock()
+            fb.pm.plugins = []
+            fb._cached_menu = None
+            fb._link_menu = None
+            fb._webvpn_menu = None
+            fb._account_menu = None
+            fb._plugin_menu = None
+            fb._appearance_menu = None
+            fb._dynamic_spec = None
+            fb._edge_snap_enabled = True
+            fb._edge_auto_hide = False
+            fb.get_skin_id = lambda: "crystal"
+            fb.get_traffic_display_mode = lambda: "always"
+            fb._is_menu_open = lambda: False
+
+            with patch("src.win_float_ball._cfg_dir", return_value=td), \
+                 patch("src.win_float_ball.os.getcwd", return_value=os.path.dirname(td)):
+                fb.create_links_menu = lambda m: None
+                menu = fb._build_menu()
+                try:
+                    static_actions = [a for a in menu._actions if getattr(a, "fluentIcon", None) is not None]
+                    vpn_actions = [a for a in fb._webvpn_menu._actions if getattr(a, "fluentIcon", None) is not None]
+                    assert len(static_actions) >= 3
+                    assert len(vpn_actions) == 4
+
+                    for idx in range(menu.view.count()):
+                        it = menu.view.item(idx)
+                        act = it.data(Qt.UserRole)
+                        if getattr(act, "fluentIcon", None) is not None:
+                            assert _pixmap_avg_luma(it.icon().pixmap(16, 16)) < 80.0
+
+                    apply_app_theme(theme_mode="dark")
+                    qapp.processEvents()
+                    for idx in range(menu.view.count()):
+                        it = menu.view.item(idx)
+                        act = it.data(Qt.UserRole)
+                        if getattr(act, "fluentIcon", None) is not None:
+                            assert _pixmap_avg_luma(it.icon().pixmap(16, 16)) > 180.0
+                    for idx in range(fb._webvpn_menu.view.count()):
+                        it = fb._webvpn_menu.view.item(idx)
+                        assert _pixmap_avg_luma(it.icon().pixmap(16, 16)) > 180.0
+
+                    apply_app_theme(theme_mode="light")
+                    qapp.processEvents()
+                    for idx in range(menu.view.count()):
+                        it = menu.view.item(idx)
+                        act = it.data(Qt.UserRole)
+                        if getattr(act, "fluentIcon", None) is not None:
+                            assert _pixmap_avg_luma(it.icon().pixmap(16, 16)) < 80.0
+                finally:
+                    menu.close()
+                    menu.deleteLater()
+
+        # 2. Tray：显示/隐藏悬浮球图标随状态切换 + 任务栏图标随系统任务栏深浅反色
+        host = QWidget()
+        host.setWindowIcon(QIcon("res/ico/favicon.ico"))
+        with patch("src.tray.is_windows_taskbar_dark", return_value=False):
+            tray = Tray(parent=host, version="v1.4.8.5")
+            try:
+                light_tb_luma = _pixmap_avg_luma(tray.icon().pixmap(16, 16))
+                assert light_tb_luma < 80.0
+
+                with patch("src.tray.is_windows_taskbar_dark", return_value=True):
+                    tray.refresh_tray_icon()
+                    dark_tb_luma = _pixmap_avg_luma(tray.icon().pixmap(16, 16))
+                    assert dark_tb_luma > 200.0
+
+                host.setHidden(True)
+                tray.onMenuShow()
+                assert tray.actToggleBall.fluentIcon == FIF.VIEW
+                assert tray.actToggleBall.text() == "显示悬浮球"
+
+                host.setHidden(False)
+                tray.onMenuShow()
+                assert tray.actToggleBall.fluentIcon == FIF.HIDE
+                assert tray.actToggleBall.text() == "隐藏悬浮球"
+            finally:
+                tray._disconnect_icon_theme_watchers()
+                tray.hide()
+                host.close()
+
+        # 3. SettingsWindow._SettingsTitleBar：左上角图标随明暗模式反色（深色下不再纯黑）
+        with tempfile.TemporaryDirectory() as td:
+            with patch("ui.windows.settings_window._get_config_dir", return_value=td):
+                apply_app_theme(theme_mode="light", color_scheme="ocean", accent_mode="scheme")
+                qapp.processEvents()
+                win = SettingsWindow(version="v1.4.8.5")
+                try:
+                    light_title_luma = _pixmap_avg_luma(win.titleBar.iconLabel.pixmap())
+                    assert light_title_luma < 100.0
+
+                    apply_app_theme(theme_mode="dark", color_scheme="ocean", accent_mode="scheme")
+                    qapp.processEvents()
+                    dark_title_luma = _pixmap_avg_luma(win.titleBar.iconLabel.pixmap())
+                    assert dark_title_luma > 200.0
+                finally:
+                    win.close()
+                    qapp.processEvents()
+    finally:
+        apply_app_theme(
+            theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+            color_scheme=prev_scheme,
+            accent_mode=prev_accent_mode,
+            custom_accent=prev_custom_accent,
+        )
+        qapp.processEvents()
 
 
 

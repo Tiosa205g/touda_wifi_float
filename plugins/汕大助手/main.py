@@ -16,6 +16,7 @@ import webbrowser
 
 import pluggy
 from PySide6.QtCore import QTimer
+from qfluentwidgets import FluentIcon as FIF
 
 PLUGIN_PATH = Path(__file__).resolve().parent
 if str(PLUGIN_PATH) not in sys.path:
@@ -204,55 +205,51 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     @hook
     def get_popover_shortcuts(self) -> list[dict]:
-        oa_badge = f"{self._oa_new_count}新" if self._oa_new_count > 0 else ""
-        oa_tone = "warning" if self._oa_new_count > 0 else "default"
-        oa_tip = f"打开 OA 通知公告（当前 {self._oa_new_count} 条新通知）" if self._oa_new_count > 0 else "打开 OA 通知公告"
-
-        mail_badge = f"{self._mail_unread}未读" if self._mail_unread > 0 else ""
-        mail_tone = "accent" if self._mail_unread > 0 else "default"
-        mail_tip = f"打开校园邮箱（当前 {self._mail_unread} 封未读）" if self._mail_unread > 0 else "打开校园邮箱"
-
-        svc_bound = bool(self._service_login_cache.get("ok"))
-        svc_tip = "打开汕大服务号（当前账号已绑定）" if svc_bound else "打开汕大服务号（一卡通 / 流量包 / WebVPN / MAC）"
+        oa_new = int(getattr(self, "_oa_new_count", 0) or 0)
+        mail_unread = int(getattr(self, "_mail_unread", 0) or 0)
+        total_unread = oa_new + mail_unread
 
         p_sum = (self._power_cache or {}).get("summary") or {}
-        p_badge = str(p_sum.get("badge_text") or "")
-        p_tone = str(p_sum.get("badge_tone") or "default")
-        p_tip = str(p_sum.get("tooltip") or "打开水电系统查看账单与待缴信息")
+        unpaid = int(p_sum.get("unpaid_count") or 0)
+        checks = int(p_sum.get("check_count") or 0)
+
+        if unpaid > 0:
+            tone = "warning"
+            badge = f"{total_unread}·待缴" if total_unread > 0 else "待缴"
+        elif total_unread > 0:
+            tone = "accent"
+            badge = str(total_unread)
+        elif checks > 0:
+            tone = "warning"
+            badge = f"{checks}待核对"
+        else:
+            tone = "default"
+            badge = ""
+
+        tip_lines = ["打开汕大助手工作台"]
+        if oa_new > 0:
+            tip_lines.append(f"· OA 通知：{oa_new} 条新通知")
+        if mail_unread > 0:
+            tip_lines.append(f"· 校园邮箱：{mail_unread} 封未读")
+        if unpaid > 0:
+            p_text = str(p_sum.get("badge_text") or f"{unpaid} 笔待缴")
+            tip_lines.append(f"· 水电系统：{p_text}")
+        elif checks > 0:
+            p_text = str(p_sum.get("badge_text") or f"{checks} 条待核对")
+            tip_lines.append(f"· 水电系统：{p_text}")
+        if len(tip_lines) == 1:
+            tip_lines.append("· OA 通知 / 校园邮箱 / 服务号 / 水电系统")
 
         return [
             {
-                "id": "oa",
-                "label": "OA",
-                "badge": oa_badge,
-                "tone": oa_tone,
-                "tooltip": oa_tip,
-                "callback": lambda: self.show_panel("oa"),
-            },
-            {
-                "id": "mail",
-                "label": "邮箱",
-                "badge": mail_badge,
-                "tone": mail_tone,
-                "tooltip": mail_tip,
-                "callback": lambda: self.show_panel("mail"),
-            },
-            {
-                "id": "service",
-                "label": "服务号",
-                "badge": "",
-                "tone": "default",
-                "tooltip": svc_tip,
-                "callback": lambda: self.show_panel("service"),
-            },
-            {
-                "id": "power",
-                "label": "水电",
-                "badge": p_badge,
-                "tone": p_tone,
-                "tooltip": p_tip,
-                "callback": lambda: self.show_panel("power"),
-            },
+                "id": "stu_assistant",
+                "label": "汕大助手",
+                "icon": FIF.APPLICATION,
+                "badge": badge,
+                "tone": tone,
+                "tooltip": "\n".join(tip_lines),
+                "callback": lambda: self.show_panel(),
+            }
         ]
 
     # ── 宿主同步（菜单 + 浮卡快捷条 + 面板侧边栏角标） ──

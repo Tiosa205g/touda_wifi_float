@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import sys
 from typing import Callable, Optional
 import weakref
 
@@ -1139,6 +1140,71 @@ def make_color_dot_icon(
     painter.drawEllipse(rect)
     painter.end()
     return QIcon(pm)
+
+
+def is_windows_taskbar_dark() -> bool:
+    """检测 Windows 任务栏当前是否为深色（读取 SystemUsesLightTheme，0 表示深色）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "SystemUsesLightTheme")
+            return int(val) == 0
+    except Exception:
+        return False
+
+
+def tint_icon_pixmap(
+    icon_or_path,
+    color: QColor | str,
+    size: int = 18,
+    scale: int = 2,
+) -> QPixmap:
+    """将单色/剪影图标按目标颜色高 DPI 重着色，保留原透明通道。"""
+    src_icon = icon_or_path if isinstance(icon_or_path, QIcon) else QIcon(str(icon_or_path or ""))
+    px = max(8, int(size))
+    dpr = max(1, int(scale))
+    out = QPixmap(px * dpr, px * dpr)
+    out.setDevicePixelRatio(dpr)
+    out.fill(Qt.GlobalColor.transparent)
+    if src_icon.isNull():
+        return out
+
+    src_pm = src_icon.pixmap(px * dpr, px * dpr)
+    if src_pm.isNull():
+        return out
+    src_pm.setDevicePixelRatio(dpr)
+
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    painter.drawPixmap(0, 0, px, px, src_pm)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(0, 0, px, px, parse_css_color(color, fallback="#1a1f2c"))
+    painter.end()
+    return out
+
+
+def make_tinted_icon(
+    icon_or_path,
+    color: QColor | str,
+    sizes: tuple[int, ...] = (16, 20, 24, 32),
+) -> QIcon:
+    """生成多尺寸重着色 QIcon（适用于 Windows 任务栏托盘图标与窗口标题栏）。"""
+    src_icon = icon_or_path if isinstance(icon_or_path, QIcon) else QIcon(str(icon_or_path or ""))
+    if src_icon.isNull():
+        return QIcon()
+    out = QIcon()
+    for sz in sizes:
+        pm = tint_icon_pixmap(src_icon, color, size=sz, scale=2)
+        if not pm.isNull():
+            out.addPixmap(pm)
+    return out
 
 
 def apply_app_theme(

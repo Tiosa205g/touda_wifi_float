@@ -120,10 +120,10 @@ class PluginSpec:
         """可选：供主程序浮卡等快捷入口在主线程发起代理模式切换或开关控制"""
     @hook
     def get_popover_shortcuts(self) -> list[dict]:
-        """可选：向主程序悬浮卡片底部快捷条注册快捷入口与状态角标。
+        """可选：向主程序悬浮卡片底部右下角注册快捷入口与状态角标。
 
-        每项格式：{'id': str, 'label': str, 'badge': str, 'tone': str,
-        'tooltip': str, 'callback': callable}。
+        每项格式：{'id': str, 'label': str, 'icon': FluentIconBase | None,
+        'badge': str, 'tone': str, 'tooltip': str, 'callback': callable}。
         """
 
 
@@ -603,6 +603,7 @@ class Manager:
                 items.append({
                     'id': str(raw.get('id') or label),
                     'label': label,
+                    'icon': raw.get('icon'),
                     'badge': str(raw.get('badge') or '').strip(),
                     'tone': tone,
                     'tooltip': str(raw.get('tooltip') or label),

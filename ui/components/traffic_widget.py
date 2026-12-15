@@ -19,7 +19,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -52,6 +51,22 @@ def _is_dark() -> bool:
 def _connect_weak_theme(widget: QWidget, method_name: str):
     """弱引用绑定全局明暗主题与配色方案变更，避免窗口销毁后触发悬空回调。"""
     connect_theme_watcher(widget, method_name)
+
+
+def _resolve_shortcut_icon(icon_obj):
+    """解析快捷入口图标：支持 FluentIconBase 或默认回退 FIF.APPLICATION。"""
+    if icon_obj is not None and hasattr(icon_obj, "icon"):
+        return icon_obj
+    try:
+        from qfluentwidgets import FluentIcon as FIF
+
+        if isinstance(icon_obj, str) and icon_obj.strip():
+            cand = getattr(FIF, icon_obj.strip().upper(), None)
+            if cand is not None:
+                return cand
+        return FIF.APPLICATION
+    except Exception:
+        return None
 
 
 class TrafficSparkline(QWidget):
@@ -986,6 +1001,7 @@ class TrafficPopover(QWidget):
 
         self._pill_styles: dict[str, str] = {}
         self._shortcut_styles: dict[str, str] = {}
+        self._shortcut_fg_colors: dict[str, str] = {}
         self._shortcut_items: list[dict] = []
         self._shortcut_buttons: list[tuple[QPushButton, dict]] = []
         self._power_start_ss = ""
@@ -1220,29 +1236,29 @@ class TrafficPopover(QWidget):
         self.proxyControlsBox.setVisible(False)
         card_lay.addWidget(self.proxyControlsBox)
 
-        # ── 底部通栏插件快捷入口条（由插件通过 get_popover_shortcuts 动态注册） ──
-        self.shortcutDivider = QFrame(self._card)
-        self.shortcutDivider.setFixedHeight(1)
-        self.shortcutDivider.setVisible(False)
-        card_lay.addWidget(self.shortcutDivider)
-
-        self.shortcutContainer = QWidget(self._card)
-        self.shortcutContainer.setStyleSheet("background: transparent;")
-        self._shortcut_grid = QGridLayout(self.shortcutContainer)
-        self._shortcut_grid.setContentsMargins(0, 0, 0, 0)
-        self._shortcut_grid.setHorizontalSpacing(6)
-        self._shortcut_grid.setVerticalSpacing(5)
-        self.shortcutContainer.setVisible(False)
-        card_lay.addWidget(self.shortcutContainer)
-
-        # ── 底部校园网状态摘要 ──
+        # ── 底部校园网状态摘要 + 右下角插件快捷入口（如「汕大助手」） ──
         self.footerDivider = QFrame(self._card)
         self.footerDivider.setFixedHeight(1)
         card_lay.addWidget(self.footerDivider)
 
+        self._footerRow = QHBoxLayout()
+        self._footerRow.setContentsMargins(0, 0, 0, 0)
+        self._footerRow.setSpacing(8)
+
         self.lblFooter = QLabel(self._wifi_summary, self._card)
         self.lblFooter.setWordWrap(True)
-        card_lay.addWidget(self.lblFooter)
+        self.lblFooter.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self._footerRow.addWidget(self.lblFooter, 1)
+
+        self.shortcutContainer = QWidget(self._card)
+        self.shortcutContainer.setStyleSheet("background: transparent;")
+        self.shortcutContainer.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._shortcut_layout = QHBoxLayout(self.shortcutContainer)
+        self._shortcut_layout.setContentsMargins(0, 0, 0, 0)
+        self._shortcut_layout.setSpacing(6)
+        self.shortcutContainer.setVisible(False)
+        self._footerRow.addWidget(self.shortcutContainer, 0, Qt.AlignRight | Qt.AlignVCenter)
+        card_lay.addLayout(self._footerRow)
 
         outer.addWidget(self._card)
         self.refresh_theme()
@@ -1361,15 +1377,13 @@ class TrafficPopover(QWidget):
             self.sysContainer.setMinimumWidth(0)
             self.sysContainer.setMaximumWidth(16777215)
             self.setFixedWidth(self._CARD_WIDTH_SINGLE)
-        if changed and self._shortcut_buttons:
-            self._layout_shortcuts()
         return changed
 
     def is_dual_mode(self) -> bool:
         return self._dual_mode
 
     def set_shortcuts(self, items: list[dict]):
-        """更新底部通栏插件快捷入口（双栏 1×4 排布，单栏自动折为 2×2）。"""
+        """更新底部状态栏右下角插件快捷按钮（默认隐藏，插件注册后显示）。"""
         normalized: list[dict] = []
         for raw in (items or []):
             if not isinstance(raw, dict):
@@ -1384,6 +1398,7 @@ class TrafficPopover(QWidget):
             normalized.append({
                 "id": str(raw.get("id") or label),
                 "label": label,
+                "icon": _resolve_shortcut_icon(raw.get("icon")),
                 "badge": str(raw.get("badge") or "").strip(),
                 "tone": tone,
                 "tooltip": str(raw.get("tooltip") or label),
@@ -1392,13 +1407,12 @@ class TrafficPopover(QWidget):
 
         self._shortcut_items = normalized
         for btn, _meta in self._shortcut_buttons:
-            self._shortcut_grid.removeWidget(btn)
+            self._shortcut_layout.removeWidget(btn)
             btn.deleteLater()
         self._shortcut_buttons.clear()
 
         has_items = bool(normalized)
         vis_changed = (self.shortcutContainer.isVisible() != has_items)
-        self.shortcutDivider.setVisible(has_items)
         self.shortcutContainer.setVisible(has_items)
 
         for meta in normalized:
@@ -1407,38 +1421,38 @@ class TrafficPopover(QWidget):
             btn.setObjectName(f"popoverShortcut_{meta['id']}")
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFocusPolicy(Qt.NoFocus)
-            btn.setFixedHeight(26)
-            btn.setMinimumWidth(0)
-            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.setFixedHeight(23)
+            btn.setIconSize(QSize(12, 12))
+            btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             btn.setToolTip(meta["tooltip"])
             cb = meta["callback"]
             btn.clicked.connect(lambda _checked=False, f=cb: self.shortcutTriggered.emit(f))
+            self._shortcut_layout.addWidget(btn)
             self._shortcut_buttons.append((btn, meta))
 
         if has_items:
-            self._layout_shortcuts()
             self._apply_shortcut_styles()
         if vis_changed or has_items:
             self.adjustSize()
 
-    def _layout_shortcuts(self):
-        for btn, _meta in self._shortcut_buttons:
-            self._shortcut_grid.removeWidget(btn)
-        n = len(self._shortcut_buttons)
-        if n == 0:
-            return
-        cols = min(n, 4) if self._dual_mode else min(n, 2)
-        for c in range(4):
-            self._shortcut_grid.setColumnStretch(c, 1 if c < cols else 0)
-        for idx, (btn, _meta) in enumerate(self._shortcut_buttons):
-            self._shortcut_grid.addWidget(btn, idx // cols, idx % cols)
-
     def _apply_shortcut_styles(self):
         default_ss = self._shortcut_styles.get("default", "")
+        default_fg = self._shortcut_fg_colors.get("default", "#0f172a")
         for btn, meta in self._shortcut_buttons:
-            ss = self._shortcut_styles.get(meta.get("tone", "default")) or default_ss
+            tone = meta.get("tone", "default")
+            ss = self._shortcut_styles.get(tone) or default_ss
             if ss:
                 btn.setStyleSheet(ss)
+            icon_obj = meta.get("icon")
+            if icon_obj is not None and hasattr(icon_obj, "icon"):
+                fg = self._shortcut_fg_colors.get(tone) or default_fg
+                try:
+                    btn.setIcon(icon_obj.icon(color=QColor(fg)))
+                except Exception:
+                    try:
+                        btn.setIcon(icon_obj.icon())
+                    except Exception:
+                        pass
 
     def _apply_direct_detail_text(self, text: str, tooltip: str = ""):
         raw = str(text or "")
@@ -1903,25 +1917,31 @@ class TrafficPopover(QWidget):
         warn_fg = "#fde047" if self._dark else "#b45309"
         warn_bd = "rgba(251, 191, 36, 72)" if self._dark else "rgba(217, 119, 6, 60)"
         warn_hov = "rgba(245, 158, 11, 58)" if self._dark else "rgba(245, 158, 11, 44)"
+        self._shortcut_fg_colors = {
+            "default": text_pri,
+            "accent": pill_fg,
+            "warning": warn_fg,
+            "success": sw_on_fg,
+        }
         self._shortcut_styles = {
             "default": (
                 f"QPushButton {{ color: {text_pri}; background: {btn_bg}; border: 1px solid {sw_off_bd}; "
-                f"border-radius: 7px; padding: 0px 6px; font-size: 10px; font-weight: 600; }}"
+                f"border-radius: 7px; padding: 0px 8px; font-size: 10px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: {btn_hover}; border: 1px solid {seg_bd}; }}"
             ),
             "accent": (
                 f"QPushButton {{ color: {pill_fg}; background: {pill_bg}; border: 1px solid {seg_bd}; "
-                f"border-radius: 7px; padding: 0px 6px; font-size: 10px; font-weight: 600; }}"
+                f"border-radius: 7px; padding: 0px 8px; font-size: 10px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: {seg_act_bg}; color: {seg_act_fg}; }}"
             ),
             "warning": (
                 f"QPushButton {{ color: {warn_fg}; background: {warn_bg}; border: 1px solid {warn_bd}; "
-                f"border-radius: 7px; padding: 0px 6px; font-size: 10px; font-weight: 600; }}"
+                f"border-radius: 7px; padding: 0px 8px; font-size: 10px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: {warn_hov}; }}"
             ),
             "success": (
                 f"QPushButton {{ color: {sw_on_fg}; background: {sw_on_bg}; border: 1px solid {sw_on_bd}; "
-                f"border-radius: 7px; padding: 0px 6px; font-size: 10px; font-weight: 600; }}"
+                f"border-radius: 7px; padding: 0px 8px; font-size: 10px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: {pill_act_bg}; }}"
             ),
         }
@@ -1950,7 +1970,6 @@ class TrafficPopover(QWidget):
         )
 
         self.columnDivider.setStyleSheet(f"background: {div_bg}; border: none;")
-        self.shortcutDivider.setStyleSheet(f"background: {div_bg}; border: none;")
         self.footerDivider.setStyleSheet(f"background: {div_bg}; border: none;")
 
         self.sysSparkline.set_style(

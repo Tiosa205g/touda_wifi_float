@@ -41,6 +41,7 @@ from ui.theme import (
     get_current_custom_accent,
     get_current_theme_mode,
     get_system_accent_color,
+    is_dark_theme,
     list_color_schemes,
     make_color_dot_icon,
 )
@@ -2048,6 +2049,12 @@ class FloatBall(QWidget):
             self._cached_menu.closedSignal.connect(self._on_menu_closed)
         else:
             self._refresh_dynamic_menus()
+        for m in (self._cached_menu, getattr(self, "_webvpn_menu", None)):
+            if m is not None:
+                try:
+                    m.view.viewport().update()
+                except Exception:
+                    pass
         self._cached_menu.exec(global_pos)
 
     def _build_menu(self):
@@ -2061,18 +2068,10 @@ class FloatBall(QWidget):
 
         self._webvpn_menu.addActions(
             [
-                Action(
-                    text="一键登录链接",
-                    icon=FIF.ACCEPT,
-                    triggered=self.copy_login_link,
-                ),
-                Action(
-                    text="转换剪贴板链接",
-                    icon=FIF.LABEL,
-                    triggered=self.clipboard_convert_webvpn,
-                ),
-                Action(text="复制6位口令", icon=FIF.VPN, triggered=self.copy_totp),
-                Action(text="复制twfid", icon=FIF.CODE, triggered=self.copy_twfid),
+                Action(FIF.ACCEPT, "一键登录链接", triggered=self.copy_login_link),
+                Action(FIF.LABEL, "转换剪贴板链接", triggered=self.clipboard_convert_webvpn),
+                Action(FIF.VPN, "复制6位口令", triggered=self.copy_totp),
+                Action(FIF.CODE, "复制twfid", triggered=self.copy_twfid),
             ]
         )
 
@@ -2089,20 +2088,20 @@ class FloatBall(QWidget):
         menu.addSeparator()
         menu.addAction(
             Action(
-                text="立即更新状态",
-                icon=FIF.SYNC,
+                FIF.SYNC,
+                "立即更新状态",
                 triggered=lambda: self.update_timer.update(manual=True),
             )
         )
         menu.addAction(
             Action(
-                text="设置与引导",
-                icon=FIF.SETTING,
+                FIF.SETTING,
+                "设置与引导",
                 triggered=lambda: getattr(self, "tray", None) and self.tray.open_settings(),
             )
         )
         menu.addAction(
-            Action(text="隐藏", icon=FIF.HIDE, triggered=lambda: self.setHidden(True))
+            Action(FIF.HIDE, "隐藏", triggered=lambda: self.setHidden(True))
         )
         return menu
 
@@ -2173,13 +2172,14 @@ class FloatBall(QWidget):
                 except Exception:
                     plugins.append((plg.get("name", "?"), "ERROR"))
 
-            # 外观与吸边区：当前皮肤 + 主题配色 + 强调色 + 明暗模式 + 可用皮肤列表 + 吸边设置 + 实时流量显示模式
+            # 外观与吸边区：当前皮肤 + 主题配色 + 强调色 + 明暗模式/生效明暗 + 可用皮肤列表 + 吸边设置 + 实时流量显示模式
             appearance = (
                 self.get_skin_id(),
                 get_current_color_scheme_id(),
                 get_current_accent_mode(),
                 get_current_custom_accent(),
                 get_current_theme_mode(),
+                is_dark_theme(),
                 self._edge_snap_enabled,
                 self._edge_auto_hide,
                 self.get_traffic_display_mode(),
@@ -2250,8 +2250,8 @@ class FloatBall(QWidget):
             prefix = "✓ " if sch.id == cur_scheme else "   "
             scheme_sub.addAction(
                 Action(
-                    icon=make_color_dot_icon(sch.swatch_light, sch.swatch_dark),
-                    text=f"{prefix}{sch.name}",
+                    make_color_dot_icon(sch.swatch_light, sch.swatch_dark),
+                    f"{prefix}{sch.name}",
                     triggered=lambda _checked=False, sid=sch.id: self.set_color_scheme(sid, persist=True),
                 )
             )
@@ -2284,12 +2284,12 @@ class FloatBall(QWidget):
         )
         for m_id, label, dot_ic, cb in accent_entries:
             prefix = "✓ " if m_id == cur_accent_mode else "   "
-            accent_sub.addAction(Action(icon=dot_ic, text=f"{prefix}{label}", triggered=cb))
+            accent_sub.addAction(Action(dot_ic, f"{prefix}{label}", triggered=cb))
         accent_sub.addSeparator()
         accent_sub.addAction(
             Action(
-                icon=FIF.PALETTE,
-                text="自定义取色…",
+                FIF.PALETTE,
+                "自定义取色…",
                 triggered=lambda _checked=False: self._pick_custom_accent_color(),
             )
         )
@@ -2357,8 +2357,8 @@ class FloatBall(QWidget):
                         label = f"✓ {name} (当前)" if index == cur_acc else f"   切换为 {name}"
                         menu.addAction(
                             Action(
-                                text=label,
-                                icon=FIF.CHAT,
+                                FIF.CHAT,
+                                label,
                                 triggered=partial(self.change_account, name, password, index),
                             )
                         )
@@ -2372,7 +2372,7 @@ class FloatBall(QWidget):
         self._clear_menu_for_rebuild(menu)
         try:
             menu.addAction(
-                Action(text="剪切板链接", icon=FIF.LINK, triggered=self.open_custom_link)
+                Action(FIF.LINK, "剪切板链接", triggered=self.open_custom_link)
             )
             self.create_links_menu(menu)
         except Exception:
@@ -2586,8 +2586,8 @@ class FloatBall(QWidget):
                 link = link_all[link_type][name]
                 linkType.addAction(
                     Action(
-                        text=name,
-                        icon=FIF.LINK,
+                        FIF.LINK,
+                        name,
                         triggered=partial(self.open_link_window, name, link),
                     )
                 )
