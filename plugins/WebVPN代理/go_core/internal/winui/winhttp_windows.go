@@ -82,7 +82,7 @@ func IsElevated() bool {
 }
 
 // RelaunchElevated 请求 UAC 提权以管理员身份重启当前程序（用于开启 TUN 模式）。
-func RelaunchElevated(args ...string) error {
+func RelaunchElevated(hideWindow bool, args ...string) error {
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("获取当前程序路径失败: %w", err)
@@ -104,13 +104,17 @@ func RelaunchElevated(args ...string) error {
 		return err
 	}
 
+	nShow := int32(1) // SW_SHOWNORMAL
+	if hideWindow {
+		nShow = 0 // SW_HIDE
+	}
 	sei := shellExecuteInfoW{
 		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
 		FMask:        seeMaskNoCloseProcess,
 		LpVerb:       verbPtr,
 		LpFile:       filePtr,
 		LpParameters: paramsPtr,
-		NShow:        1, // SW_SHOWNORMAL
+		NShow:        nShow,
 	}
 	ret, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
 	if ret == 0 {

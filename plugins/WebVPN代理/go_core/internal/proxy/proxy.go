@@ -1186,9 +1186,13 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 	}
 	if twfid == "" {
 		s.emitLog("WEBVPN", "warn", "%s %s << 503 (未配置 TWFID)", r.Method, dispURL)
+		detail := "主程序 Touda WiFi 自动登录尚未就绪或未配置 WebVPN 账号/密钥。请在 Touda WiFi 设置中填写 WebVPN 账号与 TOTP 密钥，或在控制面板手动更新 TWFID。"
+		if !s.authMgr.HasReloginHook() {
+			detail = "当前未配置 TWFID（独立运行模式）。请先打开学校 WebVPN 登录并复制 Cookie 中的 TWFID，前往本地控制面板填入；或在启动时通过 --twfid / WEBVPN_TWFID 传入。"
+		}
 		s.writeNoticePage(w, cfg, http.StatusServiceUnavailable,
 			"未配置 STU WebVPN TWFID",
-			"主程序 Touda WiFi 自动登录尚未就绪或未配置 WebVPN 账号/密钥。请在 Touda WiFi 设置中填写 WebVPN 账号与 TOTP 密钥，或在控制面板手动更新 TWFID。")
+			detail)
 		return
 	}
 
@@ -1260,7 +1264,11 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 	srvHdr := resp.Header.Get("Server")
 	if rewriter.IsWebVPNLoginRedirect(resp.StatusCode, loc, srvHdr, cfg.BaseDomain) {
 		s.expiredCount.Add(1)
-		s.emitLog("AUTH", "warn", "%s %s << %d (TWFID 已过期，尝试联动主程序自动刷新)", r.Method, dispURL, resp.StatusCode)
+		if s.authMgr.HasReloginHook() {
+			s.emitLog("AUTH", "warn", "%s %s << %d (TWFID 已过期，尝试联动主程序自动刷新)", r.Method, dispURL, resp.StatusCode)
+		} else {
+			s.emitLog("AUTH", "warn", "%s %s << %d (TWFID 已过期，请在控制面板更新)", r.Method, dispURL, resp.StatusCode)
+		}
 		s.authMgr.MarkExpired()
 		canRetry := r.Method == http.MethodGet || r.Method == http.MethodHead || r.ContentLength == 0
 		if newTWFID, ok := s.authMgr.TriggerAutoReloginAndWait(6 * time.Second); ok && newTWFID != "" && canRetry {
@@ -1276,9 +1284,13 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		if rewriter.IsWebVPNLoginRedirect(resp.StatusCode, loc, srvHdr, cfg.BaseDomain) {
 			defer resp.Body.Close()
 			if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+				detail := "已尝试联动主程序 Touda WiFi 自动重登但尚未拿到新 TWFID。请检查 Touda WiFi 设置中的 WebVPN 账号/TOTP 密钥后刷新页面重试。"
+				if !s.authMgr.HasReloginHook() {
+					detail = "当前 TWFID 会话已过期（独立运行模式）。请重新登录学校 WebVPN 获取新的 TWFID，在本地控制面板更新后刷新页面重试。"
+				}
 				s.writeNoticePage(w, cfg, http.StatusServiceUnavailable,
 					"STU WebVPN 会话 (TWFID) 已过期",
-					"已尝试联动主程序 Touda WiFi 自动重登但尚未拿到新 TWFID。请检查 Touda WiFi 设置中的 WebVPN 账号/TOTP 密钥后刷新页面重试。")
+					detail)
 				return
 			}
 			copyResponseHeaders(w.Header(), resp.Header, cfg.BaseDomain, cfg.WebVPNPort)

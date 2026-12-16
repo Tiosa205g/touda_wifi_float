@@ -1,5 +1,3 @@
-//go:build windows
-
 package main
 
 import (
@@ -10,14 +8,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/windows"
 	"stu-webvpn4all/internal/auth"
 	"stu-webvpn4all/internal/ca"
 	"stu-webvpn4all/internal/config"
@@ -28,6 +27,20 @@ import (
 	"stu-webvpn4all/internal/tun"
 	"stu-webvpn4all/internal/winui"
 )
+
+var version = "dev"
+
+func platformCapabilities() control.Capabilities {
+	if runtime.GOOS == "windows" {
+		return control.Capabilities{
+			Tun:         runtime.GOARCH == "amd64",
+			SystemProxy: true,
+			WinHTTP:     true,
+			CAInstall:   true,
+		}
+	}
+	return control.Capabilities{}
+}
 
 type app struct {
 	store      *config.Store
@@ -44,6 +57,10 @@ type app struct {
 	parentPID       int
 	controlToken    string
 	authCallbackURL string
+	standalone      bool
+	caps            control.Capabilities
+	allowLanFlag    bool
+	panelPwdFlag    string
 
 	winhttpManaged atomic.Bool
 	shutdownOnce   sync.Once
@@ -153,6 +170,12 @@ func (a *app) buildRelaunchArgs(enableTun bool) []string {
 	if a.authCallbackURL != "" {
 		args = append(args, "--auth-callback-url", a.authCallbackURL)
 	}
+	if a.allowLanFlag || cfg.AllowLAN {
+		args = append(args, "--allow-lan")
+	}
+	if a.panelPwdFlag != "" {
+		args = append(args, "--panel-password", a.panelPwdFlag)
+	}
 	if enableTun {
 		args = append(args, "--tun")
 	}
@@ -169,6 +192,10 @@ func (a *app) setTunEnabled(enable bool) (bool, error) {
 		})
 		a.syncClashBridge()
 		return false, err
+	}
+
+	if !a.caps.Tun {
+		return false, fmt.Errorf("当前平台暂不支持 TUN 模式，请使用 HTTP/HTTPS 或 SOCKS5 代理模式")
 	}
 
 	if winui.IsElevated() {
@@ -198,7 +225,7 @@ func (a *app) setTunEnabled(enable bool) (bool, error) {
 		a.proxySrv.Stop()
 	}
 
-	if err := winui.RelaunchElevated(a.buildRelaunchArgs(true)...); err != nil {
+	if err := winui.RelaunchElevated(!a.standalone, a.buildRelaunchArgs(true)...); err != nil {
 		_ = a.store.Update(func(c *config.Config) {
 			c.TunEnabled = false
 		})
@@ -244,6 +271,9 @@ func (a *app) syncSystemProxyState() control.SysProxyState {
 }
 
 func (a *app) setSystemProxy(enable bool) error {
+	if !a.caps.SystemProxy {
+		return fmt.Errorf("当前平台暂不支持自动设置系统代理，请在系统或应用中手动配置 HTTP/SOCKS5 代理")
+	}
 	cfg := a.store.Get()
 	if enable {
 		if !cfg.ProxyEnabled || !a.proxySrv.IsRunning() {
@@ -275,6 +305,9 @@ func (a *app) winhttpProxyActive() bool {
 }
 
 func (a *app) setWinHTTPProxy(enable bool) error {
+	if !a.caps.WinHTTP {
+		return fmt.Errorf("当前平台不支持 WinHTTP 系统服务代理")
+	}
 	cfg := a.store.Get()
 	addr := fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort)
 	if enable {
@@ -314,6 +347,9 @@ func (a *app) setAllowLAN(enable bool) error {
 			firstErr = err
 		}
 		log.Printf("[局域网] 切换控制面板监听失败: %v", err)
+	}
+	if enable && a.standalone && a.controlSrv != nil && a.controlSrv.IsUsingDefaultPanelPassword() {
+		log.Printf("[安全警告] 当前已开启局域网访问且控制面板仍使用默认密码 %s，建议通过 --panel-password、WEBVPN_PANEL_PASSWORD 或控制面板「高级设置」尽快修改！", control.DefaultPanelPassword)
 	}
 	return firstErr
 }
@@ -357,7 +393,7 @@ func (a *app) shutdown() {
 	})
 }
 
-func setupLogger(dataDir string, hub *logbuf.Hub) *os.File {
+func setupLogger(dataDir string, hub *logbuf.Hub, toStdout bool) *os.File {
 	logPath := filepath.Join(dataDir, "proxy.log")
 	if st, err := os.Stat(logPath); err == nil && st.Size() > 2*1024*1024 {
 		_ = os.Truncate(logPath, 0)
@@ -365,6 +401,9 @@ func setupLogger(dataDir string, hub *logbuf.Hub) *os.File {
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	log.SetFlags(log.LstdFlags)
 	var writers []io.Writer
+	if toStdout {
+		writers = append(writers, os.Stdout)
+	}
 	if err == nil {
 		writers = append(writers, f)
 	}
@@ -377,34 +416,13 @@ func setupLogger(dataDir string, hub *logbuf.Hub) *os.File {
 	return f
 }
 
-func watchParentProcess(pid int, onExit func()) {
-	if pid <= 0 {
-		return
-	}
-	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
-	if err != nil {
-		log.Printf("[守护] 无法监听父进程 PID=%d (%v)，退回定时检查", pid, err)
-		return
-	}
-	defer windows.CloseHandle(h)
-
-	for {
-		event, err := windows.WaitForSingleObject(h, 2000)
-		if err == nil && event == windows.WAIT_OBJECT_0 {
-			log.Printf("[守护] 检测到主程序进程 (PID=%d) 已退出，自动清理并退出", pid)
-			onExit()
-			return
-		}
-	}
-}
-
 func main() {
 	// 收紧运行时 GC 与软内存上限，避免 TUN/大文件改写峰值后长期占用 200-300MB 堆内存
 	debug.SetGCPercent(40)
 	debug.SetMemoryLimit(64 << 20)
 
 	modeFlag := flag.String("mode", "", "覆盖分流规则: direct|campus|all")
-	tunFlag := flag.Bool("tun", false, "本次运行开启 TUN 虚拟网卡模式")
+	tunFlag := flag.Bool("tun", false, "本次运行开启 TUN 虚拟网卡模式（仅 Windows amd64）")
 	noProxyFlag := flag.Bool("no-proxy", false, "本次运行关闭本地 HTTP 代理模式")
 	noDirectFlag := flag.Bool("no-direct", false, "本次运行关闭直连透传（阻断非 WebVPN 流量）")
 	portFlag := flag.Int("port", 0, "覆盖代理监听端口")
@@ -414,8 +432,25 @@ func main() {
 	parentPIDFlag := flag.Int("parent-pid", 0, "主程序 Touda WiFi 进程 PID（主程序退出时自动清理并退出）")
 	controlTokenFlag := flag.String("control-token", "", "本地控制接口鉴权密钥（用于 /shutdown 与重登回调）")
 	authCallbackFlag := flag.String("auth-callback-url", "", "主程序 WebVPN 自动重登回调 URL")
-	twfidFlag := flag.String("twfid", "", "启动时由主程序同步的初始 TWFID")
+	twfidFlag := flag.String("twfid", "", "初始 TWFID（支持纯值或 TWFID=xxxx；也可通过 WEBVPN_TWFID 环境变量或在控制面板填写）")
+	allowLanFlag := flag.Bool("allow-lan", false, "本次运行允许局域网连接（监听 0.0.0.0；独立模式下远程访问控制面板需密码）")
+	panelPwdFlag := flag.String("panel-password", "", "独立模式控制面板远程访问密码（覆盖 WEBVPN_PANEL_PASSWORD 与已保存密码，默认 123456）")
+	openFlag := flag.Bool("open", false, "独立启动后自动使用默认浏览器打开控制面板")
+	versionFlag := flag.Bool("version", false, "打印版本号并退出")
 	flag.Parse()
+
+	if *versionFlag {
+		fmt.Printf("webvpn_proxy %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	standalone := *parentPIDFlag <= 0 && strings.TrimSpace(*authCallbackFlag) == ""
+	caps := platformCapabilities()
+
+	if *twfidFlag != "" && config.ExtractTWFIDValue(*twfidFlag) == "" {
+		fmt.Fprintf(os.Stderr, "错误: --twfid 格式无效，请提供纯值或 TWFID=xxxx\n")
+		os.Exit(2)
+	}
 
 	dataDir := *dataDirFlag
 	if dataDir == "" {
@@ -423,16 +458,18 @@ func main() {
 	}
 	_ = os.MkdirAll(dataDir, 0o755)
 	logHub := logbuf.NewHub(500)
-	logFile := setupLogger(dataDir, logHub)
+	logFile := setupLogger(dataDir, logHub, standalone)
 	if logFile != nil {
 		defer logFile.Close()
 	}
 
 	store := config.NewStore(dataDir)
 	if *twfidFlag != "" {
-		_, _ = store.SetTWFID(*twfidFlag)
+		if _, err := store.SetTWFID(*twfidFlag); err != nil {
+			log.Printf("[配置] 写入初始 TWFID 到 cookie.txt 失败（已在内存中生效）: %v", err)
+		}
 	}
-	if *modeFlag != "" || *tunFlag || *noProxyFlag || *noDirectFlag || *portFlag > 0 || *ctrlPortFlag > 0 || *keepaliveFlag >= 0 {
+	if *modeFlag != "" || *tunFlag || *noProxyFlag || *noDirectFlag || *portFlag > 0 || *ctrlPortFlag > 0 || *keepaliveFlag >= 0 || *allowLanFlag {
 		store.ApplyRuntimeOverride(func(c *config.Config) {
 			if *modeFlag != "" {
 				if norm, ok := config.NormalizeRule(*modeFlag); ok {
@@ -458,7 +495,15 @@ func main() {
 			if *keepaliveFlag >= 0 {
 				c.KeepaliveInterval = *keepaliveFlag
 			}
+			if *allowLanFlag {
+				c.AllowLAN = true
+			}
 		})
+	}
+
+	panelPwdOverride := strings.TrimSpace(*panelPwdFlag)
+	if panelPwdOverride == "" {
+		panelPwdOverride = strings.TrimSpace(os.Getenv("WEBVPN_PANEL_PASSWORD"))
 	}
 
 	caMgr, err := ca.NewManager(dataDir)
@@ -476,6 +521,10 @@ func main() {
 		parentPID:       *parentPIDFlag,
 		controlToken:    *controlTokenFlag,
 		authCallbackURL: *authCallbackFlag,
+		standalone:      standalone,
+		caps:            caps,
+		allowLanFlag:    *allowLanFlag,
+		panelPwdFlag:    strings.TrimSpace(*panelPwdFlag),
 		doneCh:          make(chan struct{}),
 	}
 	a.authMgr = auth.NewManager(store, nil)
@@ -493,22 +542,26 @@ func main() {
 	a.authMgr.SetDirectDialContext(a.tunMgr.DirectDialContext)
 
 	a.controlSrv = control.NewServer(store, caMgr, a.authMgr, a.proxySrv, a.tracker, control.Hooks{
-		ApplyMode:          a.applyMode,
-		SetProxyEnabled:    a.setProxyEnabled,
-		SetTunEnabled:      a.setTunEnabled,
-		SetSystemProxy:     a.setSystemProxy,
-		SetWinHTTPProxy:    a.setWinHTTPProxy,
-		SetAllowLAN:        a.setAllowLAN,
-		ProxyRunning:       func() bool { return a.proxySrv.IsRunning() && !a.proxySrv.IsBridgeActive() },
-		TunRunning:         func() bool { return a.tunMgr.IsRunning() },
-		TunStatus:          func() any { return a.tunMgr.Status() },
-		IsAdmin:            winui.IsElevated,
-		SystemProxyActive:  a.sysProxy.IsActive,
-		SystemProxyState:   a.syncSystemProxyState,
-		WinHTTPProxyActive: a.winhttpProxyActive,
-		OnRuleChanged:      a.tunMgr.OnRuleChanged,
-		Shutdown:           a.requestExit,
-		ControlToken:       a.controlToken,
+		ApplyMode:             a.applyMode,
+		SetProxyEnabled:       a.setProxyEnabled,
+		SetTunEnabled:         a.setTunEnabled,
+		SetSystemProxy:        a.setSystemProxy,
+		SetWinHTTPProxy:       a.setWinHTTPProxy,
+		SetAllowLAN:           a.setAllowLAN,
+		ProxyRunning:          func() bool { return a.proxySrv.IsRunning() && !a.proxySrv.IsBridgeActive() },
+		TunRunning:            func() bool { return a.tunMgr.IsRunning() },
+		TunStatus:             func() any { return a.tunMgr.Status() },
+		IsAdmin:               winui.IsElevated,
+		SystemProxyActive:     a.sysProxy.IsActive,
+		SystemProxyState:      a.syncSystemProxyState,
+		WinHTTPProxyActive:    a.winhttpProxyActive,
+		OnRuleChanged:         a.tunMgr.OnRuleChanged,
+		Shutdown:              a.requestExit,
+		ControlToken:          a.controlToken,
+		Standalone:            standalone,
+		Capabilities:          caps,
+		PanelPasswordOverride: panelPwdOverride,
+		Version:               version,
 	})
 	a.controlSrv.SetLogHub(logHub)
 
@@ -525,7 +578,11 @@ func main() {
 	defer a.shutdown()
 
 	if cfg.TunEnabled {
-		if winui.IsElevated() {
+		if !caps.Tun {
+			log.Printf("[TUN] 当前平台暂不支持 TUN 模式，已跳过")
+			logHub.Add("TUN", "warn", "当前平台暂不支持 TUN 模式，已跳过")
+			_ = store.Update(func(c *config.Config) { c.TunEnabled = false })
+		} else if winui.IsElevated() {
 			if err := a.tunMgr.Start(); err != nil {
 				log.Printf("[TUN] 启动自动开启 TUN 失败: %v", err)
 				logHub.Add("TUN", "err", fmt.Sprintf("启动时开启 TUN 失败: %v", err))
@@ -541,7 +598,34 @@ func main() {
 	log.Printf("[启动] 代理模式: %v (%s) | TUN: %v | 控制面板: %s | 规则: %s | 直连透传: %v | 数据目录: %s",
 		cfg.ProxyEnabled, a.proxySrv.ListenAddr(), a.tunMgr.IsRunning(), a.controlSrv.ListenAddr(), cfg.Mode, cfg.DirectPassthrough, dataDir)
 
-	if cfg.SystemProxy && cfg.ProxyEnabled && a.proxySrv.IsRunning() {
+	if standalone {
+		ctrlURL := fmt.Sprintf("http://127.0.0.1:%d/", cfg.ControlPort)
+		log.Printf("[启动] 独立运行模式 | 版本: %s (%s/%s)", version, runtime.GOOS, runtime.GOARCH)
+		log.Printf("[启动] 控制面板: %s | 本地代理 (HTTP/HTTPS & SOCKS5): http://127.0.0.1:%d", ctrlURL, cfg.ProxyPort)
+		if cfg.AllowLAN {
+			if ips := proxy.ListLANIPs(); len(ips) > 0 {
+				var lanURLs []string
+				for _, ip := range ips {
+					lanURLs = append(lanURLs, fmt.Sprintf("http://%s:%d/", ip, cfg.ControlPort))
+				}
+				log.Printf("[启动] 局域网控制面板: %s", strings.Join(lanURLs, " , "))
+			}
+			if a.controlSrv.IsUsingDefaultPanelPassword() {
+				log.Printf("[安全警告] 当前已开启局域网访问且控制面板仍使用默认密码 %s，建议通过 --panel-password、WEBVPN_PANEL_PASSWORD 或控制面板「高级设置」尽快修改！", control.DefaultPanelPassword)
+			}
+		}
+		if store.ReloadTWFID(false) == "" {
+			log.Printf("[提示] 当前未配置 TWFID，请打开控制面板 %s 填写 TWFID（或重启时传入 --twfid / WEBVPN_TWFID）。", ctrlURL)
+		}
+		if *openFlag {
+			if err := openBrowser(ctrlURL); err != nil {
+				log.Printf("[提示] 自动打开浏览器失败: %v", err)
+			}
+		}
+		registerCloseHandler(a.requestExit)
+	}
+
+	if caps.SystemProxy && cfg.SystemProxy && cfg.ProxyEnabled && a.proxySrv.IsRunning() {
 		if err := a.sysProxy.Enable(fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort)); err != nil {
 			log.Printf("[系统代理] 自动恢复开启失败: %v", err)
 		}
@@ -549,18 +633,20 @@ func main() {
 
 	stopSysWatch := make(chan struct{})
 	defer close(stopSysWatch)
-	go func() {
-		tk := time.NewTicker(2 * time.Second)
-		defer tk.Stop()
-		for {
-			select {
-			case <-stopSysWatch:
-				return
-			case <-tk.C:
-				a.syncSystemProxyState()
+	if caps.SystemProxy {
+		go func() {
+			tk := time.NewTicker(2 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopSysWatch:
+					return
+				case <-tk.C:
+					a.syncSystemProxyState()
+				}
 			}
-		}
-	}()
+		}()
+	}
 
 	if a.parentPID > 0 {
 		go watchParentProcess(a.parentPID, a.requestExit)

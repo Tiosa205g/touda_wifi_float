@@ -73,7 +73,7 @@ try {
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
     $env:CGO_ENABLED = "0"
-    & go build -buildvcs=false -ldflags="-H windowsgui" -o $OutExe ./cmd/stu-webvpn
+    & go build -buildvcs=false -ldflags="-s -w" -o $OutExe ./cmd/stu-webvpn
     if ($LASTEXITCODE -ne 0) {
         throw "Go 编译失败 (exit code: $LASTEXITCODE)"
     }

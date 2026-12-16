@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -29,25 +30,37 @@ type SysProxyState struct {
 	ExternalDesc    string `json:"external_desc"`
 }
 
+// Capabilities 描述当前运行平台支持的系统集成能力。
+type Capabilities struct {
+	Tun         bool `json:"tun"`
+	SystemProxy bool `json:"system_proxy"`
+	WinHTTP     bool `json:"winhttp"`
+	CAInstall   bool `json:"ca_install"`
+}
+
 // Hooks 将控制面板操作与代理模式、TUN 网卡、系统代理、WinHTTP、代理热重载及生命周期联动。
 type Hooks struct {
-	ApplyMode          func(mode string) error
-	SetProxyEnabled    func(enable bool) error
-	SetTunEnabled      func(enable bool) (elevating bool, err error)
-	SetSystemProxy     func(enable bool) error
-	SetWinHTTPProxy    func(enable bool) error
-	SetAllowLAN        func(enable bool) error
-	ProxyRunning       func() bool
-	TunRunning         func() bool
-	TunStatus          func() any
-	IsAdmin            func() bool
-	SystemProxyActive  func() bool
-	SystemProxyState   func() SysProxyState
-	WinHTTPProxyActive func() bool
-	OnRuleChanged      func()
-	OnStateChanged     func()
-	Shutdown           func()
-	ControlToken       string
+	ApplyMode             func(mode string) error
+	SetProxyEnabled       func(enable bool) error
+	SetTunEnabled         func(enable bool) (elevating bool, err error)
+	SetSystemProxy        func(enable bool) error
+	SetWinHTTPProxy       func(enable bool) error
+	SetAllowLAN           func(enable bool) error
+	ProxyRunning          func() bool
+	TunRunning            func() bool
+	TunStatus             func() any
+	IsAdmin               func() bool
+	SystemProxyActive     func() bool
+	SystemProxyState      func() SysProxyState
+	WinHTTPProxyActive    func() bool
+	OnRuleChanged         func()
+	OnStateChanged        func()
+	Shutdown              func()
+	ControlToken          string
+	Standalone            bool
+	Capabilities          Capabilities
+	PanelPasswordOverride string
+	Version               string
 }
 
 type Server struct {
@@ -59,6 +72,10 @@ type Server struct {
 	logHub   *logbuf.Hub
 	hooks    Hooks
 
+	authMu     sync.Mutex
+	sessions   map[string]time.Time
+	loginFails map[string]loginFailState
+
 	mu        sync.Mutex
 	ln        net.Listener
 	httpSrv   *http.Server
@@ -67,12 +84,14 @@ type Server struct {
 
 func NewServer(store *config.Store, caMgr *ca.Manager, authMgr *auth.Manager, proxySrv *proxy.Server, tracker *traffic.Tracker, hooks Hooks) *Server {
 	return &Server{
-		store:    store,
-		caMgr:    caMgr,
-		authMgr:  authMgr,
-		proxySrv: proxySrv,
-		tracker:  tracker,
-		hooks:    hooks,
+		store:      store,
+		caMgr:      caMgr,
+		authMgr:    authMgr,
+		proxySrv:   proxySrv,
+		tracker:    tracker,
+		hooks:      hooks,
+		sessions:   make(map[string]time.Time),
+		loginFails: make(map[string]loginFailState),
 	}
 }
 
@@ -111,6 +130,33 @@ func (s *Server) ReloadBind() error {
 	return s.restartOnAddr(want)
 }
 
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/panel/login", s.handlePanelLogin)
+	mux.HandleFunc("/panel/logout", s.handlePanelLogout)
+	mux.HandleFunc("/panel/password", s.handlePanelPassword)
+	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/traffic", s.handleTraffic)
+	mux.HandleFunc("/mode", s.handleMode)
+	mux.HandleFunc("/settings", s.handleSettings)
+	mux.HandleFunc("/twfid", s.handleTWFID)
+	mux.HandleFunc("/keepalive", s.handleKeepalive)
+	mux.HandleFunc("/login", s.handleLogin)
+	mux.HandleFunc("/shutdown", s.handleShutdown)
+	mux.HandleFunc("/logs", s.handleLogs)
+	mux.HandleFunc("/logs/stream", s.handleLogsStream)
+	mux.HandleFunc("/logs/clear", s.handleLogsClear)
+	mux.HandleFunc("/bypass/clear", s.handleBypassClear)
+	mux.HandleFunc("/bypass/pin", s.handleBypassPin)
+	mux.HandleFunc("/cert/install", s.handleCertInstall)
+	mux.HandleFunc("/cert/uninstall", s.handleCertUninstall)
+	mux.HandleFunc("/ca.crt", s.handleDownloadCA)
+	mux.HandleFunc("/proxy.pac", s.handlePAC)
+	mux.HandleFunc("/clash-script.js", s.handleClashScript)
+	return mux
+}
+
 func (s *Server) restartOnAddr(addr string) error {
 	s.mu.Lock()
 	oldSrv := s.httpSrv
@@ -133,29 +179,9 @@ func (s *Server) restartOnAddr(addr string) error {
 	if err != nil {
 		return err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.handleIndex)
-	mux.HandleFunc("/status", s.handleStatus)
-	mux.HandleFunc("/traffic", s.handleTraffic)
-	mux.HandleFunc("/mode", s.handleMode)
-	mux.HandleFunc("/settings", s.handleSettings)
-	mux.HandleFunc("/twfid", s.handleTWFID)
-	mux.HandleFunc("/keepalive", s.handleKeepalive)
-	mux.HandleFunc("/login", s.handleLogin)
-	mux.HandleFunc("/shutdown", s.handleShutdown)
-	mux.HandleFunc("/logs", s.handleLogs)
-	mux.HandleFunc("/logs/stream", s.handleLogsStream)
-	mux.HandleFunc("/logs/clear", s.handleLogsClear)
-	mux.HandleFunc("/bypass/clear", s.handleBypassClear)
-	mux.HandleFunc("/bypass/pin", s.handleBypassPin)
-	mux.HandleFunc("/cert/install", s.handleCertInstall)
-	mux.HandleFunc("/cert/uninstall", s.handleCertUninstall)
-	mux.HandleFunc("/ca.crt", s.handleDownloadCA)
-	mux.HandleFunc("/proxy.pac", s.handlePAC)
-	mux.HandleFunc("/clash-script.js", s.handleClashScript)
 
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -215,11 +241,22 @@ func (s *Server) requireLocalPost(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return false
 	}
-	if !isLoopbackRequest(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅允许本机修改代理配置"})
+	if isLoopbackRequest(r) {
+		return true
+	}
+	if s.hooks.Standalone {
+		if s.hasValidSession(r) || s.hasValidControlToken(r) {
+			return true
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":         "请先输入面板密码登录",
+			"auth_required": true,
+			"standalone":    true,
+		})
 		return false
 	}
-	return true
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅允许本机修改代理配置"})
+	return false
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -244,6 +281,9 @@ func (s *Server) trafficPayload() traffic.Snapshot {
 }
 
 func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStandaloneReadAuth(w, r) {
+		return
+	}
 	cfg := s.store.Get()
 	proxyRunning := cfg.ProxyEnabled
 	if s.hooks.ProxyRunning != nil {
@@ -268,7 +308,11 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStandaloneReadAuth(w, r) {
+		return
+	}
 	cfg := s.store.Get()
+	cfg.PanelPasswordHash = ""
 	sysState := SysProxyState{Active: cfg.SystemProxy && cfg.ProxyEnabled}
 	if s.hooks.SystemProxyState != nil {
 		sysState = s.hooks.SystemProxyState()
@@ -305,6 +349,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		tlsFailed = s.proxySrv.ListTLSFailedHosts()
 	}
 
+	isLocal := isLoopbackRequest(r)
+	canManage := s.canManageRequest(r)
 	payload := map[string]any{
 		"config":                cfg,
 		"auth":                  s.authMgr.Snapshot(),
@@ -324,7 +370,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"winhttp_proxy_active":  winhttpActive,
 		"lan_ips":               proxy.ListLANIPs(),
 		"local_lan_subnets":     router.LocalLANSubnetStrings(),
-		"is_local_client":       isLoopbackRequest(r),
+		"is_local_client":       isLocal,
+		"can_manage":            canManage,
+		"standalone":            s.hooks.Standalone,
+		"platform":              runtime.GOOS,
+		"arch":                  runtime.GOARCH,
+		"version":               s.hooks.Version,
+		"capabilities":          s.hooks.Capabilities,
+		"panel_auth": map[string]any{
+			"enabled":                   s.hooks.Standalone,
+			"authenticated":             s.hasValidSession(r),
+			"required":                  s.hooks.Standalone && !isLocal && !canManage,
+			"using_default":             s.IsUsingDefaultPanelPassword(),
+			"overridden_by_env_or_flag": s.hooks.PanelPasswordOverride != "",
+		},
 		"ca": map[string]any{
 			"installed":  s.caMgr.IsInstalledInWindows(),
 			"thumbprint": s.caMgr.Thumbprint(),
@@ -569,7 +628,11 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
+	if s.hooks.Standalone {
+		if !s.requireStandaloneReadAuth(w, r) {
+			return
+		}
+	} else if !isLoopbackRequest(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅允许本机查看实时流量日志"})
 		return
 	}
@@ -581,7 +644,12 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
+	if s.hooks.Standalone {
+		if !isLoopbackRequest(r) && !s.hasValidSession(r) && !s.hasValidControlToken(r) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+	} else if !isLoopbackRequest(r) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
@@ -774,6 +842,9 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClashScript(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStandaloneReadAuth(w, r) {
+		return
+	}
 	cfg := s.store.Get()
 	script := string(webvpnassets.ClashVergeOverrideJS)
 	if cfg.ProxyPort > 0 && cfg.ProxyPort != config.DefaultProxyPort {

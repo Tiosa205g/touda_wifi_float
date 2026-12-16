@@ -92,6 +92,7 @@ type Config struct {
 	BypassDomains      []string `json:"bypass_domains"`
 	RewriteHTML        bool     `json:"rewrite_html"`
 	RewriteCSSJS       bool     `json:"rewrite_css_js"`
+	PanelPasswordHash  string   `json:"panel_password_hash,omitempty"`
 }
 
 func Default() Config {
@@ -310,7 +311,7 @@ func (s *Store) saveConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.configPath, append(data, '\n'), 0o644)
+	return os.WriteFile(s.configPath, append(data, '\n'), 0o600)
 }
 
 func ExtractTWFIDValue(raw string) string {

@@ -72,6 +72,13 @@ func (m *Manager) SetReloginCallback(callbackURL, token string) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) HasReloginHook() bool {
+	m.mu.RLock()
+	ok := m.reloginURL != ""
+	m.mu.RUnlock()
+	return ok
+}
+
 func (m *Manager) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	m.dialMu.RLock()
 	fn := m.directDial

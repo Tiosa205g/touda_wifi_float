@@ -279,19 +279,84 @@ const dashboardHTML = `<!doctype html>
   .lvl-err  .log-msg { color: #f87171; }
   .lvl-ok   .log-msg { color: #e2e8f0; }
   .lvl-info .log-msg { color: #94a3b8; }
+  .login-overlay {
+    display: none; position: fixed; inset: 0; z-index: 999;
+    background: rgba(11, 17, 32, 0.94); backdrop-filter: blur(8px);
+    align-items: center; justify-content: center; padding: 20px;
+  }
+  .login-overlay.show { display: flex; }
+  .login-card {
+    width: 100%; max-width: 420px; background: #111827;
+    border: 1px solid #1e293b; border-radius: 14px; padding: 24px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+  }
+  .login-card h2 { margin: 0 0 8px; font-size: 18px; color: #f8fafc; }
+  .login-err { color: #f87171; font-size: 12.5px; min-height: 18px; margin-top: 8px; }
+  .login-links {
+    margin-top: 16px; padding-top: 12px; border-top: 1px solid #1e293b;
+    display: flex; gap: 10px; flex-wrap: wrap;
+  }
+  .ca-manual {
+    margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+    background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.25);
+    font-size: 12.5px; line-height: 1.65; color: #cbd5e1;
+  }
+  .ca-manual pre {
+    margin: 6px 0 0; padding: 8px 10px; border-radius: 6px;
+    background: #070a12; border: 1px solid #1e293b; overflow-x: auto;
+    font-size: 11.5px; color: #93c5fd;
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
+<div id="loginOverlay" class="login-overlay">
+  <div class="login-card">
+    <h2 data-i18n="loginTitle">控制面板远程登录</h2>
+    <p class="muted-note" data-i18n="loginDesc">当前通过局域网或远程访问独立代理控制面板，请输入面板密码（默认 123456）。</p>
+    <form onsubmit="submitPanelLogin(event)">
+      <div class="input-row">
+        <input type="password" id="panelLoginPwd" autocomplete="current-password" data-i18n-placeholder="phPanelPwd" placeholder="输入面板密码">
+        <button type="submit" class="btn" id="btnPanelLogin" data-i18n="btnPanelLogin">登录</button>
+      </div>
+      <div id="panelLoginErr" class="login-err"></div>
+    </form>
+    <div class="login-links">
+      <a class="btn sec" href="/ca.crt" data-i18n="btnDownloadCAPlain">下载 ca.crt</a>
+      <a class="btn sec" href="/proxy.pac" target="_blank" data-i18n="btnViewPAC">查看 PAC 脚本</a>
+    </div>
+  </div>
+</div>
+
+<div class="wrap" id="mainWrap">
   <header>
     <div class="brand">
       <h1 data-i18n="appTitle">STU WebVPN 代理控制面板</h1>
     </div>
     <div class="header-right">
       <div id="topStatus"><span class="pill info" data-i18n="loading">加载状态中...</span></div>
+      <button id="btnLogout" class="lang-btn" style="display:none" onclick="logoutPanel()" data-i18n="btnLogout">退出登录</button>
+      <button id="btnShutdown" class="lang-btn" style="display:none;border-color:#7f1d1d;color:#fca5a5" onclick="shutdownApp()" data-i18n="btnShutdown">退出程序</button>
       <button id="langToggle" class="lang-btn" onclick="toggleLang()">EN</button>
     </div>
   </header>
+
+  <!-- Standalone default password warning -->
+  <div id="defaultPwdNotice" class="notice-banner">
+    <div>
+      <div class="ntitle" data-i18n="defaultPwdTitle">安全提示：当前控制面板仍使用默认密码 123456</div>
+      <div data-i18n="defaultPwdBody">已开启局域网访问，建议立即前往「高级设置」修改控制面板密码，或在启动时通过 --panel-password / WEBVPN_PANEL_PASSWORD 指定强密码。</div>
+    </div>
+    <button class="btn warn-btn" onclick="jumpToPwdSection()" data-i18n="defaultPwdBtn">去修改密码 ↓</button>
+  </div>
+
+  <!-- Standalone missing/expired TWFID notice -->
+  <div id="twfidNotice" class="notice-banner">
+    <div>
+      <div class="ntitle" id="twfidNoticeTitle" data-i18n="twfidNoticeTitle">等待填入 TWFID</div>
+      <div id="twfidNoticeBody" data-i18n="twfidNoticeBody">当前尚未配置有效的 WebVPN TWFID。请从浏览器登录学校 WebVPN 后复制 Cookie 中的 TWFID 填入下方，保存后代理将立即生效。</div>
+    </div>
+    <button class="btn warn-btn" onclick="jumpToAuthCard()" data-i18n="twfidNoticeBtn">前往填写 TWFID ↓</button>
+  </div>
 
   <!-- First-use Root CA notice -->
   <div id="caNotice" class="notice-banner">
@@ -360,7 +425,7 @@ const dashboardHTML = `<!doctype html>
         </label>
       </div>
 
-      <div class="switch-row col">
+      <div class="switch-row col" id="tunRow">
         <div class="switch-row-top">
           <div>
             <div class="label"><span data-i18n="lblTunMode">TUN 模式（虚拟网卡全系统接管）</span> <span id="tunAdminBadge" class="pill info" style="margin-left:6px">-</span></div>
@@ -374,7 +439,7 @@ const dashboardHTML = `<!doctype html>
         <div class="tun-meta" id="tunMetaBox" style="display:none"></div>
       </div>
 
-      <div class="switch-row">
+      <div class="switch-row" id="sysProxyRow">
         <div>
           <div class="label" data-i18n="lblSysProxy">设置代理为 Windows 系统代理</div>
           <div class="sub" id="sysProxyHint"></div>
@@ -385,7 +450,7 @@ const dashboardHTML = `<!doctype html>
         </label>
       </div>
 
-      <div class="switch-row col">
+      <div class="switch-row col" id="winhttpRow">
         <div class="switch-row-top">
           <div>
             <div class="label" data-i18n="lblWinHTTP">WinHTTP 系统服务代理 + 本地计算机根证书（Windows 更新专用）</div>
@@ -430,9 +495,9 @@ const dashboardHTML = `<!doctype html>
 
   <!-- 3. WebVPN Auth + Proxy Traffic -->
   <div class="grid-2">
-    <section class="card">
+    <section class="card" id="authCard">
       <h2><span data-i18n="secAuth">WebVPN 登录与保活</span> <span id="authBadge" class="pill info">-</span></h2>
-      <p class="muted-note" data-i18n="authNote">已与主程序 Touda WiFi 联动：自动使用主程序账号与 TOTP 密钥登录并同步 TWFID。</p>
+      <p class="muted-note" id="authNote" data-i18n="authNote">已与主程序 Touda WiFi 联动：自动使用主程序账号与 TOTP 密钥登录并同步 TWFID。</p>
       <div class="kv">
         <div class="k" data-i18n="kTWFID">当前 TWFID</div><div class="v"><code id="twfidVal">-</code></div>
         <div class="k" data-i18n="kLastKeepalive">最近保活</div><div class="v" id="keepaliveInfo">-</div>
@@ -440,20 +505,20 @@ const dashboardHTML = `<!doctype html>
       </div>
       <div class="actions">
         <button class="btn" id="btnLogin" onclick="triggerLogin()" data-i18n="btnLogin">自动刷新 WebVPN 登录</button>
-        <button class="btn sec" onclick="triggerKeepalive()" data-i18n="btnKeepalive">立即保活检测</button>
+        <button class="btn sec" id="btnKeepalive" onclick="triggerKeepalive()" data-i18n="btnKeepalive">立即保活检测</button>
       </div>
-      <details>
-        <summary data-i18n="sumManualTWFID">手动粘贴 TWFID（备用）</summary>
+      <details id="manualTwfidDetails">
+        <summary id="manualTwfidSummary" data-i18n="sumManualTWFID">手动粘贴 TWFID（备用）</summary>
         <div class="input-row">
           <input type="text" id="twfidInput" data-i18n-placeholder="phTWFID" placeholder="粘贴 TWFID=xxxx 或纯 16 位十六进制值">
-          <button class="btn sec" onclick="saveTWFID()" data-i18n="btnSave">保存</button>
+          <button class="btn sec" id="btnSaveTWFID" onclick="saveTWFID()" data-i18n="btnSave">保存</button>
         </div>
       </details>
     </section>
 
     <section class="card">
       <h2><span data-i18n="secTraffic">代理流量与请求统计</span> <span id="proxyStatsBadge" class="pill info">-</span></h2>
-      <p class="muted-note" data-i18n="trafficNote">实时统计本地 WebVPN 代理转发流量与分流命中情况（校园网账号及余量由 Touda WiFi 悬浮球统一管理）。</p>
+      <p class="muted-note" id="trafficNote" data-i18n="trafficNote">实时统计本地 WebVPN 代理转发流量与分流命中情况（校园网账号及余量由 Touda WiFi 悬浮球统一管理）。</p>
       <div class="kv">
         <div class="k" data-i18n="kProxyTraffic">本次代理流量</div><div class="v" id="proxyTraffic">↑ 0 B / ↓ 0 B</div>
         <div class="k" data-i18n="kReqStats">请求 / 监听</div><div class="v" id="reqStats">-</div>
@@ -472,10 +537,11 @@ const dashboardHTML = `<!doctype html>
         <div class="k" data-i18n="kThumb">证书指纹</div><div class="v"><code id="caThumb">-</code></div>
       </div>
       <div class="actions">
-        <button class="btn" onclick="certAction('install')" data-i18n="btnInstallCA">一键安装到系统</button>
-        <button class="btn danger" onclick="certAction('uninstall')" data-i18n="btnUninstallCA">卸载证书</button>
-        <a class="btn sec" href="/ca.crt" data-i18n="btnDownloadCA">下载 ca.crt（手机用）</a>
+        <button class="btn" id="btnInstallCA" onclick="certAction('install')" data-i18n="btnInstallCA">一键安装到系统</button>
+        <button class="btn danger" id="btnUninstallCA" onclick="certAction('uninstall')" data-i18n="btnUninstallCA">卸载证书</button>
+        <a class="btn sec" id="btnDownloadCA" href="/ca.crt" data-i18n="btnDownloadCA">下载 ca.crt（手机用）</a>
       </div>
+      <div id="caManualGuide" class="ca-manual" style="display:none"></div>
     </section>
 
     <section class="card" id="clashCard">
@@ -508,10 +574,10 @@ const dashboardHTML = `<!doctype html>
 
   <!-- 5. Advanced Settings -->
   <section class="card">
-    <details>
+    <details id="advancedDetails">
       <summary style="font-weight:700;color:#e2e8f0" data-i18n="secAdvanced">高级设置与运行目录</summary>
       <div class="switch-list" style="margin-top:12px">
-        <div class="switch-row">
+        <div class="switch-row" id="autoPopupRow">
           <div>
             <div class="label" data-i18n="lblAutoPopup">TWFID 失效时自动联动主程序重登</div>
             <div class="sub" data-i18n="subAutoPopup">检测到登录态过期时，自动调用 Touda WiFi 使用已保存账号与 TOTP 重新获取 TWFID</div>
@@ -534,6 +600,17 @@ const dashboardHTML = `<!doctype html>
       </div>
       <div class="kv" style="margin-top:12px">
         <div class="k" data-i18n="kDataDir">数据与证书目录</div><div class="v"><code id="dataDir">-</code></div>
+      </div>
+
+      <div id="panelPwdSection" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid #1e293b">
+        <div style="font-weight:600;font-size:13px;margin-bottom:4px" data-i18n="lblPanelPwdSec">控制面板远程访问密码（独立模式）</div>
+        <p class="muted-note" id="panelPwdNote" data-i18n="panelPwdNote">仅局域网或远程访问本面板时需要验证密码（本机 127.0.0.1 免密）。默认密码为 123456，开启局域网共享时建议及时修改。</p>
+        <div class="input-row" id="panelPwdForm">
+          <input type="password" id="pwdCurInput" data-i18n-placeholder="phPwdCur" placeholder="当前密码（默认 123456）">
+          <input type="password" id="pwdNewInput" data-i18n-placeholder="phPwdNew" placeholder="新密码（至少 4 位）">
+          <input type="password" id="pwdConfirmInput" data-i18n-placeholder="phPwdConfirm" placeholder="确认新密码">
+          <button class="btn sec" id="btnSavePwd" onclick="savePanelPassword()" data-i18n="btnSavePwd">修改密码</button>
+        </div>
       </div>
 
       <div style="margin-top:14px;padding-top:12px;border-top:1px solid #1e293b">
@@ -741,7 +818,41 @@ const I18N = {
     toastCAUninstalled: '本地根证书已卸载',
     toastTaskbar: '已打开 Windows 任务栏设置，请在“其他系统托盘图标”中开启 STU-webvpn4all',
     toastPinBypass: '已将 {host} 加入永久直连绕过名单',
-    toastClearAutoBypass: '已清空临时自动直连记录'
+    toastClearAutoBypass: '已清空临时自动直连记录',
+    loginTitle: '控制面板远程登录',
+    loginDesc: '当前通过局域网或远程访问独立代理控制面板，请输入面板密码（默认 123456）。',
+    phPanelPwd: '输入面板密码',
+    btnPanelLogin: '登录',
+    btnLogout: '退出登录',
+    btnShutdown: '退出程序',
+    defaultPwdTitle: '安全提示：当前控制面板仍使用默认密码 123456',
+    defaultPwdBody: '已开启局域网访问，建议立即前往「高级设置」修改控制面板密码，或在启动时通过 --panel-password / WEBVPN_PANEL_PASSWORD 指定强密码。',
+    defaultPwdBtn: '去修改密码 ↓',
+    twfidNoticeTitle: '等待填入 TWFID',
+    twfidNoticeBody: '当前尚未配置有效的 WebVPN TWFID。请从浏览器登录学校 WebVPN 后复制 Cookie 中的 TWFID 填入下方，保存后代理将立即生效。',
+    twfidNoticeExpiredTitle: 'TWFID 会话已过期',
+    twfidNoticeExpiredBody: '请重新登录学校 WebVPN 获取新的 TWFID 并粘贴到下方保存。',
+    twfidNoticeBtn: '前往填写 TWFID ↓',
+    authNoteStandalone: '独立运行模式：请从浏览器登录学校 WebVPN 后复制 Cookie 中的 TWFID 粘贴到下方（也支持启动时通过 --twfid 或环境变量 WEBVPN_TWFID 传入）。',
+    sumStandaloneTWFID: '填写 / 更新 TWFID',
+    trafficNoteStandalone: '实时统计本地 WebVPN 代理转发流量与分流命中情况。',
+    btnDownloadCAPlain: '下载 ca.crt',
+    caManualBadge: '请手动信任',
+    caManualDarwin: 'macOS 请先下载 <code>STU-WebVPN-RootCA.crt</code>，然后双击导入「钥匙串访问」设为始终信任，或在终端执行：<pre>sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain STU-WebVPN-RootCA.crt</pre>',
+    caManualLinux: 'Linux 请先下载 <code>STU-WebVPN-RootCA.crt</code>，按发行版安装到系统证书库（Firefox 等浏览器可能需在证书设置中单独导入）：<pre># Debian / Ubuntu\nsudo cp STU-WebVPN-RootCA.crt /usr/local/share/ca-certificates/stu-webvpn.crt &amp;&amp; sudo update-ca-certificates\n# RHEL / Fedora / Arch\nsudo cp STU-WebVPN-RootCA.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust</pre>',
+    lblPanelPwdSec: '控制面板远程访问密码（独立模式）',
+    panelPwdNote: '仅局域网或远程访问本面板时需要验证密码（本机 127.0.0.1 免密）。默认密码为 123456，开启局域网共享时建议及时修改。',
+    panelPwdOverridden: '当前密码由启动参数 --panel-password 或环境变量 WEBVPN_PANEL_PASSWORD 指定，如需修改请调整启动配置后重启。',
+    phPwdCur: '当前密码（默认 123456）',
+    phPwdNew: '新密码（至少 4 位）',
+    phPwdConfirm: '确认新密码',
+    btnSavePwd: '修改密码',
+    toastPwdShort: '新密码长度至少为 4 位',
+    toastPwdMismatch: '两次输入的新密码不一致',
+    toastPwdSaved: '面板密码已更新',
+    toastLoggedOut: '已退出登录',
+    confirmShutdown: '确定要退出 WebVPN 代理程序吗？退出时会自动清理代理与 TUN 配置。',
+    toastShuttingDown: '正在优雅退出程序...'
   },
   en: {
     pageTitle: 'STU WebVPN Control Panel',
@@ -895,7 +1006,41 @@ const I18N = {
     toastCAUninstalled: 'Local Root CA uninstalled',
     toastTaskbar: 'Opened Windows Taskbar settings — toggle STU-webvpn4all under Other system tray icons',
     toastPinBypass: 'Added {host} to permanent direct bypass list',
-    toastClearAutoBypass: 'Cleared temporary auto-bypass list'
+    toastClearAutoBypass: 'Cleared temporary auto-bypass list',
+    loginTitle: 'Control Panel Remote Login',
+    loginDesc: 'Accessing standalone proxy control panel remotely. Enter panel password (default: 123456).',
+    phPanelPwd: 'Enter panel password',
+    btnPanelLogin: 'Login',
+    btnLogout: 'Logout',
+    btnShutdown: 'Exit App',
+    defaultPwdTitle: 'Security Notice: Default Panel Password (123456) Active',
+    defaultPwdBody: 'LAN access is enabled while using the default password. Please change it in Advanced Settings or pass --panel-password / WEBVPN_PANEL_PASSWORD.',
+    defaultPwdBtn: 'Change Password ↓',
+    twfidNoticeTitle: 'Waiting for TWFID',
+    twfidNoticeBody: 'No valid WebVPN TWFID is configured yet. Log in to STU WebVPN in your browser, copy the TWFID cookie, and paste it below.',
+    twfidNoticeExpiredTitle: 'TWFID Session Expired',
+    twfidNoticeExpiredBody: 'Please log in to STU WebVPN again, copy the new TWFID cookie, and save it below.',
+    twfidNoticeBtn: 'Enter TWFID ↓',
+    authNoteStandalone: 'Standalone mode: copy the TWFID cookie after logging in to STU WebVPN and paste it below (or launch with --twfid / WEBVPN_TWFID).',
+    sumStandaloneTWFID: 'Enter / Update TWFID',
+    trafficNoteStandalone: 'Real-time local WebVPN proxy traffic and routing statistics.',
+    btnDownloadCAPlain: 'Download ca.crt',
+    caManualBadge: 'Manual Trust',
+    caManualDarwin: 'On macOS, download <code>STU-WebVPN-RootCA.crt</code> and trust it in Keychain Access, or run:<pre>sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain STU-WebVPN-RootCA.crt</pre>',
+    caManualLinux: 'On Linux, download <code>STU-WebVPN-RootCA.crt</code> and add it to the system trust store (Firefox may require importing in browser settings):<pre># Debian / Ubuntu\nsudo cp STU-WebVPN-RootCA.crt /usr/local/share/ca-certificates/stu-webvpn.crt &amp;&amp; sudo update-ca-certificates\n# RHEL / Fedora / Arch\nsudo cp STU-WebVPN-RootCA.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust</pre>',
+    lblPanelPwdSec: 'Remote Panel Password (Standalone)',
+    panelPwdNote: 'Required only for LAN/remote access (127.0.0.1 is passwordless). Default is 123456; change it when LAN access is enabled.',
+    panelPwdOverridden: 'Password is set via --panel-password or WEBVPN_PANEL_PASSWORD. Update launch options and restart to change it.',
+    phPwdCur: 'Current password (default 123456)',
+    phPwdNew: 'New password (min 4 chars)',
+    phPwdConfirm: 'Confirm new password',
+    btnSavePwd: 'Update Password',
+    toastPwdShort: 'New password must be at least 4 characters',
+    toastPwdMismatch: 'New passwords do not match',
+    toastPwdSaved: 'Panel password updated',
+    toastLoggedOut: 'Logged out',
+    confirmShutdown: 'Exit WebVPN proxy now? System proxy and TUN settings will be restored.',
+    toastShuttingDown: 'Shutting down gracefully...'
   }
 };
 
@@ -954,7 +1099,10 @@ function toast(msg) {
 }
 
 function copyProxyAddr() {
-  const addr = document.getElementById('heroProxyAddr').textContent.trim();
+  let addr = document.getElementById('heroProxyAddr').textContent.trim();
+  if (lastStatus && !lastStatus.is_local_client && window.location.hostname) {
+    addr = window.location.hostname + ':' + lastStatus.config.proxy_port;
+  }
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(addr).then(() => toast(t('toastCopied', { addr }))).catch(() => toast(addr));
   } else {
@@ -967,6 +1115,97 @@ function jumpToCACard() {
   el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   el.classList.add('highlight');
   setTimeout(() => el.classList.remove('highlight'), 2400);
+}
+
+function jumpToAuthCard() {
+  const details = document.getElementById('manualTwfidDetails');
+  if (details) details.open = true;
+  const el = document.getElementById('authCard');
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('highlight');
+    setTimeout(() => el.classList.remove('highlight'), 2400);
+  }
+  const inp = document.getElementById('twfidInput');
+  if (inp) setTimeout(() => inp.focus(), 200);
+}
+
+function jumpToPwdSection() {
+  const adv = document.getElementById('advancedDetails');
+  if (adv) adv.open = true;
+  const sec = document.getElementById('panelPwdSection');
+  if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const inp = document.getElementById('pwdNewInput');
+  if (inp && !inp.disabled) setTimeout(() => inp.focus(), 200);
+}
+
+let loginRequiredShown = false;
+let standaloneTwfidAutoOpened = false;
+
+function showLoginOverlay() {
+  loginRequiredShown = true;
+  lastStatus = null;
+  stopLogStream();
+  document.getElementById('loginOverlay').classList.add('show');
+  const inp = document.getElementById('panelLoginPwd');
+  if (inp && document.activeElement !== inp) {
+    setTimeout(() => inp.focus(), 80);
+  }
+}
+
+function hideLoginOverlay() {
+  loginRequiredShown = false;
+  document.getElementById('loginOverlay').classList.remove('show');
+  document.getElementById('panelLoginErr').textContent = '';
+}
+
+async function submitPanelLogin(ev) {
+  ev.preventDefault();
+  const inp = document.getElementById('panelLoginPwd');
+  const errEl = document.getElementById('panelLoginErr');
+  const pwd = inp.value;
+  errEl.textContent = '';
+  try {
+    await api('/panel/login', { password: pwd });
+    inp.value = '';
+    hideLoginOverlay();
+    await refresh();
+  } catch (e) {
+    errEl.textContent = e.message || 'Login failed';
+  }
+}
+
+async function logoutPanel() {
+  try {
+    await api('/panel/logout', {});
+  } catch (e) {}
+  toast(t('toastLoggedOut'));
+  showLoginOverlay();
+}
+
+async function shutdownApp() {
+  if (!confirm(t('confirmShutdown'))) return;
+  try {
+    await api('/shutdown', {});
+    toast(t('toastShuttingDown'));
+    stopLogStream();
+  } catch (e) { toast(e.message); }
+}
+
+async function savePanelPassword() {
+  const cur = document.getElementById('pwdCurInput').value;
+  const np = document.getElementById('pwdNewInput').value.trim();
+  const cf = document.getElementById('pwdConfirmInput').value.trim();
+  if (np.length < 4) { toast(t('toastPwdShort')); return; }
+  if (np !== cf) { toast(t('toastPwdMismatch')); return; }
+  try {
+    await api('/panel/password', { current_password: cur, new_password: np });
+    document.getElementById('pwdCurInput').value = '';
+    document.getElementById('pwdNewInput').value = '';
+    document.getElementById('pwdConfirmInput').value = '';
+    toast(t('toastPwdSaved'));
+    await refresh();
+  } catch (e) { toast(e.message); }
 }
 
 function parseSizeToMB(str) {
@@ -988,16 +1227,58 @@ async function api(path, body) {
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || ('HTTP ' + res.status));
+    if (res.status === 401 && data && data.auth_required && path !== '/panel/login') {
+      showLoginOverlay();
+    }
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
 
 function renderStatus(s) {
   lastStatus = s;
-  const isLocal = s.is_local_client;
-  document.getElementById('remoteBanner').classList.toggle('show', !isLocal);
-  document.getElementById('caNotice').classList.toggle('show', isLocal && !s.ca.installed);
+  if (loginRequiredShown) hideLoginOverlay();
+
+  const isLocal = !!s.is_local_client;
+  const canManage = (s.can_manage !== undefined) ? !!s.can_manage : isLocal;
+  const standalone = !!s.standalone;
+  const caps = s.capabilities || { tun: true, system_proxy: true, winhttp: true, ca_install: true };
+  const panelAuth = s.panel_auth || {};
+
+  document.getElementById('remoteBanner').classList.toggle('show', !isLocal && !canManage);
+  document.getElementById('caNotice').classList.toggle('show', canManage && !!caps.ca_install && !s.ca.installed);
+  document.getElementById('defaultPwdNotice').classList.toggle(
+    'show',
+    standalone && canManage && !!s.config.allow_lan && !!panelAuth.using_default
+  );
+  const needTwfid = standalone && canManage && (!s.auth.has_twfid || s.auth.session_expired);
+  const twfidNotice = document.getElementById('twfidNotice');
+  twfidNotice.classList.toggle('show', needTwfid);
+  if (needTwfid) {
+    document.getElementById('twfidNoticeTitle').textContent = s.auth.has_twfid ? t('twfidNoticeExpiredTitle') : t('twfidNoticeTitle');
+    document.getElementById('twfidNoticeBody').textContent = s.auth.has_twfid ? t('twfidNoticeExpiredBody') : t('twfidNoticeBody');
+  }
+
+  document.getElementById('btnLogout').style.display = (standalone && !isLocal && canManage) ? '' : 'none';
+  document.getElementById('btnShutdown').style.display = (standalone && canManage) ? '' : 'none';
+
+  // Platform capability visibility
+  document.getElementById('tunRow').style.display = caps.tun ? '' : 'none';
+  document.getElementById('sysProxyRow').style.display = caps.system_proxy ? '' : 'none';
+  document.getElementById('winhttpRow').style.display = caps.winhttp ? '' : 'none';
+
+  // Log card & SSE stream lifecycle
+  const logCard = document.getElementById('logCard');
+  if (canManage) {
+    logCard.style.display = '';
+    startLogStream();
+  } else {
+    logCard.style.display = 'none';
+    stopLogStream();
+  }
 
   // Top status pill
   const top = document.getElementById('topStatus');
@@ -1029,23 +1310,23 @@ function renderStatus(s) {
   }
   document.querySelectorAll('.mode-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === s.config.mode);
-    btn.disabled = !isLocal;
+    btn.disabled = !canManage;
   });
 
   const chkDirectPass = document.getElementById('chkDirectPass');
   chkDirectPass.checked = !!s.config.direct_passthrough;
-  chkDirectPass.disabled = !isLocal;
+  chkDirectPass.disabled = !canManage;
 
   // Work modes & Switches
   const proxyRunning = !!s.proxy_running;
   const chkProxy = document.getElementById('chkProxyMode');
   chkProxy.checked = !!s.config.proxy_enabled;
-  chkProxy.disabled = !isLocal;
+  chkProxy.disabled = !canManage;
 
   const tun = s.tun_status || {};
   const chkTun = document.getElementById('chkTunMode');
   chkTun.checked = !!(tun.running || tun.desired_enabled || tun.standby_for_clash);
-  chkTun.disabled = !isLocal;
+  chkTun.disabled = !canManage || !caps.tun;
   const tunAdminBadge = document.getElementById('tunAdminBadge');
   tunAdminBadge.className = 'pill ' + (s.is_admin ? 'ok' : 'warn');
   tunAdminBadge.textContent = s.is_admin ? t('tunAdminOk') : t('tunAdminNeed');
@@ -1089,7 +1370,7 @@ function renderStatus(s) {
 
   const chkSys = document.getElementById('chkSysProxy');
   chkSys.checked = !!s.system_proxy_active;
-  chkSys.disabled = !isLocal || !proxyRunning;
+  chkSys.disabled = !canManage || !proxyRunning || !caps.system_proxy;
   const sysHint = document.getElementById('sysProxyHint');
   if (!proxyRunning) {
     sysHint.textContent = t('sysProxyNeedProxyHint');
@@ -1104,15 +1385,15 @@ function renderStatus(s) {
 
   const chkWinHTTP = document.getElementById('chkWinHTTP');
   chkWinHTTP.checked = !!s.winhttp_proxy_active;
-  chkWinHTTP.disabled = !isLocal || (!proxyRunning && !s.winhttp_proxy_active);
+  chkWinHTTP.disabled = !canManage || !caps.winhttp || (!proxyRunning && !s.winhttp_proxy_active);
 
   const chkLAN = document.getElementById('chkAllowLAN');
   chkLAN.checked = !!s.config.allow_lan;
-  chkLAN.disabled = !isLocal;
+  chkLAN.disabled = !canManage;
 
   const chkAcad = document.getElementById('chkAcademic');
   chkAcad.checked = !!s.config.include_academic;
-  chkAcad.disabled = !isLocal;
+  chkAcad.disabled = !canManage;
 
   // LAN guide
   const lanGuide = document.getElementById('lanGuide');
@@ -1149,7 +1430,20 @@ function renderStatus(s) {
     fail: s.auth.keepalive_fail,
     auto: s.auth.auto_login_ok
   });
-  document.getElementById('btnLogin').disabled = !isLocal || s.auth.login_in_progress;
+  const btnLogin = document.getElementById('btnLogin');
+  btnLogin.style.display = standalone ? 'none' : '';
+  btnLogin.disabled = !canManage || s.auth.login_in_progress;
+  document.getElementById('btnKeepalive').disabled = !canManage;
+  document.getElementById('btnSaveTWFID').disabled = !canManage;
+  document.getElementById('twfidInput').disabled = !canManage;
+  document.getElementById('authNote').textContent = standalone ? t('authNoteStandalone') : t('authNote');
+  document.getElementById('trafficNote').textContent = standalone ? t('trafficNoteStandalone') : t('trafficNote');
+  document.getElementById('manualTwfidSummary').textContent = standalone ? t('sumStandaloneTWFID') : t('sumManualTWFID');
+  document.getElementById('autoPopupRow').style.display = standalone ? 'none' : '';
+  if (standalone && (!s.auth.has_twfid || s.auth.session_expired) && !standaloneTwfidAutoOpened) {
+    document.getElementById('manualTwfidDetails').open = true;
+    standaloneTwfidAutoOpened = true;
+  }
 
   // Proxy Traffic & Stats
   const psBadge = document.getElementById('proxyStatsBadge');
@@ -1173,21 +1467,55 @@ function renderStatus(s) {
 
   // CA
   const caBadge = document.getElementById('caBadge');
-  caBadge.className = 'pill ' + (s.ca.installed ? 'ok' : 'warn');
-  caBadge.textContent = s.ca.installed ? t('caInstalled') : t('caNotInstalled');
+  const btnInstallCA = document.getElementById('btnInstallCA');
+  const btnUninstallCA = document.getElementById('btnUninstallCA');
+  const btnDownloadCA = document.getElementById('btnDownloadCA');
+  const caManualGuide = document.getElementById('caManualGuide');
+  if (caps.ca_install) {
+    caBadge.className = 'pill ' + (s.ca.installed ? 'ok' : 'warn');
+    caBadge.textContent = s.ca.installed ? t('caInstalled') : t('caNotInstalled');
+    btnInstallCA.style.display = '';
+    btnUninstallCA.style.display = '';
+    btnInstallCA.disabled = !canManage;
+    btnUninstallCA.disabled = !canManage;
+    btnDownloadCA.textContent = t('btnDownloadCA');
+    caManualGuide.style.display = 'none';
+  } else {
+    caBadge.className = 'pill info';
+    caBadge.textContent = t('caManualBadge');
+    btnInstallCA.style.display = 'none';
+    btnUninstallCA.style.display = 'none';
+    btnDownloadCA.textContent = t('btnDownloadCAPlain');
+    caManualGuide.style.display = 'block';
+    caManualGuide.innerHTML = (s.platform === 'darwin') ? t('caManualDarwin') : t('caManualLinux');
+  }
   document.getElementById('caThumb').textContent = s.ca.thumbprint || '-';
 
   // Advanced / Clash inputs
   const chkUseUpstream = document.getElementById('chkUseUpstream');
   chkUseUpstream.checked = !!s.config.use_upstream_proxy;
-  chkUseUpstream.disabled = !isLocal;
+  chkUseUpstream.disabled = !canManage;
   const upInput = document.getElementById('upstreamInput');
   if (document.activeElement !== upInput) upInput.value = s.config.upstream_proxy || '';
   const kaInput = document.getElementById('keepaliveSec');
   if (document.activeElement !== kaInput) kaInput.value = s.config.keepalive_interval;
   document.getElementById('chkAutoPopup').checked = !!s.config.auto_login_popup;
-  document.getElementById('chkAutoPopup').disabled = !isLocal;
+  document.getElementById('chkAutoPopup').disabled = !canManage;
   document.getElementById('dataDir').textContent = s.data_dir || '-';
+
+  // Panel password section (standalone only)
+  const pwdSec = document.getElementById('panelPwdSection');
+  if (standalone && canManage) {
+    pwdSec.style.display = 'block';
+    const overridden = !!panelAuth.overridden_by_env_or_flag;
+    document.getElementById('panelPwdNote').textContent = overridden ? t('panelPwdOverridden') : t('panelPwdNote');
+    document.getElementById('pwdCurInput').disabled = overridden;
+    document.getElementById('pwdNewInput').disabled = overridden;
+    document.getElementById('pwdConfirmInput').disabled = overridden;
+    document.getElementById('btnSavePwd').disabled = overridden;
+  } else {
+    pwdSec.style.display = 'none';
+  }
 
   const bypassInput = document.getElementById('bypassInput');
   if (document.activeElement !== bypassInput) {
@@ -1203,7 +1531,7 @@ function renderStatus(s) {
       const wrap = document.createElement('span');
       wrap.className = 'pill warn';
       wrap.textContent = item.host + ' (' + item.reason + ') ';
-      if (isLocal) {
+      if (canManage) {
         const pinBtn = document.createElement('button');
         pinBtn.className = 'chip';
         pinBtn.style.marginLeft = '4px';
@@ -1221,7 +1549,7 @@ function renderStatus(s) {
   const tfList = s.tls_failed_hosts || [];
   const tfBox = document.getElementById('tlsFailedBox');
   const tfEl = document.getElementById('tlsFailedList');
-  if (tfList.length > 0 && isLocal) {
+  if (tfList.length > 0 && canManage) {
     tfBox.style.display = 'block';
     tfEl.innerHTML = '';
     for (const item of tfList) {
@@ -1348,6 +1676,7 @@ async function saveTWFID() {
     document.getElementById('twfidInput').value = '';
     toast(t('toastTWFIDSaved'));
     await refresh();
+    setTimeout(refresh, 1500);
   } catch (e) { toast(e.message); }
 }
 
@@ -1509,6 +1838,15 @@ async function clearLogs() {
   try { await api('/logs/clear', {}); } catch (e) {}
 }
 
+function stopLogStream() {
+  if (logES) {
+    try { logES.close(); } catch (e) {}
+    logES = null;
+  }
+  logStreamStarted = false;
+  logConnState = 'init';
+}
+
 function startLogStream() {
   if (logStreamStarted) return;
   logStreamStarted = true;
@@ -1529,16 +1867,10 @@ document.getElementById('chkPauseLog').addEventListener('change', (ev) => {
 });
 
 applyStaticI18n();
-refresh().then(() => {
-  api('/status').then(s => {
-    if (s.is_local_client) {
-      startLogStream();
-    } else {
-      document.getElementById('logCard').style.display = 'none';
-    }
-  }).catch(() => startLogStream());
-});
-setInterval(refresh, 3000);
+refresh();
+setInterval(() => {
+  if (!loginRequiredShown) refresh();
+}, 3000);
 </script>
 </body>
 </html>
