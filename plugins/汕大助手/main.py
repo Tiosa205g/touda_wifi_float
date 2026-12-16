@@ -16,7 +16,7 @@ import webbrowser
 
 import pluggy
 from PySide6.QtCore import QTimer
-from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import FluentIcon as FIF, TransparentPushButton
 
 PLUGIN_PATH = Path(__file__).resolve().parent
 if str(PLUGIN_PATH) not in sys.path:
@@ -251,6 +251,27 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 "callback": lambda: self.show_panel(),
             }
         ]
+
+    @hook
+    def get_guide_section(self, context: dict) -> dict:
+        """向主程序「新手引导」第 2 步（WebVPN）提供汕大服务号 WebVPN 激活与 2FA 解绑操作区。"""
+        widget = service_module.WebVPNServiceGuideWidget(
+            self, context, parent=context.get("parent")
+        )
+        btn_open = TransparentPushButton(FIF.APPLICATION, "打开服务号")
+        btn_open.clicked.connect(widget.open_full_service_panel)
+        return {
+            "id": "stu_assistant_webvpn_service",
+            "step": "webvpn",
+            "order": 10,
+            "title": "WebVPN 服务办理 · 汕大服务号",
+            "subtitle": "自动绑定汕大服务号，支持检测激活状态、一键开通/延期及解除旧版 2FA 动态口令绑定。",
+            "icon": FIF.VPN,
+            "widget": widget,
+            "collapsible": True,
+            "expanded": True,
+            "header_actions": [btn_open],
+        }
 
     # ── 宿主同步（菜单 + 浮卡快捷条 + 面板侧边栏角标） ──
 
@@ -773,19 +794,21 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         except Exception as e:
             self.sdk.logger_error(f"新邮件通知失败: {e}")
 
-    # ── 服务号登录态预热 ──
+    # ── 服务号登录态预热（自动绑定） ──
 
     def _warmup_service_login(self):
         if self._disabled or self._service_checking:
             return
-        name = str(self.get_current_account().get("name") or "").strip()
+        acc = self.get_current_account()
+        name = str(acc.get("name") or "").strip()
+        pwd = str(acc.get("pwd") or "")
         if not name:
             return
         gen = getattr(self, "_account_gen", 0)
         self._service_checking = True
 
         def job():
-            return self.service_client.check_login(name)
+            return service_module.ensure_service_bound(self.service_client, name, pwd)
 
         def done(res):
             if gen != getattr(self, "_account_gen", 0):
@@ -793,7 +816,12 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._service_checking = False
             if self._disabled:
                 return
-            ok = False if isinstance(res, Exception) else bool(res)
+            if isinstance(res, Exception):
+                ok = False
+            elif isinstance(res, tuple) and len(res) >= 1:
+                ok = bool(res[0])
+            else:
+                ok = bool(res)
             self._service_login_cache = {"name": name, "ok": ok, "ts": time.time()}
             self._notify_host_changed()
 

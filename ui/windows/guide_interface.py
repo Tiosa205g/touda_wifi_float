@@ -625,6 +625,7 @@ class GuideInterface(ScrollArea):
             "guide": self,
             "config_dir": self._get_config_dir(),
             "has_step_input": self._has_webvpn_inputs,
+            "get_step_credentials": self._get_guide_stu_credentials,
             "save_step_config": lambda: self._save_vpn_config(
                 show_warning=True, show_success_toast=False
             ),
@@ -632,7 +633,8 @@ class GuideInterface(ScrollArea):
             "on_height_changed": self._sync_stack_size,
         }
 
-        for prov in providers:
+        collected: list[tuple[int, int, str, str, dict]] = []
+        for idx, prov in enumerate(providers):
             pid = str(prov.get("id") or "")
             pname = str(prov.get("name") or pid or "插件")
             obj = prov.get("object")
@@ -646,7 +648,16 @@ class GuideInterface(ScrollArea):
             ext_widget = spec.get("widget")
             if not isinstance(ext_widget, QWidget):
                 continue
+            try:
+                order = int(spec.get("order", 100))
+            except Exception:
+                order = 100
+            collected.append((order, idx, pid, pname, spec))
 
+        collected.sort(key=lambda item: (item[0], item[1]))
+
+        for _order, _idx, pid, pname, spec in collected:
+            ext_widget = spec["widget"]
             raw_id = str(spec.get("id") or pid or pname).strip() or "plugin_ext"
             target_step = str(spec.get("step") or "webvpn").strip()
             if target_step not in self._ext_containers:
@@ -937,7 +948,7 @@ class GuideInterface(ScrollArea):
 
         self.cmbGuideColorScheme = ComboBox(secDisplay)
         for sch in list_color_schemes():
-            self.cmbGuideColorScheme.addItem(f"{sch.name} · {sch.description[:12]}", userData=sch.id)
+            self.cmbGuideColorScheme.addItem(sch.name, userData=sch.id)
         try:
             self.cmbGuideColorScheme.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
         except Exception:
@@ -1397,7 +1408,7 @@ class GuideInterface(ScrollArea):
             target=self.btnVpnKeyHelp,
             title="获取数盾动态口令密钥 (Key) 教程",
             content=(
-                "1. 若尚未激活/已绑定过的 WebVPN，先到「汕大服务号」激活/解绑。\n"
+                "1. 若尚未激活 WebVPN 或此前绑定过数盾，可直接在下方「WebVPN 服务办理」一键激活或解绑旧动态口令。\n"
                 "2. 浏览器登录 WebVPN 进入绑定页面，在二维码下方点「切换为另一种格式 / 无法扫码」。\n"
                 "3. 复制密钥粘贴到上方输入框，确认实时 6 位口令与数盾一致后，继续扫码完成绑定。"
             ),
@@ -1530,6 +1541,57 @@ class GuideInterface(ScrollArea):
         pwd = self.editVpnPwd.text()
         key = self.editVpnKey.text().strip().replace(" ", "")
         return bool(name and pwd and key)
+
+    def _get_guide_stu_credentials(self) -> tuple[str, str, bool]:
+        """解析引导页可用的汕大账号凭据，返回 (name, pwd, is_saved)。"""
+        cfg_dir = self._get_config_dir()
+        main_path = os.path.join(cfg_dir, "main.toml")
+        saved_vpn_name, saved_vpn_pwd = "", ""
+        try:
+            if os.path.exists(main_path):
+                mc = CfgParse(main_path)
+                saved_vpn_name = str(mc.get("webvpn", "name", "") or "").strip()
+                saved_vpn_pwd = _b64_decode(mc.get("webvpn", "password", "") or "")
+        except Exception:
+            pass
+
+        saved_shared_name, saved_shared_pwd = "", ""
+        try:
+            from src.network_mode import resolve_shared_stu_credentials
+
+            saved_shared_name, saved_shared_pwd, _src = resolve_shared_stu_credentials(
+                cfg_dir,
+                main_path,
+                wifi_obj=getattr(self._host, "wifi", None),
+                webvpn_obj=getattr(self._host, "webvpn", None),
+            )
+        except Exception:
+            pass
+
+        vpn_name = self.editVpnName.text().strip()
+        vpn_pwd = self.editVpnPwd.text()
+        wifi_name = self.editWifiName.text().strip()
+        wifi_pwd = self.editWifiPwd.text()
+
+        if vpn_name and vpn_pwd:
+            is_saved = (
+                (vpn_name == saved_vpn_name and vpn_pwd == saved_vpn_pwd)
+                or (vpn_name == saved_shared_name and vpn_pwd == saved_shared_pwd)
+            )
+            return vpn_name, vpn_pwd, is_saved
+
+        if vpn_name and not vpn_pwd and wifi_name.lower() == vpn_name.lower() and wifi_pwd:
+            is_saved = (wifi_name == saved_shared_name and wifi_pwd == saved_shared_pwd)
+            return vpn_name, wifi_pwd, is_saved
+
+        if wifi_name and wifi_pwd:
+            is_saved = (wifi_name == saved_shared_name and wifi_pwd == saved_shared_pwd)
+            return wifi_name, wifi_pwd, is_saved
+
+        if saved_shared_name and saved_shared_pwd:
+            return saved_shared_name, saved_shared_pwd, True
+
+        return "", "", False
 
     def _on_webvpn_inputs_changed(self, *_):
         if self._syncing:

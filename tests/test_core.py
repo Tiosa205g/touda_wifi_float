@@ -1103,4 +1103,19 @@ def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
     assert mgr.control_proxy("stop_daemon", False) is True
     plg.stop_daemon.assert_called_once()
 
+    # 打开 WebVPN 控制面板（control_proxy('open_panel') 与浮卡快捷入口 get_popover_shortcuts）
+    plg.on_setting = MagicMock()
+    open_res = []
+    assert mgr.control_proxy("open_panel", on_done=lambda ok, m: open_res.append((ok, m))) is True
+    plg.on_setting.assert_called_once()
+    assert open_res == [(True, "")]
+
+    shortcuts = mgr.get_popover_shortcuts()
+    assert len(shortcuts) == 1
+    assert shortcuts[0]["id"] == "webvpn_proxy_panel"
+    assert shortcuts[0]["label"] == "WebVPN 控制面板"
+    assert "运行中" in shortcuts[0]["tooltip"]
+    shortcuts[0]["callback"]()
+    assert plg.on_setting.call_count == 2
+
 

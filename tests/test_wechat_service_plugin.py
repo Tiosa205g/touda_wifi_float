@@ -435,3 +435,153 @@ def test_wechat_service_fluent_dialog_and_menu(qapp, monkeypatch):
     finally:
         add_dlg.close()
         qapp.processEvents()
+
+
+def test_vpn_status_classification_and_client_auto_bind():
+    # 1. WebVPN 激活/未激活/过期/未知 状态分类
+    act_ok, exp_ok = wechat_mod.classify_vpn_status(
+        {"status_text": "您已申请过WEBVPN，有效期至：2027年11月01日。", "expiry": "2027年11月01日"},
+        today=datetime.date(2026, 12, 16),
+    )
+    assert act_ok is True and exp_ok is False
+
+    act_expired, exp_expired = wechat_mod.classify_vpn_status(
+        {"status_text": "您已申请过WEBVPN，有效期至：2025年01月01日。", "expiry": "2025年01月01日"},
+        today=datetime.date(2026, 12, 16),
+    )
+    assert act_expired is False and exp_expired is True
+
+    unact_html = '<form><span id="Label1">您尚未申请WEBVPN，请点击下方按钮开通。</span></form>'
+    parsed_unact = wechat_mod.parse_vpn_status_page(unact_html)
+    assert parsed_unact["activated"] is False
+    assert parsed_unact["expired"] is False
+
+    act_unk, exp_unk = wechat_mod.classify_vpn_status({"status_text": "网络服务说明", "expiry": ""})
+    assert act_unk is None and exp_unk is False
+
+    # 2. WechatServiceClient.ensure_bound：已绑定时不触发 login_verify，未绑定时自动 POST login_verify
+    client = wechat_mod.WechatServiceClient(api=None)
+    reqs = []
+    bound_state = [False]
+
+    def fake_request(method, url, **kwargs):
+        reqs.append((method, url, kwargs))
+        if "/wechat/login/login?" in url:
+            return _make_resp(200, "宿舍信息欢迎页" if bound_state[0] else "请先登录", url=url)
+        if "/wechat/login/login_verify" in url:
+            bound_state[0] = True
+            return _make_resp(200, "绑定成功", url=url)
+        raise AssertionError(f"Unexpected request: {method} {url}")
+
+    client.session.request = fake_request
+
+    # 缺少密码时返回失败
+    ok_nopwd, msg_nopwd = client.ensure_bound("24auto", "")
+    assert ok_nopwd is False and "密码" in msg_nopwd
+
+    # 未绑定且有密码 -> 自动绑定成功
+    ok1, msg1 = client.ensure_bound("24auto", "pw123")
+    assert ok1 is True and "自动绑定" in msg1
+    assert sum(1 for _m, u, _k in reqs if "login_verify" in u) == 1
+
+    # 已绑定状态再次调用 -> 跳过 login_verify
+    ok2, _msg2 = client.ensure_bound("24auto", "pw123")
+    assert ok2 is True
+    assert sum(1 for _m, u, _k in reqs if "login_verify" in u) == 1
+
+    # 3. call_with_auto_bind：会话失效抛出 WechatServiceError 时自动重绑并重试一次
+    attempts = [0]
+
+    def flaky_api(openid):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise wechat_mod.WechatServiceError("账号尚未绑定汕大服务号或登录态已失效，请先绑定账号。")
+        return {"ok": True, "openid": openid}
+
+    res = wechat_mod.call_with_auto_bind(client, "24auto", "pw123", flaky_api, ensure_first=False)
+    assert res["ok"] is True
+    assert attempts[0] == 2
+    assert sum(1 for _m, u, _k in reqs if "login_verify" in u) == 2
+
+
+def test_service_page_and_warmup_auto_bind_without_manual_action(qapp, monkeypatch):
+    def _sync_run_bg(fn, name, callback=None, log_level=None):
+        try:
+            res = fn()
+        except Exception as e:
+            res = e
+        if callable(callback):
+            callback(res)
+
+    monkeypatch.setattr(wechat_mod, "run_bg", _sync_run_bg)
+    monkeypatch.setattr(assistant_mod, "run_bg", _sync_run_bg)
+
+    fake_api = MagicMock()
+    fake_api.CFG_DIR = ""
+    fake_api.MAIN_CFG = ""
+    fake_api.wifi.name = "24auto"
+    fake_api.wifi.password = "secret"
+    fake_api.webvpn.name = ""
+    fake_api.webvpn.password = ""
+    fake_api.logger = MagicMock()
+    fake_api.parent = MagicMock()
+    fake_api.pm = MagicMock()
+
+    plg = assistant_mod.Plugin()
+    plg.api = fake_api
+    plg.sdk = wechat_mod.SDK(fake_api, wechat_mod.PLUGIN_NAME)
+    plg.service_client = MagicMock()
+    plg.client = plg.service_client
+    plg._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+    plg._service_checking = False
+    plg._disabled = False
+    plg._panel_win = None
+    plg._account_gen = 0
+
+    plg.service_client.check_login.return_value = False
+    plg.service_client.bind_account.return_value = (True, "绑定成功")
+    plg.service_client.fetch_smartcard_balance.return_value = {
+        "holder": "自动同学",
+        "balance": 66.60,
+        "pending": 0.0,
+        "raw_text": "",
+    }
+    plg.service_client.fetch_smartcard_transactions.return_value = {
+        "records": [],
+        "count": 0,
+        "total_expense": 0.0,
+        "total_income": 0.0,
+        "raw_text": "",
+    }
+
+    # 1. 启动预热自动完成绑定并写入登录态缓存
+    plg._warmup_service_login()
+    plg.service_client.bind_account.assert_called_once_with("24auto", "secret")
+    assert plg._service_login_cache["ok"] is True
+
+    # 2. 缓存为空时打开 ServicePageWidget 也会自动完成绑定并直接进入功能页，隐藏手动绑定按钮
+    plg._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+    plg.service_client.bind_account.reset_mock()
+    dlg = wechat_mod.ServicePageWidget(plg, initial_tab="smartcard")
+    try:
+        dlg.on_activated()
+        plg.service_client.bind_account.assert_called_once_with("24auto", "secret")
+        assert dlg._bound is True
+        assert dlg.btnBindAction.isHidden() is True
+        assert dlg.stack.currentWidget() is dlg._smartcard_page
+        assert dlg.lblBalanceVal.text() == "¥ 66.60"
+
+        # 3. 自动绑定失败时展示失败原因与重试按钮
+        plg._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+        plg.service_client.check_login.return_value = False
+        plg.service_client.bind_account.return_value = (False, "绑定失败，请检查账号或密码")
+        dlg._bound = False
+        dlg.refresh_binding_state()
+        assert dlg._bound is False
+        assert dlg.stack.currentWidget() is dlg._unbound_page
+        assert dlg.btnBindAction.isHidden() is False
+        assert "重试" in dlg.btnBindAction.text()
+        assert dlg.btnUnboundBind.isHidden() is False
+    finally:
+        dlg.close()
+        qapp.processEvents()

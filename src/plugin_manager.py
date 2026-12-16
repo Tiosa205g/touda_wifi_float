@@ -98,9 +98,9 @@ class PluginSpec:
     def get_guide_section(self, context: dict) -> dict | None:
         """可选：向主程序「新手引导」指定步骤内嵌额外配置区块。
 
-        context 包含 parent、guide、config_dir、step_id、has_step_input、
-        save_step_config、on_state_changed、on_height_changed 等回调。
-        返回 dict（含 id/step/title/subtitle/icon/widget/collapsible/expanded/header_actions）
+        context 包含 parent、guide、config_dir、has_step_input、
+        get_step_credentials、save_step_config、on_state_changed、on_height_changed 等回调。
+        返回 dict（含 id/step/order/title/subtitle/icon/widget/collapsible/expanded/header_actions）
         或返回 None 表示不扩展。
         """
     @hook

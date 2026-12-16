@@ -1225,7 +1225,7 @@ def test_traffic_widgets_skin_materials_and_float_ball_sync(qapp):
 def test_traffic_widgets_and_profile_follow_live_theme_switch(qapp):
     """全局 setTheme(LIGHT/DARK) 实时驱动流量胶囊、全部皮肤浮卡、波形图与托盘卡片切换配色"""
     from PySide6.QtCore import Qt
-    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets import FluentIcon as FIF, Theme, setTheme
     from qfluentwidgets.common.config import qconfig
     from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
     from ui.components.profile import ProfileCard
@@ -1930,7 +1930,7 @@ def test_tray_menu_avoids_taskbar_and_stays_on_top(qapp):
 def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
     """悬浮卡片支持切换代理模式、开关代理/内核，且直连透传网速在任意大流量下始终单行不换行"""
     from PySide6.QtCore import Qt
-    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets import FluentIcon as FIF, Theme, setTheme
     from qfluentwidgets.common.config import qconfig
     from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
     from ui.components.traffic_widget import TrafficPopover
@@ -2185,7 +2185,7 @@ def test_traffic_popover_proxy_controls_and_single_line_direct_speed(qapp):
 def test_traffic_popover_dual_column_layout_and_shortcuts(qapp):
     """悬浮卡片在启用代理时自动展开为横向双栏，并在底部支持 1×4 / 2×2 插件快捷入口条。"""
     from PySide6.QtCore import Qt
-    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets import FluentIcon as FIF, Theme, setTheme
     from qfluentwidgets.common.config import qconfig
     from src.plugin_manager import Manager
     from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
@@ -2494,6 +2494,11 @@ def test_color_schemes_palette_consistency_and_live_sync(qapp):
 
                     gi = win.guideInterface
                     gi.refresh_state()
+                    assert gi.cmbGuideColorScheme.count() == len(schemes)
+                    for idx, sch in enumerate(schemes):
+                        assert gi.cmbGuideColorScheme.itemText(idx) == sch.name
+                        assert "·" not in gi.cmbGuideColorScheme.itemText(idx)
+                        assert gi.cmbGuideColorScheme.itemData(idx) == sch.id
                     assert gi.cmbGuideColorScheme.currentData() == "indigo"
                     violet_idx = gi.cmbGuideColorScheme.findData("violet")
                     assert violet_idx >= 0
@@ -3050,6 +3055,429 @@ def test_theme_switch_icons_consistency_across_menus_tray_and_titlebar(qapp):
             custom_accent=prev_custom_accent,
         )
         qapp.processEvents()
+
+
+def test_guide_step2_embeds_stu_assistant_webvpn_service_and_orders_before_proxy(qapp, monkeypatch):
+    """新手引导第 2 步内嵌汕大助手服务号 WebVPN 办理区（排在全局代理前），支持自动绑定、激活与 2FA 解绑。"""
+    import threading
+    from qfluentwidgets import FluentIcon as FIF, Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.plugin_manager import discover_plugins
+
+    CfgParse.clear_cache()
+    repo_root = Path(__file__).resolve().parent.parent
+    recs = discover_plugins(str(repo_root / "plugins"))
+    rec_proxy = next(r for r in recs if r["id"] == "WebVPN代理")
+    rec_stu = next(r for r in recs if r["id"] == "汕大助手")
+    mod_proxy = rec_proxy["module"]
+    mod_stu = rec_stu["module"]
+    svc_mod = mod_stu.service_module
+
+    def _sync_run_bg(fn, name, callback=None, log_level=None):
+        try:
+            res = fn()
+        except Exception as exc:
+            res = exc
+        if callable(callback):
+            callback(res)
+
+    monkeypatch.setattr(mod_proxy, "_run_bg", _sync_run_bg)
+    monkeypatch.setattr(svc_mod, "run_bg", _sync_run_bg)
+    monkeypatch.setattr(svc_mod.FramelessDialog, "show_confirm", staticmethod(lambda *a, **k: True))
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text('["常用"]\n', encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text("", encoding="utf-8")
+
+        # 构造 WebVPN 代理插件实例
+        plg_proxy = rec_proxy["cls"]()
+        plg_proxy._status_lock = threading.Lock()
+        plg_proxy._cached_status = None
+        plg_proxy.auto_start = True
+        plg_proxy.proxy_port = 18118
+        plg_proxy.control_port = 18119
+        plg_proxy.enable_poll_log = False
+        plg_proxy.api = MagicMock(webvpn=MagicMock(name="", password="", key="", twfid=""), logger=MagicMock())
+        plg_proxy.fetch_status = MagicMock(return_value=None)
+
+        # 构造汕大助手插件实例
+        plg_stu = rec_stu["cls"]()
+        plg_stu.api = MagicMock(CFG_DIR=str(tmp_path), MAIN_CFG=str(tmp_path / "main.toml"), logger=MagicMock())
+        plg_stu.service_client = MagicMock()
+        plg_stu._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
+        plg_stu.service_client.check_login.return_value = False
+        plg_stu.service_client.bind_account.return_value = (True, "绑定成功")
+        plg_stu.service_client.fetch_vpn_status.return_value = {
+            "status_text": "您尚未申请WEBVPN，请点击下方按钮开通。",
+            "expiry": "",
+            "activated": False,
+            "expired": False,
+            "hints": ["点击激活即可开通校外访问权限"],
+            "button_name": "Button1",
+            "button_value": "【开通、延长有效期、解绑手机号】",
+            "hidden_fields": {},
+            "raw_text": "您尚未申请WEBVPN",
+        }
+        plg_stu.service_client.apply_or_extend_vpn.return_value = (
+            True,
+            "开通成功，有效期至：2027年11月01日。",
+            {
+                "status_text": "您已申请过WEBVPN，有效期至：2027年11月01日。",
+                "expiry": "2027年11月01日",
+                "activated": True,
+                "expired": False,
+                "hints": [],
+                "button_name": "Button1",
+                "button_value": "【开通、延长有效期、解绑手机号】",
+                "hidden_fields": {},
+                "raw_text": "开通成功，有效期至：2027年11月01日。",
+            },
+        )
+        plg_stu.service_client.unbind_vpn_totp.return_value = (True, "解绑动态口令成功")
+
+        fake_pm = MagicMock()
+        fake_pm.get_plugin_entries.return_value = []
+        # 故意把 WebVPN代理 放前面，验证按 order 排序后汕大助手服务区始终排在前面
+        fake_pm.get_guide_providers.return_value = [
+            {"id": "WebVPN代理", "name": "WebVPN全局代理", "object": plg_proxy},
+            {"id": "汕大助手", "name": "汕大助手", "object": plg_stu},
+        ]
+
+        prev_theme = qconfig.themeMode.value
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)):
+            win = sw_mod.SettingsWindow(version="v1.4.9.0", pm=fake_pm, host=None)
+            try:
+                gi = win.guideInterface
+                exts = gi.get_step_extensions("webvpn")
+                assert [e["id"] for e in exts] == ["stu_assistant_webvpn_service", "webvpn_proxy"]
+
+                svc_sec = exts[0]["section"]
+                svc_w = exts[0]["ext_widget"]
+
+                # 1. 保存第 1 步校园网账号并进入第 2 步 -> 自动绑定服务号并查询 WebVPN 状态
+                gi.editWifiName.setText("24newbie")
+                gi.editWifiPwd.setText("pass123")
+                gi._on_save_wifi_and_next()
+                qapp.processEvents()
+
+                assert gi.stack.currentIndex() == 1
+                plg_stu.service_client.bind_account.assert_called_once_with("24newbie", "pass123")
+                plg_stu.service_client.fetch_vpn_status.assert_called_once()
+                assert svc_w.pillVpnState.text() == "未激活"
+                assert svc_w.btnActivateVpn.isHidden() is False
+                assert svc_w.btnExtendVpn.isHidden() is True
+                assert svc_sec.headerPill is not None and svc_sec.headerPill.text() == "未激活"
+
+                # 2. 点击「立即激活 WebVPN」-> 调用 apply_or_extend_vpn 并切换为已激活态
+                svc_w.btnActivateVpn.click()
+                qapp.processEvents()
+                plg_stu.service_client.apply_or_extend_vpn.assert_called_once()
+                assert "2027年11月01日" in svc_w.pillVpnState.text()
+                assert svc_w.btnActivateVpn.isHidden() is True
+                assert svc_w.btnExtendVpn.isHidden() is False
+                assert "已激活" in svc_sec.headerPill.text()
+
+                # 3. 点击「解绑 2FA 动态口令」-> 调用 unbind_vpn_totp 并显示结果
+                svc_w.btnUnbindTotp.click()
+                qapp.processEvents()
+                plg_stu.service_client.unbind_vpn_totp.assert_called_once()
+                assert svc_w.lblUnbindResult.isHidden() is False
+                assert "解绑动态口令成功" in svc_w.lblUnbindResult.text()
+
+                # 4. 在第 2 步键入未保存的新账号密码：不随按键触发网络请求，点击刷新才发起
+                plg_stu.service_client.bind_account.reset_mock()
+                plg_stu.service_client.fetch_vpn_status.reset_mock()
+                gi.editVpnName.setText("24other")
+                gi.editVpnPwd.setText("otherpwd")
+                qapp.processEvents()
+                plg_stu.service_client.bind_account.assert_not_called()
+                plg_stu.service_client.fetch_vpn_status.assert_not_called()
+
+                svc_w.btnRefreshVpn.click()
+                qapp.processEvents()
+                plg_stu.service_client.bind_account.assert_called_once_with("24other", "otherpwd")
+                plg_stu.service_client.fetch_vpn_status.assert_called_once()
+
+                # 5. 深浅主题渲染与动态禁用移除
+                for th in (Theme.DARK, Theme.LIGHT):
+                    setTheme(th)
+                    qapp.processEvents()
+                    gi.refresh_theme()
+                    img = QImage(gi.size(), QImage.Format_ARGB32)
+                    gi.render(img)
+                    assert not img.isNull()
+
+                fake_pm.get_guide_providers.return_value = []
+                gi.sync_plugin_extensions()
+                assert gi.get_step_extensions("webvpn") == []
+            finally:
+                win.close()
+                setTheme(prev_theme)
+                qapp.processEvents()
+
+
+def test_traffic_popover_with_webvpn_control_panel_and_stu_assistant_shortcuts(qapp):
+    """悬浮卡片同时展示「WebVPN 控制面板」与「汕大助手」入口，排版无重叠、图标随明暗变色、点击打开控制面板。"""
+    import threading
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import FluentIcon as FIF, Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.plugin_manager import Manager, discover_plugins
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficPopover
+
+    repo_root = Path(__file__).resolve().parent.parent
+    recs = discover_plugins(str(repo_root / "plugins"))
+    rec_proxy = next(r for r in recs if r["id"] == "WebVPN代理")
+    plg_proxy = rec_proxy["cls"]()
+    plg_proxy._status_lock = threading.Lock()
+    plg_proxy._cached_status = {
+        "proxy_running": True,
+        "system_proxy_active": True,
+        "config": {"mode": "campus"},
+        "ca": {"installed": True},
+        "tun_status": {"running": False},
+    }
+    plg_proxy.on_setting = MagicMock()
+
+    fake_stu = MagicMock()
+    fake_stu.get_popover_shortcuts.return_value = [
+        {
+            "id": "stu_assistant",
+            "label": "汕大助手",
+            "icon": FIF.APPLICATION,
+            "badge": "5·待缴",
+            "tone": "warning",
+            "tooltip": "打开汕大助手工作台",
+            "callback": lambda: None,
+        }
+    ]
+
+    mgr = Manager.__new__(Manager)
+    mgr.plugins = [
+        {"id": "WebVPN代理", "name": "WebVPN全局代理", "object": plg_proxy},
+        {"id": "汕大助手", "name": "汕大助手", "object": fake_stu},
+    ]
+
+    shortcuts = mgr.get_popover_shortcuts()
+    assert [s["id"] for s in shortcuts] == ["webvpn_proxy_panel", "stu_assistant"]
+    assert shortcuts[0]["label"] == "WebVPN 控制面板"
+    assert "系统已信任" in shortcuts[0]["tooltip"]
+
+    snap_dual = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=32_000.0, down_bps=256_000.0, session_up_bytes=1024, session_down_bytes=2048),
+        active_adapters=("WLAN",),
+        proxy=ProxyTrafficSnapshot(
+            enabled=True,
+            running=True,
+            active=True,
+            mode="campus",
+            mode_label="校内+学术",
+            proxy_up_bps=4096.0,
+            proxy_down_bps=65_536.0,
+            proxy_running=True,
+            system_proxy_active=True,
+            direct_passthrough=True,
+        ),
+        history_down=(0.0, 128_000.0, 256_000.0),
+        history_up=(0.0, 16_000.0, 32_000.0),
+        proxy_history_down=(0.0, 32_768.0, 65_536.0),
+        proxy_history_up=(0.0, 2048.0, 4096.0),
+    )
+
+    prev_mode = qconfig.themeMode.value
+    pop = TrafficPopover()
+    try:
+        pop.update_snapshot(snap_dual)
+        pop.set_wifi_summary("校园网已登录 · 剩余 1.50 GiB (75%)")
+        pop.set_shortcuts(shortcuts)
+        pop.show()
+        pop.adjustSize()
+        qapp.processEvents()
+
+        assert len(pop._shortcut_buttons) == 2
+        btn_vpn, btn_stu = pop._shortcut_buttons[0][0], pop._shortcut_buttons[1][0]
+        assert btn_vpn.text() == "WebVPN 控制面板"
+        assert not btn_vpn.icon().isNull()
+        assert btn_vpn.y() == btn_stu.y()
+        assert btn_vpn.geometry().right() < btn_stu.geometry().left()
+        assert pop.shortcutContainer.x() > pop.lblFooter.x()
+
+        # 点击「WebVPN 控制面板」经 FloatBall 隐藏浮卡并打开代理控制面板
+        fb = FloatBall.__new__(FloatBall)
+        fb._traffic_popover = pop
+        fb._hide_traffic_popover = MagicMock()
+        pop.shortcutTriggered.connect(fb._on_popover_shortcut_triggered)
+        btn_vpn.click()
+        qapp.processEvents()
+        fb._hide_traffic_popover.assert_called_once()
+        plg_proxy.on_setting.assert_called_once()
+
+        # 明暗主题切换图标亮度同步
+        def _luma(qicon) -> float:
+            img = qicon.pixmap(16, 16).toImage()
+            tot = cnt = 0
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    c = img.pixelColor(x, y)
+                    if c.alpha() > 20:
+                        tot += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                        cnt += 1
+            return tot / cnt if cnt else -1.0
+
+        setTheme(Theme.LIGHT)
+        qapp.processEvents()
+        light_luma = _luma(btn_vpn.icon())
+        setTheme(Theme.DARK)
+        qapp.processEvents()
+        dark_luma = _luma(btn_vpn.icon())
+        assert dark_luma > light_luma + 60.0
+    finally:
+        pop.close()
+        setTheme(prev_mode)
+        qapp.processEvents()
+
+
+def test_webvpn_proxy_dialog_no_horizontal_overflow_and_wraps_content(qapp, monkeypatch):
+    """WebVPN 代理控制面板在超长状态文本与窄窗口下不出现横向滚动条，且换行内容与右侧开关均完整可见。"""
+    import importlib.util
+    import sys
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import CaptionLabel, CardWidget, SwitchButton
+
+    repo_root = Path(__file__).resolve().parent.parent
+    plugins_dir = str(repo_root / "plugins")
+    if plugins_dir not in sys.path:
+        sys.path.insert(0, plugins_dir)
+
+    spec = importlib.util.spec_from_file_location(
+        "test_webvpn_proxy_dialog_mod",
+        repo_root / "plugins" / "WebVPN代理" / "main.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "_run_bg", lambda *a, **kw: None)
+
+    plg = MagicMock()
+    plg.enable_poll_log = True
+    plg.auto_switch_off_campus = False
+    plg.trust_clash_override = False
+    plg.api.webvpn.twfid = "abcdef123456"
+    plg.get_cached_status.return_value = None
+
+    dlg = mod.WebVPNProxyDialog(plg, parent=None)
+    dlg._timer.stop()
+    try:
+        dlg.show()
+        for _ in range(3):
+            qapp.processEvents()
+
+        long_status = {
+            "proxy_addr": "127.0.0.1:18118",
+            "proxy_running": True,
+            "system_proxy_active": False,
+            "system_proxy_occupied": True,
+            "system_proxy_external": "127.0.0.1:7897 (Clash Verge)",
+            "config": {
+                "mode": "all",
+                "proxy_port": 18118,
+                "tun_enabled": True,
+                "direct_passthrough": True,
+                "include_academic": True,
+                "bypass_local_lan": True,
+                "allow_lan": False,
+                "use_upstream_proxy": False,
+                "upstream_proxy": None,
+            },
+            "tun_status": {
+                "running": False,
+                "standby_for_clash": True,
+                "desired_enabled": True,
+            },
+            "auth": {
+                "has_twfid": True,
+                "session_expired": True,
+                "masked_twfid": "abc1****ef89",
+                "last_time": "2026-12-16 15:40:12",
+                "last_result": (
+                    '网络异常 (Get "https://webvpn.stu.edu.cn/por/login_psw.csp": '
+                    "dial tcp: lookup webvpn.stu.edu.cn: no such host)"
+                ),
+            },
+            "ca": {
+                "installed": False,
+                "thumbprint": "0123456789abcdef0123456789abcdef",
+            },
+            "stats": {
+                "proxied": 1234,
+                "direct": 5678,
+                "blocked": 90,
+                "websocket": 12,
+            },
+            "traffic": {
+                "proxy_up_text": "12.34 MB",
+                "proxy_down_text": "456.78 MB",
+                "direct_up_bytes": 1024000,
+                "direct_down_bytes": 20480000,
+                "direct_up_text": "1.00 MB",
+                "direct_down_text": "20.00 MB",
+            },
+        }
+        dlg._render_from_status(long_status)
+        assert dlg.txtUpstream.text() == ""
+
+        def _assert_no_overflow():
+            for _ in range(4):
+                qapp.processEvents()
+            sa = dlg._scroll
+            body = dlg._body
+            vp_w = sa.viewport().width()
+            assert sa.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+            assert sa.horizontalScrollBar().maximum() == 0
+            assert body.minimumSizeHint().width() <= vp_w
+            assert body.width() == vp_w
+
+            for lbl in (
+                dlg.lblServiceState,
+                dlg.lblTrafficState,
+                dlg.lblAuthState,
+                dlg.lblCaState,
+            ):
+                assert lbl.wordWrap() is True
+                assert lbl.hasHeightForWidth() is True
+                assert lbl.height() >= lbl.heightForWidth(lbl.width())
+
+            for cap in body.findChildren(CaptionLabel):
+                assert cap.wordWrap() is True
+                assert cap.hasHeightForWidth() is True
+                assert cap.height() >= cap.heightForWidth(cap.width())
+
+            cards = [
+                dlg._vbox.itemAt(i).widget()
+                for i in range(dlg._vbox.count())
+                if isinstance(dlg._vbox.itemAt(i).widget(), CardWidget)
+            ]
+            assert len(cards) == 3
+            for card in cards:
+                assert card.width() <= body.width()
+            assert cards[-1].geometry().bottom() <= body.height()
+
+            for sw in body.findChildren(SwitchButton):
+                right_in_body = sw.mapTo(body, QPoint(sw.width() - 1, 0)).x()
+                assert right_in_body < vp_w
+
+        _assert_no_overflow()
+
+        dlg.resize(600, 520)
+        _assert_no_overflow()
+    finally:
+        dlg.close()
+        qapp.processEvents()
+
 
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import datetime
+import hashlib
 import html as _html
 import re
 import sys
@@ -43,6 +44,7 @@ from qfluentwidgets import (
     CardWidget,
     ComboBox,
     FluentIcon as FIF,
+    HorizontalSeparator,
     IndeterminateProgressBar,
     LineEdit,
     PasswordLineEdit,
@@ -215,6 +217,61 @@ def parse_llb_page(html_text: str) -> dict:
     }
 
 
+def parse_vpn_expiry_date(expiry: str) -> Optional[datetime.date]:
+    """将 WebVPN 有效期文本（如 2027年11月01日 / 2027-11-01）解析为 date；无法解析返回 None。"""
+    s = str(expiry or '').strip()
+    if not s:
+        return None
+    m = re.search(r'(\d{4})\s*[年\-/\.]\s*(\d{1,2})\s*[月\-/\.]\s*(\d{1,2})', s)
+    if not m:
+        return None
+    try:
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def classify_vpn_status(
+    data: Optional[dict], *, today: Optional[datetime.date] = None
+) -> tuple[Optional[bool], bool]:
+    """判定 WebVPN 服务激活状态，返回 (activated, expired)。
+
+    activated:
+      - True: 已开通/已激活且未过期
+      - False: 明确未开通/未激活或已过期
+      - None: 无法从文本明确判定
+    """
+    if not isinstance(data, dict):
+        return None, False
+    status_text = str(data.get('status_text') or '').strip()
+    expiry = str(data.get('expiry') or '').strip()
+
+    unactivated_markers = (
+        '未申请', '尚未申请', '未开通', '尚未开通',
+        '未激活', '尚未激活', '没有申请', '没有开通',
+    )
+    if not expiry and any(tok in status_text for tok in unactivated_markers):
+        return False, False
+
+    if '已过期' in status_text or '已失效' in status_text:
+        return False, True
+
+    if expiry:
+        dt = parse_vpn_expiry_date(expiry)
+        if dt is not None:
+            ref_today = today if isinstance(today, datetime.date) else datetime.date.today()
+            if dt < ref_today:
+                return False, True
+            return True, False
+        return True, False
+
+    activated_markers = ('已申请', '已开通', '已激活', '开通成功', '延期成功')
+    if any(tok in status_text for tok in activated_markers):
+        return True, False
+
+    return None, False
+
+
 def parse_vpn_status_page(html_text: str) -> dict:
     """解析 apply_vpn.aspx / vpn_unbind.aspx 状态与表单控件。"""
     soup = BeautifulSoup(html_text or '', 'lxml')
@@ -231,6 +288,7 @@ def parse_vpn_status_page(html_text: str) -> dict:
 
     exp_m = re.search(r'有效期至\s*[：:]\s*([^\s。，,<]+)', status_text)
     expiry = exp_m.group(1).strip() if exp_m else ''
+    activated, expired = classify_vpn_status({'status_text': status_text, 'expiry': expiry})
 
     btn = soup.find('input', attrs={'type': 'submit'})
     btn_name = str(btn.get('name') or '') if btn is not None else ''
@@ -239,6 +297,8 @@ def parse_vpn_status_page(html_text: str) -> dict:
     return {
         'status_text': status_text,
         'expiry': expiry,
+        'activated': activated,
+        'expired': expired,
         'hints': hints,
         'button_name': btn_name,
         'button_value': btn_val,
@@ -403,40 +463,61 @@ class WechatServiceClient:
 
     # ── 账号绑定与登录态 ──
 
+    def _check_login_locked(self, openid: str) -> bool:
+        r = self._req(
+            'GET',
+            f'{WECHAT_BASE}/wechat/login/login?source_type=dorm_information&openid={openid}',
+            timeout=5,
+        )
+        return r.status_code == 200 and ('登录' not in (r.text or ''))
+
+    def _bind_account_locked(self, name: str, pwd: str, openid: str) -> tuple[bool, str]:
+        r = self._req(
+            'POST',
+            f'{WECHAT_BASE}/wechat/login/login_verify',
+            data={
+                'ldap_account': name,
+                'ldap_password': pwd,
+                'btn_ok': '登录',
+                'source_type': 'dorm_information',
+                'openid': openid,
+            },
+            timeout=8,
+        )
+        ok = r.status_code == 200 and ('成功' in (r.text or ''))
+        if ok:
+            self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
+            return True, '绑定成功'
+        return False, '绑定失败，请检查账号或密码'
+
     def check_login(self, name: str) -> bool:
         openid = encode_openid(name)
         if not openid:
             return False
         with self._lock:
-            r = self._req(
-                'GET',
-                f'{WECHAT_BASE}/wechat/login/login?source_type=dorm_information&openid={openid}',
-                timeout=5,
-            )
-            return r.status_code == 200 and ('登录' not in (r.text or ''))
+            return self._check_login_locked(openid)
 
     def bind_account(self, name: str, pwd: str) -> tuple[bool, str]:
-        openid = encode_openid(name)
+        clean_name = str(name or '').strip()
+        openid = encode_openid(clean_name)
         if not openid or not pwd:
             return False, '请先配置校园网或 WebVPN 账号与密码'
         with self._lock:
-            r = self._req(
-                'POST',
-                f'{WECHAT_BASE}/wechat/login/login_verify',
-                data={
-                    'ldap_account': name,
-                    'ldap_password': pwd,
-                    'btn_ok': '登录',
-                    'source_type': 'dorm_information',
-                    'openid': openid,
-                },
-                timeout=8,
-            )
-            ok = r.status_code == 200 and ('成功' in (r.text or ''))
-            if ok:
-                self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
-                return True, '绑定成功'
-            return False, '绑定失败，请检查账号或密码'
+            return self._bind_account_locked(clean_name, pwd, openid)
+
+    def ensure_bound(self, name: str, pwd: str, *, force_bind: bool = False) -> tuple[bool, str]:
+        """自动检测并完成汕大服务号绑定（已绑定时跳过，未绑定时自动提交绑定）。"""
+        clean_name = str(name or '').strip()
+        openid = encode_openid(clean_name)
+        if not openid:
+            return False, '请先配置校园网或 WebVPN 账号'
+        with self._lock:
+            if not force_bind and self._check_login_locked(openid):
+                return True, '已绑定'
+            if not pwd:
+                return False, '请先配置校园网或 WebVPN 账号密码以自动绑定汕大服务号'
+            ok, msg = self._bind_account_locked(clean_name, pwd, openid)
+            return ok, ('已自动绑定汕大服务号' if ok else msg)
 
     def unbind_account(self, name: str) -> tuple[bool, str]:
         openid = encode_openid(name)
@@ -796,6 +877,69 @@ class WechatServiceClient:
             res = self._mac_api_get_locked(openid, '/updateSsid', params)
             ok = bool(res.get('result'))
             return ok, str(res.get('message') or ('修改成功' if ok else '修改失败'))
+
+
+# =========================================================================
+# 自动绑定辅助函数（兼容真实客户端与单测 Mock）
+# =========================================================================
+
+
+def is_unbound_service_error(err: Exception) -> bool:
+    """判断异常是否为汕大服务号未绑定或会话过期错误。"""
+    if not isinstance(err, WechatServiceError):
+        return False
+    msg = str(err)
+    return any(tok in msg for tok in ('尚未绑定', '未绑定', '已失效', '已过期'))
+
+
+def ensure_service_bound(
+    client, name: str, pwd: str, *, force_bind: bool = False
+) -> tuple[bool, str]:
+    """使用给定客户端自动确保账号已完成汕大服务号绑定。"""
+    clean_name = str(name or '').strip()
+    if not clean_name:
+        return False, '请先配置校园网或 WebVPN 账号'
+    if client is None:
+        return False, '服务号客户端未初始化'
+
+    if hasattr(type(client), 'ensure_bound') or 'ensure_bound' in getattr(client, '__dict__', {}):
+        try:
+            res = client.ensure_bound(clean_name, pwd, force_bind=force_bind)
+        except TypeError:
+            res = client.ensure_bound(clean_name, pwd)
+        if isinstance(res, tuple) and len(res) >= 2:
+            return bool(res[0]), str(res[1] or '')
+        return bool(res), ('已自动绑定汕大服务号' if res else '自动绑定失败')
+
+    if not force_bind and bool(client.check_login(clean_name)):
+        return True, '已绑定'
+    if not pwd:
+        return False, '请先配置校园网或 WebVPN 账号密码以自动绑定汕大服务号'
+    res = client.bind_account(clean_name, pwd)
+    if isinstance(res, tuple) and len(res) >= 2:
+        return bool(res[0]), str(res[1] or '')
+    return bool(res), ('已自动绑定汕大服务号' if res else '自动绑定失败')
+
+
+def call_with_auto_bind(client, name: str, pwd: str, fn, *, ensure_first: bool = False):
+    """执行需要服务号绑定态的操作；未绑定或会话过期时自动绑定并重试一次。"""
+    clean_name = str(name or '').strip()
+    openid = encode_openid(clean_name)
+    if not openid:
+        raise WechatServiceError('请先配置校园网或 WebVPN 账号')
+    if ensure_first:
+        ok, msg = ensure_service_bound(client, clean_name, pwd)
+        if not ok:
+            raise WechatServiceError(msg or '自动绑定汕大服务号失败')
+    try:
+        return fn(openid)
+    except WechatServiceError as e:
+        if is_unbound_service_error(e) and pwd:
+            ok, msg = ensure_service_bound(client, clean_name, pwd, force_bind=True)
+            if ok:
+                return fn(openid)
+            raise WechatServiceError(msg or str(e)) from e
+        raise
 
 
 # =========================================================================
@@ -1309,9 +1453,10 @@ class ServicePageWidget(QWidget):
         acc_lay.setSpacing(10)
 
         self.lblAccount = StrongBodyLabel('当前账号: -', acc_card)
-        self.pillBind = StatusPill('检测中…', 'muted', acc_card)
-        self.btnBindAction = PrimaryPushButton(FIF.LINK, '绑定账号', acc_card)
-        self.btnBindAction.clicked.connect(self._on_bind_action_clicked)
+        self.pillBind = StatusPill('自动绑定中…', 'muted', acc_card)
+        self.btnBindAction = PrimaryPushButton(FIF.SYNC, '重试自动绑定', acc_card)
+        self.btnBindAction.clicked.connect(self.refresh_binding_state)
+        self.btnBindAction.setVisible(False)
         self.btnCheckBind = PushButton(FIF.SYNC, '刷新状态', acc_card)
         self.btnCheckBind.clicked.connect(self.refresh_binding_state)
 
@@ -1463,8 +1608,11 @@ class ServicePageWidget(QWidget):
             try:
                 self._set_busy(-1)
                 if isinstance(res, Exception):
-                    if isinstance(res, WechatServiceError) and '尚未绑定' in str(res):
-                        self._set_bound_state(False)
+                    if is_unbound_service_error(res):
+                        name, _pwd, _oid = self._current_acc()
+                        if name:
+                            self._set_login_cache(name, False)
+                        self._set_bound_state(False, status_text='登录态已失效', error_msg=str(res))
                     if callable(on_err):
                         on_err(res)
                     else:
@@ -1475,6 +1623,24 @@ class ServicePageWidget(QWidget):
                 pass
 
         run_bg(fn, label, _done)
+
+    def _run_service_call(self, label: str, fn_with_openid, on_ok, on_err=None):
+        name, pwd, openid = self._current_acc()
+        if not openid:
+            return
+        client = self._service_client()
+
+        def _task():
+            return call_with_auto_bind(client, name, pwd, fn_with_openid, ensure_first=False)
+
+        def _wrapped_ok(res):
+            cache = self._get_login_cache()
+            if not (cache.get('name') == name and cache.get('ok')):
+                self._set_login_cache(name, True)
+                self._notify_host()
+            on_ok(res)
+
+        self._run_task(label, _task, _wrapped_ok, on_err)
 
     def _reset_view_for_account_switch(self):
         """清空 4 个功能页的旧账号展示数据，避免切换瞬间串显旧账号信息。"""
@@ -1531,31 +1697,52 @@ class ServicePageWidget(QWidget):
         name, _pwd, _oid = self._current_acc()
         self.lblAccount.setText(f'当前账号: {name}' if name else '当前账号: 未配置')
 
-    def _set_bound_state(self, bound: bool, status_text: Optional[str] = None):
+    def _set_connecting_state(self, name: str):
+        self.pillBind.set_state('自动绑定中…', 'info')
+        self.btnBindAction.setVisible(False)
+        self.lblUnboundTitle.setText('正在自动绑定汕大服务号')
+        self.lblUnboundDesc.setText(
+            f'正在为账号 {name} 自动检查并完成汕大服务号绑定，请稍候…'
+        )
+        self.btnUnboundBind.setVisible(False)
+        self.stack.setCurrentWidget(self._unbound_page)
+
+    def _set_bound_state(
+        self, bound: bool, status_text: Optional[str] = None, error_msg: str = ''
+    ):
         self._bound = bool(bound)
-        name, _pwd, _oid = self._current_acc()
+        name, pwd, _oid = self._current_acc()
         if not name:
             self.pillBind.set_state('未配置账号', 'warning')
-            self.btnBindAction.setText('去绑定')
-            self.btnBindAction.setEnabled(False)
+            self.btnBindAction.setVisible(False)
+            self.lblUnboundTitle.setText('尚未配置账号')
             self.lblUnboundDesc.setText('请先在主程序「设置与引导」中配置校园网账号或 WebVPN 账号。')
-            self.btnUnboundBind.setEnabled(False)
+            self.btnUnboundBind.setVisible(False)
             self.stack.setCurrentWidget(self._unbound_page)
             return
 
         if self._bound:
             self.pillBind.set_state(status_text or '已绑定', 'success')
-            self.btnBindAction.setText('解绑账号')
-            self.btnBindAction.setEnabled(True)
+            self.btnBindAction.setVisible(False)
             self.stack.setCurrentWidget(self._tab_widgets[self._current_tab])
         else:
-            self.pillBind.set_state(status_text or '未绑定', 'warning')
-            self.btnBindAction.setText('绑定账号')
-            self.btnBindAction.setEnabled(True)
-            self.lblUnboundDesc.setText(
-                f'账号 {name} 尚未绑定汕大服务号。点击下方按钮即可一键自动绑定并开启全部校园服务。'
-            )
-            self.btnUnboundBind.setEnabled(True)
+            self.pillBind.set_state(status_text or '自动绑定失败', 'warning')
+            can_retry = bool(pwd)
+            self.btnBindAction.setText('重试自动绑定')
+            self.btnBindAction.setEnabled(can_retry)
+            self.btnBindAction.setVisible(can_retry)
+            self.lblUnboundTitle.setText('自动绑定未完成')
+            if error_msg:
+                self.lblUnboundDesc.setText(f'账号 {name} 自动绑定汕大服务号未成功：{error_msg}')
+            elif not pwd:
+                self.lblUnboundDesc.setText(f'账号 {name} 缺少密码配置，请先在设置中补全密码。')
+            else:
+                self.lblUnboundDesc.setText(
+                    f'账号 {name} 自动绑定汕大服务号未完成，请检查网络或账号密码后点击重试。'
+                )
+            self.btnUnboundBind.setText('重试自动绑定')
+            self.btnUnboundBind.setEnabled(can_retry)
+            self.btnUnboundBind.setVisible(can_retry)
             self.stack.setCurrentWidget(self._unbound_page)
 
     def _init_from_cache_and_refresh(self):
@@ -1572,7 +1759,7 @@ class ServicePageWidget(QWidget):
             self._set_bound_state(True)
             self._ensure_tab_loaded(self._current_tab)
         else:
-            self.pillBind.set_state('检测中…', 'muted')
+            self._set_connecting_state(name)
             self.refresh_binding_state()
 
     def switch_to_tab(self, tab_key: str):
@@ -1605,64 +1792,49 @@ class ServicePageWidget(QWidget):
 
     def refresh_binding_state(self):
         self._sync_account_header()
-        name, _pwd, _oid = self._current_acc()
+        name, pwd, _oid = self._current_acc()
         if not name:
             self._set_bound_state(False)
             return
+        if not self._bound:
+            self._set_connecting_state(name)
 
-        def _ok(is_bound: bool):
-            self._set_login_cache(name, bool(is_bound))
+        def _ok(res):
+            if isinstance(res, tuple) and len(res) >= 2:
+                ok, msg = bool(res[0]), str(res[1] or '')
+            else:
+                ok, msg = bool(res), ''
+            self._set_login_cache(name, ok)
             self._notify_host()
-            self._set_bound_state(bool(is_bound))
-            if is_bound:
+            if ok:
+                self._set_bound_state(True)
                 self._ensure_tab_loaded(self._current_tab)
+            else:
+                self._set_bound_state(False, status_text='自动绑定失败', error_msg=msg)
+                show_toast(
+                    'warning',
+                    '自动绑定失败',
+                    msg or '请检查账号密码或网络连接',
+                    parent=self._toast_host(),
+                    logger=self.plugin.api.logger,
+                )
 
         def _err(e):
-            self.pillBind.set_state('检测失败', 'error')
-            show_toast('error', '检测登录态失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
+            self._set_login_cache(name, False)
+            self._set_bound_state(False, status_text='连接失败', error_msg=str(e))
+            show_toast('error', '连接服务号失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('检测服务号绑定状态', lambda: self._service_client().check_login(name), _ok, _err)
+        self._run_task(
+            '自动绑定汕大服务号',
+            lambda: ensure_service_bound(self._service_client(), name, pwd),
+            _ok,
+            _err,
+        )
 
     def _on_bind_action_clicked(self):
-        name, pwd, _oid = self._current_acc()
-        if not name:
-            return
-        if self._bound:
-            if not FramelessDialog.show_confirm('解绑汕大服务号', f'确定要解除账号 {name} 的汕大服务号绑定吗？', self):
-                return
+        self.refresh_binding_state()
 
-            def _ok_unbind(res):
-                ok, msg = res
-                if ok:
-                    self._set_login_cache(name, False)
-                    self._notify_host()
-                    self._loaded_tabs.clear()
-                    self._set_bound_state(False)
-                    show_toast('success', '解绑成功', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
-                else:
-                    show_toast('warning', '解绑失败', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
-
-            self._run_task('解绑汕大服务号', lambda: self._service_client().unbind_account(name), _ok_unbind)
-        else:
-            if not pwd:
-                show_toast('warning', '缺少密码', '请先在设置中配置校园网或 WebVPN 账号密码', parent=self._toast_host(), logger=self.plugin.api.logger)
-                return
-
-            def _ok_bind(res):
-                ok, msg = res
-                if ok:
-                    self._set_login_cache(name, True)
-                    self._notify_host()
-                    self._loaded_tabs.clear()
-                    self._set_bound_state(True)
-                    show_toast('success', '绑定成功', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
-                    self._ensure_tab_loaded(self._current_tab)
-                else:
-                    show_toast('warning', '绑定失败', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
-
-            self._run_task('绑定汕大服务号', lambda: self._service_client().bind_account(name, pwd), _ok_bind)
-
-    # ── UI 构建：未绑定引导页 ──
+    # ── UI 构建：未绑定 / 自动绑定中过渡页 ──
 
     def _build_unbound_page(self, sec_c: str) -> QWidget:
         page = QWidget(self.stack)
@@ -1678,19 +1850,20 @@ class ServicePageWidget(QWidget):
         cl.setSpacing(12)
         cl.setAlignment(Qt.AlignCenter)
 
-        title = SubtitleLabel('尚未绑定汕大服务号', card)
-        title.setAlignment(Qt.AlignCenter)
-        self.lblUnboundDesc = BodyLabel('点击下方按钮即可自动绑定当前校园网/WebVPN 账号。', card)
+        self.lblUnboundTitle = SubtitleLabel('正在自动绑定汕大服务号', card)
+        self.lblUnboundTitle.setAlignment(Qt.AlignCenter)
+        self.lblUnboundDesc = BodyLabel('系统将使用当前配置的校园网 / WebVPN 账号自动完成服务号绑定。', card)
         self.lblUnboundDesc.setWordWrap(True)
         self.lblUnboundDesc.setAlignment(Qt.AlignCenter)
         self.lblUnboundDesc.setStyleSheet(f'color: {sec_c}; background: transparent;')
 
-        self.btnUnboundBind = PrimaryPushButton(FIF.LINK, '立即绑定当前账号', card)
+        self.btnUnboundBind = PrimaryPushButton(FIF.SYNC, '重试自动绑定', card)
         self.btnUnboundBind.setFixedWidth(180)
         self.btnUnboundBind.setMinimumHeight(32)
-        self.btnUnboundBind.clicked.connect(self._on_bind_action_clicked)
+        self.btnUnboundBind.setVisible(False)
+        self.btnUnboundBind.clicked.connect(self.refresh_binding_state)
 
-        cl.addWidget(title)
+        cl.addWidget(self.lblUnboundTitle)
         cl.addWidget(self.lblUnboundDesc)
         cl.addWidget(self.btnUnboundBind, 0, Qt.AlignCenter)
         lay.addWidget(card)
@@ -1817,7 +1990,11 @@ class ServicePageWidget(QWidget):
             else:
                 self.lblBalanceSub.setText(info.get('raw_text') or '-')
 
-        self._run_task('查询一卡通余额', lambda: self._service_client().fetch_smartcard_balance(openid), _ok)
+        self._run_service_call(
+            '查询一卡通余额',
+            lambda oid: self._service_client().fetch_smartcard_balance(oid),
+            _ok,
+        )
 
     def query_smartcard_transactions(self):
         _, _, openid = self._current_acc()
@@ -1857,9 +2034,9 @@ class ServicePageWidget(QWidget):
             else:
                 self.lblTxSummary.setText(f'{start_d} 至 {end_d} 期间暂无交易记录')
 
-        self._run_task(
+        self._run_service_call(
             '查询一卡通交易记录',
-            lambda: self._service_client().fetch_smartcard_transactions(openid, start_d, end_d),
+            lambda oid: self._service_client().fetch_smartcard_transactions(oid, start_d, end_d),
             _ok,
         )
 
@@ -1958,7 +2135,11 @@ class ServicePageWidget(QWidget):
                 self.llbRadioLayout.addWidget(rb)
                 self._llb_radios.append((rb, pkg))
 
-        self._run_task('加载流量包列表', lambda: self._service_client().fetch_llb_packages(openid), _ok)
+        self._run_service_call(
+            '加载流量包列表',
+            lambda oid: self._service_client().fetch_llb_packages(oid),
+            _ok,
+        )
 
     def _on_buy_llb_clicked(self):
         _, _, openid = self._current_acc()
@@ -1986,9 +2167,9 @@ class ServicePageWidget(QWidget):
             else:
                 show_toast('warning', '购买结果', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task(
+        self._run_service_call(
             '购买流量包',
-            lambda: self._service_client().buy_llb_package(openid, selected['value']),
+            lambda oid: self._service_client().buy_llb_package(oid, selected['value']),
             _ok,
         )
 
@@ -2080,10 +2261,15 @@ class ServicePageWidget(QWidget):
         if data.get('hints'):
             self.lblVpnHint.setText('\n'.join(data['hints']))
         exp = data.get('expiry') or ''
-        if exp:
+        activated, expired = classify_vpn_status(data)
+        if exp and not expired:
             self.pillVpnExpiry.set_state(f'有效期至 {exp}', 'success')
-        elif '已申请' in (data.get('status_text') or ''):
+        elif exp and expired:
+            self.pillVpnExpiry.set_state(f'已过期 · {exp}', 'warning')
+        elif activated is True:
             self.pillVpnExpiry.set_state('已开通', 'success')
+        elif activated is False:
+            self.pillVpnExpiry.set_state('未激活', 'warning')
         else:
             self.pillVpnExpiry.set_state('待开通 / 未知', 'info')
 
@@ -2091,9 +2277,9 @@ class ServicePageWidget(QWidget):
         _, _, openid = self._current_acc()
         if not openid:
             return
-        self._run_task(
+        self._run_service_call(
             '查询 WebVPN 状态',
-            lambda: self._service_client().fetch_vpn_status(openid),
+            lambda oid: self._service_client().fetch_vpn_status(oid),
             self._render_vpn_status,
         )
 
@@ -2122,7 +2308,7 @@ class ServicePageWidget(QWidget):
             self.btnApplyVpn.setEnabled(True)
             show_toast('error', '办理失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('办理 WebVPN 业务', lambda: self._service_client().apply_or_extend_vpn(openid), _ok, _err)
+        self._run_service_call('办理 WebVPN 业务', lambda oid: self._service_client().apply_or_extend_vpn(oid), _ok, _err)
 
     def _on_unbind_totp_clicked(self):
         _, _, openid = self._current_acc()
@@ -2152,7 +2338,7 @@ class ServicePageWidget(QWidget):
             self.lblUnbindTotpRes.setText(f'解绑失败: {e}')
             show_toast('error', '解绑失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('解绑 VPN 动态口令', lambda: self._service_client().unbind_vpn_totp(openid), _ok, _err)
+        self._run_service_call('解绑 VPN 动态口令', lambda oid: self._service_client().unbind_vpn_totp(oid), _ok, _err)
 
     # ── UI 构建：Tab 4 无线 MAC 绑定 ──
 
@@ -2244,7 +2430,11 @@ class ServicePageWidget(QWidget):
                 cl.addWidget(btn_del)
                 self.tblMac.setCellWidget(idx, 4, cell)
 
-        self._run_task('加载无线 MAC 列表', lambda: self._service_client().fetch_mac_data(openid), _ok)
+        self._run_service_call(
+            '加载无线 MAC 列表',
+            lambda oid: self._service_client().fetch_mac_data(oid),
+            _ok,
+        )
 
     def _open_add_mac_dialog(self):
         _, _, openid = self._current_acc()
@@ -2274,7 +2464,11 @@ class ServicePageWidget(QWidget):
             else:
                 show_toast('warning', '删除失败', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
-        self._run_task('删除 MAC 绑定', lambda: self._service_client().delete_mac(openid, item), _ok)
+        self._run_service_call(
+            '删除 MAC 绑定',
+            lambda oid: self._service_client().delete_mac(oid, item),
+            _ok,
+        )
 
     def _open_dorm_wifi_dialog(self):
         _, _, openid = self._current_acc()
@@ -2282,6 +2476,470 @@ class ServicePageWidget(QWidget):
             return
         dlg = DormWifiDialog(self._service_client(), openid, logger=self.plugin.api.logger, parent=self)
         dlg.exec()
+
+
+# =========================================================================
+# 新手引导第 2 步（WebVPN）内嵌汕大服务号 WebVPN 业务操作区
+# =========================================================================
+
+
+class WebVPNServiceGuideWidget(QWidget):
+    """嵌入主程序「新手引导」第 2 步（WebVPN）的汕大服务号 WebVPN 业务控件。"""
+
+    def __init__(self, plugin, context: dict, parent=None):
+        super().__init__(parent)
+        self.plugin = plugin
+        self._context = context or {}
+        self._disposed = False
+        self._busy = False
+        self._last_vpn_data: Optional[dict] = None
+        self._last_queried_sig: Optional[tuple[str, str]] = None
+        self._last_error: str = ''
+
+        self.setStyleSheet('background: transparent;')
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        self.lblDesc = CaptionLabel(
+            '自动绑定汕大服务号，可在此直接检测 WebVPN 是否已激活、一键开通/延期，'
+            '或解除过去的 2FA 动态口令绑定（便于重新登录获取数盾密钥）。',
+            self,
+        )
+        self.lblDesc.setWordWrap(True)
+        lay.addWidget(self.lblDesc)
+
+        self.statusBox = QWidget(self)
+        self.statusBox.setObjectName('serviceVpnGuideStatusBox')
+        self.statusBox.setAttribute(Qt.WA_StyledBackground, True)
+        sb_lay = QVBoxLayout(self.statusBox)
+        sb_lay.setContentsMargins(12, 8, 12, 8)
+        sb_lay.setSpacing(8)
+
+        # Row 1: WebVPN 激活状态 + 刷新 + 激活 / 延期按钮
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
+        lbl_vpn = BodyLabel('WebVPN 状态', self.statusBox)
+        lbl_vpn.setFixedWidth(92)
+        self.pillVpnState = StatusPill('待检测', 'muted', self.statusBox)
+        self.btnRefreshVpn = PushButton(FIF.SYNC, '刷新状态', self.statusBox)
+        self.btnRefreshVpn.clicked.connect(self.refresh_vpn_status)
+        self.btnActivateVpn = PrimaryPushButton(FIF.VPN, '立即激活 WebVPN', self.statusBox)
+        self.btnActivateVpn.setMinimumWidth(132)
+        self.btnActivateVpn.clicked.connect(self._on_activate_or_extend_clicked)
+        self.btnExtendVpn = PushButton(FIF.VPN, '延期 / 解绑手机', self.statusBox)
+        self.btnExtendVpn.setMinimumWidth(124)
+        self.btnExtendVpn.setVisible(False)
+        self.btnExtendVpn.clicked.connect(self._on_activate_or_extend_clicked)
+        row1.addWidget(lbl_vpn)
+        row1.addWidget(self.pillVpnState)
+        row1.addStretch(1)
+        row1.addWidget(self.btnRefreshVpn)
+        row1.addWidget(self.btnActivateVpn)
+        row1.addWidget(self.btnExtendVpn)
+        sb_lay.addLayout(row1)
+
+        self.lblVpnDetail = CaptionLabel('', self.statusBox)
+        self.lblVpnDetail.setWordWrap(True)
+        sb_lay.addWidget(self.lblVpnDetail)
+
+        sb_lay.addWidget(HorizontalSeparator(self.statusBox))
+
+        # Row 2: 解绑 2FA 动态口令（数盾）
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(8)
+        lbl_totp = BodyLabel('2FA 动态口令', self.statusBox)
+        lbl_totp.setFixedWidth(92)
+        self.lblUnbindHint = CaptionLabel(
+            '若过去已绑定过数盾导致无法查看二维码，可先解绑再重新登录获取新密钥（约 10 秒）',
+            self.statusBox,
+        )
+        self.lblUnbindHint.setWordWrap(True)
+        self.btnUnbindTotp = PushButton(FIF.DELETE, '解绑 2FA 动态口令', self.statusBox)
+        self.btnUnbindTotp.setMinimumWidth(136)
+        self.btnUnbindTotp.clicked.connect(self._on_unbind_totp_clicked)
+        row2.addWidget(lbl_totp)
+        row2.addWidget(self.lblUnbindHint, 1)
+        row2.addWidget(self.btnUnbindTotp)
+        sb_lay.addLayout(row2)
+
+        self.lblUnbindResult = CaptionLabel('', self.statusBox)
+        self.lblUnbindResult.setWordWrap(True)
+        self.lblUnbindResult.setVisible(False)
+        sb_lay.addWidget(self.lblUnbindResult)
+
+        lay.addWidget(self.statusBox)
+
+        self.refresh_theme()
+        self.refresh_state()
+
+    def _service_client(self):
+        return getattr(self.plugin, 'service_client', None) or getattr(self.plugin, 'client', None)
+
+    def _toast_parent(self):
+        return self._context.get('guide') or self.window() or self
+
+    def _logger(self):
+        return getattr(getattr(self.plugin, 'api', None), 'logger', None)
+
+    def _notify_state_changed(self):
+        cb = self._context.get('on_state_changed')
+        if callable(cb) and not self._disposed:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _resolve_creds(self) -> tuple[str, str, bool]:
+        """解析可用汕大账号凭据，返回 (name, pwd, is_saved)。"""
+        getter = self._context.get('get_step_credentials')
+        if callable(getter):
+            try:
+                res = getter()
+                if isinstance(res, tuple) and len(res) >= 3:
+                    return str(res[0] or '').strip(), str(res[1] or ''), bool(res[2])
+                if isinstance(res, tuple) and len(res) >= 2:
+                    n, p = str(res[0] or '').strip(), str(res[1] or '')
+                    return n, p, bool(n and p)
+            except Exception:
+                pass
+        acc_getter = getattr(self.plugin, 'get_current_account', None)
+        if callable(acc_getter):
+            try:
+                acc = acc_getter()
+                if isinstance(acc, dict):
+                    n = str(acc.get('name') or '').strip()
+                    p = str(acc.get('pwd') or '')
+                    return n, p, bool(n and p)
+            except Exception:
+                pass
+        return '', '', False
+
+    @staticmethod
+    def _cred_sig(name: str, pwd: str) -> tuple[str, str]:
+        clean = str(name or '').strip().lower()
+        h = hashlib.sha256(pwd.encode('utf-8')).hexdigest() if pwd else ''
+        return clean, h
+
+    def _is_cached_bound(self, name: str) -> bool:
+        cache = getattr(self.plugin, '_service_login_cache', None)
+        if not isinstance(cache, dict):
+            cache = getattr(self.plugin, '_login_cache', None)
+        return bool(isinstance(cache, dict) and cache.get('name') == name and cache.get('ok'))
+
+    def _mark_bound_cache(self, name: str, ok: bool):
+        val = {'name': name, 'ok': bool(ok), 'ts': time.time()}
+        if hasattr(self.plugin, '_service_login_cache'):
+            self.plugin._service_login_cache = val
+        if hasattr(self.plugin, '_login_cache'):
+            self.plugin._login_cache = val
+
+    # ── 生命周期 ──
+
+    def on_enter(self):
+        if self._disposed:
+            return
+        self.refresh_state()
+        name, pwd, is_saved = self._resolve_creds()
+        if name and pwd and is_saved and not self._busy:
+            sig = self._cred_sig(name, pwd)
+            if sig != self._last_queried_sig or self._last_vpn_data is None:
+                self.refresh_vpn_status()
+
+    def on_leave(self):
+        return
+
+    def cleanup(self):
+        self._disposed = True
+
+    def refresh_theme(self):
+        p = theme_palette()
+        self.statusBox.setStyleSheet(
+            f"#serviceVpnGuideStatusBox {{ background: {p['surface']}; "
+            f"border: 1px solid {p['surface_border']}; border-radius: 8px; }}"
+        )
+        sec_c = str(p['subtext'])
+        for lbl in (self.lblDesc, self.lblVpnDetail, self.lblUnbindHint, self.lblUnbindResult):
+            lbl.setStyleSheet(f'color: {sec_c}; background: transparent;')
+        self.pillVpnState.refresh_theme()
+
+    # ── 状态展示与对外徽章 ──
+
+    def get_header_status(self) -> tuple[str, str]:
+        if self._busy:
+            return '正在处理…', 'info'
+        if isinstance(self._last_vpn_data, dict):
+            activated, expired = classify_vpn_status(self._last_vpn_data)
+            exp = str(self._last_vpn_data.get('expiry') or '').strip()
+            if activated is True:
+                return (f'已激活 · 有效期至 {exp}' if exp else '已激活'), 'success'
+            if expired:
+                return (f'已过期 · {exp}' if exp else '已过期'), 'warning'
+            if activated is False:
+                return '未激活', 'warning'
+            return '待开通 / 未知', 'info'
+        if self._last_error:
+            return '查询失败', 'error'
+        name, pwd, _ = self._resolve_creds()
+        if not name or not pwd:
+            return '待填写账号密码', 'muted'
+        return '待检测', 'muted'
+
+    def _set_buttons_enabled(self, enabled: bool):
+        for btn in (self.btnRefreshVpn, self.btnActivateVpn, self.btnExtendVpn, self.btnUnbindTotp):
+            btn.setEnabled(bool(enabled))
+
+    def _render_ui(self):
+        name, pwd, is_saved = self._resolve_creds()
+        has_creds = bool(name and pwd)
+
+        if self._busy:
+            self._set_buttons_enabled(False)
+            return
+
+        if isinstance(self._last_vpn_data, dict):
+            data = self._last_vpn_data
+            activated, expired = classify_vpn_status(data)
+            exp = str(data.get('expiry') or '').strip()
+            status_text = str(data.get('status_text') or '').strip()
+            hints = [str(x).strip() for x in (data.get('hints') or []) if str(x).strip()]
+
+            if activated is True:
+                self.pillVpnState.set_state(
+                    f'已激活 · 有效期至 {exp}' if exp else '已激活', 'success'
+                )
+                self.btnActivateVpn.setVisible(False)
+                self.btnExtendVpn.setVisible(True)
+            elif expired:
+                self.pillVpnState.set_state(
+                    f'已过期 · {exp}' if exp else '已过期', 'warning'
+                )
+                self.btnActivateVpn.setText('重新激活 WebVPN')
+                self.btnActivateVpn.setVisible(True)
+                self.btnExtendVpn.setVisible(False)
+            elif activated is False:
+                self.pillVpnState.set_state('未激活', 'warning')
+                self.btnActivateVpn.setText('立即激活 WebVPN')
+                self.btnActivateVpn.setVisible(True)
+                self.btnExtendVpn.setVisible(False)
+            else:
+                self.pillVpnState.set_state('待开通 / 未知', 'info')
+                self.btnActivateVpn.setText('激活 / 开通 WebVPN')
+                self.btnActivateVpn.setVisible(True)
+                self.btnExtendVpn.setVisible(False)
+
+            detail_parts = []
+            if status_text:
+                detail_parts.append(status_text)
+            if hints:
+                detail_parts.append(' '.join(hints))
+            self.lblVpnDetail.setText('\n'.join(detail_parts) or f'当前账号：{name}')
+            self._set_buttons_enabled(has_creds)
+            return
+
+        if self._last_error:
+            self.pillVpnState.set_state('查询失败', 'error')
+            self.lblVpnDetail.setText(self._last_error)
+            self.btnActivateVpn.setText('立即激活 WebVPN')
+            self.btnActivateVpn.setVisible(True)
+            self.btnExtendVpn.setVisible(False)
+            self._set_buttons_enabled(has_creds)
+            return
+
+        if not has_creds:
+            self.pillVpnState.set_state('待填写账号密码', 'muted')
+            self.lblVpnDetail.setText('请先在第 1 步「校园网账号」或上方「用户名 / 密码」填写完整学号与密码。')
+            self.btnActivateVpn.setText('立即激活 WebVPN')
+            self.btnActivateVpn.setVisible(True)
+            self.btnExtendVpn.setVisible(False)
+            self._set_buttons_enabled(True)
+            return
+
+        self.pillVpnState.set_state('待检测', 'muted')
+        if is_saved:
+            self.lblVpnDetail.setText(f'将使用账号 {name} 自动绑定汕大服务号并检测 WebVPN 激活状态。')
+        else:
+            self.lblVpnDetail.setText(
+                f'已识别上方输入的账号 {name}，点击「刷新状态」即可自动绑定并检测 WebVPN 状态。'
+            )
+        self.btnActivateVpn.setText('立即激活 WebVPN')
+        self.btnActivateVpn.setVisible(True)
+        self.btnExtendVpn.setVisible(False)
+        self._set_buttons_enabled(True)
+
+    def refresh_state(self):
+        if self._disposed:
+            return
+        name, pwd, _is_saved = self._resolve_creds()
+        sig = self._cred_sig(name, pwd) if (name and pwd) else None
+        if sig != self._last_queried_sig:
+            self._last_vpn_data = None
+            self._last_error = ''
+        self._render_ui()
+
+    # ── 服务号异步操作（自动绑定） ──
+
+    def _run_service_action(self, label: str, fn_with_openid, on_ok, on_err=None):
+        if self._disposed or self._busy:
+            return
+        name, pwd, _is_saved = self._resolve_creds()
+        if not name or not pwd:
+            show_toast(
+                'warning',
+                '缺少账号或密码',
+                '请先在第 1 步「校园网账号」或上方填写完整的学号与密码',
+                parent=self._toast_parent(),
+                logger=self._logger(),
+            )
+            return
+        client = self._service_client()
+        if client is None:
+            show_toast('error', f'{label}失败', '服务号客户端未初始化', parent=self._toast_parent(), logger=self._logger())
+            return
+
+        sig = self._cred_sig(name, pwd)
+        ensure_first = not self._is_cached_bound(name)
+        self._busy = True
+        self._set_buttons_enabled(False)
+        self._notify_state_changed()
+
+        def _task():
+            return call_with_auto_bind(client, name, pwd, fn_with_openid, ensure_first=ensure_first)
+
+        def _done(res):
+            self._busy = False
+            if self._disposed:
+                return
+            try:
+                if isinstance(res, Exception):
+                    if is_unbound_service_error(res):
+                        self._mark_bound_cache(name, False)
+                    if callable(on_err):
+                        on_err(res)
+                    else:
+                        show_toast('error', f'{label}失败', str(res), parent=self._toast_parent(), logger=self._logger())
+                else:
+                    self._mark_bound_cache(name, True)
+                    self._last_queried_sig = sig
+                    on_ok(res)
+                self._render_ui()
+                self._notify_state_changed()
+            except RuntimeError:
+                pass
+
+        run_bg(_task, label, _done)
+
+    def refresh_vpn_status(self):
+        name, pwd, _ = self._resolve_creds()
+        if name and pwd and not self._busy:
+            self.pillVpnState.set_state('查询中…', 'info')
+            self.lblVpnDetail.setText(f'正在为账号 {name} 自动绑定汕大服务号并查询 WebVPN 状态…')
+
+        def _ok(data: dict):
+            self._last_vpn_data = data
+            self._last_error = ''
+
+        def _err(e: Exception):
+            self._last_vpn_data = None
+            self._last_error = f'查询失败：{e}'
+            show_toast('error', '查询 WebVPN 状态失败', str(e), parent=self._toast_parent(), logger=self._logger())
+
+        self._run_service_action(
+            '引导页查询 WebVPN 状态',
+            lambda oid: self._service_client().fetch_vpn_status(oid),
+            _ok,
+            _err,
+        )
+
+    def _on_activate_or_extend_clicked(self):
+        name, pwd, _ = self._resolve_creds()
+        if not name or not pwd:
+            show_toast(
+                'warning',
+                '缺少账号或密码',
+                '请先在第 1 步「校园网账号」或上方填写完整的学号与密码',
+                parent=self._toast_parent(),
+                logger=self._logger(),
+            )
+            return
+        activated, expired = classify_vpn_status(self._last_vpn_data)
+        if activated is False and not expired:
+            dlg_title = '确认激活 WebVPN'
+            dlg_body = f'确定通过汕大服务号为账号 {name} 立即开通 / 激活 WebVPN 服务吗？提交后请稍等数秒。'
+        else:
+            dlg_title = '确认办理 WebVPN 业务'
+            dlg_body = f'确定为账号 {name} 执行「开通 / 延长有效期 / 解绑手机号」操作吗？提交后请稍等数秒。'
+        if not FramelessDialog.show_confirm(dlg_title, dlg_body, self._toast_parent()):
+            return
+
+        def _ok(res):
+            ok, msg, parsed = res
+            self._last_vpn_data = parsed
+            self._last_error = ''
+            if ok:
+                show_toast('success', 'WebVPN 业务已办理', msg[:120], duration=4000, parent=self._toast_parent(), logger=self._logger())
+            else:
+                show_toast('warning', 'WebVPN 业务提示', msg[:120], duration=4000, parent=self._toast_parent(), logger=self._logger())
+
+        def _err(e: Exception):
+            self._last_error = f'办理失败：{e}'
+            show_toast('error', '办理 WebVPN 失败', str(e), parent=self._toast_parent(), logger=self._logger())
+
+        self._run_service_action(
+            '引导页办理 WebVPN 业务',
+            lambda oid: self._service_client().apply_or_extend_vpn(oid),
+            _ok,
+            _err,
+        )
+
+    def _on_unbind_totp_clicked(self):
+        name, pwd, _ = self._resolve_creds()
+        if not name or not pwd:
+            show_toast(
+                'warning',
+                '缺少账号或密码',
+                '请先在第 1 步「校园网账号」或上方填写完整的学号与密码',
+                parent=self._toast_parent(),
+                logger=self._logger(),
+            )
+            return
+        if not FramelessDialog.show_confirm(
+            '确认解绑 2FA 动态口令',
+            f'确定要解除账号 {name} 过去的 WebVPN 动态口令（数盾 2FA）绑定吗？\n'
+            '该操作耗时约 10 秒，解绑后原有动态口令将失效，下次登录 WebVPN 可重新扫码获取新密钥。',
+            self._toast_parent(),
+        ):
+            return
+        self.lblUnbindResult.setText('正在与服务器通讯，预计需要 10 秒左右，请耐心等待…')
+        self.lblUnbindResult.setVisible(True)
+
+        def _ok(res):
+            ok, msg = res
+            self.lblUnbindResult.setText(msg)
+            self.lblUnbindResult.setVisible(True)
+            if ok:
+                show_toast('success', '2FA 动态口令已解绑', msg[:120], duration=4500, parent=self._toast_parent(), logger=self._logger())
+            else:
+                show_toast('warning', '解绑提示', msg[:120], duration=4500, parent=self._toast_parent(), logger=self._logger())
+
+        def _err(e: Exception):
+            self.lblUnbindResult.setText(f'解绑失败：{e}')
+            self.lblUnbindResult.setVisible(True)
+            show_toast('error', '解绑动态口令失败', str(e), parent=self._toast_parent(), logger=self._logger())
+
+        self._run_service_action(
+            '引导页解绑 WebVPN 动态口令',
+            lambda oid: self._service_client().unbind_vpn_totp(oid),
+            _ok,
+            _err,
+        )
+
+    def open_full_service_panel(self):
+        fn = getattr(self.plugin, 'show_panel', None)
+        if callable(fn):
+            fn('service', service_tab='vpn')
 
 
 # =========================================================================

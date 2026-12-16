@@ -21,11 +21,11 @@ import tomlkit
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QScrollArea, QVBoxLayout, QWidget,
+    QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CardWidget, ComboBox,
-    FluentIcon as FIF, LineEdit, PrimaryPushButton,
+    FluentIcon as FIF, FlowLayout, LineEdit, PrimaryPushButton,
     PushButton, StrongBodyLabel, SwitchButton, TransparentPushButton,
 )
 
@@ -211,6 +211,7 @@ class WebVPNProxyDialog(FramelessDialog):
 
         scroll = QScrollArea(self._outer)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
         try:
@@ -218,8 +219,10 @@ class WebVPNProxyDialog(FramelessDialog):
         except Exception:
             pass
 
-        body = QWidget(self._outer)
+        body = QWidget(scroll)
         body.setStyleSheet('background: transparent;')
+        self._scroll = scroll
+        self._body = body
         self._vbox = QVBoxLayout(body)
         self._vbox.setContentsMargins(2, 2, 6, 2)
         self._vbox.setSpacing(12)
@@ -265,12 +268,37 @@ class WebVPNProxyDialog(FramelessDialog):
 
     # ── UI 构建 ──
 
+    @staticmethod
+    def _configure_wrap_label(label: QLabel) -> QLabel:
+        """启用自动换行并忽略单行最小宽约束，防止长文本撑破滚动视口。"""
+        label.setWordWrap(True)
+        sp = label.sizePolicy()
+        sp.setHorizontalPolicy(QSizePolicy.Ignored)
+        sp.setVerticalPolicy(QSizePolicy.Preferred)
+        sp.setHeightForWidth(True)
+        label.setSizePolicy(sp)
+        return label
+
+    @staticmethod
+    def _make_flow_button_row(parent: QWidget, *buttons: QWidget) -> QWidget:
+        """可自动换行的按钮行容器，避免窄窗口或高 DPI 下撑宽卡片。"""
+        wrap = QWidget(parent)
+        wrap.setStyleSheet('background: transparent;')
+        fl = FlowLayout(wrap, needAni=False)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setHorizontalSpacing(8)
+        fl.setVerticalSpacing(8)
+        for btn in buttons:
+            btn.setParent(wrap)
+            fl.addWidget(btn)
+        return wrap
+
     def _make_card(self, title: str, text_color: str) -> tuple[CardWidget, QVBoxLayout]:
-        card = CardWidget(self._outer)
+        card = CardWidget(self._body)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
-        hdr = StrongBodyLabel(title, card)
+        hdr = self._configure_wrap_label(StrongBodyLabel(title, card))
         hdr.setStyleSheet(f'color: {text_color}; font-size: 14px; background: transparent;')
         if not hasattr(self, '_theme_hdrs'):
             self._theme_hdrs = []
@@ -308,9 +336,8 @@ class WebVPNProxyDialog(FramelessDialog):
 
         left = QVBoxLayout()
         left.setSpacing(2)
-        lbl = BodyLabel(title, row)
-        sub = CaptionLabel(desc, row)
-        sub.setWordWrap(True)
+        lbl = self._configure_wrap_label(BodyLabel(title, row))
+        sub = self._configure_wrap_label(CaptionLabel(desc, row))
         sub.setStyleSheet(f'color: {sec_color}; background: transparent;')
         left.addWidget(lbl)
         left.addWidget(sub)
@@ -327,12 +354,12 @@ class WebVPNProxyDialog(FramelessDialog):
     def _build_status_card(self, text_color: str, sec_color: str):
         card, lay = self._make_card('运行状态与认证联动', text_color)
 
-        self.lblServiceState = BodyLabel('正在查询代理引擎状态…', card)
-        self.lblTrafficState = CaptionLabel('代理流量: -', card)
+        self.lblServiceState = self._configure_wrap_label(BodyLabel('正在查询代理引擎状态…', card))
+        self.lblTrafficState = self._configure_wrap_label(CaptionLabel('代理流量: -', card))
         self.lblTrafficState.setStyleSheet(f'color: {sec_color}; background: transparent;')
-        self.lblAuthState = CaptionLabel('WebVPN TWFID: -', card)
+        self.lblAuthState = self._configure_wrap_label(CaptionLabel('WebVPN TWFID: -', card))
         self.lblAuthState.setStyleSheet(f'color: {sec_color}; background: transparent;')
-        self.lblCaState = CaptionLabel('本地 HTTPS 根证书: -', card)
+        self.lblCaState = self._configure_wrap_label(CaptionLabel('本地 HTTPS 根证书: -', card))
         self.lblCaState.setStyleSheet(f'color: {sec_color}; background: transparent;')
 
         lay.addWidget(self.lblServiceState)
@@ -340,8 +367,6 @@ class WebVPNProxyDialog(FramelessDialog):
         lay.addWidget(self.lblAuthState)
         lay.addWidget(self.lblCaState)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
         self.btnDaemon = PushButton(FIF.POWER_BUTTON, '启动内核', card)
         self.btnDaemon.clicked.connect(self._toggle_daemon)
         self.btnRelogin = PrimaryPushButton(FIF.SYNC, '刷新 WebVPN 登录', card)
@@ -350,12 +375,9 @@ class WebVPNProxyDialog(FramelessDialog):
         self.btnInstallCA.clicked.connect(lambda: self._cert_action('install'))
         self.btnUninstallCA = PushButton(FIF.DELETE, '卸载证书', card)
         self.btnUninstallCA.clicked.connect(lambda: self._cert_action('uninstall'))
-        btn_row.addWidget(self.btnDaemon)
-        btn_row.addWidget(self.btnRelogin)
-        btn_row.addWidget(self.btnInstallCA)
-        btn_row.addWidget(self.btnUninstallCA)
-        btn_row.addStretch(1)
-        lay.addLayout(btn_row)
+        lay.addWidget(self._make_flow_button_row(
+            card, self.btnDaemon, self.btnRelogin, self.btnInstallCA, self.btnUninstallCA,
+        ))
 
         self.swPollLog = self._make_switch_row(
             lay, card, '输出状态轮询日志 (DEBUG)',
@@ -372,6 +394,10 @@ class WebVPNProxyDialog(FramelessDialog):
         self.cmbMode = ComboBox(card)
         for key, label in _MODE_OPTIONS:
             self.cmbMode.addItem(label, userData=key)
+        self.cmbMode.setMinimumWidth(0)
+        cmb_sp = self.cmbMode.sizePolicy()
+        cmb_sp.setHorizontalPolicy(QSizePolicy.Ignored)
+        self.cmbMode.setSizePolicy(cmb_sp)
         self.cmbMode.currentIndexChanged.connect(self._on_mode_changed)
         mode_row.addWidget(mode_lbl)
         mode_row.addWidget(self.cmbMode, 1)
@@ -435,6 +461,7 @@ class WebVPNProxyDialog(FramelessDialog):
         up_row = QHBoxLayout()
         up_row.setSpacing(8)
         self.txtUpstream = LineEdit(card)
+        self.txtUpstream.setMinimumWidth(0)
         self.txtUpstream.setPlaceholderText('上游代理地址，如 http://127.0.0.1:7890')
         btn_save_up = PushButton(FIF.SAVE, '保存地址', card)
         btn_save_up.clicked.connect(self._save_upstream)
@@ -442,16 +469,11 @@ class WebVPNProxyDialog(FramelessDialog):
         up_row.addWidget(btn_save_up)
         lay.addLayout(up_row)
 
-        act_row = QHBoxLayout()
-        act_row.setSpacing(8)
         btn_clash = PushButton(FIF.DOWNLOAD, '导出 Clash 扩展脚本', card)
         btn_clash.clicked.connect(self._export_clash_script)
         btn_pac = PushButton(FIF.COPY, '复制 PAC 地址', card)
         btn_pac.clicked.connect(self._copy_pac_url)
-        act_row.addWidget(btn_clash)
-        act_row.addWidget(btn_pac)
-        act_row.addStretch(1)
-        lay.addLayout(act_row)
+        lay.addWidget(self._make_flow_button_row(card, btn_clash, btn_pac))
 
     # ── 状态刷新 ──
 
@@ -572,7 +594,7 @@ class WebVPNProxyDialog(FramelessDialog):
             self._set_switch(self.swLan, bool(cfg.get('allow_lan')))
             self._set_switch(self.swUpstream, bool(cfg.get('use_upstream_proxy')))
             if not self.txtUpstream.hasFocus():
-                self.txtUpstream.setText(cfg.get('upstream_proxy', ''))
+                self.txtUpstream.setText(str(cfg.get('upstream_proxy') or ''))
         finally:
             self._syncing_ui = False
 
@@ -1872,9 +1894,18 @@ class Plugin:
             except Exception:
                 pass
 
+    def _notify_host_popover_shortcuts(self):
+        pm = getattr(getattr(self, 'api', None), 'pm', None)
+        if pm is not None and callable(getattr(pm, 'notify_popover_shortcuts_changed', None)):
+            try:
+                pm.notify_popover_shortcuts_changed()
+            except Exception:
+                pass
+
     def _notify_host_proxy_changed(self):
-        """主线程回调：同步刷新悬浮球显示、菜单指纹与实时流量快照。"""
+        """主线程回调：同步刷新悬浮球显示、菜单指纹、浮卡快捷入口与实时流量快照。"""
         self._notify_host_network_display()
+        self._notify_host_popover_shortcuts()
         parent = getattr(getattr(self, 'api', None), 'parent', None)
         if parent is not None:
             try:
@@ -1889,12 +1920,59 @@ class Plugin:
                     pass
 
     @hook
+    def get_popover_shortcuts(self) -> list[dict]:
+        """向主程序悬浮卡片底部右下角注册 WebVPN 代理控制面板入口。"""
+        st = self.get_cached_status() if hasattr(self, '_status_lock') else None
+        tip_lines = ['打开 WebVPN 全局代理控制面板']
+        if isinstance(st, dict):
+            cfg = st.get('config') or {}
+            ca = st.get('ca') or {}
+            tun = st.get('tun_status') or {}
+            mode = str(cfg.get('mode') or 'campus')
+            mode_label = _MODE_LABELS.get(mode, mode)
+            tip_lines.append(f'· 状态：运行中（{mode_label}）')
+            if tun.get('running'):
+                tip_lines.append('· 接入：TUN 虚拟网卡接管')
+            elif st.get('clash_bridge_active') or tun.get('standby_for_clash'):
+                tip_lines.append('· 接入：Clash 混合端口接力')
+            elif st.get('system_proxy_active'):
+                tip_lines.append('· 接入：Windows 系统代理')
+            elif st.get('proxy_running'):
+                tip_lines.append('· 接入：仅本地代理端口')
+            tip_lines.append(f"· 根证书：{'系统已信任' if ca.get('installed') else '未安装'}")
+        else:
+            tip_lines.append('· 状态：代理内核未运行')
+            tip_lines.append('· 点击可管理内核启停、分流规则、根证书与 Clash 联动')
+        return [
+            {
+                'id': 'webvpn_proxy_panel',
+                'label': 'WebVPN 控制面板',
+                'icon': FIF.VPN,
+                'badge': '',
+                'tone': 'default',
+                'tooltip': '\n'.join(tip_lines),
+                'callback': lambda: self.on_setting(),
+            }
+        ]
+
+    @hook
     def control_proxy(self, action: str, value=None, on_done=None) -> bool:
         """供悬浮卡片等主程序快捷入口在主线程发起代理模式切换或开关控制。"""
-        if getattr(self, '_stop_requested', False) or getattr(self, '_quick_action_busy', False):
+        if getattr(self, '_stop_requested', False):
             return False
 
         act = str(action or '').strip().lower()
+        if act == 'open_panel':
+            self.on_setting()
+            if callable(on_done):
+                try:
+                    on_done(True, '')
+                except Exception:
+                    pass
+            return True
+
+        if getattr(self, '_quick_action_busy', False):
+            return False
         if act == 'toggle_daemon':
             want_start = bool(value) if isinstance(value, bool) else (self.get_cached_status() is None)
             act = 'start_daemon' if want_start else 'stop_daemon'
@@ -1977,6 +2055,7 @@ class Plugin:
         return {
             'id': 'webvpn_proxy',
             'step': 'webvpn',
+            'order': 20,
             'title': '额外配置 · WebVPN 全局代理',
             'subtitle': '已检测到 WebVPN 全局代理插件，展开可一键安装根证书、同步登录并配置分流规则与接入方式。',
             'icon': FIF.GLOBE,
@@ -2354,6 +2433,7 @@ class Plugin:
             if sig != self._last_status_sig:
                 self._last_status_sig = sig
                 self._notify_host_network_display()
+                self._notify_host_popover_shortcuts()
 
         lvl = logging.DEBUG if self.enable_poll_log else None
         _run_bg(task, 'WebVPN代理轮询', done, log_level=lvl)
