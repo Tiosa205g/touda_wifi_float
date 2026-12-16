@@ -274,7 +274,11 @@ if __name__ == "__main__":
         def _auto_startup_login():
             probe = probe_campus_network_detail(timeout=2.5)
             if probe.on_campus:
-                st = win.wifi.getState(quiet=True, prefetched_html=probe.userflux_body)
+                st = win.wifi.getState(
+                    quiet=True,
+                    prefetched_html=probe.userflux_body,
+                    prefetched_online=probe.online_info,
+                )
                 if (
                     st.state == "未登录"
                     and getattr(win.wifi, "last_state_ok", True)

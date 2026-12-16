@@ -677,6 +677,26 @@ def test_probe_campus_network_detail_unlimited_flow_fallback_and_markers():
     assert res.reason == "online_check"
     assert res.online_hint is True
     assert res.online_username == "10.67.44.22"
+    assert res.online_info == {"success": True, "online": 1, "username": "10.67.44.22"}
+
+    # 2b. HTTP online_check 返回 success=false -> 仍识别为校内门户，但不得输出 online_hint / online_info
+    def _post_https_timeout_http_false(url, **_kwargs):
+        if url.startswith("https://"):
+            raise _req.exceptions.ReadTimeout("TLS handshake timed out")
+        return _make_resp(
+            200,
+            headers={"Server": "openresty/1.13.6.1"},
+            content=b'{"success":false, "online":0, "username":""}',
+        )
+
+    sess_false = MagicMock()
+    sess_false.post.side_effect = _post_https_timeout_http_false
+    with patch("src.network_mode.requests.Session", return_value=sess_false):
+        res_false = probe_campus_network_detail(timeout=2.0)
+    assert res_false.on_campus is True
+    assert res_false.reason == "online_check"
+    assert res_false.online_hint is None
+    assert res_false.online_info is None
 
     # 3. HTTPS userflux 与 HTTP online_check 均超时 -> 降级 GET http://a.stu.edu.cn/ 302 命中校内
     sess_root = MagicMock()

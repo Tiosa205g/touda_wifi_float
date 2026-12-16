@@ -570,7 +570,7 @@ def get_data(put) -> tuple[float, float, str]:
     name = "<UNK>"
     for a, b in data:
         if a.find("用户名") != -1:
-            name = b
+            name = b.strip() or "<UNK>"
         elif a.find("流量额") != -1:
             limit = float(GtoM(b))
         elif a.find("当天") != -1:
@@ -738,6 +738,7 @@ class wifi(QObject):
             except requests.exceptions.RequestException as e:
                 return f"注销请求异常: {e}"
             if r.status_code == 200:
+                self._last_valid_state = None
                 return r.content.decode("utf-8", errors="replace")
             else:
                 return "注销失败，请检查网络连接"
@@ -808,12 +809,21 @@ class wifi(QObject):
         self.last_error = f"认证服务响应异常 (HTTP {r.status_code})"
         return False
 
-    def getState(self, quiet: bool = False, prefetched_html: Optional[str] = None) -> state:
+    def getState(
+        self,
+        quiet: bool = False,
+        prefetched_html: Optional[str] = None,
+        prefetched_online: Optional[dict] = None,
+    ) -> state:
         """
-        获取当前登录状态；可选传入已预取的 userflux 正文避免重复请求。
+        获取当前登录状态；可选传入已预取的 userflux 正文或 online_check 结果避免重复请求。
         """
         with self._lock:
-            return self._get_state(quiet=quiet, prefetched_html=prefetched_html)
+            return self._get_state(
+                quiet=quiet,
+                prefetched_html=prefetched_html,
+                prefetched_online=prefetched_online,
+            )
 
     @staticmethod
     def _is_ip_text(text: str) -> bool:
@@ -826,33 +836,56 @@ class wifi(QObject):
         except ValueError:
             return False
 
+    @classmethod
+    def _is_valid_username(cls, text: str) -> bool:
+        s = str(text or "").strip()
+        if not s or s == "<UNK>":
+            return False
+        if cls._is_ip_text(s):
+            return False
+        if s in ("未登录", "临时用户", "匿名", "-", "--"):
+            return False
+        return True
+
+    @staticmethod
+    def _is_valid_online_info(data: Optional[dict]) -> bool:
+        return (
+            isinstance(data, dict)
+            and bool(data.get("success")) is True
+            and "online" in data
+            and isinstance(data.get("online"), (int, bool))
+        )
+
     def _check_online_status(self, timeout=(2.0, 3.0)) -> Optional[dict]:
-        """通过明文 HTTP online_check 轻量查询在线状态（区分临时用户无限流与未登录）。"""
-        try:
-            r = self.session.post(
-                "http://a.stu.edu.cn/ac_portal/login.php",
-                headers=self.header,
-                data={"opr": "online_check"},
-                timeout=timeout,
-            )
-            if getattr(r, "status_code", None) != 200:
-                return None
-            raw = getattr(r, "content", None)
-            if not isinstance(raw, (bytes, bytearray)) or not raw:
-                return None
-            text = raw.decode("utf-8", errors="replace").strip()
-            if not text.startswith("{"):
-                return None
-            data = json.loads(text)
-            if (
-                isinstance(data, dict)
-                and "success" in data
-                and "online" in data
-                and isinstance(data.get("online"), (int, bool))
-            ):
-                return data
-        except Exception:
-            pass
+        """通过 a.stu.edu.cn login.php (opr=online_check) 权威查询校园网在线状态。
+
+        优先明文 HTTP（避免无限流阶段 TLS 握手超时），失败时降级 HTTPS。
+        仅当响应 JSON 明确 success=True 且含 online 字段时才返回结果。
+        """
+        for url in (
+            "http://a.stu.edu.cn/ac_portal/login.php",
+            "https://a.stu.edu.cn/ac_portal/login.php",
+        ):
+            try:
+                r = self.session.post(
+                    url,
+                    headers=self.header,
+                    data={"opr": "online_check"},
+                    timeout=timeout,
+                )
+                if getattr(r, "status_code", None) != 200:
+                    continue
+                raw = getattr(r, "content", None)
+                if not isinstance(raw, (bytes, bytearray)) or not raw:
+                    continue
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text.startswith("{"):
+                    continue
+                data = json.loads(text)
+                if self._is_valid_online_info(data):
+                    return data
+            except Exception:
+                continue
         return None
 
     def _clear_netms_cookies(self):
@@ -940,10 +973,89 @@ class wifi(QObject):
         self.flux_update.emit(st.total, st.used)
         return st
 
-    def _get_state(self, quiet: bool = False, prefetched_html: Optional[str] = None) -> state:
+    def _resolve_state_from_online_info(
+        self,
+        online_info: dict,
+        *,
+        allow_netms: bool = True,
+        prefer_cached_flux: bool = False,
+        netms_reason: str = "",
+    ) -> state:
+        st = self.state()
+        self.last_state_ok = True
+        if not online_info.get("online"):
+            self._last_valid_state = None
+            st.state = "未登录"
+            st.total = 0
+            st.used = 0
+            return st
+
+        uname = str(online_info.get("username") or "").strip()
+        if not self._is_valid_username(uname):
+            st.state = "无限流"
+            st.total = 999
+            st.used = 0
+            st.name = "<UNK>"
+            self._last_valid_state = st
+            return st
+
+        st.state = "已登录"
+        self.name = uname
+        st.name = uname
+        if (
+            prefer_cached_flux
+            and self._last_valid_state is not None
+            and self._last_valid_state.state == "已登录"
+            and self._last_valid_state.name == uname
+            and self._last_valid_state.total > 0
+        ):
+            st.total = self._last_valid_state.total
+            st.used = self._last_valid_state.used
+        elif allow_netms:
+            if netms_reason:
+                logger.info(netms_reason)
+            fallback = self._fetch_netms_flux()
+            if fallback is not None:
+                st.total, st.used = fallback
+        self._last_valid_state = st
+        return st
+
+    def _handle_unverified_state(self, quiet: bool, reason: str) -> state:
+        self.last_state_ok = False
+        if quiet:
+            logger.debug(reason)
+        else:
+            logger.warning(reason)
+        if quiet and self._last_valid_state is not None:
+            logger.debug("校园网状态校验瞬态失败，暂保持上次有效状态")
+            return self._last_valid_state
+        st = self.state()
+        st.state = "未登录"
+        st.total = 0
+        st.used = 0
+        return self._emit_state(st)
+
+    def _get_state(
+        self,
+        quiet: bool = False,
+        prefetched_html: Optional[str] = None,
+        prefetched_online: Optional[dict] = None,
+    ) -> state:
         state = self.state()
         ret: Optional[str] = None
         status_code: Optional[int] = None
+        valid_prefetched_online = (
+            prefetched_online if self._is_valid_online_info(prefetched_online) else None
+        )
+
+        # 若探测阶段已通过 online_check 明确得出未登录或无限流，直接复用结果，避免重复超时且绝不访问 netms
+        if prefetched_html is None and valid_prefetched_online is not None:
+            if not valid_prefetched_online.get("online") or not self._is_valid_username(
+                str(valid_prefetched_online.get("username") or "").strip()
+            ):
+                return self._emit_state(
+                    self._resolve_state_from_online_info(valid_prefetched_online)
+                )
 
         if prefetched_html is not None:
             ret = str(prefetched_html)
@@ -975,102 +1087,109 @@ class wifi(QObject):
 
             if r is None:
                 # 两次 userflux 均失败时，降级到轻量 online_check 兜底区分无限流/已登录/未登录
-                online_info = self._check_online_status()
+                online_info = valid_prefetched_online or self._check_online_status()
                 if online_info is not None:
-                    self.last_state_ok = True
-                    if online_info.get("online"):
-                        uname = str(online_info.get("username") or "").strip()
-                        if not uname or self._is_ip_text(uname):
-                            state.state = "无限流"
-                            state.total = 999
-                            state.used = 0
-                            state.name = "<UNK>"
-                        else:
-                            state.state = "已登录"
-                            self.name = uname
-                            state.name = uname
-                            if (
-                                self._last_valid_state is not None
-                                and self._last_valid_state.state == "已登录"
-                                and self._last_valid_state.name == uname
-                                and self._last_valid_state.total > 0
-                            ):
-                                state.total = self._last_valid_state.total
-                                state.used = self._last_valid_state.used
-                            else:
-                                fallback = self._fetch_netms_flux()
-                                if fallback is not None:
-                                    state.total, state.used = fallback
-                        self._last_valid_state = state
-                        return self._emit_state(state)
-                    self._last_valid_state = None
-                    state.state = "未登录"
-                    state.total = 0
-                    state.used = 0
-                    return self._emit_state(state)
+                    return self._emit_state(
+                        self._resolve_state_from_online_info(
+                            online_info,
+                            allow_netms=True,
+                            prefer_cached_flux=True,
+                            netms_reason="userflux 请求不可达，已通过 online_check 确认校园网在线，尝试从 netms 获取流量",
+                        )
+                    )
 
-                self.last_state_ok = False
-                if quiet:
-                    logger.debug(f"获取校园网状态不可达（静默）: {last_err}")
-                else:
-                    logger.warning(f"获取校园网状态失败: {last_err}")
-                if quiet and self._last_valid_state is not None:
-                    logger.debug("校园网状态查询瞬态超时，暂保持上次有效状态")
-                    return self._last_valid_state
-                state.state = "未登录"
-                state.total = 0
-                state.used = 0
-                return self._emit_state(state)
+                msg = (
+                    f"获取校园网状态不可达（静默）: {last_err}"
+                    if quiet
+                    else f"获取校园网状态失败: {last_err}"
+                )
+                return self._handle_unverified_state(quiet, msg)
 
             status_code = getattr(r, "status_code", None)
             if status_code == 200:
-                try:
-                    ret = r.content.decode()
-                except UnicodeDecodeError:
-                    self.last_state_ok = False
-                    state.state = "未登录"
-                    state.total = 0
-                    state.used = 0
-                    return self._emit_state(state)
+                ret = r.content.decode("utf-8", errors="replace")
 
         if status_code == 200 and ret is not None:
-            self.last_state_ok = True
             if "临时用户" in ret or "不能查看流量信息" in ret:
                 online_info = self._check_online_status()
-                if online_info is not None and not online_info.get("online"):
-                    state.state = "未登录"
-                    state.total = 0
-                    state.used = 0
-                    self._last_valid_state = None
-                else:
-                    state.state = "无限流"
-                    state.total = 999
-                    state.used = 0
-                    state.name = "<UNK>"
-                    self._last_valid_state = state
+                if online_info is not None:
+                    return self._emit_state(
+                        self._resolve_state_from_online_info(
+                            online_info,
+                            allow_netms=True,
+                        )
+                    )
+                return self._handle_unverified_state(
+                    quiet, "登录页返回临时/未登录提示且 online_check 验证失败"
+                )
             elif "请求剩余流量时出错" in ret:
-                state.state = "已登录"
-                state.total = 0
-                state.used = 0
-                state.name = self.name
-                logger.info("登录页返回“请求剩余流量时出错”，尝试从 netms 获取流量")
-                fallback = self._fetch_netms_flux()
-                if fallback is not None:
-                    state.total, state.used = fallback
-                self._last_valid_state = state
+                online_info = self._check_online_status()
+                if online_info is not None:
+                    if not online_info.get("online"):
+                        logger.info(
+                            "登录页返回“请求剩余流量时出错”，但 online_check 显示当前未登录，跳过 netms 查询"
+                        )
+                    return self._emit_state(
+                        self._resolve_state_from_online_info(
+                            online_info,
+                            allow_netms=True,
+                            netms_reason="登录页返回“请求剩余流量时出错”，已确认校园网在线，尝试从 netms 获取流量",
+                        )
+                    )
+                return self._handle_unverified_state(
+                    quiet, "登录页返回“请求剩余流量时出错”且 online_check 验证失败，跳过 netms 兜底"
+                )
             else:
-                state.total, state.used, parsed_name = get_data(ret)
-                state.state = "已登录"
-                # 只有解析出有效用户名才覆盖 self.name，避免 <UNK> 污染登录凭据
-                if parsed_name and parsed_name != "<UNK>":
+                limit, used, parsed_name = get_data(ret)
+                if limit > 0:
+                    self.last_state_ok = True
+                    state.state = "已登录"
+                    state.total = limit
+                    state.used = used
+                    # 只有解析出有效用户名才覆盖 self.name，避免 <UNK> 污染登录凭据
+                    if self._is_valid_username(parsed_name):
+                        self.name = parsed_name
+                        state.name = parsed_name
+                    else:
+                        state.name = self.name
+                    self._last_valid_state = state
+                    return self._emit_state(state)
+
+                # 登录页未解析到总流量时，必须先向 a.stu.edu.cn 核验在线状态，严禁未登录直接查 netms 误判已登录
+                online_info = self._check_online_status()
+                if online_info is not None:
+                    if not online_info.get("online"):
+                        logger.info(
+                            "登录页未能解析到总流量，且 online_check 显示当前未登录，跳过 netms 查询"
+                        )
+                    resolved = self._resolve_state_from_online_info(
+                        online_info,
+                        allow_netms=True,
+                        netms_reason="登录页未能解析到总流量，已通过 online_check 确认校园网在线，尝试从 netms 获取流量",
+                    )
+                    if resolved.state == "已登录" and resolved.total <= 0 and used > 0:
+                        resolved.used = used
+                    return self._emit_state(resolved)
+
+                if self._is_valid_username(parsed_name):
+                    self.last_state_ok = True
+                    state.state = "已登录"
                     self.name = parsed_name
-                state.name = self.name
-                if state.total <= 0:
-                    logger.info("登录页未能解析到总流量，尝试从 netms 获取流量")
+                    state.name = parsed_name
+                    state.total = limit
+                    state.used = used
+                    logger.info(
+                        "登录页仅返回用户名未返回总流量（online_check 暂不可用），尝试从 netms 获取流量"
+                    )
                     fallback = self._fetch_netms_flux()
                     if fallback is not None:
                         state.total, state.used = fallback
-                self._last_valid_state = state
+                    self._last_valid_state = state
+                    return self._emit_state(state)
+
+                return self._handle_unverified_state(
+                    quiet, "登录页未能解析到有效登录信息且 online_check 验证失败，跳过 netms 兜底"
+                )
         else:
             self.last_state_ok = True
             self._last_valid_state = None

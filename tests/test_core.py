@@ -202,6 +202,11 @@ def test_wifi_get_state_falls_back_to_netms_on_userflux_error():
         post_calls.append((url, data))
         if "userflux" in url:
             return MagicMock(status_code=200, content="请求剩余流量时出错".encode("utf-8"))
+        if "login.php" in url and (data or {}).get("opr") == "online_check":
+            return MagicMock(
+                status_code=200,
+                content=b'{"success":true, "online":1, "username":"24TestUser@stu.edu.cn"}',
+            )
         if "sso.stu.edu.cn" in url:
             return MagicMock(status_code=200, text=netms_html)
         raise AssertionError(f"unexpected POST {url}")
@@ -221,6 +226,10 @@ def test_wifi_get_state_falls_back_to_netms_on_userflux_error():
     assert st.state == "已登录"
     assert st.total == 4000.0
     assert st.used == 468.0
+    urls = [u for u, _ in post_calls]
+    online_idx = next(i for i, u in enumerate(urls) if "login.php" in u)
+    sso_idx = next(i for i, u in enumerate(urls) if "sso.stu.edu.cn" in u)
+    assert online_idx < sso_idx
     sso_posts = [d for u, d in post_calls if "sso.stu.edu.cn" in u]
     assert len(sso_posts) == 1
     assert sso_posts[0]["username"] == "24testuser"
@@ -238,10 +247,20 @@ def test_wifi_get_state_falls_back_when_total_zero_and_clears_sso_cookies_on_swi
         '<p>你当天可以用总流量是 <span id="ctl00_Main_Label_zll">2000</span> M，'
         '已用流量是 <span id="ctl00_Main_Label_yll">100</span> M</p>'
     )
+    online_checks = []
 
     def fake_post(url, headers=None, data=None, timeout=None, allow_redirects=True):
         if "userflux" in url:
-            return MagicMock(status_code=200, content=b"<tr> <td>\xe7\x94\xa8\xe6\x88\xb7\xe5\x90\x8d</td> <td>user_a</td>")
+            return MagicMock(
+                status_code=200,
+                content=f"<tr> <td>用户名</td> <td>{w.name}</td>".encode("utf-8"),
+            )
+        if "login.php" in url and (data or {}).get("opr") == "online_check":
+            online_checks.append(w.name)
+            return MagicMock(
+                status_code=200,
+                content=f'{{"success":true, "online":1, "username":"{w.name}"}}'.encode("utf-8"),
+            )
         raise AssertionError(f"unexpected POST {url}")
 
     def fake_get(url, headers=None, timeout=None, allow_redirects=True):
@@ -258,10 +277,139 @@ def test_wifi_get_state_falls_back_when_total_zero_and_clears_sso_cookies_on_swi
         w.password = "pwd_b"
         w.getState()
 
+    assert online_checks == ["user_a", "user_b"]
     domains = {c.domain for c in w.session.cookies}
     assert "a.stu.edu.cn" in domains
     assert ".stu.edu.cn" not in domains
     assert "netms.stu.edu.cn" not in domains
+
+
+def test_wifi_get_state_does_not_fallback_to_netms_when_offline_or_unverified():
+    import requests as req_mod
+
+    netms_html = (
+        '<p>你当天可以用总流量是 <span id="ctl00_Main_Label_zll">2000</span> M，'
+        '已用流量是 <span id="ctl00_Main_Label_yll">13</span> M</p>'
+    )
+
+    # 1. 未登录时 userflux 返回空串、错误页或未登录提示 -> online_check 返回 online=0 -> 必须判未登录且绝不访问 netms
+    for body in ("", "请求剩余流量时出错", "<html><body>当前用户不在线，请先认证</body></html>"):
+        w = wifi("24yyxie3", "secret_pwd")
+        get_mock = MagicMock(return_value=MagicMock(status_code=200, url="https://netms.stu.edu.cn/", text=netms_html))
+
+        def fake_post_offline(url, headers=None, data=None, timeout=None, allow_redirects=True, _body=body):
+            if "userflux" in url:
+                return MagicMock(status_code=200, content=_body.encode("utf-8"))
+            if "login.php" in url and (data or {}).get("opr") == "online_check":
+                return MagicMock(status_code=200, content=b'{"success":true, "online":0, "username":""}')
+            raise AssertionError(f"unexpected POST {url}")
+
+        with patch.object(w.session, "post", side_effect=fake_post_offline), patch.object(
+            w.session, "get", get_mock
+        ):
+            st = w.getState()
+            assert (st.state, st.total, st.used) == ("未登录", 0, 0)
+            assert w.last_state_ok is True
+            get_mock.assert_not_called()
+
+            # prefetched_html="" 同样必须先核验 online_check，不得直接查 netms
+            st_pre = w.getState(quiet=True, prefetched_html=_body if (_body := body) is not None else "")
+            assert (st_pre.state, st_pre.total, st_pre.used) == ("未登录", 0, 0)
+            assert w.last_state_ok is True
+            get_mock.assert_not_called()
+
+    # 2. userflux 返回空串或出错，但 online_check 超时或 success=false -> 不得误判已登录，不得查 netms
+    for bad_online in (
+        req_mod.exceptions.ReadTimeout("timeout"),
+        MagicMock(status_code=200, content=b'{"success":false, "online":0}'),
+    ):
+        w = wifi("24yyxie3", "secret_pwd")
+        get_mock = MagicMock(return_value=MagicMock(status_code=200, text=netms_html))
+
+        def fake_post_unverified(url, headers=None, data=None, timeout=None, allow_redirects=True, _bad=bad_online):
+            if "userflux" in url:
+                return MagicMock(status_code=200, content=b"")
+            if "login.php" in url and (data or {}).get("opr") == "online_check":
+                if isinstance(_bad, Exception):
+                    raise _bad
+                return _bad
+            raise AssertionError(f"unexpected POST {url}")
+
+        with patch.object(w.session, "post", side_effect=fake_post_unverified), patch.object(
+            w.session, "get", get_mock
+        ):
+            st = w.getState(quiet=False)
+            assert st.state == "未登录"
+            assert w.last_state_ok is False
+            get_mock.assert_not_called()
+
+    # 3. 无限流临时用户（online=1 但 username 为 IP）：即使 userflux 返回空串或出错，也应判无限流且绝不查 netms
+    for body in ("", "请求剩余流量时出错"):
+        w = wifi("24yyxie3", "secret_pwd")
+        get_mock = MagicMock(return_value=MagicMock(status_code=200, text=netms_html))
+
+        def fake_post_temp(url, headers=None, data=None, timeout=None, allow_redirects=True, _body=body):
+            if "userflux" in url:
+                return MagicMock(status_code=200, content=_body.encode("utf-8"))
+            if "login.php" in url and (data or {}).get("opr") == "online_check":
+                return MagicMock(
+                    status_code=200,
+                    content=b'{"success":true, "online":1, "username":"10.67.44.22"}',
+                )
+            raise AssertionError(f"unexpected POST {url}")
+
+        with patch.object(w.session, "post", side_effect=fake_post_temp), patch.object(
+            w.session, "get", get_mock
+        ):
+            st = w.getState()
+            assert st.state == "无限流"
+            assert st.total == 999
+            assert w.last_state_ok is True
+            get_mock.assert_not_called()
+
+    # 4. 真实在线但 userflux 返回空串，且 HTTP online_check 失败 -> 自动降级 HTTPS online_check 确认在线后再查 netms
+    w = wifi("24yyxie3", "secret_pwd")
+    seen_online_urls = []
+
+    def fake_post_https_online(url, headers=None, data=None, timeout=None, allow_redirects=True):
+        if "userflux" in url:
+            return MagicMock(status_code=200, content=b"")
+        if "login.php" in url and (data or {}).get("opr") == "online_check":
+            seen_online_urls.append(url)
+            if url.startswith("http://"):
+                raise req_mod.exceptions.ConnectionError("http blocked")
+            return MagicMock(
+                status_code=200,
+                content=b'{"success":true, "online":1, "username":"24yyxie3"}',
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    with patch.object(w.session, "post", side_effect=fake_post_https_online), patch.object(
+        w.session,
+        "get",
+        return_value=MagicMock(status_code=200, url="https://netms.stu.edu.cn/", text=netms_html),
+    ) as get_mock:
+        st = w.getState()
+        assert (st.state, st.total, st.used, st.name) == ("已登录", 4000.0, 13.0, "24yyxie3")
+        assert w.last_state_ok is True
+        assert seen_online_urls == [
+            "http://a.stu.edu.cn/ac_portal/login.php",
+            "https://a.stu.edu.cn/ac_portal/login.php",
+        ]
+        get_mock.assert_called_once()
+
+    # 5. prefetched_online 明确未登录 -> 直接返回未登录，零额外请求，绝不查 netms
+    w = wifi("24yyxie3", "secret_pwd")
+    with patch.object(w.session, "post") as post_mock, patch.object(w.session, "get") as get_mock:
+        st = w.getState(
+            quiet=True,
+            prefetched_html=None,
+            prefetched_online={"success": True, "online": 0, "username": ""},
+        )
+        assert (st.state, st.total, st.used) == ("未登录", 0, 0)
+        assert w.last_state_ok is True
+        post_mock.assert_not_called()
+        get_mock.assert_not_called()
 
 
 def test_webvpn_login_handles_malformed_and_incomplete_xml():

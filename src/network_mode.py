@@ -100,6 +100,16 @@ class CampusProbeResult:
     online_hint: Optional[bool] = None
     online_username: str = ""
 
+    @property
+    def online_info(self) -> Optional[dict]:
+        if self.online_hint is None:
+            return None
+        return {
+            "success": True,
+            "online": int(self.online_hint),
+            "username": self.online_username,
+        }
+
 
 def _safe_header_str(resp, key: str) -> str:
     try:
@@ -261,12 +271,13 @@ def probe_campus_network_detail(timeout: float = 2.0) -> CampusProbeResult:
                     return CampusProbeResult(False, True, "cloudflare")
                 parsed = _parse_online_check_json(r_chk)
                 if parsed is not None:
+                    ok_flag = bool(parsed.get("success"))
                     return CampusProbeResult(
                         True,
                         True,
                         "online_check",
-                        online_hint=bool(parsed.get("online")),
-                        online_username=str(parsed.get("username") or "").strip(),
+                        online_hint=bool(parsed.get("online")) if ok_flag else None,
+                        online_username=str(parsed.get("username") or "").strip() if ok_flag else "",
                     )
                 if _is_stu_portal_response(r_chk):
                     return CampusProbeResult(True, True, "online_check_portal")

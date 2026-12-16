@@ -813,9 +813,17 @@ class FloatBall(QWidget):
         def _probe():
             res = probe_campus_network_detail(timeout=2.5)
             if res.on_campus:
-                st = self.wifi.getState(quiet=True, prefetched_html=res.userflux_body)
+                st = self.wifi.getState(
+                    quiet=True,
+                    prefetched_html=res.userflux_body,
+                    prefetched_online=res.online_info,
+                )
                 if st.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
-                    self.wifi.login(logout_first=False)
+                    if (
+                        self.wifi.login(logout_first=False)
+                        and self.wifi._last_valid_state is not None
+                    ):
+                        st = self.wifi._last_valid_state
                 return ("campus", st)
             return ("off_campus", res.definite)
 
@@ -882,9 +890,17 @@ class FloatBall(QWidget):
             if probe_campus and self.get_network_mode() == NETWORK_MODE_AUTO:
                 probe = probe_campus_network_detail(timeout=2.5)
                 if probe.on_campus:
-                    st = self.wifi.getState(quiet=True, prefetched_html=probe.userflux_body)
+                    st = self.wifi.getState(
+                        quiet=True,
+                        prefetched_html=probe.userflux_body,
+                        prefetched_online=probe.online_info,
+                    )
                     if st.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
-                        self.wifi.login(logout_first=False)
+                        if (
+                            self.wifi.login(logout_first=False)
+                            and self.wifi._last_valid_state is not None
+                        ):
+                            st = self.wifi._last_valid_state
                     return ("campus", st)
             if self.webvpn.name and self.webvpn.password:
                 self.webvpn.autoLogin()
@@ -2857,14 +2873,26 @@ class Update_timer(QTimer):
                 if not probe.on_campus:
                     kind = "off_campus_definite" if probe.definite else "off_campus_timeout"
                     return (kind, None)
-                state = self.wifi.getState(quiet=True, prefetched_html=probe.userflux_body)
+                state = self.wifi.getState(
+                    quiet=not manual,
+                    prefetched_html=probe.userflux_body,
+                    prefetched_online=probe.online_info,
+                )
                 if state.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
-                    self.wifi.login(logout_first=False)
+                    if (
+                        self.wifi.login(logout_first=False)
+                        and self.wifi._last_valid_state is not None
+                    ):
+                        state = self.wifi._last_valid_state
                 return ("campus", state)
 
             state = self.wifi.getState()
             if state.state == "未登录" and getattr(self.wifi, "last_state_ok", True):
-                self.wifi.login(logout_first=False)
+                if (
+                    self.wifi.login(logout_first=False)
+                    and self.wifi._last_valid_state is not None
+                ):
+                    state = self.wifi._last_valid_state
             return ("campus", state)
 
         def on_done(res):
