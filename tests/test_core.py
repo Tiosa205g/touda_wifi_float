@@ -498,8 +498,101 @@ def test_update_html_and_changelog_helpers():
     md = _html_to_markdown("<h2>[v1.5]</h2><ul><li><strong>A</strong> &amp; B</li></ul>")
     assert "## [v1.5]" in md
     assert "- **A** & B" in md
+    assert _html_to_markdown("No content.") == ""
     sec = _extract_changelog_section("## [v1.5.0] - 2026\n- item1\n## [v1.4.0]\n- old", "v1.5.0")
     assert sec == "- item1"
+    # 兼容 UTF-8 BOM、CRLF 及尾零版本号差异
+    sec_crlf = _extract_changelog_section(
+        "\ufeff# 更新日志\r\n\r\n## [v1.5.0.0] - 2026-12-16\r\n- 修复内容\r\n\r\n## [v1.4.0]\r\n- 旧版\r\n",
+        "v1.5.0",
+    )
+    assert sec_crlf == "- 修复内容"
+
+
+def test_update_checker_backfills_empty_body_and_no_content_from_changelog():
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>tag:github.com,2008:Repository/1/v1.9.2.0</id>
+        <updated>2026-12-16T00:00:00Z</updated>
+        <link rel="alternate" type="text/html" href="https://github.com/Tiosa205g/touda_wifi_float/releases/tag/v1.9.2.0"/>
+        <title>v1.9.2.0</title>
+        <content>No content.</content>
+      </entry>
+    </feed>"""
+    changelog_bytes = (
+        "# 更新日志\r\n\r\n"
+        "## [v1.9.2.0] - 2026-12-16\r\n"
+        "### 新功能\r\n"
+        "- **补全更新说明**：即使 Atom 无正文也能从镜像 CHANGELOG 补齐\r\n"
+    ).encode("utf-8")
+
+    def fake_get(url, timeout=None, headers=None, proxies=None):
+        if "releases.atom" in url:
+            return MagicMock(status_code=200, text=atom_xml, content=atom_xml.encode("utf-8"), encoding="utf-8")
+        # 模拟 cdn.jsdelivr.net / fastly.jsdelivr.net 与 tag 路径失败，仅 gh-proxy raw main 可达，
+        # 且故意不带 charset（encoding=ISO-8859-1）验证 UTF-8 解码无乱码
+        if "gh-proxy.com/https://raw.githubusercontent.com" in url and "/main/CHANGELOG.md" in url:
+            return MagicMock(
+                status_code=200,
+                content=changelog_bytes,
+                encoding="ISO-8859-1",
+                text=changelog_bytes.decode("latin-1"),
+            )
+        raise ConnectionError("unreachable")
+
+    with patch("src.update_checker.requests.get", side_effect=fake_get):
+        info = check_for_update("v1.9.1.0")
+        assert info is not None
+        assert info.tag_name == "v1.9.2.0"
+        assert "补全更新说明" in info.body
+        assert "No content" not in info.body
+
+
+def test_update_checker_beats_stale_mirror_and_picks_highest_atom_entry():
+    import time
+
+    # Atom 首条为刚编辑过的旧版本，第二条才是最新版本，验证按语义版本挑选而非盲取首条
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>tag:github.com,2008:Repository/1/v1.4.9.0</id>
+        <updated>2026-12-16T08:00:00Z</updated>
+        <link rel="alternate" type="text/html" href="https://github.com/Tiosa205g/touda_wifi_float/releases/tag/v1.4.9.0"/>
+        <title>v1.4.9.0</title>
+        <content type="html">&lt;p&gt;旧版本说明&lt;/p&gt;</content>
+      </entry>
+      <entry>
+        <id>tag:github.com,2008:Repository/1/v1.4.9.1</id>
+        <updated>2026-12-16T07:00:00Z</updated>
+        <link rel="alternate" type="text/html" href="https://github.com/Tiosa205g/touda_wifi_float/releases/tag/v1.4.9.1"/>
+        <title>v1.4.9.1</title>
+        <content type="html">&lt;h3&gt;修复&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;新版更新内容&lt;/li&gt;&lt;/ul&gt;</content>
+      </entry>
+    </feed>"""
+
+    def fake_get(url, timeout=None, headers=None, proxies=None):
+        if "gh-proxy.com" in url and "releases/latest" in url:
+            # 镜像先返回滞后的旧版本缓存
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "tag_name": "v1.4.9.0",
+                    "html_url": "https://github.com/Tiosa205g/touda_wifi_float/releases/tag/v1.4.9.0",
+                    "body": "旧版本说明",
+                    "published_at": "2026-12-15T00:00:00Z",
+                },
+            )
+        if "releases.atom" in url:
+            time.sleep(0.08)
+            return MagicMock(status_code=200, text=atom_xml, content=atom_xml.encode("utf-8"), encoding="utf-8")
+        raise ConnectionError("blocked")
+
+    with patch("src.update_checker.requests.get", side_effect=fake_get):
+        info = check_for_update("v1.4.9.0")
+        assert info is not None
+        assert info.tag_name == "v1.4.9.1"
+        assert "新版更新内容" in info.body
 
 
 # ── 版本号单一来源一致性 ──

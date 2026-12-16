@@ -10,6 +10,7 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from html import unescape as html_unescape
 import re
+import time
 from typing import Callable, Optional
 import xml.etree.ElementTree as ET
 
@@ -25,6 +26,12 @@ JSDELIVR_PKG_API = f"https://data.jsdelivr.com/v1/packages/gh/{GITHUB_REPO}"
 JSDELIVR_CHANGELOG_TMPL = (
     f"https://cdn.jsdelivr.net/gh/{GITHUB_REPO}@{{tag}}/CHANGELOG.md"
 )
+CHANGELOG_TMPLS = (
+    JSDELIVR_CHANGELOG_TMPL,
+    f"https://fastly.jsdelivr.net/gh/{GITHUB_REPO}@{{tag}}/CHANGELOG.md",
+    f"https://gh-proxy.com/https://raw.githubusercontent.com/{GITHUB_REPO}/{{tag}}/CHANGELOG.md",
+    f"https://raw.githubusercontent.com/{GITHUB_REPO}/{{tag}}/CHANGELOG.md",
+)
 MIRROR_RELEASES_APIS = (
     f"https://gh-proxy.com/{RELEASES_API}",
     f"https://ghfast.top/{RELEASES_API}",
@@ -35,6 +42,7 @@ REQUEST_TIMEOUT = 6
 _HEADERS = {
     "User-Agent": "ToudaWiFiFloat/1.0",
 }
+_EMPTY_BODY_PLACEHOLDERS = frozenset({"no content", "no content."})
 
 
 def parse_version(version: str) -> tuple:
@@ -99,8 +107,41 @@ class UpdateCheckError(Exception):
     """检查更新时的网络或服务器错误"""
 
 
+def _version_sort_key(version: str) -> tuple[int, ...]:
+    """生成与 compare_versions 语义一致的版本排序键（去除尾部冗余 0）"""
+    parts = list(parse_version(version))
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def _response_text(resp: requests.Response) -> str:
+    """按 UTF-8 安全解码响应文本，避免代理/镜像缺失 charset 时 requests 默认按 ISO-8859-1 产生乱码"""
+    raw = getattr(resp, "content", None)
+    if isinstance(raw, (bytes, bytearray)) and raw:
+        enc = (getattr(resp, "encoding", None) or "").strip().lower()
+        if enc and enc not in ("iso-8859-1", "latin-1", "latin1", "ascii"):
+            try:
+                return raw.decode(enc, errors="replace")
+            except LookupError:
+                pass
+        return raw.decode("utf-8", errors="replace")
+    text = getattr(resp, "text", "")
+    return text if isinstance(text, str) else ""
+
+
+def _clean_release_body(body: str) -> str:
+    """规范化更新说明文本，过滤 GitHub Atom 占位文案（如 'No content.'）"""
+    if not body:
+        return ""
+    cleaned = body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if cleaned.lower() in _EMPTY_BODY_PLACEHOLDERS:
+        return ""
+    return cleaned
+
+
 def _http_get(url: str, extra_headers: Optional[dict] = None, timeout: float = REQUEST_TIMEOUT) -> requests.Response:
-    """发起 GET 请求；若系统代理配置为缺少依赖的 SOCKS 或不可用，自动回退直连再试一次"""
+    """发起 GET 请求；若系统代理配置为缺少依赖的 SOCKS 或代理链路异常，自动回退直连再试一次"""
     headers = dict(_HEADERS)
     if extra_headers:
         headers.update(extra_headers)
@@ -114,6 +155,20 @@ def _http_get(url: str, extra_headers: Optional[dict] = None, timeout: float = R
             headers=headers,
             proxies={"http": None, "https": None},
         )
+    except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as e:
+        try:
+            has_proxy = bool(requests.utils.get_environ_proxies(url))
+        except Exception:
+            has_proxy = False
+        if has_proxy:
+            logger.debug(f"经代理请求异常({url})，尝试直连回退: {e}")
+            return requests.get(
+                url,
+                timeout=timeout,
+                headers=headers,
+                proxies={"http": None, "https": None},
+            )
+        raise
 
 
 def _html_to_markdown(raw_html: str) -> str:
@@ -121,32 +176,105 @@ def _html_to_markdown(raw_html: str) -> str:
     if not raw_html:
         return ""
     s = raw_html
-    s = re.sub(r"<h([1-3])[^>]*>(.*?)</h\1>", lambda m: "\n" + "#" * int(m.group(1)) + " " + m.group(2) + "\n", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"<h([1-4])[^>]*>(.*?)</h\1>", lambda m: "\n" + "#" * int(m.group(1)) + " " + m.group(2) + "\n", s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"<strong[^>]*>(.*?)</strong>", r"**\1**", s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"<b[^>]*>(.*?)</b>", r"**\1**", s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"<code[^>]*>(.*?)</code>", r"`\1`", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(
+        r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>',
+        r"[\2](\1)",
+        s,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
     s = re.sub(r"<li[^>]*>(.*?)</li>", r"- \1\n", s, flags=re.DOTALL | re.IGNORECASE)
     s = re.sub(r"<br\s*/?>", "\n", s, flags=re.IGNORECASE)
-    s = re.sub(r"</(?:p|ul|ol|div|pre)>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"</(?:p|ul|ol|div|pre|blockquote)>", "\n", s, flags=re.IGNORECASE)
     s = re.sub(r"<[^>]+>", "", s)
     s = html_unescape(s)
     s = re.sub(r"\n{3,}", "\n\n", s)
-    return s.strip()
+    return _clean_release_body(s)
 
 
 def _extract_changelog_section(changelog_md: str, tag_name: str) -> str:
     """从 CHANGELOG.md 中截取对应版本的更新说明段落"""
     if not changelog_md:
         return ""
-    ver = tag_name.lstrip("v").strip()
+    text = changelog_md.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    ver = tag_name.lstrip("vV").strip()
+    if not ver:
+        return ""
+
     pattern = re.compile(
-        rf"^##\s+\[?v?{re.escape(ver)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)",
-        re.MULTILINE | re.DOTALL,
+        rf"^##\s+\[?v?{re.escape(ver)}\]?(?=\s|$|[^\d.])[^\n]*\n(.*?)(?=^##\s+|\Z)",
+        re.MULTILINE | re.DOTALL | re.IGNORECASE,
     )
-    m = pattern.search(changelog_md)
+    m = pattern.search(text)
     if m:
-        return m.group(1).strip()
+        return _clean_release_body(m.group(1))
+
+    # 兜底：按语义版本号匹配（兼容 v1.5.0 与 v1.5.0.0 等尾零差异或标题附加格式）
+    heading_re = re.compile(r"^##\s+([^\n]+)\n", re.MULTILINE)
+    matches = list(heading_re.finditer(text))
+    for idx, hm in enumerate(matches):
+        heading = hm.group(1)
+        ver_m = re.search(r"v?\d+(?:\.\d+)+", heading, re.IGNORECASE)
+        if ver_m and compare_versions(ver_m.group(0), tag_name) == 0:
+            start = hm.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            return _clean_release_body(text[start:end])
     return ""
+
+
+def _fetch_changelog_for_ref(ref: str, tag_name: str, timeout: float = 4.0) -> str:
+    """并发尝试多个 CDN/镜像拉取指定 Git ref 下的 CHANGELOG.md 并截取目标版本说明"""
+    urls = [tmpl.format(tag=ref) for tmpl in CHANGELOG_TMPLS]
+
+    def _one(url: str) -> str:
+        resp = _http_get(url, timeout=timeout)
+        if resp.status_code != 200:
+            raise UpdateCheckError(f"CHANGELOG 状态码 {resp.status_code}")
+        sec = _extract_changelog_section(_response_text(resp), tag_name)
+        if not sec:
+            raise UpdateCheckError("CHANGELOG 未匹配到对应版本段落")
+        return sec
+
+    pool = ThreadPoolExecutor(max_workers=len(urls))
+    pending = {pool.submit(_one, u) for u in urls}
+    try:
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                try:
+                    sec = fut.result()
+                    if sec:
+                        return sec
+                except Exception:
+                    pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return ""
+
+
+def _fetch_changelog_body(tag_name: str) -> str:
+    """多源补全指定版本的更新说明（先按 tag 拉取，若 CDN 尚未同步再兜底 main 分支）"""
+    if not tag_name:
+        return ""
+    body = _fetch_changelog_for_ref(tag_name, tag_name, timeout=4.0)
+    if body:
+        return body
+    return _fetch_changelog_for_ref("main", tag_name, timeout=4.0)
+
+
+def _extract_atom_content(content_el: Optional[ET.Element]) -> str:
+    """提取 Atom <content> 节点文本（兼容转义 HTML 与内嵌 XHTML 子节点）"""
+    if content_el is None:
+        return ""
+    if len(content_el) > 0:
+        parts = [content_el.text or ""]
+        for child in content_el:
+            parts.append(ET.tostring(child, encoding="unicode"))
+        return "".join(parts)
+    return content_el.text or ""
 
 
 def _fetch_from_github_atom(_current_version: str) -> tuple[str, str, str, str]:
@@ -158,33 +286,40 @@ def _fetch_from_github_atom(_current_version: str) -> tuple[str, str, str, str]:
     if resp.status_code != 200:
         raise UpdateCheckError(f"Atom 返回状态码 {resp.status_code}")
 
-    root = ET.fromstring(resp.text)
+    root = ET.fromstring(_response_text(resp))
     ns = {"a": "http://www.w3.org/2005/Atom"}
-    entry = root.find("a:entry", ns)
-    if entry is None:
+    entries = root.findall("a:entry", ns)
+    if not entries:
         raise UpdateCheckError("Atom 中无发布记录")
 
-    link_el = entry.find("a:link", ns)
-    html_url = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
-    id_el = entry.find("a:id", ns)
-    id_text = (id_el.text or "").strip() if id_el is not None else ""
+    parsed: list[tuple[str, str, str, str]] = []
+    for entry in entries:
+        link_el = entry.find("a:link", ns)
+        html_url = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+        id_el = entry.find("a:id", ns)
+        id_text = (id_el.text or "").strip() if id_el is not None else ""
 
-    tag_name = ""
-    if "/releases/tag/" in html_url:
-        tag_name = html_url.rsplit("/releases/tag/", 1)[-1].strip()
-    elif "/" in id_text:
-        tag_name = id_text.rsplit("/", 1)[-1].strip()
-    if not tag_name:
+        tag_name = ""
+        if "/releases/tag/" in html_url:
+            tag_name = html_url.rsplit("/releases/tag/", 1)[-1].strip()
+        elif "/" in id_text:
+            tag_name = id_text.rsplit("/", 1)[-1].strip()
+        if not tag_name:
+            continue
+
+        if not html_url:
+            html_url = f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"
+
+        content_el = entry.find("a:content", ns)
+        body = _html_to_markdown(_extract_atom_content(content_el))
+        updated_el = entry.find("a:updated", ns)
+        published_at = (updated_el.text or "").strip() if updated_el is not None else ""
+        parsed.append((tag_name, html_url, body, published_at))
+
+    if not parsed:
         raise UpdateCheckError("Atom 中无法解析版本号")
 
-    if not html_url:
-        html_url = f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"
-
-    content_el = entry.find("a:content", ns)
-    body = _html_to_markdown(content_el.text if content_el is not None else "")
-    updated_el = entry.find("a:updated", ns)
-    published_at = (updated_el.text or "").strip() if updated_el is not None else ""
-    return tag_name, html_url, body, published_at
+    return max(parsed, key=lambda item: (_version_sort_key(item[0]), 1 if item[2] else 0))
 
 
 def _parse_release_json(resp: requests.Response) -> tuple[str, str, str, str]:
@@ -195,8 +330,8 @@ def _parse_release_json(resp: requests.Response) -> tuple[str, str, str, str]:
     if not tag_name:
         raise UpdateCheckError("响应中无 tag_name")
     html_url = data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"
-    body = data.get("body", "") or ""
-    published_at = data.get("published_at", "") or ""
+    body = _clean_release_body(str(data.get("body", "") or ""))
+    published_at = str(data.get("published_at", "") or "")
     return tag_name, html_url, body, published_at
 
 
@@ -235,7 +370,7 @@ def _fetch_from_jsdelivr(current_version: str) -> tuple[str, str, str, str]:
 
     best_ver = max(
         (str(v.get("version", "") or "").strip() for v in versions if v.get("version")),
-        key=parse_version,
+        key=_version_sort_key,
         default="",
     )
     if not best_ver:
@@ -246,46 +381,93 @@ def _fetch_from_jsdelivr(current_version: str) -> tuple[str, str, str, str]:
     body = ""
 
     if compare_versions(current_version, tag_name) < 0:
-        try:
-            cl_resp = _http_get(JSDELIVR_CHANGELOG_TMPL.format(tag=tag_name), timeout=4)
-            if cl_resp.status_code == 200:
-                body = _extract_changelog_section(cl_resp.text, tag_name)
-        except Exception:
-            pass
+        body = _fetch_changelog_body(tag_name)
 
     return tag_name, html_url, body, ""
+
+
+_SOURCE_PRIORITY = {
+    "github_atom": 3,
+    "github_api": 2,
+    "gh_mirror": 2,
+    "jsdelivr": 1,
+}
+
+
+def _pick_best_result(
+    results: list[tuple[str, tuple[str, str, str, str]]]
+) -> tuple[str, tuple[str, str, str, str]]:
+    """从多个更新源结果中选出版本号最新且含更新说明的最佳记录，同版本可跨源合并正文"""
+    win_name, win_res = max(
+        results,
+        key=lambda item: (
+            _version_sort_key(item[1][0]),
+            1 if item[1][2] else 0,
+            _SOURCE_PRIORITY.get(item[0], 0),
+        ),
+    )
+    win_tag, win_url, win_body, win_pub = win_res
+    if not win_body:
+        for _, (other_tag, _, other_body, other_pub) in results:
+            if other_body and compare_versions(other_tag, win_tag) == 0:
+                win_body = other_body
+                if not win_pub and other_pub:
+                    win_pub = other_pub
+                break
+    return win_name, (win_tag, win_url, win_body, win_pub)
 
 
 def _race_sources(
     sources: list[tuple[str, Callable[[str], tuple[str, str, str, str]]]],
     current_version: str,
 ) -> tuple[str, tuple[str, str, str, str]]:
-    """并发竞速多个更新源：优先取首个实时源，jsDelivr 先到达时短暂等待实时源补充"""
+    """并发竞速多个更新源：兼顾响应速度、避免镜像缓存滞后，并尽量保留完整更新说明"""
     pool = ThreadPoolExecutor(max_workers=len(sources))
     fut_to_name = {pool.submit(fn, current_version): name for name, fn in sources}
     pending = set(fut_to_name.keys())
-    jsdelivr_res: Optional[tuple[str, tuple[str, str, str, str]]] = None
+    results: list[tuple[str, tuple[str, str, str, str]]] = []
     errors: list[str] = []
+    grace_deadline: Optional[float] = None
 
     try:
         while pending:
-            # jsDelivr 已经拿到结果时，最多再等 0.8s 看 GitHub 实时源能否更快/更全到达
-            wait_timeout = 0.8 if jsdelivr_res is not None else None
+            wait_timeout = (
+                None if grace_deadline is None else max(0.0, grace_deadline - time.monotonic())
+            )
+            if wait_timeout is not None and wait_timeout <= 0.0:
+                break
             done, pending = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
             if not done:
                 break
             for fut in done:
                 name = fut_to_name[fut]
                 try:
-                    res = fut.result()
-                    if name == "jsdelivr":
-                        jsdelivr_res = (name, res)
-                    else:
-                        return name, res
+                    tag_name, html_url, body, published_at = fut.result()
+                    cleaned_body = _clean_release_body(body)
+                    results.append((name, (tag_name, html_url, cleaned_body, published_at)))
                 except Exception as e:
                     errors.append(f"{name}: {e}")
-        if jsdelivr_res is not None:
-            return jsdelivr_res
+
+            if results:
+                best_name, best_res = _pick_best_result(results)
+                best_tag, _, best_body, _ = best_res
+                has_update = compare_versions(current_version, best_tag) < 0
+                atom_done = any(n == "github_atom" for n, _ in results)
+                # 权威 GitHub Atom 已完成且已有完整结果时直接返回，无需继续等待慢源
+                if atom_done and (not has_update or bool(best_body)):
+                    return best_name, best_res
+                if pending and grace_deadline is None:
+                    # 镜像/CDN 先到达或当前结果缺少更新说明时，短暂等待其他源补充更新版本或正文
+                    if has_update and not best_body:
+                        grace = 1.5
+                    elif not has_update:
+                        grace = 1.2
+                    else:
+                        grace = 0.8
+                    grace_deadline = time.monotonic() + grace
+
+        if results:
+            return _pick_best_result(results)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -330,11 +512,16 @@ def check_for_update(current_version: str) -> Optional[UpdateInfo]:
         logger.info(f"已是最新版本: {current_version}")
         return None
 
+    body = _clean_release_body(body)
+    if not body:
+        logger.info(f"更新源 [{source_name}] 未返回 {tag_name} 的更新说明，尝试从 CHANGELOG 补全")
+        body = _fetch_changelog_body(tag_name)
+
     info = UpdateInfo(
         tag_name=tag_name,
         html_url=html_url,
         body=body,
         published_at=published_at,
     )
-    logger.info(f"发现新版本: {tag_name} (via {source_name})")
+    logger.info(f"发现新版本: {tag_name} (via {source_name}, body_len={len(body)})")
     return info

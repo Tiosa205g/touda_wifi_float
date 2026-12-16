@@ -42,6 +42,34 @@ def test_update_dialog_escapes_html_in_release_body(qapp):
     dlg.close()
 
 
+def test_update_dialog_formats_crlf_lists_links_and_empty_fallback(qapp):
+    crlf_body = (
+        "## [v1.4.9.1] - 2026-12-16\r\n\r\n"
+        "### 修复\r\n"
+        "- **主条目**：详见 [发布页](https://example.com/r?a=1&b=2)\r\n"
+        "  - 缩进子条目\r\n"
+        "1. 第一步\r\n"
+        "2. 第二步\r\n"
+        "> 提示引用\r\n"
+        "```bash\r\n"
+        "uv run pytest\r\n"
+        "```\r\n"
+    )
+    dlg = UpdateDialog("v1.4.9.0", "v1.4.9.1", crlf_body, "https://example.com")
+    rendered = dlg._format_release_body(crlf_body, "#1f1f1f")
+    assert "\r" not in rendered
+    assert '<a href="https://example.com/r?a=1&amp;b=2">发布页</a>' in rendered
+    assert "<li>缩进子条目</li>" in rendered
+    assert "<ol>" in rendered and "<li>第一步</li>" in rendered
+    assert "<blockquote>提示引用</blockquote>" in rendered
+    assert "<pre><code>uv run pytest\n</code></pre>" in rendered
+    assert "主条目" in dlg._body_area.toPlainText()
+
+    empty_rendered = dlg._format_release_body("   \r\n  ", "#1f1f1f")
+    assert "暂无更新说明" in empty_rendered
+    dlg.close()
+
+
 def test_waterball_animation_cache_and_render(qapp):
     wb = WaterBall(100)
     wb.set_progress(150)

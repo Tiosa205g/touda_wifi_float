@@ -425,7 +425,7 @@ class FramelessDialog(QDialog):
             self._content_layout = QVBoxLayout(content)
             self._content_layout.setContentsMargins(24, 12, 24, 20)
             self._content_layout.setSpacing(16)
-            self._outerLayout.addWidget(content, stretch)
+            self._outerLayout.addWidget(content, 1)
 
         self._content_layout.addWidget(widget, stretch)
 
@@ -818,19 +818,41 @@ class UpdateDialog(FramelessDialog):
         p = get_palette()
         text = str(p["text"])
         sec = str(p["subtext"])
-        border = str(p["dialog_border"])
+        border = str(p["surface_border"])
+        surface_bg = str(p["surface_alt"])
         accent = str(p["accent"])
+        thumb = "rgba(255, 255, 255, 0.22)" if isDarkTheme() else "rgba(15, 23, 42, 0.18)"
+        thumb_hover = "rgba(255, 255, 255, 0.36)" if isDarkTheme() else "rgba(15, 23, 42, 0.32)"
         self._main_title.setStyleSheet(f"color: {text}; background: transparent;")
         self._ver_label.setStyleSheet(f"color: {sec}; background: transparent;")
         self._body_area.setStyleSheet(f"""
             QTextBrowser {{
                 border: 1px solid {border};
                 border-radius: 8px;
-                background: transparent;
+                background-color: {surface_bg};
                 color: {text};
                 padding: 12px 16px;
                 font-size: 13px;
                 selection-background-color: {accent};
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {thumb};
+                border-radius: 4px;
+                min-height: 28px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {thumb_hover};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: transparent;
             }}
         """)
         self._body_area.setHtml(self._format_release_body(self._release_body, text))
@@ -840,69 +862,139 @@ class UpdateDialog(FramelessDialog):
             self._apply_update_theme()
 
     def _format_release_body(self, body: str, text_color: str) -> str:
-        if not body or not body.strip():
-            return "<p style='color:#888;'>暂无更新说明</p>"
+        p = get_palette()
+        sec = str(p["subtext"])
+        accent = str(p["accent"])
+        code_bg = "rgba(255, 255, 255, 0.08)" if isDarkTheme() else "rgba(15, 23, 42, 0.06)"
+        head_css = (
+            "<head><style>"
+            f"body {{ font-family: -apple-system, 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif; line-height: 1.6; color: {text_color}; margin: 0; }}"
+            "h1 { font-size: 17px; margin: 8px 0 6px 0; }"
+            "h2 { font-size: 15px; margin: 8px 0 6px 0; }"
+            "h3, h4 { font-size: 14px; margin: 8px 0 4px 0; }"
+            "p { margin: 4px 0; }"
+            "ul, ol { margin: 4px 0 6px 0; padding-left: 20px; }"
+            "li { margin: 3px 0; }"
+            f"code {{ background-color: {code_bg}; padding: 1px 4px; border-radius: 3px; font-family: Consolas, 'Courier New', monospace; font-size: 12px; }}"
+            f"pre {{ background-color: {code_bg}; padding: 8px 10px; border-radius: 6px; font-family: Consolas, 'Courier New', monospace; font-size: 12px; white-space: pre-wrap; }}"
+            f"blockquote {{ margin: 6px 0; padding-left: 10px; border-left: 3px solid {accent}; color: {sec}; }}"
+            f"a {{ color: {accent}; text-decoration: none; }}"
+            "</style></head>"
+        )
+
+        normalized = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not normalized:
+            return (
+                f"<html>{head_css}<body>"
+                f"<p style='color:{sec};'>暂无更新说明，可点击下方「去下载」前往发布页查看详情。</p>"
+                "</body></html>"
+            )
 
         import re
-        body = body.lstrip('\n\r ')
 
         def _inline(text: str) -> str:
-            escaped = html_escape(text, quote=False)
-            escaped = re.sub(r'`([^`]+)`', r'<code>\1</code>', escaped)
-            escaped = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', escaped)
+            # 先保护行内代码，避免内部星号/链接被二次解析
+            inline_codes = []
+
+            def _save_inline_code(m):
+                inline_codes.append(f"<code>{html_escape(m.group(1), quote=False)}</code>")
+                return f"\x00ICODE{len(inline_codes) - 1}\x00"
+
+            s = re.sub(r"`([^`]+)`", _save_inline_code, text)
+            escaped = html_escape(s, quote=False)
+            escaped = re.sub(
+                r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+                lambda m: (
+                    f'<a href="{m.group(2).replace(chr(34), "&quot;").replace(chr(39), "&#x27;")}">'
+                    f"{m.group(1)}</a>"
+                ),
+                escaped,
+            )
+            escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+            for idx, snippet in enumerate(inline_codes):
+                escaped = escaped.replace(f"\x00ICODE{idx}\x00", snippet)
             return escaped
 
         # 保护代码块，防止内部被解析
         _codes = []
+
         def _save_cb(m):
             _codes.append(html_escape(m.group(2), quote=False))
-            return f"\x00CODE{len(_codes)-1}\x00"
-        body = re.sub(r'```(\w*)\n(.*?)```', _save_cb, body, flags=re.DOTALL)
+            return f"\x00CODE{len(_codes) - 1}\x00"
 
-        lines = body.split('\n')
+        normalized = re.sub(r"```(\w*)\n(.*?)```", _save_cb, normalized, flags=re.DOTALL)
+
+        lines = normalized.split("\n")
         out = []
-        in_ul = False
+        list_tag: Optional[str] = None
+
+        def _close_list():
+            nonlocal list_tag
+            if list_tag is not None:
+                out.append(f"</{list_tag}>")
+                list_tag = None
 
         for line in lines:
             s = line.strip()
 
             # 还原代码块
-            m = re.match(r'\x00CODE(\d+)\x00', s)
+            m = re.match(r"^\x00CODE(\d+)\x00$", s)
             if m:
-                if in_ul: out.append('</ul>'); in_ul = False
-                out.append(f'<pre><code>{_codes[int(m.group(1))]}</code></pre>')
+                _close_list()
+                out.append(f"<pre><code>{_codes[int(m.group(1))]}</code></pre>")
                 continue
 
             if not s:
-                if in_ul: out.append('</ul>'); in_ul = False
+                _close_list()
                 continue
 
-            # 标题
-            m = re.match(r'^(#{1,3})\s+(.+)$', line)
+            # 标题 (h1-h4)
+            m = re.match(r"^(#{1,4})\s+(.+)$", s)
             if m:
-                if in_ul: out.append('</ul>'); in_ul = False
-                out.append(f'<h{len(m.group(1))}>{_inline(m.group(2))}</h{len(m.group(1))}>')
+                _close_list()
+                lvl = len(m.group(1))
+                out.append(f"<h{lvl}>{_inline(m.group(2).strip())}</h{lvl}>")
                 continue
 
-            # 列表项
-            m = re.match(r'^[-*]\s+(.+)$', line)
+            # 引用块
+            m = re.match(r"^>\s?(.*)$", s)
             if m:
-                if not in_ul: out.append('<ul>'); in_ul = True
-                out.append(f'<li>{_inline(m.group(1))}</li>')
+                _close_list()
+                out.append(f"<blockquote>{_inline(m.group(1).strip())}</blockquote>")
+                continue
+
+            # 无序列表项（兼容缩进子项）
+            m = re.match(r"^\s*[-*+]\s+(.+)$", line)
+            if m:
+                if list_tag != "ul":
+                    _close_list()
+                    out.append("<ul>")
+                    list_tag = "ul"
+                out.append(f"<li>{_inline(m.group(1).strip())}</li>")
+                continue
+
+            # 有序列表项
+            m = re.match(r"^\s*\d+[.)]\s+(.+)$", line)
+            if m:
+                if list_tag != "ol":
+                    _close_list()
+                    out.append("<ol>")
+                    list_tag = "ol"
+                out.append(f"<li>{_inline(m.group(1).strip())}</li>")
                 continue
 
             # 普通段落
-            if in_ul: out.append('</ul>'); in_ul = False
-            out.append(f'<p>{_inline(line)}</p>')
+            _close_list()
+            out.append(f"<p>{_inline(s)}</p>")
 
-        if in_ul: out.append('</ul>')
+        _close_list()
 
-        html_body = '\n'.join(out)
+        html_body = "\n".join(out)
         return (
-            f'<html><body style="font-family: -apple-system, Microsoft YaHei, sans-serif; '
-            f'line-height: 1.6; color: {text_color};">'
-            f'{html_body}'
-            '</body></html>'
+            f"<html>{head_css}"
+            f'<body style="color: {text_color};">'
+            f"{html_body}"
+            "</body></html>"
         )
 
     def _on_download(self):
