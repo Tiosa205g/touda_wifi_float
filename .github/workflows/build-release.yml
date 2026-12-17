@@ -49,6 +49,8 @@ jobs:
           go-version-file: 'plugins/WebVPN代理/go_core/go.mod'
 
       - name: Go unit tests and cross-platform compile check
+        env:
+          PYTHONIOENCODING: utf-8
         shell: pwsh
         run: |
           Push-Location "plugins/WebVPN代理/go_core"
@@ -153,6 +155,8 @@ jobs:
           go-version-file: 'plugins/WebVPN代理/go_core/go.mod'
 
       - name: Test and build WebVPN proxy core (all platforms)
+        env:
+          PYTHONIOENCODING: utf-8
         shell: pwsh
         run: |
           Push-Location "plugins/WebVPN代理/go_core"

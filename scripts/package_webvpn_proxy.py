@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -85,7 +86,18 @@ def pack_tar_gz(archive_path: Path, bin_path: Path, bin_arcname: str, readme_pat
                 tf.addfile(readme_info, f)
 
 
+def _configure_stdio() -> None:
+    """Force UTF-8 stdio so non-ASCII paths (e.g. WebVPN代理) work on cp1252 Windows CI runners."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _configure_stdio()
     parser = argparse.ArgumentParser(description="Build & package standalone WebVPN proxy binaries.")
     parser.add_argument("--version", default="dev", help="Version tag embedded in binary and archive names")
     parser.add_argument("--out-dir", default="release-assets", help="Output directory for release archives")
