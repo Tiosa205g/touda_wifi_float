@@ -750,6 +750,7 @@ class FloatBall(QWidget):
         return {
             "mode": mode,
             "on_campus": bool(on_campus),
+            "on_campus_known": bool(mode != NETWORK_MODE_AUTO or getattr(self, "_on_campus", None) is not None),
             "in_proxy_mode": bool(in_proxy),
         }
 
@@ -801,6 +802,15 @@ class FloatBall(QWidget):
         prev = getattr(self, "_on_campus", None)
         self._on_campus = flag
         self.refresh_network_display()
+        tray = getattr(self, "tray", None)
+        sw = getattr(tray, "_settings_win", None) if tray is not None else None
+        pages = getattr(sw, "_page_instances", None) if sw is not None else None
+        gi = pages.get("guideInterface") if isinstance(pages, dict) else None
+        if gi is not None and callable(getattr(gi, "refresh_network_context", None)):
+            try:
+                gi.refresh_network_context()
+            except RuntimeError:
+                pass
         if prev is not flag:
             pm = getattr(self, "pm", None)
             if pm is not None and hasattr(pm, "notify_network_env_changed"):
@@ -902,7 +912,7 @@ class FloatBall(QWidget):
                         ):
                             st = self.wifi._last_valid_state
                     return ("campus", st)
-            if self.webvpn.name and self.webvpn.password:
+            if self.webvpn.name and self.webvpn.password and self.webvpn.key:
                 self.webvpn.autoLogin()
             return ("off_campus", bool(self.webvpn.twfid))
 

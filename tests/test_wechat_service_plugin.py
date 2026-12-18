@@ -585,3 +585,101 @@ def test_service_page_and_warmup_auto_bind_without_manual_action(qapp, monkeypat
     finally:
         dlg.close()
         qapp.processEvents()
+
+
+def test_wechat_service_client_bypasses_unauth_proxy_and_reports_http_errors():
+    from src.network_mode import ProxyEffectiveStatus
+
+    # 1. _request_proxies：未登录的本地代理不得被选用；若开启了系统代理则显式传 None 绕过
+    fake_api = MagicMock()
+    fake_api.get_network_env.return_value = {"mode": "proxy_only", "on_campus": False, "in_proxy_mode": True}
+    fake_api.get_proxy_status.return_value = ProxyEffectiveStatus(
+        plugin_enabled=True,
+        daemon_running=True,
+        twfid_valid=False,
+        mode="campus",
+        proxy_running=True,
+        system_proxy_active=False,
+        proxy_addr="127.0.0.1:18118",
+    )
+    cli = wechat_mod.WechatServiceClient(api=fake_api)
+    assert cli._request_proxies() is None
+
+    # 即使 in_proxy_mode=False，只要本机未登录系统代理处于激活状态，也必须显式绕过
+    fake_api.get_network_env.return_value = {"mode": "auto", "on_campus": True, "in_proxy_mode": False}
+    fake_api.get_proxy_status.return_value = ProxyEffectiveStatus(
+        plugin_enabled=True,
+        daemon_running=True,
+        twfid_valid=False,
+        mode="campus",
+        proxy_running=True,
+        system_proxy_active=True,
+        proxy_addr="127.0.0.1:18118",
+    )
+    assert cli._request_proxies() == {"http": None, "https": None}
+
+    # 已登录有效 TWFID 且为 campus 模式 -> 正常走本地代理；direct 模式 -> 不走代理
+    fake_api.get_network_env.return_value = {"mode": "proxy_only", "on_campus": False, "in_proxy_mode": True}
+    fake_api.get_proxy_status.return_value = ProxyEffectiveStatus(
+        plugin_enabled=True,
+        daemon_running=True,
+        twfid_valid=True,
+        mode="campus",
+        proxy_running=True,
+        system_proxy_active=False,
+        proxy_addr="127.0.0.1:18118",
+    )
+    assert cli._request_proxies() == {
+        "http": "http://127.0.0.1:18118",
+        "https": "http://127.0.0.1:18118",
+    }
+
+    fake_api.get_proxy_status.return_value = ProxyEffectiveStatus(
+        plugin_enabled=True,
+        daemon_running=True,
+        twfid_valid=True,
+        mode="direct",
+        proxy_running=True,
+        system_proxy_active=False,
+        proxy_addr="127.0.0.1:18118",
+    )
+    assert cli._request_proxies() is None
+
+    # 2. _req：代理返回 503（未配置 STU WebVPN TWFID）时自动直连重试一次
+    fake_api.get_proxy_status.return_value = ProxyEffectiveStatus(
+        plugin_enabled=True,
+        daemon_running=True,
+        twfid_valid=True,
+        mode="campus",
+        proxy_running=True,
+        proxy_addr="127.0.0.1:18118",
+    )
+    seen_proxies = []
+
+    def _flaky_503(method, url, **kwargs):
+        seen_proxies.append(kwargs.get("proxies"))
+        if len(seen_proxies) == 1:
+            return _make_resp(503, "<html>未配置 STU WebVPN TWFID</html>", url=url)
+        return _make_resp(200, "<html>已绑定欢迎页</html>", url=url)
+
+    cli.session.request = _flaky_503
+    assert cli.check_login("22test") is True
+    assert seen_proxies == [
+        {"http": "http://127.0.0.1:18118", "https": "http://127.0.0.1:18118"},
+        {"http": None, "https": None},
+    ]
+
+    # 3. 持续 503/500 时抛出/返回明确错误，不再误报「请检查账号或密码」
+    cli_err = wechat_mod.WechatServiceClient(api=None)
+    cli_err.session.request = lambda *a, **k: _make_resp(503, "<html>未配置 STU WebVPN TWFID</html>")
+    with pytest.raises(wechat_mod.WechatServiceError, match="WebVPN 代理尚未登录"):
+        cli_err.check_login("22test")
+    ok_b, msg_b = cli_err.bind_account("22test", "pwd")
+    assert ok_b is False and "WebVPN 代理尚未登录" in msg_b and "检查账号或密码" not in msg_b
+
+    cli_err.session.request = lambda *a, **k: _make_resp(500, "Internal Server Error")
+    with pytest.raises(wechat_mod.WechatServiceError, match="HTTP 500"):
+        cli_err.check_login("22test")
+    ok_b2, msg_b2 = cli_err.bind_account("22test", "pwd")
+    assert ok_b2 is False and "HTTP 500" in msg_b2 and "检查账号或密码" not in msg_b2
+

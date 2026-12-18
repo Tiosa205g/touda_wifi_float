@@ -422,19 +422,39 @@ class WechatServiceClient:
                 pass
             self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
 
+    @staticmethod
+    def _is_webvpn_unauth_proxy_response(resp) -> bool:
+        """判断响应是否为本地 WebVPN 代理因未配置/失效 TWFID 返回的 503 提示页。"""
+        if getattr(resp, 'status_code', None) != 503:
+            return False
+        text = str(getattr(resp, 'text', '') or '')
+        return any(tok in text for tok in ('TWFID', 'WebVPN', 'STU WebVPN'))
+
     def _request_proxies(self) -> Optional[dict]:
-        """校外代理模式下若本地代理已监听且未开启 TUN，显式走本地代理端口。"""
+        """校外代理模式下仅在代理已登录有效 TWFID 且非直连模式时走本地代理；未登录系统代理时显式直连绕过。"""
         api = self.api
         if api is None:
             return None
         try:
+            pst = api.get_proxy_status() if callable(getattr(api, 'get_proxy_status', None)) else None
+            if (
+                pst is not None
+                and not pst.tun_running
+                and pst.system_proxy_active
+                and not pst.twfid_valid
+            ):
+                return {'http': None, 'https': None}
             env = api.get_network_env() if callable(getattr(api, 'get_network_env', None)) else {}
             if not env.get('in_proxy_mode'):
                 return None
-            pst = api.get_proxy_status() if callable(getattr(api, 'get_proxy_status', None)) else None
             if pst is None or pst.tun_running:
                 return None
-            if (pst.proxy_running or pst.is_effective) and pst.proxy_addr:
+            if (
+                pst.twfid_valid
+                and pst.mode in ('campus', 'all')
+                and (pst.proxy_running or pst.is_effective)
+                and pst.proxy_addr
+            ):
                 addr = pst.proxy_addr
                 if not addr.startswith(('http://', 'https://')):
                     addr = f'http://{addr}'
@@ -444,17 +464,30 @@ class WechatServiceClient:
         return None
 
     def _req(self, method: str, url: str, *, timeout: float = 12.0, **kwargs):
-        if 'proxies' not in kwargs:
+        caller_set_proxies = 'proxies' in kwargs
+        px = None
+        if not caller_set_proxies:
             px = self._request_proxies()
             if px is not None:
                 kwargs['proxies'] = px
-        return self.session.request(method, url, timeout=timeout, **kwargs)
+        resp = self.session.request(method, url, timeout=timeout, **kwargs)
+        if (
+            not caller_set_proxies
+            and px != {'http': None, 'https': None}
+            and self._is_webvpn_unauth_proxy_response(resp)
+        ):
+            retry_kwargs = dict(kwargs)
+            retry_kwargs['proxies'] = {'http': None, 'https': None}
+            resp = self.session.request(method, url, timeout=timeout, **retry_kwargs)
+        return resp
 
     @staticmethod
     def _check_bound_response(resp):
         final_url = str(getattr(resp, 'url', '') or '')
         if 'open.weixin.qq.com' in final_url or 'oauth_openid_ldap' in final_url:
             raise WechatServiceError('账号尚未绑定汕大服务号或登录态已失效，请先绑定账号。')
+        if WechatServiceClient._is_webvpn_unauth_proxy_response(resp):
+            raise WechatServiceError('WebVPN 代理尚未登录，无法访问汕大服务号。请先完成 WebVPN 登录或暂时关闭系统代理/TUN 后重试。')
         if resp.status_code != 200:
             raise WechatServiceError(f'服务号返回异常状态码 HTTP {resp.status_code}')
         text = resp.text or ''
@@ -469,7 +502,11 @@ class WechatServiceClient:
             f'{WECHAT_BASE}/wechat/login/login?source_type=dorm_information&openid={openid}',
             timeout=5,
         )
-        return r.status_code == 200 and ('登录' not in (r.text or ''))
+        if r.status_code != 200:
+            if self._is_webvpn_unauth_proxy_response(r):
+                raise WechatServiceError('WebVPN 代理尚未登录，无法访问汕大服务号。请先完成 WebVPN 登录或暂时关闭系统代理/TUN 后重试。')
+            raise WechatServiceError(f'检测汕大服务号绑定状态失败 (HTTP {r.status_code})')
+        return '登录' not in (r.text or '')
 
     def _bind_account_locked(self, name: str, pwd: str, openid: str) -> tuple[bool, str]:
         r = self._req(
@@ -484,7 +521,11 @@ class WechatServiceClient:
             },
             timeout=8,
         )
-        ok = r.status_code == 200 and ('成功' in (r.text or ''))
+        if r.status_code != 200:
+            if self._is_webvpn_unauth_proxy_response(r):
+                return False, 'WebVPN 代理尚未登录，无法访问汕大服务号。请先完成 WebVPN 登录或暂时关闭系统代理/TUN 后重试。'
+            return False, f'访问汕大服务号失败 (HTTP {r.status_code})'
+        ok = '成功' in (r.text or '')
         if ok:
             self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
             return True, '绑定成功'
@@ -2759,11 +2800,19 @@ class WebVPNServiceGuideWidget(QWidget):
 
         self.pillVpnState.set_state('待检测', 'muted')
         if is_saved:
-            self.lblVpnDetail.setText(f'将使用账号 {name} 自动绑定汕大服务号并检测 WebVPN 激活状态。')
+            detail_txt = f'将使用账号 {name} 自动绑定汕大服务号并检测 WebVPN 激活状态。'
         else:
-            self.lblVpnDetail.setText(
+            detail_txt = (
                 f'已识别上方输入的账号 {name}，点击「刷新状态」即可自动绑定并检测 WebVPN 状态。'
             )
+        try:
+            api = getattr(self.plugin, 'api', None)
+            pst = api.get_proxy_status() if api is not None and callable(getattr(api, 'get_proxy_status', None)) else None
+            if pst is not None and pst.tun_running and not pst.twfid_valid:
+                detail_txt += '（检测到 TUN 代理已开启但 WebVPN 尚未登录，如查询失败请先暂时关闭 TUN）'
+        except Exception:
+            pass
+        self.lblVpnDetail.setText(detail_txt)
         self.btnActivateVpn.setText('立即激活 WebVPN')
         self.btnActivateVpn.setVisible(True)
         self.btnExtendVpn.setVisible(False)
@@ -2777,6 +2826,8 @@ class WebVPNServiceGuideWidget(QWidget):
         if sig != self._last_queried_sig:
             self._last_vpn_data = None
             self._last_error = ''
+            self.lblUnbindResult.setText('')
+            self.lblUnbindResult.setVisible(False)
         self._render_ui()
 
     # ── 服务号异步操作（自动绑定） ──
@@ -2937,6 +2988,14 @@ class WebVPNServiceGuideWidget(QWidget):
         )
 
     def open_full_service_panel(self):
+        name, pwd, is_saved = self._resolve_creds()
+        if name and pwd and not is_saved:
+            save_creds = self._context.get('save_step_credentials')
+            if callable(save_creds):
+                try:
+                    save_creds()
+                except Exception:
+                    pass
         fn = getattr(self.plugin, 'show_panel', None)
         if callable(fn):
             fn('service', service_tab='vpn')

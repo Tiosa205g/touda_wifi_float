@@ -330,6 +330,8 @@ class webvpn(QObject):
     def _login(self):
         if not self.name or not self.password:
             return "WebVPN 用户名或密码未配置"
+        if not (self.key or "").strip():
+            return "WebVPN 动态口令密钥未配置"
 
         # 需要使用会话来保持登录状态
         # 第一步：获取 CSRF_RAND_CODE 和 TwfID

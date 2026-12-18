@@ -209,12 +209,14 @@ def test_guide_first_run_and_no_campus_wifi_toggle(qapp):
         )
         assert is_first_run_guide_needed(str(tmp)) is False
 
-        # 引导页勾选「不使用校园网」应写入 proxy_only 并通知宿主
-        fake_host = MagicMock()
-        gi = GuideInterface(config_dir_getter=lambda: str(tmp), version="v1.4.8.4", host=fake_host)
-        gi.swNoCampusWifi.setChecked(True)
-        assert CfgParse(str(tmp / "main.toml")).get("network", "mode") == "proxy_only"
-        fake_host.set_network_mode.assert_called_with("proxy_only", persist=False)
+        # 引导页不再展示「不使用校园网」开关，但仍尊重主配置中的 proxy_only 模式
+        CfgParse(str(tmp / "main.toml")).write("network", "mode", "proxy_only")
+        gi = GuideInterface(config_dir_getter=lambda: str(tmp), version="v1.4.8.4", host=MagicMock())
+        assert not hasattr(gi, "swNoCampusWifi")
+        assert gi.editWifiName.isEnabled() is False
+        assert gi.editWifiPwd.isEnabled() is False
+        assert gi.chipWifi.text() == "校外代理模式"
+        assert "仅校外代理模式" in gi.lblOffCampusBanner.text()
         gi.cleanup()
         gi.close()
 
@@ -848,3 +850,148 @@ def test_update_timer_hysteresis_prevents_transient_off_campus_flap(qapp):
     assert host._on_campus is True
     timer._apply_probe_result("off_campus_definite", manual=False)
     assert host._on_campus is False
+
+
+def test_off_campus_unauthenticated_proxy_guards_and_guide_flow(qapp):
+    """覆盖校外且未绑定/未登录 WebVPN 时：OA/水电/自动切代理/引导 UI 与空 key 保护。"""
+    from src.touda import webvpn as WebVpnCls
+
+    # 1. OA & 水电在 proxy_running=True 但 twfid_valid=False 时不走本地代理
+    unauth_proxy = ProxyEffectiveStatus(
+        plugin_enabled=True,
+        daemon_running=True,
+        twfid_valid=False,
+        mode="campus",
+        proxy_running=True,
+        system_proxy_active=False,
+        proxy_addr="127.0.0.1:18118",
+    )
+    fake_api = MagicMock()
+    fake_api.get_network_env.return_value = {"mode": "proxy_only", "on_campus": False, "in_proxy_mode": True}
+    fake_api.get_proxy_status.return_value = unauth_proxy
+
+    oa_cli = oa_mod.OAClient(webvpn=None, api=fake_api)
+    try:
+        assert oa_cli._ordered_routes() == ["webvpn", "proxy", "direct"]
+    finally:
+        oa_cli.close()
+
+    from stu_assistant_core import power_module as power_mod
+
+    pwr_cli = power_mod.PowerClient(api=fake_api)
+    try:
+        assert pwr_cli._request_proxies() is None
+    finally:
+        pwr_cli.close()
+
+    # 2. webvpn._login() 在 key 为空时直接返回提示，不发送密码请求
+    wv = WebVpnCls("22test", "pwd123", "")
+    with patch.object(wv.session, "get") as m_get, patch.object(wv.session, "post") as m_post:
+        msg = wv.login()
+        assert "密钥" in str(msg)
+        m_get.assert_not_called()
+        m_post.assert_not_called()
+
+    # 3. GuideInterface 校外感知、不清空未保存输入、打开 WebVPN、复制口令与仅保存账号密码
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp / "account_0.toml").write_text("", encoding="utf-8")
+
+        env_state = {"mode": "auto", "on_campus": True, "on_campus_known": True, "in_proxy_mode": False}
+        fake_host = MagicMock()
+        fake_host.get_network_env.side_effect = lambda: dict(env_state)
+
+        gi = GuideInterface(config_dir_getter=lambda: str(tmp), version="v1.4.9.2", host=fake_host)
+        try:
+            assert gi.offCampusBanner.isHidden() is True
+            assert gi.stepPills[1].textLabel.text() == "WebVPN (可选)"
+
+            # 在第 2 步先输入未保存的用户名与密码，再模拟后台探测为校外
+            gi.editVpnName.setText("22lwlu")
+            gi.editVpnPwd.setText("xp7155")
+            env_state.update({"on_campus": False, "in_proxy_mode": True})
+            gi.refresh_network_context()
+
+            assert gi.offCampusBanner.isHidden() is False
+            assert gi.stepPills[1].textLabel.text() == "WebVPN (推荐)"
+            assert "推荐" in gi._titleWebvpn.text()
+            assert "校外推荐" in gi.chipVpn.text()
+            # 必须保留未保存的输入
+            assert gi.editVpnName.text() == "22lwlu"
+            assert gi.editVpnPwd.text() == "xp7155"
+
+            # 外部切换为 proxy_only 后刷新上下文同样不得清空第 2 步未保存输入
+            CfgParse(str(tmp / "main.toml")).write("network", "mode", "proxy_only")
+            gi.refresh_network_context()
+            assert gi.editVpnName.text() == "22lwlu"
+            assert gi.editVpnPwd.text() == "xp7155"
+            assert "校外代理模式" in gi.lblProgressDesc.text()
+
+            # 第 2 步快捷打开 WebVPN 与实时口令复制按钮状态
+            with patch("ui.windows.guide_interface.webbrowser.open") as m_open:
+                gi.btnOpenWebVpn.click()
+                m_open.assert_called_once_with("https://webvpn.stu.edu.cn")
+
+            assert gi.btnCopyVpnOtp.isEnabled() is False
+            gi.editVpnKey.setText("JBSWY3DPEHPK3PXP")
+            assert gi.btnCopyVpnOtp.isEnabled() is True
+
+            # 仅保存账号密码（无 key）供服务号共享凭据
+            gi.editVpnKey.setText("")
+            assert gi._save_vpn_account_only() is True
+            CfgParse.clear_cache()
+            mc = CfgParse(str(tmp / "main.toml"))
+            assert mc.get("webvpn", "name") == "22lwlu"
+            assert bool(mc.get("webvpn", "password")) is True
+            assert not mc.get("webvpn", "key", "")
+        finally:
+            gi.cleanup()
+            gi.close()
+
+
+def test_webvpn_proxy_auto_switch_skips_when_unauthenticated_or_campus_unknown(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        daemon = _FakeProxyDaemon(mode="campus", proxy_enabled=True, system_proxy=False)
+        orig_status = daemon.status
+
+        def _unauth_status():
+            st = orig_status()
+            if st is not None:
+                st["auth"] = {"has_twfid": False, "session_expired": False}
+            return st
+
+        daemon.status = _unauth_status
+        plg = _make_webvpn_plugin_for_env_test(monkeypatch, daemon, Path(td))
+
+        # 无有效 TWFID 时即使开启 auto_switch_off_campus 也不自动启用系统代理
+        plg.on_network_env_changed({"mode": "auto", "on_campus": False, "in_proxy_mode": True})
+        assert daemon.system_proxy is False
+        assert plg._auto_switched_on is False
+
+        # on_campus_known=False 时不误触发回校恢复
+        plg._auto_switched_on = True
+        plg._campus_snapshot = {"mode": "direct", "direct_passthrough": True, "proxy_enabled": False, "system_proxy": False}
+        plg.on_network_env_changed({"mode": "auto", "on_campus": True, "on_campus_known": False, "in_proxy_mode": False})
+        assert daemon.mode == "campus"
+        assert plg._auto_switched_on is True
+
+        # WebVPNProxyGuideWidget.get_status_chip 在未同步登录时提示待同步登录
+        mod = _load_plugin("test_nm_webvpn_proxy_chip", "WebVPN代理/main.py")
+        plg._set_cached_status({
+            "proxy_running": True,
+            "system_proxy_active": True,
+            "config": {"mode": "campus", "system_proxy": True},
+            "auth": {"has_twfid": False, "session_expired": False},
+            "ca": {"installed": True},
+            "tun_status": {"running": False},
+        })
+        w = mod.WebVPNProxyGuideWidget(plg, {})
+        try:
+            text, kind = w.get_status_chip()
+            assert "待同步登录" in text and kind == "warning"
+        finally:
+            w.cleanup()
+            w.close()
+

@@ -526,7 +526,12 @@ class PowerClient:
             pst = api.get_proxy_status() if callable(getattr(api, "get_proxy_status", None)) else None
             if pst is None or pst.tun_running:
                 return None
-            if (pst.proxy_running or pst.is_effective) and pst.proxy_addr:
+            if (
+                pst.twfid_valid
+                and pst.mode in ("campus", "all")
+                and (pst.proxy_running or pst.is_effective)
+                and pst.proxy_addr
+            ):
                 addr = pst.proxy_addr
                 if not addr.startswith(("http://", "https://")):
                     addr = f"http://{addr}"
@@ -541,7 +546,7 @@ class PowerClient:
             return None
         try:
             if not getattr(webvpn, "twfid", ""):
-                if getattr(webvpn, "name", "") and getattr(webvpn, "password", ""):
+                if getattr(webvpn, "name", "") and getattr(webvpn, "password", "") and getattr(webvpn, "key", ""):
                     webvpn.login()
             twfid = getattr(webvpn, "twfid", "")
             if not twfid:

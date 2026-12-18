@@ -600,9 +600,11 @@ def test_first_run_guide_detection_and_wizard_flow(qapp):
             assert CfgParse(str(tmp_path / "account_0.toml")).get("setting", "name") == "24sanzhang"
             assert win.accountsInterface.editName.text() == "24sanzhang"
 
-            # 第 2 步复制学号并校验实时 TOTP 预览与保存
+            # 第 2 步复制相同学号和密码并校验实时 TOTP 预览与保存
+            assert gi.btnFillSameUser.text() == "填入相同学号和密码"
             gi._copy_wifi_user_to_vpn()
             assert gi.editVpnName.text() == "24sanzhang"
+            assert gi.editVpnPwd.text() == "secret_wifi"
             secret = pyotp.random_base32()
             gi.editVpnPwd.setText("vpn_pwd")
             gi.editVpnKey.setText(secret)

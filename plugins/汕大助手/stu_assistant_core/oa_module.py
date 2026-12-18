@@ -428,7 +428,12 @@ class OAClient:
                 env = self.api.get_network_env() if callable(getattr(self.api, 'get_network_env', None)) else {}
                 if env.get('in_proxy_mode'):
                     pst = self.api.get_proxy_status() if callable(getattr(self.api, 'get_proxy_status', None)) else None
-                    if pst is not None and (pst.is_effective or pst.proxy_running):
+                    if (
+                        pst is not None
+                        and pst.twfid_valid
+                        and pst.mode in ('campus', 'all')
+                        and (pst.is_effective or pst.proxy_running)
+                    ):
                         base = ['proxy', 'webvpn', 'direct']
                     else:
                         base = ['webvpn', 'proxy', 'direct']

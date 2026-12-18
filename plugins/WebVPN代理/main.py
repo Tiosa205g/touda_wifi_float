@@ -1093,9 +1093,12 @@ class WebVPNProxyGuideWidget(QWidget):
                     break
 
             sys_active = bool(st.get('system_proxy_active'))
+            auth_ok = bool(auth.get('has_twfid') and not auth.get('session_expired'))
             if st.get('system_proxy_occupied') and not sys_active:
                 ext_desc = st.get('system_proxy_external') or '外部代理'
                 self._lblSysProxyHint.setText(f'当前被外部占用 ({ext_desc})，已自动避让')
+            elif sys_active and not auth_ok:
+                self._lblSysProxyHint.setText('已开启系统代理，但 WebVPN 尚未登录；完成上方同步后校内访问才会生效')
             else:
                 self._lblSysProxyHint.setText('自动接管浏览器流量，退出时还原（避让 Clash）')
 
@@ -1123,12 +1126,16 @@ class WebVPNProxyGuideWidget(QWidget):
         if st is None:
             return '代理: 未运行', 'muted'
         cfg = st.get('config') or {}
+        auth = st.get('auth') or {}
+        auth_ok = bool(auth.get('has_twfid') and not auth.get('session_expired'))
         ca_ok = bool((st.get('ca') or {}).get('installed'))
         tun_on = bool(cfg.get('tun_enabled') or (st.get('tun_status') or {}).get('running'))
         sys_on = bool(st.get('system_proxy_active') or cfg.get('system_proxy'))
         mode = cfg.get('mode', 'campus')
         mode_label = _MODE_LABELS.get(mode, mode)
         if ca_ok and (sys_on or tun_on):
+            if not auth_ok:
+                return '代理: 待同步登录', 'warning'
             way = 'TUN' if tun_on else '系统代理'
             return f'代理: {mode_label}·{way}', 'success'
         if ca_ok:
@@ -1736,10 +1743,14 @@ class Plugin:
                         auth = (st or {}).get('auth') or {}
                         if not (auth.get('has_twfid') and not auth.get('session_expired')):
                             self.sync_webvpn_login(force=False)
+                            st = self.fetch_status() or st
 
+                    auth_now = (st or {}).get('auth') or {}
+                    has_valid_auth = bool(auth_now.get('has_twfid') and not auth_now.get('session_expired'))
                     if (
                         self.auto_switch_off_campus
                         and st is not None
+                        and has_valid_auth
                         and not already_off_campus
                         and not self._auto_switched_on
                         and not self._manual_changed_while_off_campus
@@ -1802,7 +1813,7 @@ class Plugin:
                     return True
 
             _run_bg(_ensure_off_campus, '校外代理环境同步', self._on_env_switch_done)
-        elif on_campus:
+        elif on_campus and env.get('on_campus_known', True):
             def _revert_on_campus():
                 with self._env_switch_lock:
                     if self._stop_requested or gen != self._env_gen:
@@ -2492,7 +2503,8 @@ class Plugin:
                 ok, msg = self.push_twfid(twfid)
                 if not ok:
                     return False, msg
-            return True, 'WebVPN 登录态已同步到代理内核'
+                return True, 'WebVPN 登录态已同步到代理内核'
+            return True, 'WebVPN 登录成功（启动代理内核后将自动同步）'
         except Exception as e:
             return False, str(e)
 
