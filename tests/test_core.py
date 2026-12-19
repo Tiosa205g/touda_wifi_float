@@ -12,7 +12,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.config import CfgParse
-from src.touda import GtoM, encrypt, get_data, get_vpn_url, parse_netms_flux, webvpn, wifi
+from src.touda import (
+    GtoM,
+    build_webvpn_shortcut_url,
+    encrypt,
+    get_data,
+    get_vpn_url,
+    parse_netms_flux,
+    webvpn,
+    wifi,
+)
 from src.update_checker import (
     UpdateCheckError,
     UpdateInfo,
@@ -91,6 +100,73 @@ def test_cfg_parse_path_normalization_isolation_and_invalidate():
 )
 def test_get_vpn_url(raw, expected):
     assert get_vpn_url(raw) == expected
+
+
+def _parse_sfcommon_url_params(url: str) -> dict[str, str]:
+    """模拟 WebVPN 前端 SFCommon.getUrlParams(query) 的解析逻辑。"""
+    from urllib.parse import unquote, urlsplit
+
+    query = urlsplit(url).query
+    if query.startswith("?"):
+        query = query[1:]
+    params: dict[str, str] = {}
+    if not query:
+        return params
+    for token in query.split("&"):
+        parts = token.split("=")
+        key = unquote(parts[0])
+        val = "" if len(parts) < 2 else unquote(parts[1])
+        params[key] = val
+    return params
+
+
+def test_build_webvpn_shortcut_url_and_webvpn_create_url_encode_params():
+    target = (
+        "http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/"
+        "page/maint/template/news/newstemplateprotal.jsp"
+        "?templatetype=1&templateid=3&docid=48868&q=a+b%20c&name=%E6%B5%8B%E8%AF%95#section"
+    )
+    shortcut = build_webvpn_shortcut_url("twf+id=1&2", target)
+    assert shortcut.startswith("https://webvpn.stu.edu.cn/portal/shortcut.html?")
+    parsed = _parse_sfcommon_url_params(shortcut)
+    assert list(parsed.keys()) == ["twfid", "url"]
+    assert parsed["twfid"] == "twf+id=1&2"
+    assert parsed["url"] == target
+
+    # 空格必须编码为 %20 而非 '+'（decodeURIComponent 不会把 '+' 还原为空格）
+    space_shortcut = build_webvpn_shortcut_url("abc", "http://oa.stu.edu.cn/a?x=hello world")
+    assert "%20" in space_shortcut
+    assert "+" not in space_shortcut.split("?", 1)[1]
+    assert _parse_sfcommon_url_params(space_shortcut)["url"] == "http://oa.stu.edu.cn/a?x=hello world"
+
+    with pytest.raises(ValueError):
+        build_webvpn_shortcut_url("abc", "   ")
+
+    saved = (webvpn._name, webvpn._password, webvpn._key, webvpn._twfid)
+    try:
+        wv = webvpn("u", "p", "k", twfid="demo_twfid")
+        with patch.object(wv, "getState", return_value=True):
+            raw_oa = (
+                "http://oa.stu.edu.cn/page/maint/template/news/"
+                "newstemplateprotal.jsp?templatetype=1&templateid=3&docid=48868"
+            )
+            created = wv.create_url(raw_oa)
+            params = _parse_sfcommon_url_params(created)
+            assert set(params.keys()) == {"twfid", "url"}
+            assert params["twfid"] == "demo_twfid"
+            assert params["url"] == get_vpn_url(raw_oa)
+
+            redirected = wv.create_redirect_url("https://webvpn.stu.edu.cn/?a=1&b=2#top")
+            r_params = _parse_sfcommon_url_params(redirected)
+            assert set(r_params.keys()) == {"twfid", "url"}
+            assert r_params["url"] == "https://webvpn.stu.edu.cn/?a=1&b=2#top"
+
+            with pytest.raises(ValueError):
+                wv.create_url("not-a-url")
+            with pytest.raises(ValueError):
+                wv.create_redirect_url("   ")
+    finally:
+        webvpn._name, webvpn._password, webvpn._key, webvpn._twfid = saved
 
 
 # ── GtoM / get_data / _decode_b64 ──

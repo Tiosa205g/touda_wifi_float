@@ -2627,7 +2627,7 @@ class FloatBall(QWidget):
                 return
             # 仅在首次使用该 twfid 时带上 twfid 参数，避免重复传递
             if twfid != self._used_twfid:
-                url = f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={twfid}&url={url}"
+                url = touda.build_webvpn_shortcut_url(twfid, url)
                 self._used_twfid = twfid
             webbrowser.open(url)
 

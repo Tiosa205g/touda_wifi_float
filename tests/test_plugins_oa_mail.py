@@ -203,6 +203,81 @@ def test_oa_resolve_open_url_https_fallback_to_http():
     client.close()
 
 
+def _parse_sfcommon_url_params(url: str) -> dict[str, str]:
+    from urllib.parse import unquote, urlsplit
+
+    query = urlsplit(url).query
+    params: dict[str, str] = {}
+    if not query:
+        return params
+    for token in query.split("&"):
+        parts = token.split("=")
+        key = unquote(parts[0])
+        val = "" if len(parts) < 2 else unquote(parts[1])
+        params[key] = val
+    return params
+
+
+def test_oa_resolve_open_url_webvpn_preserves_detail_query_params():
+    from src.touda import webvpn as WebVPN
+
+    saved = (WebVPN._name, WebVPN._password, WebVPN._key, WebVPN._twfid)
+    vpn_client = None
+    try:
+        wv = WebVPN("u", "p", "k", twfid="demo_twfid")
+        vpn_client = oa_mod.OAClient(webvpn=wv)
+        with patch.object(wv, "autoLogin", return_value=True), patch.object(
+            wv, "getState", return_value=True
+        ):
+            # HTTP 回退
+            with patch.object(vpn_client, "probe_https_accessible", return_value=False):
+                url, scheme = vpn_client.resolve_open_url(48868, use_vpn=True)
+            assert scheme == "http"
+            assert url.startswith("https://webvpn.stu.edu.cn/portal/shortcut.html?")
+            raw_query = url.split("?", 1)[1]
+            assert len(raw_query.split("&")) == 2
+            params = _parse_sfcommon_url_params(url)
+            assert set(params.keys()) == {"twfid", "url"}
+            assert params["twfid"] == "demo_twfid"
+            assert (
+                params["url"]
+                == "http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/page/maint/template/news/"
+                "newstemplateprotal.jsp?templatetype=1&templateid=3&docid=48868"
+            )
+
+            # HTTPS (-s) 可达
+            with patch.object(vpn_client, "probe_https_accessible", return_value=True):
+                url_s, scheme_s = vpn_client.resolve_open_url(48868, use_vpn=True)
+            assert scheme_s == "https"
+            params_s = _parse_sfcommon_url_params(url_s)
+            assert set(params_s.keys()) == {"twfid", "url"}
+            assert (
+                params_s["url"]
+                == "http://oa-stu-edu-cn-s.webvpn.stu.edu.cn:8118/page/maint/template/news/"
+                "newstemplateprotal.jsp?templatetype=1&templateid=3&docid=48868"
+            )
+
+            # 正文内链（含多个 query 参数与 fragment）
+            body_link = (
+                "http://oa.stu.edu.cn/weaver/weaver.file.FileDownload"
+                "?fileid=77&download=1&requestid=0#top"
+            )
+            with patch.object(vpn_client, "probe_https_accessible", return_value=False):
+                body_vpn_url, body_scheme = vpn_client.resolve_open_url(body_link, use_vpn=True)
+            assert body_scheme == "http"
+            b_params = _parse_sfcommon_url_params(body_vpn_url)
+            assert set(b_params.keys()) == {"twfid", "url"}
+            assert (
+                b_params["url"]
+                == "http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/weaver/weaver.file.FileDownload"
+                "?fileid=77&download=1&requestid=0#top"
+            )
+    finally:
+        if vpn_client is not None:
+            vpn_client.close()
+        WebVPN._name, WebVPN._password, WebVPN._key, WebVPN._twfid = saved
+
+
 def test_oa_detail_dialog_reenables_download_button_on_error(qapp):
     fake_plugin = MagicMock()
     fake_plugin.get_cached_detail.return_value = {

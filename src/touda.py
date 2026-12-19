@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from typing import Optional
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 import requests
 import re
 
@@ -520,23 +520,29 @@ class webvpn(QObject):
         """
         创建webvpn访问链接
         """
+        vpn_url = get_vpn_url(url)
+        if not vpn_url:
+            raise ValueError(f"无效的 WebVPN 目标地址: {url}")
         with self._lock:
             if not self.getState():
                 res = self._login()
                 if not self.twfid:
                     raise RuntimeError(f"WebVPN 登录失败: {res}")
-            return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.twfid}&url={get_vpn_url(url)}"
+            return build_webvpn_shortcut_url(self.twfid, vpn_url)
 
     def create_redirect_url(self, url: str) -> str:
         """
         用webvpn重定向访问链接
         """
+        target = str(url or "").strip()
+        if not target:
+            raise ValueError("无效的 WebVPN 重定向地址")
         with self._lock:
             if not self.getState():
                 res = self._login()
                 if not self.twfid:
                     raise RuntimeError(f"WebVPN 登录失败: {res}")
-            return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={self.twfid}&url={url}"
+            return build_webvpn_shortcut_url(self.twfid, target)
 
 
 def GtoM(b) -> str:
@@ -677,6 +683,19 @@ def get_vpn_url(site) -> str:
     if scheme == "https":
         return f"http://{web}-s.webvpn.stu.edu.cn:8118{tail}"
     return f"{scheme}://{web}.webvpn.stu.edu.cn:8118{tail}"
+
+
+def build_webvpn_shortcut_url(twfid: str, target_url: str) -> str:
+    """
+    构造汕大 WebVPN shortcut 跳转链接，并对 twfid 与目标 url 做百分号编码。
+    使用 quote(..., safe="") 而非 quote_plus，避免前端 decodeURIComponent 无法还原 '+'。
+    """
+    target = str(target_url or "").strip()
+    if not target:
+        raise ValueError("WebVPN 跳转目标地址为空")
+    twfid_q = quote(str(twfid or "").strip(), safe="")
+    url_q = quote(target, safe="")
+    return f"https://webvpn.stu.edu.cn/portal/shortcut.html?twfid={twfid_q}&url={url_q}"
 
 
 def extract_text(text, start_marker, end_marker):

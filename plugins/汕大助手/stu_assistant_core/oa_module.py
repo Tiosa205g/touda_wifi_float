@@ -2170,7 +2170,7 @@ class NoticeDetailDialog(FramelessDialog):
                 self._set_status('HTTPS 不可访问，已自动切换 HTTP 打开')
             webbrowser.open(final_url)
 
-        run_bg(job, 'oa_open_url', done)
+        run_bg(job, 'oa_open_url', done, log_level=None)
 
     def _set_open_buttons_enabled(self, enabled: bool):
         for btn in (self.btn_open, self.btn_open_vpn):

@@ -925,6 +925,44 @@ def test_show_link_choice_cancel_does_not_open_browser(qapp):
         mock_open.assert_called_once_with("https://jw.stu.edu.cn/")
 
 
+def test_open_link_window_webvpn_encodes_query_params(qapp):
+    from urllib.parse import unquote, urlsplit
+    from ui.components.frameless_dialog import FramelessDialog
+
+    fb = FloatBall.__new__(FloatBall)
+    fb._used_twfid = None
+    fb.get_proxy_effective_status = lambda: None
+    fb.is_in_proxy_mode = lambda: False
+    fb.webvpn = MagicMock()
+    fb.webvpn.autoLogin.return_value = True
+    fb.webvpn.twfid = "demo_twfid"
+
+    target = (
+        "http://oa.stu.edu.cn/page/maint/template/news/"
+        "newstemplateprotal.jsp?templatetype=1&templateid=3&docid=48868"
+    )
+    with patch.object(FramelessDialog, "show_link_choice", return_value="vpn"), patch(
+        "src.win_float_ball.touda.run_bg",
+        side_effect=lambda fn, _name, cb, **_kw: cb(fn()),
+    ), patch("src.win_float_ball.webbrowser.open") as mock_open:
+        fb.open_link_window("OA 通知", target)
+
+    mock_open.assert_called_once()
+    opened_url = mock_open.call_args.args[0]
+    assert opened_url.startswith("https://webvpn.stu.edu.cn/portal/shortcut.html?")
+    query = urlsplit(opened_url).query
+    parts = query.split("&")
+    assert len(parts) == 2
+    params = {unquote(p.split("=")[0]): unquote(p.split("=")[1]) for p in parts}
+    assert params == {
+        "twfid": "demo_twfid",
+        "url": (
+            "http://oa-stu-edu-cn.webvpn.stu.edu.cn:8118/page/maint/template/news/"
+            "newstemplateprotal.jsp?templatetype=1&templateid=3&docid=48868"
+        ),
+    }
+
+
 def test_accounts_make_current_syncs_host(qapp):
     CfgParse.clear_cache()
     with tempfile.TemporaryDirectory() as td:
