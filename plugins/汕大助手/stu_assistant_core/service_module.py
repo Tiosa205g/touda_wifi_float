@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import ctypes
 import datetime
 import hashlib
@@ -400,27 +401,83 @@ class WechatServiceClient:
     def __init__(self, api=None):
         self.api = api
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._session_epoch = 0
+        self._reset_pending = False
+        self._close_pending = False
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
         self.session.headers.update({'User-Agent': _WECHAT_UA})
         self._mac_auth: dict = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
 
-    def close(self):
+    @contextmanager
+    def _request_guard(self):
         with self._lock:
+            with self._state_lock:
+                pending = self._reset_pending
+                start_epoch = self._session_epoch
+                self._reset_pending = False
+            if pending:
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+                self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
             try:
-                self.session.close()
-            except Exception:
-                pass
+                yield start_epoch
+            finally:
+                with self._state_lock:
+                    stale = (self._session_epoch != start_epoch)
+                    reset_pending = self._reset_pending
+                    close_pending = self._close_pending
+                    self._reset_pending = False
+                    self._close_pending = False
+                if stale or reset_pending:
+                    try:
+                        self.session.cookies.clear()
+                    except Exception:
+                        pass
+                    self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
+                if close_pending:
+                    try:
+                        self.session.close()
+                    except Exception:
+                        pass
+
+    def close(self):
+        """非阻塞关闭会话：若后台请求正持有 _lock，则在请求结束时自动收尾。"""
+        with self._state_lock:
+            self._session_epoch += 1
+            self._close_pending = True
+        if self._lock.acquire(blocking=False):
+            try:
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                with self._state_lock:
+                    self._close_pending = False
+            finally:
+                self._lock.release()
 
     def reset_session(self):
-        """切换账号时清空服务号会话 Cookie 与无线 MAC 鉴权缓存。"""
-        with self._lock:
+        """切换账号时非阻塞清空服务号会话 Cookie 与无线 MAC 鉴权缓存。"""
+        with self._state_lock:
+            self._session_epoch += 1
+            self._reset_pending = True
+        self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
+        if self._lock.acquire(blocking=False):
             try:
-                self.session.cookies.clear()
-            except Exception:
-                pass
-            self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+                self._mac_auth = {'openid': '', 'username': '', 'checkin': False, 'authorization': ''}
+                with self._state_lock:
+                    self._reset_pending = False
+            finally:
+                self._lock.release()
 
     @staticmethod
     def _is_webvpn_unauth_proxy_response(resp) -> bool:
@@ -535,7 +592,7 @@ class WechatServiceClient:
         openid = encode_openid(name)
         if not openid:
             return False
-        with self._lock:
+        with self._request_guard():
             return self._check_login_locked(openid)
 
     def bind_account(self, name: str, pwd: str) -> tuple[bool, str]:
@@ -543,7 +600,7 @@ class WechatServiceClient:
         openid = encode_openid(clean_name)
         if not openid or not pwd:
             return False, '请先配置校园网或 WebVPN 账号与密码'
-        with self._lock:
+        with self._request_guard():
             return self._bind_account_locked(clean_name, pwd, openid)
 
     def ensure_bound(self, name: str, pwd: str, *, force_bind: bool = False) -> tuple[bool, str]:
@@ -552,7 +609,7 @@ class WechatServiceClient:
         openid = encode_openid(clean_name)
         if not openid:
             return False, '请先配置校园网或 WebVPN 账号'
-        with self._lock:
+        with self._request_guard():
             if not force_bind and self._check_login_locked(openid):
                 return True, '已绑定'
             if not pwd:
@@ -565,7 +622,7 @@ class WechatServiceClient:
         if not openid:
             return False, '当前账号为空'
         url = f'{WECHAT_BASE}/wechat/ldap_openid_ok.aspx?openid={openid}'
-        with self._lock:
+        with self._request_guard():
             r = self._req('GET', url, timeout=8)
             if r.status_code != 200:
                 return False, f'获取解绑页面失败 (HTTP {r.status_code})'
@@ -588,7 +645,7 @@ class WechatServiceClient:
         self._check_bound_response(r)
 
     def fetch_smartcard_balance(self, openid: str) -> dict:
-        with self._lock:
+        with self._request_guard():
             self._bootstrap_smartcard_locked(openid)
             r = self._req('GET', f'{WECHAT_BASE}/wechat/smartcard/Smartcard_cardbalance', timeout=10)
             self._check_bound_response(r)
@@ -597,7 +654,7 @@ class WechatServiceClient:
     def fetch_smartcard_transactions(
         self, openid: str, start_date: datetime.date, end_date: datetime.date
     ) -> dict:
-        with self._lock:
+        with self._request_guard():
             self._bootstrap_smartcard_locked(openid)
             r = self._req(
                 'GET',
@@ -619,7 +676,7 @@ class WechatServiceClient:
         pwd = str(card_password or '').strip()
         if not pwd:
             return False, '请输入一卡通查询密码'
-        with self._lock:
+        with self._request_guard():
             self._bootstrap_smartcard_locked(openid)
             url = f'{WECHAT_BASE}/wechat/smartcard/Smartcard_lost'
             r_get = self._req('GET', url, timeout=10)
@@ -639,7 +696,7 @@ class WechatServiceClient:
     # ── 流量包购买 ──
 
     def fetch_llb_packages(self, openid: str) -> dict:
-        with self._lock:
+        with self._request_guard():
             r = self._req('GET', f'{WECHAT_BASE}/wechat/llb/list_llb?openid={openid}', timeout=10)
             self._check_bound_response(r)
             return parse_llb_page(r.text)
@@ -650,7 +707,7 @@ class WechatServiceClient:
             return False, '请先选择要购买的流量包'
         list_url = f'{WECHAT_BASE}/wechat/llb/list_llb?openid={openid}'
         buy_url = f'{WECHAT_BASE}/wechat/llb/buy_llb'
-        with self._lock:
+        with self._request_guard():
             r_init = self._req('GET', list_url, timeout=10)
             self._check_bound_response(r_init)
             r_buy = self._req(
@@ -691,14 +748,14 @@ class WechatServiceClient:
         return r1
 
     def fetch_vpn_status(self, openid: str) -> dict:
-        with self._lock:
+        with self._request_guard():
             r = self._post_netms_button_locked(
                 openid, 'btn_vpn', '2.VPN业务【申请、延期、解绑手机号】'
             )
             return parse_vpn_status_page(r.text)
 
     def apply_or_extend_vpn(self, openid: str) -> tuple[bool, str, dict]:
-        with self._lock:
+        with self._request_guard():
             r_page = self._post_netms_button_locked(
                 openid, 'btn_vpn', '2.VPN业务【申请、延期、解绑手机号】'
             )
@@ -726,7 +783,7 @@ class WechatServiceClient:
             return ok, msg or '操作已提交', res_parsed
 
     def unbind_vpn_totp(self, openid: str) -> tuple[bool, str]:
-        with self._lock:
+        with self._request_guard():
             r_page = self._post_netms_button_locked(
                 openid, 'btn_vpn_unbind', '3.VPN业务【VPN解绑动态口令】'
             )
@@ -824,7 +881,7 @@ class WechatServiceClient:
         raise WechatServiceError('无线 MAC 鉴权已过期，请刷新重试')
 
     def fetch_mac_data(self, openid: str, force_reauth: bool = False) -> dict:
-        with self._lock:
+        with self._request_guard():
             auth = self._ensure_mac_auth_locked(openid, force=force_reauth)
             notice_text = ''
             try:
@@ -845,7 +902,7 @@ class WechatServiceClient:
         norm = normalize_mac(mac)
         if not norm:
             return False, 'MAC 地址格式不正确，请输入如 aa:bb:cc:dd:ee:ff'
-        with self._lock:
+        with self._request_guard():
             auth = self._ensure_mac_auth_locked(openid, force=False)
             res = self._mac_api_get_locked(
                 openid,
@@ -863,7 +920,7 @@ class WechatServiceClient:
             return ok, msg
 
     def delete_mac(self, openid: str, item: dict) -> tuple[bool, str]:
-        with self._lock:
+        with self._request_guard():
             auth = self._ensure_mac_auth_locked(openid, force=False)
             params = {
                 'mac': str(item.get('mac') or ''),
@@ -877,7 +934,7 @@ class WechatServiceClient:
             return ok, msg
 
     def fetch_dorm_wifi(self, openid: str) -> dict:
-        with self._lock:
+        with self._request_guard():
             auth = self._ensure_mac_auth_locked(openid, force=False)
             uname = auth['username']
             ap_res = self._mac_api_get_locked(openid, '/apinfo', {'username': uname})
@@ -891,7 +948,7 @@ class WechatServiceClient:
             }
 
     def toggle_dorm_ssid(self, openid: str, ssid_item: dict) -> tuple[bool, str]:
-        with self._lock:
+        with self._request_guard():
             auth = self._ensure_mac_auth_locked(openid, force=False)
             params = {
                 'id': ssid_item.get('id', 0),
@@ -906,7 +963,7 @@ class WechatServiceClient:
         pwd = str(payload.get('pwd') or '')
         if len(pwd) < 8 or len(pwd) > 63:
             return False, '请输入 8~63 位的 Wi-Fi 密码'
-        with self._lock:
+        with self._request_guard():
             auth = self._ensure_mac_auth_locked(openid, force=False)
             params = {
                 'id': payload.get('id', 0),
@@ -1250,7 +1307,7 @@ class DormWifiDialog(FramelessDialog):
     """Fluent 风格宿舍 Wi-Fi / AP 管理弹窗（仅当 checkin=True 时展示入口）"""
 
     def __init__(self, client: WechatServiceClient, openid: str, logger=None, parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(None, resizable=True, stay_on_top=False)
         self._client = client
         self._openid = openid
         self._logger = logger
@@ -1479,6 +1536,7 @@ class ServicePageWidget(QWidget):
         self._llb_radios: list[tuple[RadioButton, dict]] = []
         self._mac_checkin = False
         self._mac_items: list[dict] = []
+        self._dorm_wifi_dlg = None
 
         _, text_c, sec_c, _border = _theme_colors()
 
@@ -1609,6 +1667,13 @@ class ServicePageWidget(QWidget):
 
     def dispose(self):
         self._disposed = True
+        dlg = getattr(self, '_dorm_wifi_dlg', None)
+        self._dorm_wifi_dlg = None
+        if dlg is not None:
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
         try:
             self.progressBar.stop()
         except Exception:
@@ -2512,11 +2577,36 @@ class ServicePageWidget(QWidget):
         )
 
     def _open_dorm_wifi_dialog(self):
+        import weakref
+
         _, _, openid = self._current_acc()
         if not openid:
             return
+        existing = getattr(self, '_dorm_wifi_dlg', None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    if existing.isMinimized():
+                        existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                self._dorm_wifi_dlg = None
         dlg = DormWifiDialog(self._service_client(), openid, logger=self.plugin.api.logger, parent=self)
-        dlg.exec()
+        self._dorm_wifi_dlg = dlg
+        weak_self = weakref.ref(self)
+
+        def _clear_ref(*_a, d=dlg, ws=weak_self):
+            inst = ws()
+            if inst is not None and getattr(inst, '_dorm_wifi_dlg', None) is d:
+                inst._dorm_wifi_dlg = None
+
+        dlg.finished.connect(_clear_ref)
+        dlg.destroyed.connect(_clear_ref)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
 
 # =========================================================================

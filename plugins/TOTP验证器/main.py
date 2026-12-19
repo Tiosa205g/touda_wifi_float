@@ -7,6 +7,7 @@ import os
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -919,7 +920,7 @@ class _TotpEntryCard(CardWidget):
         if getattr(self, "_lbl_sub", None) is not None:
             self._lbl_sub.setStyleSheet(f"color: {sec_color}; background: transparent;")
         self.lbl_code.setStyleSheet(f"color: {text_color}; background: transparent;")
-        self.update_code()
+        self.refresh_code()
 
 
 # =========================================================================
@@ -933,7 +934,7 @@ class TotpManagerDialog(FramelessDialog):
     _clock_synced_sig = Signal(dict)
 
     def __init__(self, plugin: "Plugin", parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._cards: list[_TotpEntryCard] = []
         self._manual_resync_pending = False
@@ -1577,19 +1578,32 @@ class Plugin:
 
     @hook
     def on_setting(self, *_):
-        if self._dialog is not None:
+        existing = getattr(self, "_dialog", None)
+        if existing is not None:
             try:
-                if self._dialog.isVisible():
-                    self._dialog.raise_()
-                    self._dialog.activateWindow()
+                if existing.isVisible():
+                    if existing.isMinimized():
+                        existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
                     return
             except RuntimeError:
                 self._dialog = None
 
         dlg = TotpManagerDialog(self, parent=None)
         self._dialog = dlg
-        dlg.exec()
-        self._dialog = None
+        weak_self = weakref.ref(self)
+
+        def _clear_ref(*_a, d=dlg, ws=weak_self):
+            inst = ws()
+            if inst is not None and getattr(inst, "_dialog", None) is d:
+                inst._dialog = None
+
+        dlg.finished.connect(_clear_ref)
+        dlg.destroyed.connect(_clear_ref)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     @hook
     def get_totp_service(self) -> TotpReadOnlyService:

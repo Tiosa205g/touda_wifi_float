@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+import weakref
 import winreg
 from typing import Dict, List, Optional
 
@@ -607,6 +608,18 @@ class GeneralInterface(_BaseInterface):
                 InfoBar.info(title="已是最新版", content=f"当前 {current_version} 已是最新版本", duration=3000, parent=self)
                 return
 
+            existing = getattr(self, "_update_dialog", None)
+            if existing is not None:
+                try:
+                    if existing.isVisible():
+                        if existing.isMinimized():
+                            existing.showNormal()
+                        existing.raise_()
+                        existing.activateWindow()
+                        return
+                except RuntimeError:
+                    self._update_dialog = None
+
             from ui.components.frameless_dialog import UpdateDialog
 
             dlg = UpdateDialog(
@@ -616,7 +629,20 @@ class GeneralInterface(_BaseInterface):
                 download_url=raw.html_url,
                 parent=self.window(),
             )
-            dlg.exec()
+            self._update_dialog = dlg
+            weak_self = weakref.ref(self)
+
+            def _clear_ref(*_a, d=dlg, ws=weak_self):
+                inst = ws()
+                if inst is not None and getattr(inst, "_update_dialog", None) is d:
+                    inst._update_dialog = None
+
+            dlg.finished.connect(_clear_ref)
+            dlg.destroyed.connect(_clear_ref)
+            dlg.setWindowModality(Qt.NonModal)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
 
         thread, worker = run_bg(do_check, "检查更新", on_finished)
         self._update_thread = thread
@@ -2559,6 +2585,7 @@ class SettingsWindow(FramelessWindow):
         self._host = host
         self._pm = pm
         self._page_instances: dict[str, QWidget] = {}
+        self._applied_theme_sig = None
         self._nav_labels: dict[str, str] = {k: lbl for k, _, lbl in self._NAV_SPECS}
         ensure_cfg()
 
@@ -2905,8 +2932,20 @@ class SettingsWindow(FramelessWindow):
         except Exception:
             pass
 
-    def applyCustomStyleForTheme(self, theme: Theme):
+    def applyCustomStyleForTheme(self, theme: Theme, force: bool = False):
         """统一同步设置窗口标题栏、侧边栏、页面底色、卡片与列表控件配色"""
+        sig = (
+            theme,
+            bool(isDarkTheme()),
+            get_current_color_scheme_id(),
+            get_current_accent_mode(),
+            get_current_custom_accent(),
+            len(getattr(self, "_pages", ())),
+        )
+        if not force and getattr(self, "_applied_theme_sig", None) == sig:
+            return
+        self._applied_theme_sig = sig
+
         p = theme_palette()
         self._resetNativeBackdrop()
         if hasattr(self.titleBar, "refresh_theme"):

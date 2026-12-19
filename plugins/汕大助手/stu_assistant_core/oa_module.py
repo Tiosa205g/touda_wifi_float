@@ -1850,7 +1850,7 @@ NoticeViewerDialog = OAPageWidget
 # =========================================================================
 class NoticeDetailDialog(FramelessDialog):
     def __init__(self, plugin, item: dict, parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(None, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self.item = dict(item or {})
         self.docid = int(self.item.get('docid') or 0)

@@ -1,5 +1,6 @@
 import os
 import re
+import weakref
 import webbrowser
 import base64
 from functools import partial
@@ -543,6 +544,7 @@ class FloatBall(QWidget):
         self.app = app
         self._version = version
         self._pending_update = None  # 待显示的更新信息（需在 setupUI → showEvent 前初始化）
+        self._update_dialog = None
 
         # 窗口标志和透明背景必须在 show() 之前设置
         self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
@@ -2033,25 +2035,56 @@ class FloatBall(QWidget):
         if cap is not None and hasattr(cap, "set_wifi_status"):
             cap.set_wifi_status(pct_val, getattr(self.ui.waterBall, "_wifi_state", "已登录"))
 
+    def _show_update_dialog(self, raw):
+        """非模态单实例弹出更新说明窗口，避免模态 exec() 锁死其它窗口或在 showEvent 内重入事件循环。"""
+        if raw is None:
+            return
+        existing = getattr(self, "_update_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    if existing.isMinimized():
+                        existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                self._update_dialog = None
+
+        from ui.components.frameless_dialog import UpdateDialog
+
+        dlg = UpdateDialog(
+            current_version=self._version,
+            latest_tag=raw.tag_name,
+            release_body=raw.body,
+            download_url=raw.html_url,
+            parent=None,
+        )
+        self._update_dialog = dlg
+        weak_self = weakref.ref(self)
+
+        def _clear_ref(*_a, d=dlg, ws=weak_self):
+            inst = ws()
+            if inst is not None and getattr(inst, "_update_dialog", None) is d:
+                inst._update_dialog = None
+
+        dlg.finished.connect(_clear_ref)
+        dlg.destroyed.connect(_clear_ref)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def showEvent(self, event):
-        """窗口显示时恢复波浪动画，并弹出缓存的更新提示（静默启动场景）"""
+        """窗口显示时恢复波浪动画，并异步非模态弹出缓存的更新提示（严禁在 showEvent 中调用 exec()）"""
         self.ui.waterBall.resume_animation()
         if self._is_tucked:
             self._reveal_from_edge(animate=False)
 
-        # 如果有待显示的更新信息，此时弹出
+        # 如果有待显示的更新信息，延迟到当前 showEvent 返回后再非模态弹出
         if self._pending_update is not None:
             raw = self._pending_update
             self._pending_update = None
-            from ui.components.frameless_dialog import UpdateDialog
-            dlg = UpdateDialog(
-                current_version=self._version,
-                latest_tag=raw.tag_name,
-                release_body=raw.body,
-                download_url=raw.html_url,
-                parent=self,
-            )
-            dlg.exec()
+            QTimer.singleShot(0, lambda r=raw: self._show_update_dialog(r))
 
         super().showEvent(event)
         self._sync_traffic_capsule_visibility()
@@ -2764,17 +2797,9 @@ class FloatBall(QWidget):
                         logger.info("检查更新完成：当前已是最新版")
                     return
 
-                # 有新版本：窗口可见直接弹，隐藏时缓存等 showEvent
+                # 有新版本：窗口可见直接非模态弹，隐藏时缓存等 showEvent
                 if self.isVisible():
-                    from ui.components.frameless_dialog import UpdateDialog
-                    dlg = UpdateDialog(
-                        current_version=self._version,
-                        latest_tag=raw.tag_name,
-                        release_body=raw.body,
-                        download_url=raw.html_url,
-                        parent=self,
-                    )
-                    dlg.exec()
+                    self._show_update_dialog(raw)
                 else:
                     self._pending_update = raw
 

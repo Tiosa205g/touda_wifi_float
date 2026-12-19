@@ -20,8 +20,10 @@ from src.logging_config import logger
 
 
 # 持有运行中的后台线程与中继对象引用，避免调用方未保存返回值导致 QThread/Relay 被提前 GC
+_BG_LOCK = threading.Lock()
 _ACTIVE_BG_TASKS: set[tuple] = set()
 _ACTIVE_RELAYS: set[QObject] = set()
+_STUBBORN_BG_TASKS: list[tuple] = []
 
 
 class _CallbackRelay(QObject):
@@ -33,7 +35,8 @@ class _CallbackRelay(QObject):
         if app is not None and self.thread() is not app.thread():
             self.moveToThread(app.thread())
         self._cb = cb
-        _ACTIVE_RELAYS.add(self)
+        with _BG_LOCK:
+            _ACTIVE_RELAYS.add(self)
 
     def on_done(self, result):
         cb, self._cb = self._cb, None
@@ -41,7 +44,8 @@ class _CallbackRelay(QObject):
             if cb is not None:
                 cb(result)
         finally:
-            _ACTIVE_RELAYS.discard(self)
+            with _BG_LOCK:
+                _ACTIVE_RELAYS.discard(self)
             self.deleteLater()
 
 
@@ -109,8 +113,14 @@ def start_worker_in_thread(
     thread.finished.connect(thread.deleteLater)
 
     ref = (thread, worker)
-    _ACTIVE_BG_TASKS.add(ref)
-    thread.finished.connect(lambda r=ref: _ACTIVE_BG_TASKS.discard(r))
+    with _BG_LOCK:
+        _ACTIVE_BG_TASKS.add(ref)
+
+    def _discard_ref(*_a, r=ref):
+        with _BG_LOCK:
+            _ACTIVE_BG_TASKS.discard(r)
+
+    thread.finished.connect(_discard_ref)
 
     thread.start()
     return thread, worker
@@ -135,17 +145,28 @@ def run_bg(callable_func, name_prefix="task", on_finished=None, log_level=loggin
 def wait_bg_tasks(timeout_ms: int = 2000):
     """程序退出时在总超时预算内等待后台 QThread 结束，避免 QThread 析构崩溃或串行阻塞过久"""
     deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
-    for thread, _worker in list(_ACTIVE_BG_TASKS):
+    with _BG_LOCK:
+        tasks = list(_ACTIVE_BG_TASKS)
+        _ACTIVE_BG_TASKS.clear()
+        _ACTIVE_RELAYS.clear()
+
+    stubborn: list[tuple] = []
+    for thread, worker in tasks:
         try:
             if thread.isRunning():
                 thread.quit()
                 remain_ms = int((deadline - time.monotonic()) * 1000)
                 if remain_ms > 0:
                     thread.wait(remain_ms)
+                if thread.isRunning():
+                    # 仍被阻塞 I/O 卡住的 QThread 必须保留 Python 引用，避免销毁运行中 QThread 引发进程 abort
+                    stubborn.append((thread, worker))
         except RuntimeError:
             pass
-    _ACTIVE_BG_TASKS.clear()
-    _ACTIVE_RELAYS.clear()
+
+    if stubborn:
+        with _BG_LOCK:
+            _STUBBORN_BG_TASKS.extend(stubborn)
 
 
 class encrypt:
@@ -246,8 +267,12 @@ class webvpn(QObject):
             twfid: 如果有twfid则不需要登录，直接使用twfid进行登录
         """
         super().__init__()
-        # 可重入锁：串行化后台轮询/登录线程与主线程对同一 session 的并发访问
+        # 可重入锁：串行化后台轮询/登录线程对同一 session 的并发访问
         self._lock = threading.RLock()
+        # 轻量状态锁：避免主线程 clear_session() 在后台 HTTP 持锁期间阻塞
+        self._state_lock = threading.Lock()
+        self._session_epoch = 0
+        self._session_reset_pending = False
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
@@ -327,7 +352,17 @@ class webvpn(QObject):
         with self._lock:
             return self._login()
 
+    def _flush_pending_reset_locked(self) -> int:
+        with self._state_lock:
+            pending = self._session_reset_pending
+            epoch = self._session_epoch
+            self._session_reset_pending = False
+        if pending:
+            self.session.cookies.clear()
+        return epoch
+
     def _login(self):
+        start_epoch = self._flush_pending_reset_locked()
         if not self.name or not self.password:
             return "WebVPN 用户名或密码未配置"
         if not (self.key or "").strip():
@@ -419,7 +454,15 @@ class webvpn(QObject):
                 cookies_v = co.value
         if cookies_v == "":
             return "未成功获取到TWFID，请检查key是否输入正确"
-        self.twfid = cookies_v
+        with self._state_lock:
+            stale = (self._session_epoch != start_epoch)
+            if not stale:
+                self.twfid = cookies_v
+        if stale:
+            self.session.cookies.clear()
+            with self._state_lock:
+                self._session_reset_pending = False
+            return ""
         self.twfid_update.emit(self.twfid)
         masked = f"{self.twfid[:4]}***{self.twfid[-4:]}" if len(self.twfid) > 8 else "***"
         logger.info(f"登录成功，TWFID: {masked}")
@@ -431,13 +474,22 @@ class webvpn(QObject):
         self.twfid_update.emit(self.twfid)
 
     def clear_session(self):
-        """清空当前内存与会话中的 TWFID 登录态"""
-        with self._lock:
-            self.session.cookies.clear()
+        """非阻塞清空当前内存与会话中的 TWFID 登录态（绝不在主线程等待后台 HTTP 锁）"""
+        with self._state_lock:
+            self._session_epoch += 1
+            self._session_reset_pending = True
             self.twfid = ""
+        if self._lock.acquire(blocking=False):
+            try:
+                self.session.cookies.clear()
+                with self._state_lock:
+                    self._session_reset_pending = False
+            finally:
+                self._lock.release()
 
     def getState(self):
         with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
             try:
                 r = self.session.get(
                     "https://webvpn.stu.edu.cn/por/conf.csp?apiversion=1",
@@ -446,6 +498,13 @@ class webvpn(QObject):
                 )
             except requests.exceptions.RequestException as e:
                 logger.warning(f"检查 WebVPN 状态失败: {e}")
+                return False
+            with self._state_lock:
+                stale = (self._session_epoch != start_epoch)
+            if stale:
+                self.session.cookies.clear()
+                with self._state_lock:
+                    self._session_reset_pending = False
                 return False
             if r.status_code == 200:
                 data = r.content.decode("utf-8", errors="replace")

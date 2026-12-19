@@ -492,6 +492,10 @@ class PowerClient:
     def __init__(self, api=None):
         self.api = api
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._session_epoch = 0
+        self._reset_pending = False
+        self._close_pending = False
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
@@ -499,21 +503,72 @@ class PowerClient:
         self._logged_user = ""
         self._use_webvpn = False
 
-    def close(self):
-        with self._lock:
-            try:
-                self.session.close()
-            except Exception:
-                pass
-
-    def reset_session(self):
-        """切换账号或改密时清空水电系统 SSO 会话与登录用户标记。"""
-        with self._lock:
+    def _flush_pending_reset_locked(self) -> int:
+        with self._state_lock:
+            pending = self._reset_pending
+            epoch = self._session_epoch
+            self._reset_pending = False
+        if pending:
             try:
                 self.session.cookies.clear()
             except Exception:
                 pass
             self._logged_user = ""
+        return epoch
+
+    def _finish_pending_state_locked(self, start_epoch: int):
+        with self._state_lock:
+            stale = (self._session_epoch != start_epoch)
+            reset_pending = self._reset_pending
+            close_pending = self._close_pending
+            self._reset_pending = False
+            self._close_pending = False
+        if stale or reset_pending:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._logged_user = ""
+        if close_pending:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+
+    def close(self):
+        """非阻塞关闭会话：若后台请求正持有 _lock，则在请求退出时自动收尾。"""
+        with self._state_lock:
+            self._session_epoch += 1
+            self._close_pending = True
+        self._logged_user = ""
+        if self._lock.acquire(blocking=False):
+            try:
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                with self._state_lock:
+                    self._close_pending = False
+            finally:
+                self._lock.release()
+
+    def reset_session(self):
+        """切换账号或改密时非阻塞清空水电系统 SSO 会话与登录用户标记。"""
+        with self._state_lock:
+            self._session_epoch += 1
+            self._reset_pending = True
+        self._logged_user = ""
+        if self._lock.acquire(blocking=False):
+            try:
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+                self._logged_user = ""
+                with self._state_lock:
+                    self._reset_pending = False
+            finally:
+                self._lock.release()
 
     def _request_proxies(self) -> Optional[dict]:
         api = self.api
@@ -646,9 +701,13 @@ class PowerClient:
     def fetch_overview(self, username: str, password: str) -> dict:
         """一次拉取待核对/待缴费首页、一卡通自助缴费页与历史账单，并返回汇总结构。"""
         with self._lock:
-            head_html = self._get_authed_html_locked(POWER_HEAD_URL, username, password)
-            self_pay_html = self._get_authed_html_locked(POWER_SELFPAY_URL, username, password)
-            history_html = self._get_authed_html_locked(POWER_HISTORY_URL, username, password)
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                head_html = self._get_authed_html_locked(POWER_HEAD_URL, username, password)
+                self_pay_html = self._get_authed_html_locked(POWER_SELFPAY_URL, username, password)
+                history_html = self._get_authed_html_locked(POWER_HISTORY_URL, username, password)
+            finally:
+                self._finish_pending_state_locked(start_epoch)
 
         head_data = parse_head_page(head_html)
         self_pay_items = parse_self_pay_page(self_pay_html)

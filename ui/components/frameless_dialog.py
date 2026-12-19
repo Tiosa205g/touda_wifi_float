@@ -1,11 +1,11 @@
 """通用无边框弹窗基类 — 支持深浅主题、拖拽、按钮自定义"""
 
 from html import escape as html_escape
-from PySide6.QtCore import Qt, QPoint, QRect, QEvent, QEasingCurve, QPropertyAnimation
-from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QMouseEvent
+from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QEvent, QEasingCurve, QPropertyAnimation
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QWidget, QTextBrowser, QGraphicsDropShadowEffect, QAbstractButton,
+    QWidget, QTextBrowser, QAbstractButton,
 )
 from qfluentwidgets import (
     PrimaryPushButton, PushButton, InfoBar, IconWidget,
@@ -170,6 +170,16 @@ class FramelessDialog(QDialog):
         if self._stay_on_top:
             self.setWindowFlags(
                 Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+            if isinstance(parent, QWidget):
+                top = parent.window()
+                if (
+                    top is not None
+                    and top is not self
+                    and top.objectName() not in _NON_STANDARD_TOAST_HOST_NAMES
+                    and top.windowType() in (Qt.Window, Qt.Dialog)
+                ):
+                    # 仅阻塞父窗口，避免应用级模态锁死其它独立功能窗口
+                    self.setWindowModality(Qt.WindowModal)
         else:
             self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -181,15 +191,9 @@ class FramelessDialog(QDialog):
         self._layout.setContentsMargins(*self._NORMAL_MARGINS)
         self._layout.setSpacing(0)
 
-        # ── outer 容器：真正 clip 圆角 ──
+        # ── outer 容器：真正 clip 圆角（投影改由轻量 paintEvent 绘制，避免大窗 CPU 高斯模糊卡顿） ──
         self._outer = QWidget(self)
         self._outer.setObjectName("fdOuter")
-        # 无边框窗口没有系统阴影，补一层柔和投影，避免弹窗"贴"在屏幕上的突兀感
-        shadow = QGraphicsDropShadowEffect(self._outer)
-        shadow.setBlurRadius(32)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 100))
-        self._outer.setGraphicsEffect(shadow)
         self._outerLayout = QVBoxLayout(self._outer)
         self._outerLayout.setContentsMargins(0, 0, 0, 0)
         self._outerLayout.setSpacing(0)
@@ -614,6 +618,25 @@ class FramelessDialog(QDialog):
             return
         super().mouseReleaseEvent(event)
 
+    def paintEvent(self, event):
+        if not self._is_maximized and self._outer is not None:
+            outer_r = QRectF(self._outer.geometry())
+            if outer_r.width() > 2.0 and outer_r.height() > 2.0:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setPen(Qt.NoPen)
+                for spread, dy, alpha in ((8.0, 4.0, 16), (5.0, 2.5, 26), (2.5, 1.2, 38)):
+                    sr = outer_r.adjusted(
+                        -spread * 0.85,
+                        -spread * 0.55 + dy,
+                        spread * 0.85,
+                        spread * 0.90 + dy,
+                    )
+                    painter.setBrush(QColor(0, 0, 0, alpha))
+                    painter.drawRoundedRect(sr, 12.0 + spread * 0.45, 12.0 + spread * 0.45)
+                painter.end()
+        super().paintEvent(event)
+
     def showEvent(self, event):
         # 兜底确保非固定尺寸弹窗展示前不小于自身布局最小尺寸，防止部分控件被裁切
         if not self._is_maximized and self.minimumWidth() != self.maximumWidth():
@@ -639,6 +662,18 @@ class FramelessDialog(QDialog):
         # 置顶窗之间后显者在上：确保弹窗盖住悬浮球等既有顶层窗
         self.raise_()
         self.activateWindow()
+        # 避免淡入动画重叠；系统自发事件（如最小化还原）直接确保不透明
+        prev_anim = self._fade_anim
+        if prev_anim is not None:
+            try:
+                prev_anim.stop()
+            except RuntimeError:
+                pass
+            self._fade_anim = None
+        if event is not None and event.spontaneous():
+            if self.windowOpacity() < 1.0:
+                self.setWindowOpacity(1.0)
+            return
         # 淡入过渡，缓解弹窗突然出现的突兀感
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(150)

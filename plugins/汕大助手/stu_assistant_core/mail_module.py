@@ -2144,7 +2144,7 @@ InboxDialog = MailPageWidget
 class ComposeDialog(FramelessDialog):
     def __init__(self, plugin, to: str = '', subject: str = '',
                  body: str = '', cc: str = '', parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(None, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self.attachments: list[str] = []
         self._closed = False

@@ -410,6 +410,15 @@ class Tray(QSystemTrayIcon):
             except Exception:
                 logger.exception("停止流量监控异常")
 
+            # 关闭可能打开的更新弹窗
+            upd_dlg = getattr(parent, "_update_dialog", None)
+            if upd_dlg is not None:
+                try:
+                    upd_dlg.close()
+                except Exception:
+                    pass
+                parent._update_dialog = None
+
             # 通知所有插件释放资源
             if hasattr(parent, 'pm') and parent.pm is not None:
                 parent.pm.shutdown()

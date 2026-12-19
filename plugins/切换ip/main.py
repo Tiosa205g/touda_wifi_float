@@ -10,6 +10,7 @@ import sys
 import tomlkit
 import json
 import time
+import weakref
 import urllib.parse
 import hmac
 import hashlib
@@ -27,10 +28,10 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QWidget, QFrame, QSizePolicy,
-    QScrollArea, QGraphicsDropShadowEffect, QApplication,
+    QScrollArea, QApplication,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QPoint
-from PySide6.QtGui import QFont, QColor, QMouseEvent
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QPoint, QRectF
+from PySide6.QtGui import QFont, QColor, QMouseEvent, QPainter
 
 from qfluentwidgets import (
     PushButton, PrimaryPushButton, ComboBox, LineEdit,
@@ -447,14 +448,27 @@ def _card_style() -> str:
 class _FramelessDialog(QDialog):
     """插件内无边框对话框基类 — 圆角背景、投影、标题栏、拖拽、智能定位"""
 
-    def __init__(self, parent=None, title=''):
+    def __init__(self, parent=None, title='', stay_on_top: bool = False):
         super().__init__(parent)
         self._is_dragging = False
         self._drag_start = QPoint()
         self._placed = False
         self._closed = False
+        self._stay_on_top = bool(stay_on_top)
 
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        if self._stay_on_top:
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
+            if isinstance(parent, QWidget):
+                top = parent.window()
+                if (
+                    top is not None
+                    and top is not self
+                    and top.objectName() not in ("FloatBall", "TrafficCapsule", "TrafficPopover")
+                    and top.windowType() in (Qt.Window, Qt.Dialog)
+                ):
+                    self.setWindowModality(Qt.WindowModal)
+        else:
+            self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
 
@@ -463,15 +477,9 @@ class _FramelessDialog(QDialog):
         root.setContentsMargins(16, 10, 16, 16)
         root.setSpacing(0)
 
-        # ── 外层容器（圆角 + 背景） ──
+        # ── 外层容器（圆角 + 背景；投影改由轻量 paintEvent 绘制，避免 CPU 高斯模糊卡顿） ──
         self._outer = QWidget(self)
         self._outer.setObjectName("plgFdOuter")
-        # 柔和投影：无边框窗口没有系统阴影，避免"贴"在屏幕上的突兀感
-        shadow = QGraphicsDropShadowEffect(self._outer)
-        shadow.setBlurRadius(32)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 100))
-        self._outer.setGraphicsEffect(shadow)
         self._outerLayout = QVBoxLayout(self._outer)
         self._outerLayout.setContentsMargins(0, 0, 0, 0)
         self._outerLayout.setSpacing(0)
@@ -602,6 +610,25 @@ class _FramelessDialog(QDialog):
             if w:
                 w.deleteLater()
         self._content_layout.addWidget(widget, stretch)
+
+    def paintEvent(self, event):
+        if getattr(self, "_outer", None) is not None:
+            outer_r = QRectF(self._outer.geometry())
+            if outer_r.width() > 2.0 and outer_r.height() > 2.0:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setPen(Qt.NoPen)
+                for spread, dy, alpha in ((8.0, 4.0, 16), (5.0, 2.5, 26), (2.5, 1.2, 38)):
+                    sr = outer_r.adjusted(
+                        -spread * 0.85,
+                        -spread * 0.55 + dy,
+                        spread * 0.85,
+                        spread * 0.90 + dy,
+                    )
+                    painter.setBrush(QColor(0, 0, 0, alpha))
+                    painter.drawRoundedRect(sr, 12.0 + spread * 0.45, 12.0 + spread * 0.45)
+                painter.end()
+        super().paintEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -776,8 +803,8 @@ class NetworkInfoDialog(_FramelessDialog):
 # =========================================================================
 class AdapterSelectDialog(_FramelessDialog):
     def __init__(self, title: str = '选择适配器', tip: str = '将扫描该适配器所在网段的可用 IP',
-                 ok_text: str = '开始扫描', ok_icon=None, parent=None):
-        super().__init__(parent=parent, title=title)
+                 ok_text: str = '开始扫描', ok_icon=None, parent=None, stay_on_top: bool = False):
+        super().__init__(parent=parent, title=title, stay_on_top=stay_on_top)
         self.resize(452, 226)
         self._adapters: list[dict] = []
 
@@ -851,7 +878,7 @@ class AdminRequiredDialog(_FramelessDialog):
     """需要管理员权限 — 说明原因并提供一键提权重启"""
 
     def __init__(self, reason: str = '修改 IP / DHCP 设置', parent=None):
-        super().__init__(parent=parent, title='需要管理员权限')
+        super().__init__(parent=parent, title='需要管理员权限', stay_on_top=True)
         self.resize(432, 296)
 
         card = CardWidget()
@@ -947,7 +974,11 @@ class _ScanPoller(QObject):
 
         done = {f for f in self._fut_map if f.done()}
         for fut in done:
-            ip, alive = fut.result()
+            fallback_ip = self._fut_map[fut]
+            try:
+                ip, alive = fut.result()
+            except Exception:
+                ip, alive = fallback_ip, False
             self._results[ip] = alive
             self._done_count += 1
             del self._fut_map[fut]
@@ -1045,17 +1076,34 @@ class ScanResultDialog(_FramelessDialog):
         btn_layout.addWidget(self.btn_close)
         self._content_layout.addLayout(btn_layout)
 
-        # 启动扫描（QTimer 轮询 ThreadPoolExecutor，无 QThread 避免跨线程信号问题）
+        # 启动扫描（QTimer 轮询 ThreadPoolExecutor，绑定 parent 确保随窗口释放）
         self._scan_finished = False
-        self._poller = _ScanPoller(ips)
+        self._poller = _ScanPoller(ips, parent=self)
         self._poller.progress.connect(self._on_progress)
         self._poller.finished.connect(self._on_finished)
         self._poller.start()
 
+    def _cancel_scan(self):
+        poller = getattr(self, '_poller', None)
+        if poller is not None:
+            poller.cancel()
+            try:
+                poller._cleanup()
+            except Exception:
+                pass
+            self._poller = None
+
+    def closeEvent(self, event):
+        self._cancel_scan()
+        super().closeEvent(event)
+
+    def accept(self):
+        self._cancel_scan()
+        super().accept()
+
     def reject(self):
         """关闭对话框时确保扫描停止"""
-        if hasattr(self, '_poller') and self._poller is not None:
-            self._poller.cancel()
+        self._cancel_scan()
         super().reject()
 
     def _on_progress(self, current: int, total: int):
@@ -1070,7 +1118,6 @@ class ScanResultDialog(_FramelessDialog):
         online_count = sum(1 for v in results.values() if v)
         self.progress_label.setText(f'完成  ({online_count} 个在线)')
 
-        self.table.setRowCount(0)
         available = []
 
         # 按 IP 升序排序
@@ -1079,27 +1126,32 @@ class ScanResultDialog(_FramelessDialog):
         except Exception:
             sorted_ips = list(results.keys())
 
-        for ip in sorted_ips:
-            alive = results[ip]
-            row = self.table.rowCount()
-            self.table.insertRow(row)
+        from ui.theme import get_palette
+        p_scan = get_palette()
+        muted_c = QColor(str(p_scan['muted_fg']))
+        ok_c = QColor(str(p_scan['success_fg']))
 
-            item_ip = QTableWidgetItem(ip)
-            item_ip.setTextAlignment(Qt.AlignCenter)
-            self.table.setItem(row, 0, item_ip)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(sorted_ips))
+            for row, ip in enumerate(sorted_ips):
+                alive = results[ip]
 
-            status_text = '● 在线' if alive else '○ 空闲'
-            item_status = QTableWidgetItem(status_text)
-            item_status.setTextAlignment(Qt.AlignCenter)
-            from ui.theme import get_palette
+                item_ip = QTableWidgetItem(ip)
+                item_ip.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(row, 0, item_ip)
 
-            p_scan = get_palette()
-            if alive:
-                item_status.setForeground(QColor(str(p_scan['muted_fg'])))
-            else:
-                item_status.setForeground(QColor(str(p_scan['success_fg'])))
-                available.append(ip)
-            self.table.setItem(row, 1, item_status)
+                status_text = '● 在线' if alive else '○ 空闲'
+                item_status = QTableWidgetItem(status_text)
+                item_status.setTextAlignment(Qt.AlignCenter)
+                if alive:
+                    item_status.setForeground(muted_c)
+                else:
+                    item_status.setForeground(ok_c)
+                    available.append(ip)
+                self.table.setItem(row, 1, item_status)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         self.available_ips = available
         if available:
@@ -1132,7 +1184,7 @@ class ScanResultDialog(_FramelessDialog):
     def _open_manual_with_ip(self, ip: str):
         if not _ensure_admin('设置静态 IP', parent=self):
             return
-        dlg = ManualIpDialog(self.adapter, preset_ip=ip, parent=self)
+        dlg = ManualIpDialog(self.adapter, preset_ip=ip, parent=self, stay_on_top=True)
         if dlg.exec() == QDialog.Accepted:
             InfoBar.success(title='IP 设置成功',
                             content=f'{self.adapter["name"]} 已设置为 {ip}',
@@ -1143,7 +1195,7 @@ class ScanResultDialog(_FramelessDialog):
     def _open_manual(self):
         if not _ensure_admin('设置静态 IP', parent=self):
             return
-        dlg = ManualIpDialog(self.adapter, parent=self)
+        dlg = ManualIpDialog(self.adapter, parent=self, stay_on_top=True)
         if dlg.exec() == QDialog.Accepted:
             InfoBar.success(title='IP 设置成功',
                             content=f'{self.adapter["name"]} 已设置',
@@ -1156,8 +1208,8 @@ class ScanResultDialog(_FramelessDialog):
 # 手动设置 IP 对话框
 # =========================================================================
 class ManualIpDialog(_FramelessDialog):
-    def __init__(self, adapter: dict, preset_ip: str = '', parent=None):
-        super().__init__(parent=parent, title=f'手动设置 IP - {adapter["name"]}')
+    def __init__(self, adapter: dict, preset_ip: str = '', parent=None, stay_on_top: bool = False):
+        super().__init__(parent=parent, title=f'手动设置 IP - {adapter["name"]}', stay_on_top=stay_on_top)
         self.resize(472, 366)
         self.adapter = adapter
 
@@ -1752,12 +1804,80 @@ class Plugin:
     def start(self, api) -> bool:
         self.api = api
         self.sdk = PluginSDK(api, PLUGIN_NAME)
+        self._single_dialogs: dict[str, QDialog] = {}
+        self._open_dialogs: list[QDialog] = []
         self.sdk.logger_info('插件已加载')
         return True
 
+    def _close_open_dialogs(self):
+        for dlg in list(getattr(self, '_single_dialogs', {}).values()):
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+        if hasattr(self, '_single_dialogs'):
+            self._single_dialogs.clear()
+        for dlg in list(getattr(self, '_open_dialogs', ())):
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+        if hasattr(self, '_open_dialogs'):
+            self._open_dialogs.clear()
+
+    def _track_dialog(self, dlg: QDialog):
+        if not hasattr(self, '_open_dialogs'):
+            self._open_dialogs = []
+        self._open_dialogs.append(dlg)
+        weak_self = weakref.ref(self)
+
+        def _remove_ref(*_a, d=dlg, ws=weak_self):
+            inst = ws()
+            if inst is not None and d in getattr(inst, '_open_dialogs', ()):
+                inst._open_dialogs.remove(d)
+
+        dlg.finished.connect(_remove_ref)
+        dlg.destroyed.connect(_remove_ref)
+
+    def _show_single_dialog(self, key: str, factory):
+        if not hasattr(self, '_single_dialogs'):
+            self._single_dialogs = {}
+        existing = self._single_dialogs.get(key)
+        if existing is not None:
+            try:
+                if not getattr(existing, '_closed', False) and existing.isVisible():
+                    if existing.isMinimized():
+                        existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
+                    return existing
+            except RuntimeError:
+                self._single_dialogs.pop(key, None)
+
+        dlg = factory()
+        self._single_dialogs[key] = dlg
+        weak_self = weakref.ref(self)
+
+        def _clear_ref(*_a, k=key, d=dlg, ws=weak_self):
+            inst = ws()
+            if inst is not None and getattr(inst, '_single_dialogs', {}).get(k) is d:
+                inst._single_dialogs.pop(k, None)
+
+        dlg.finished.connect(_clear_ref)
+        dlg.destroyed.connect(_clear_ref)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
     @hook
     def on_disable(self):
+        self._close_open_dialogs()
         self.sdk.logger_info(f'{PLUGIN_NAME} 禁用')
+
+    @hook
+    def on_exit(self):
+        self._close_open_dialogs()
 
     @hook
     def get_name(self) -> str:
@@ -1815,19 +1935,28 @@ class Plugin:
         return all_adapters[0] if all_adapters else None
 
     def show_network_info(self):
-        dlg = NetworkInfoDialog()
-        dlg.exec()
+        return self._show_single_dialog('network_info', lambda: NetworkInfoDialog())
 
-    def _adapter_picker(self, title: str, **kwargs) -> dict | None:
+    def _open_adapter_picker(self, title: str, on_selected, **kwargs):
         sel = AdapterSelectDialog(title, **kwargs)
-        if sel.exec() != QDialog.Accepted:
-            return None
-        return sel.selected_adapter()
+        self._track_dialog(sel)
 
-    def scan_subnet(self):
-        """扫描当前网段所有 IP"""
-        adapter = self._adapter_picker('选择适配器')
-        if not adapter or not adapter['ip'] or not adapter['mask']:
+        def _on_accepted():
+            try:
+                adapter = sel.selected_adapter()
+            except RuntimeError:
+                return
+            if adapter:
+                on_selected(adapter)
+
+        sel.accepted.connect(_on_accepted)
+        sel.show()
+        sel.raise_()
+        sel.activateWindow()
+        return sel
+
+    def _open_scan_result_for_adapter(self, adapter: dict):
+        if not adapter or not adapter.get('ip') or not adapter.get('mask'):
             return
         net = calc_network(adapter['ip'], adapter['mask'])
         if not net:
@@ -1858,8 +1987,15 @@ class Plugin:
             return
 
         dlg = ScanResultDialog(adapter, ips, f'全子网扫描 (共 {len(ips)} 个)',
-                                on_ip_set=lambda: self._do_after_ip_set(adapter['name']))
-        dlg.exec()
+                               on_ip_set=lambda: self._do_after_ip_set(adapter['name']))
+        self._track_dialog(dlg)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def scan_subnet(self):
+        """扫描当前网段所有 IP（非模态）"""
+        return self._open_adapter_picker('选择适配器', self._open_scan_result_for_adapter)
 
     def _do_after_ip_set(self, adapter_name: str):
         """IP 设置完成后后台重试 DDNS 同步（网络变更后需等待连通）"""
@@ -1931,10 +2067,21 @@ class Plugin:
                 logger.warning(f'[{PLUGIN_NAME}] 未检测到任何网络适配器')
                 return
             dlg = ManualIpDialog(adapter)
-            if dlg.exec() == QDialog.Accepted:
-                preferred = dlg.combo_adapter.currentText()
-                self.sdk.logger_info(f'静态IP设置成功: {preferred} -> {dlg.edit_ip.text()}')
+            self._track_dialog(dlg)
+
+            def _on_accepted():
+                try:
+                    preferred = dlg.combo_adapter.currentText()
+                    ip_val = dlg.edit_ip.text()
+                except RuntimeError:
+                    return
+                self.sdk.logger_info(f'静态IP设置成功: {preferred} -> {ip_val}')
                 self._do_after_ip_set(preferred)
+
+            dlg.accepted.connect(_on_accepted)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
 
         run_bg(self._get_usable_adapter, '获取可用适配器', on_adapter)
 
@@ -1943,41 +2090,41 @@ class Plugin:
             return
         if getattr(self, '_ip_action_busy', False):
             return
-        adapter = self._adapter_picker(
+
+        def _on_selected(adapter: dict):
+            if not self.sdk.show_confirm(
+                '恢复 DHCP',
+                f'确定要将「{adapter["name"]}」恢复为 DHCP 自动获取 IP 吗？\n当前 IP: {adapter["ip"] or "未设置"}'
+            ):
+                return
+
+            self._ip_action_busy = True
+
+            def on_done(result):
+                self._ip_action_busy = False
+                if isinstance(result, Exception):
+                    self.sdk.logger_error(f'恢复 DHCP 失败: {result}')
+                    return
+                ok, msg = result
+                if ok:
+                    self.sdk.logger_info(f'DHCP 恢复成功: {adapter["name"]}')
+                    self._do_after_ip_set(adapter['name'])
+                else:
+                    self.sdk.logger_error(f'恢复 DHCP 失败: {msg}')
+
+            run_bg(lambda: set_dhcp(adapter['name']), '恢复DHCP', on_done)
+
+        return self._open_adapter_picker(
             '恢复 DHCP',
+            _on_selected,
             tip='将把该适配器恢复为 DHCP 自动获取 IP',
             ok_text='下一步', ok_icon=FIF.ACCEPT,
         )
-        if not adapter:
-            return
-        if not self.sdk.show_confirm(
-            '恢复 DHCP',
-            f'确定要将「{adapter["name"]}」恢复为 DHCP 自动获取 IP 吗？\n当前 IP: {adapter["ip"] or "未设置"}'
-        ):
-            return
-
-        self._ip_action_busy = True
-
-        def on_done(result):
-            self._ip_action_busy = False
-            if isinstance(result, Exception):
-                self.sdk.logger_error(f'恢复 DHCP 失败: {result}')
-                return
-            ok, msg = result
-            if ok:
-                self.sdk.logger_info(f'DHCP 恢复成功: {adapter["name"]}')
-                self._do_after_ip_set(adapter['name'])
-            else:
-                self.sdk.logger_error(f'恢复 DHCP 失败: {msg}')
-
-        run_bg(lambda: set_dhcp(adapter['name']), '恢复DHCP', on_done)
 
     # ── DDNS ──
 
     def ddns_config(self):
-        dlg = DdnsConfigDialog()
-        dlg.exec()
+        return self._show_single_dialog('ddns_config', lambda: DdnsConfigDialog())
 
     def ddns_status(self):
-        dlg = DdnsStatusDialog()
-        dlg.exec()
+        return self._show_single_dialog('ddns_status', lambda: DdnsStatusDialog())

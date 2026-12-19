@@ -66,6 +66,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._oa_polling = False
         self._oa_new_count = 0
         self._detail_cache: OrderedDict[int, dict] = OrderedDict()
+        self._detail_dlgs: dict[int, object] = {}
         self._search_cache: OrderedDict[str, dict] = OrderedDict()
 
         self._mail_polling = False
@@ -123,6 +124,13 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 pass
         if hasattr(self, "_compose_dlgs"):
             self._compose_dlgs.clear()
+        for dlg in list(getattr(self, "_detail_dlgs", {}).values()):
+            try:
+                dlg.close()
+            except RuntimeError:
+                pass
+        if hasattr(self, "_detail_dlgs"):
+            self._detail_dlgs.clear()
 
     def _shutdown_resources(self):
         self._disabled = True
@@ -589,10 +597,38 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def open_notice_detail(self, docid: int, parent=None, meta: dict = None):
         try:
-            oa_module._add_read_docid(int(docid))
+            docid_int = int(docid)
+            if not hasattr(self, "_detail_dlgs"):
+                self._detail_dlgs = {}
+            existing = self._detail_dlgs.get(docid_int)
+            if existing is not None:
+                try:
+                    if not getattr(existing, "_closed", False) and existing.isVisible():
+                        if existing.isMinimized():
+                            existing.showNormal()
+                        existing.raise_()
+                        existing.activateWindow()
+                        return
+                except RuntimeError:
+                    self._detail_dlgs.pop(docid_int, None)
+
+            oa_module._add_read_docid(docid_int)
             item = dict(meta or {})
-            item["docid"] = int(docid)
-            oa_module.NoticeDetailDialog(self, item, parent=parent).exec()
+            item["docid"] = docid_int
+            dlg = oa_module.NoticeDetailDialog(self, item, parent=parent)
+            self._detail_dlgs[docid_int] = dlg
+            weak_self = weakref.ref(self)
+
+            def _clear_ref(*_a, key=docid_int, d=dlg, ws=weak_self):
+                inst = ws()
+                if inst is not None and getattr(inst, "_detail_dlgs", {}).get(key) is d:
+                    inst._detail_dlgs.pop(key, None)
+
+            dlg.finished.connect(_clear_ref)
+            dlg.destroyed.connect(_clear_ref)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
         except Exception as e:
             self.sdk.logger_error(f"打开通知详情失败: {e}")
 

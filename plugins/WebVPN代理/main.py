@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import threading
 import time
+import weakref
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -199,10 +200,12 @@ class WebVPNProxyDialog(FramelessDialog):
     """原生 Fluent 风格 WebVPN 全局代理控制面板"""
 
     def __init__(self, plugin: 'Plugin', parent=None):
-        super().__init__(parent, resizable=True)
+        super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._syncing_ui = False
         self._busy = False
+        self._disposed = False
+        self._refreshing = False
 
         self.setWindowTitle(f'{PLUGIN_NAME} - 控制台')
         self._title_label.setText(f'{PLUGIN_NAME} 控制台')
@@ -255,14 +258,17 @@ class WebVPNProxyDialog(FramelessDialog):
         self._refresh_async()
 
     def closeEvent(self, event):
+        self._disposed = True
         self._timer.stop()
         super().closeEvent(event)
 
     def reject(self):
+        self._disposed = True
         self._timer.stop()
         super().reject()
 
     def accept(self):
+        self._disposed = True
         self._timer.stop()
         super().accept()
 
@@ -478,11 +484,13 @@ class WebVPNProxyDialog(FramelessDialog):
     # ── 状态刷新 ──
 
     def _refresh_async(self):
-        if self._busy:
+        if self._disposed or self._busy or self._refreshing:
             return
+        self._refreshing = True
 
         def done(st):
-            if isinstance(st, Exception):
+            self._refreshing = False
+            if self._disposed or isinstance(st, Exception):
                 return
             try:
                 if self.isVisible():
@@ -750,6 +758,7 @@ class WebVPNProxyGuideWidget(QWidget):
         self._syncing = False
         self._busy = False
         self._disposed = False
+        self._refreshing = False
 
         self.setStyleSheet('background: transparent;')
         lay = QVBoxLayout(self)
@@ -988,10 +997,12 @@ class WebVPNProxyGuideWidget(QWidget):
         self._render_from_status(self.plugin.get_cached_status())
 
     def refresh_async(self):
-        if self._disposed or self._busy:
+        if self._disposed or self._busy or self._refreshing:
             return
+        self._refreshing = True
 
         def done(st):
+            self._refreshing = False
             if self._disposed or isinstance(st, Exception):
                 return
             try:
@@ -1278,9 +1289,12 @@ class Plugin:
         self._relogin_lock = threading.Lock()
         self._http = requests.Session()
         self._http.trust_env = False  # 防止系统代理拦截对 127.0.0.1 控制接口的请求
+        self._http_lock = threading.RLock()
+        self._http_close_pending = False
         self._traffic_http = requests.Session()
         self._traffic_http.trust_env = False
         self._traffic_lock = threading.Lock()
+        self._traffic_close_pending = False
 
         self._status_lock = threading.Lock()
         self._cached_status: Optional[dict] = None
@@ -1384,21 +1398,77 @@ class Plugin:
         menu.add_func('同步 WebVPN 登录态', self._menu_sync_login)
         return menu.get_all()
 
+    def _get_http_lock(self) -> threading.RLock:
+        lock = getattr(self, '_http_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._http_lock = lock
+        return lock
+
+    def _finish_pending_http_close_locked(self):
+        if getattr(self, '_http_close_pending', False):
+            self._http_close_pending = False
+            try:
+                self._http.close()
+            except Exception:
+                pass
+
+    def _close_http_nonblocking(self):
+        lock = self._get_http_lock()
+        if lock.acquire(blocking=False):
+            try:
+                self._http_close_pending = False
+                self._http.close()
+            except Exception:
+                pass
+            finally:
+                lock.release()
+        else:
+            self._http_close_pending = True
+
+    def _close_traffic_http_nonblocking(self):
+        lock = getattr(self, '_traffic_lock', None)
+        if lock is None:
+            return
+        if lock.acquire(blocking=False):
+            try:
+                self._traffic_close_pending = False
+                self._traffic_http.close()
+            except Exception:
+                pass
+            finally:
+                lock.release()
+        else:
+            self._traffic_close_pending = True
+
     @hook
     def on_setting(self, *_):
-        if self._dialog is not None:
+        existing = getattr(self, '_dialog', None)
+        if existing is not None:
             try:
-                if self._dialog.isVisible():
-                    self._dialog.raise_()
-                    self._dialog.activateWindow()
+                if existing.isVisible():
+                    if existing.isMinimized():
+                        existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
                     return
             except RuntimeError:
                 self._dialog = None
 
         dlg = WebVPNProxyDialog(self, parent=None)
         self._dialog = dlg
-        dlg.exec()
-        self._dialog = None
+        weak_self = weakref.ref(self)
+
+        def _clear_ref(*_a, d=dlg, ws=weak_self):
+            inst = ws()
+            if inst is not None and getattr(inst, '_dialog', None) is d:
+                inst._dialog = None
+
+        dlg.finished.connect(_clear_ref)
+        dlg.destroyed.connect(_clear_ref)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     @hook
     def on_disable(self):
@@ -1444,16 +1514,24 @@ class Plugin:
 
         data = None
         with self._traffic_lock:
-            if not self._stop_requested:
-                try:
-                    r = self._traffic_http.get(self._ctrl_url('/traffic'), timeout=0.4)
-                    if r.status_code == 200:
-                        data = r.json()
-                    elif r.status_code == 404:
-                        # 兼容尚未重新编译的旧版 webvpn_proxy.exe：回退读取缓存的 /status
+            try:
+                if not self._stop_requested:
+                    try:
+                        r = self._traffic_http.get(self._ctrl_url('/traffic'), timeout=0.4)
+                        if r.status_code == 200:
+                            data = r.json()
+                        elif r.status_code == 404:
+                            # 兼容尚未重新编译的旧版 webvpn_proxy.exe：回退读取缓存的 /status
+                            data = None
+                    except Exception:
                         data = None
-                except Exception:
-                    data = None
+            finally:
+                if getattr(self, '_traffic_close_pending', False):
+                    self._traffic_close_pending = False
+                    try:
+                        self._traffic_http.close()
+                    except Exception:
+                        pass
 
         cfg = (cached.get('config') or {}) if isinstance(cached, dict) else {}
         tun = (cached.get('tun_status') or {}) if isinstance(cached, dict) else {}
@@ -2199,7 +2277,7 @@ class Plugin:
         self._callback_srv = None
 
         if fast:
-            # 程序退出路径：短超时清理，不等待耗时的后台锁或轮询，防止界面卡死
+            # 程序退出路径：短超时非阻塞清理，绝不等待后台 HTTP 锁或轮询锁，防止界面卡死
             self._stop_daemon_fast()
             if callback_srv is not None:
                 threading.Thread(
@@ -2207,15 +2285,8 @@ class Plugin:
                     name='WebVPNProxyCallbackStop',
                     daemon=True,
                 ).start()
-            try:
-                self._http.close()
-            except Exception:
-                pass
-            try:
-                with self._traffic_lock:
-                    self._traffic_http.close()
-            except Exception:
-                pass
+            self._close_http_nonblocking()
+            self._close_traffic_http_nonblocking()
         else:
             # 禁用插件路径：将停止守护进程与回调服务放到后台线程，避免阻塞设置界面
             def bg_cleanup():
@@ -2228,15 +2299,8 @@ class Plugin:
                         callback_srv.stop()
                     except Exception:
                         pass
-                try:
-                    self._http.close()
-                except Exception:
-                    pass
-                try:
-                    with self._traffic_lock:
-                        self._traffic_http.close()
-                except Exception:
-                    pass
+                self._close_http_nonblocking()
+                self._close_traffic_http_nonblocking()
 
             threading.Thread(
                 target=bg_cleanup,
@@ -2327,29 +2391,48 @@ class Plugin:
             return False, '代理内核启动超时或端口被占用，请检查 config/webvpn_proxy/proxy.log'
 
     def _stop_daemon_fast(self):
-        """退出时使用的快速停止：不无限等待后台启动锁或长达数十秒的轮询"""
-        try:
-            self._http.post(
-                self._ctrl_url('/shutdown'),
-                headers={
-                    'X-Control-Token': self._control_token,
-                    'Connection': 'close',
-                },
-                timeout=0.8,
-            )
-        except Exception:
-            pass
+        """退出时使用的快速停止：不无限等待后台启动锁或 HTTP 锁"""
+        if self._proc is None and self.get_cached_status() is None:
+            return
+        shutdown_headers = {
+            'X-Control-Token': self._control_token,
+            'Connection': 'close',
+        }
+        http_lock = self._get_http_lock()
+        if http_lock.acquire(blocking=False):
+            try:
+                self._http.post(
+                    self._ctrl_url('/shutdown'),
+                    headers=shutdown_headers,
+                    timeout=0.4,
+                )
+            except Exception:
+                pass
+            finally:
+                self._finish_pending_http_close_locked()
+                http_lock.release()
+        else:
+            try:
+                with requests.Session() as tmp_sess:
+                    tmp_sess.trust_env = False
+                    tmp_sess.post(
+                        self._ctrl_url('/shutdown'),
+                        headers=shutdown_headers,
+                        timeout=0.4,
+                    )
+            except Exception:
+                pass
 
-        acquired = self._daemon_lock.acquire(timeout=0.2)
+        acquired = self._daemon_lock.acquire(timeout=0.15)
         try:
             proc = self._proc
             if proc is not None:
                 try:
-                    proc.wait(timeout=1.5)
+                    proc.wait(timeout=0.6)
                 except subprocess.TimeoutExpired:
                     try:
                         proc.terminate()
-                        proc.wait(timeout=0.5)
+                        proc.wait(timeout=0.3)
                     except Exception:
                         pass
                 except Exception:
@@ -2362,17 +2445,20 @@ class Plugin:
 
     def stop_daemon(self, *, _from_auto: bool = False) -> tuple[bool, str]:
         with self._daemon_lock:
-            try:
-                self._http.post(
-                    self._ctrl_url('/shutdown'),
-                    headers={
-                        'X-Control-Token': self._control_token,
-                        'Connection': 'close',
-                    },
-                    timeout=1.5,
-                )
-            except Exception:
-                pass
+            with self._get_http_lock():
+                try:
+                    self._http.post(
+                        self._ctrl_url('/shutdown'),
+                        headers={
+                            'X-Control-Token': self._control_token,
+                            'Connection': 'close',
+                        },
+                        timeout=1.5,
+                    )
+                except Exception:
+                    pass
+                finally:
+                    self._finish_pending_http_close_locked()
 
             if self._proc is not None:
                 try:
@@ -2400,14 +2486,17 @@ class Plugin:
     # ── HTTP 控制与状态轮询 ──
 
     def fetch_status(self) -> Optional[dict]:
-        try:
-            r = self._http.get(self._ctrl_url('/status'), timeout=1.2)
-            if r.status_code == 200:
-                st = r.json()
-                self._set_cached_status(st)
-                return st
-        except Exception:
-            pass
+        with self._get_http_lock():
+            try:
+                r = self._http.get(self._ctrl_url('/status'), timeout=1.2)
+                if r.status_code == 200:
+                    st = r.json()
+                    self._set_cached_status(st)
+                    return st
+            except Exception:
+                pass
+            finally:
+                self._finish_pending_http_close_locked()
         self._set_cached_status(None)
         return None
 
@@ -2453,17 +2542,20 @@ class Plugin:
         val = (twfid or '').strip()
         if not val:
             return False, 'TWFID 为空'
-        try:
-            r = self._http.post(
-                self._ctrl_url('/twfid'),
-                json={'twfid': val},
-                timeout=2.0,
-            )
-            if r.status_code == 200:
-                return True, '已同步 TWFID 到代理内核'
-            return False, r.text
-        except Exception as e:
-            return False, f'同步 TWFID 失败: {e}'
+        with self._get_http_lock():
+            try:
+                r = self._http.post(
+                    self._ctrl_url('/twfid'),
+                    json={'twfid': val},
+                    timeout=2.0,
+                )
+                if r.status_code == 200:
+                    return True, '已同步 TWFID 到代理内核'
+                return False, r.text
+            except Exception as e:
+                return False, f'同步 TWFID 失败: {e}'
+            finally:
+                self._finish_pending_http_close_locked()
 
     def _on_twfid_updated(self, twfid: str):
         if not self.auto_sync_twfid or not twfid:
@@ -2510,8 +2602,12 @@ class Plugin:
 
     def set_mode(self, mode: str, *, _from_auto: bool = False) -> tuple[bool, str]:
         try:
-            r = self._http.post(self._ctrl_url('/mode'), json={'mode': mode}, timeout=3.0)
-            data = r.json()
+            with self._get_http_lock():
+                try:
+                    r = self._http.post(self._ctrl_url('/mode'), json={'mode': mode}, timeout=3.0)
+                    data = r.json()
+                finally:
+                    self._finish_pending_http_close_locked()
             if r.status_code == 200 and data.get('ok'):
                 if not _from_auto:
                     self._mark_manual_proxy_change('set_mode')
@@ -2524,8 +2620,12 @@ class Plugin:
     def update_settings(self, payload: dict, *, _from_auto: bool = False) -> tuple[bool, str]:
         try:
             timeout = 12.0 if 'tun_enabled' in payload or 'winhttp_proxy' in payload else 4.0
-            r = self._http.post(self._ctrl_url('/settings'), json=payload, timeout=timeout)
-            data = r.json()
+            with self._get_http_lock():
+                try:
+                    r = self._http.post(self._ctrl_url('/settings'), json=payload, timeout=timeout)
+                    data = r.json()
+                finally:
+                    self._finish_pending_http_close_locked()
             if r.status_code != 200 or not data.get('ok'):
                 return False, data.get('error', r.text)
             if not _from_auto and isinstance(payload, dict) and (_TRACKED_MANUAL_SETTING_KEYS & set(payload.keys())):
@@ -2548,8 +2648,12 @@ class Plugin:
 
     def cert_action(self, act: str) -> tuple[bool, str]:
         try:
-            r = self._http.post(self._ctrl_url(f'/cert/{act}'), json={}, timeout=15.0)
-            data = r.json()
+            with self._get_http_lock():
+                try:
+                    r = self._http.post(self._ctrl_url(f'/cert/{act}'), json={}, timeout=15.0)
+                    data = r.json()
+                finally:
+                    self._finish_pending_http_close_locked()
             if r.status_code == 200 and data.get('ok'):
                 self.fetch_status()
                 return True, '根证书已安装到系统' if act == 'install' else '根证书已卸载'
@@ -2558,13 +2662,16 @@ class Plugin:
             return False, str(e)
 
     def download_clash_script(self) -> tuple[bool, str, str]:
-        try:
-            r = self._http.get(self._ctrl_url('/clash-script.js'), timeout=3.0)
-            if r.status_code == 200:
-                return True, r.text, ''
-            return False, '', f'HTTP {r.status_code}'
-        except Exception as e:
-            return False, '', str(e)
+        with self._get_http_lock():
+            try:
+                r = self._http.get(self._ctrl_url('/clash-script.js'), timeout=3.0)
+                if r.status_code == 200:
+                    return True, r.text, ''
+                return False, '', f'HTTP {r.status_code}'
+            except Exception as e:
+                return False, '', str(e)
+            finally:
+                self._finish_pending_http_close_locked()
 
     # ── 托盘/悬浮球右键菜单动作 ──
 
