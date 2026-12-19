@@ -16,8 +16,12 @@ func (m *Manager) handleDirectUDPSession(clientConn net.Conn, targetHost string,
 
 	realIP := dstIP
 	if IsFakeIP(dstIP) {
+		if parsed, perr := netip.ParseAddr(targetHost); perr == nil && (IsFakeIP(parsed) || IsReservedFakeOrBenchmarkIP(parsed)) {
+			m.emitLog("DIRECT", "warn", "TUN UDP %s:%d -> FakeIP 映射已失效，拒绝外拨", targetHost, dstPort)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		resolved, err := m.dnsHandler.ResolveRealIPv4(ctx, targetHost)
+		resolved, err := m.dnsHandler.ResolveRealIP(ctx, "udp", targetHost)
 		cancel()
 		if err != nil {
 			m.emitLog("DIRECT", "warn", "TUN UDP %s:%d -> 无法解析真实地址: %v", targetHost, dstPort, err)

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,6 +41,7 @@ const (
 	ipv6UnicastIF = 31
 
 	ifTypeEthernetCSMACD   = 6
+	ifTypePPP              = 23
 	ifTypeSoftwareLoopback = 24
 	ifTypePropVirtual      = 53
 	ifTypeIEEE80211        = 71
@@ -47,11 +49,23 @@ const (
 	ifTypeWwanpp           = 243
 	ifTypeWwanpp2          = 244
 
-	dnsInterfaceSettingsVersion1        = 1
-	dnsInterfaceSettingsFlagIPv6       = 0x0001
-	dnsInterfaceSettingsFlagNameserver = 0x0002
-	dnsInterfaceSettingsFlagSearchList = 0x0004
+	dnsInterfaceSettingsVersion1                = 1
+	dnsInterfaceSettingsFlagIPv6                = 0x0001
+	dnsInterfaceSettingsFlagNameserver          = 0x0002
+	dnsInterfaceSettingsFlagSearchList          = 0x0004
+	dnsInterfaceSettingsFlagRegistrationEnabled = 0x0008
+	dnsInterfaceSettingsFlagEnableLLMNR         = 0x0080
 )
+
+// 固定 Wintun 适配器 GUID，避免每次启停或 Clash 避让切换时在注册表累积“网络 2/3/4...”。
+var stuWebVPNAdapterGUID = windows.GUID{
+	Data1: 0x57544f55,
+	Data2: 0x4441,
+	Data3: 0x4544,
+	Data4: [8]byte{0x91, 0x18, 0x57, 0x45, 0x42, 0x56, 0x50, 0x4e},
+}
+
+var winLegacySiteLocalDNSPrefix = netip.MustParsePrefix("fec0:0:0:ffff::/64")
 
 type rawSockaddrInet struct {
 	Family uint16
@@ -221,6 +235,7 @@ type NICInfo struct {
 	IPv4Addrs     []string       `json:"ipv4_addrs"`
 	Subnets       []netip.Prefix `json:"-"`
 	DNSv4         []string       `json:"dns_v4,omitempty"`
+	DNSv6         []string       `json:"dns_v6,omitempty"`
 	HasDefaultV4  bool           `json:"has_default_v4"`
 	HasDefaultV6  bool           `json:"has_default_v6"`
 	DefaultMetric uint32         `json:"default_metric"`
@@ -339,20 +354,42 @@ func DiscoverNetworkState(ourTunName string) NetworkSnapshot {
 			}
 		}
 
+		seenDNS4 := make(map[string]struct{})
+		seenDNS6 := make(map[string]struct{})
 		for da := aa.FirstDnsServerAddress; da != nil; da = da.Next {
 			ipBytes := da.Address.IP()
 			if ipBytes == nil {
 				continue
 			}
 			addr, ok := netip.AddrFromSlice(ipBytes)
-			if !ok || !addr.Is4() {
+			if !ok {
 				continue
 			}
 			addr = addr.Unmap()
-			if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.String() == tunAdapterDNS4 {
+			if addr.Is4() {
+				if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() || IsReservedFakeOrBenchmarkIP(addr) {
+					continue
+				}
+				s := addr.String()
+				if _, dup := seenDNS4[s]; !dup {
+					seenDNS4[s] = struct{}{}
+					info.DNSv4 = append(info.DNSv4, s)
+				}
 				continue
 			}
-			info.DNSv4 = append(info.DNSv4, addr.String())
+			if addr.Is6() {
+				if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() || winLegacySiteLocalDNSPrefix.Contains(addr) {
+					continue
+				}
+				s := addr.String()
+				if strings.EqualFold(s, tunAdapterDNS6) {
+					continue
+				}
+				if _, dup := seenDNS6[s]; !dup {
+					seenDNS6[s] = struct{}{}
+					info.DNSv6 = append(info.DNSv6, s)
+				}
+			}
 		}
 
 		switch cat {
@@ -421,7 +458,7 @@ func classifyAdapter(friendly, desc string, ifType uint32, ourTunName string, ha
 			return "virtual"
 		}
 	}
-	if ifType == ifTypeEthernetCSMACD || ifType == ifTypeIEEE80211 || ifType == ifTypeWwanpp || ifType == ifTypeWwanpp2 {
+	if ifType == ifTypeEthernetCSMACD || ifType == ifTypeIEEE80211 || ifType == ifTypeWwanpp || ifType == ifTypeWwanpp2 || ifType == ifTypePPP {
 		return "physical"
 	}
 	return "virtual"
@@ -459,8 +496,8 @@ func BindSocketToInterface(network string, c syscall.RawConn, ifIndexV4, ifIndex
 	return bindErr
 }
 
-func configureTunInterface(luid uint64, ipv4Prefix, ipv6Prefix netip.Prefix, dnsV4 netip.Addr, mtu uint32, metric uint32) error {
-	// 1. 设置 IPv4 地址与路由
+func configureTunInterface(luid uint64, tunName string, ipv4Prefix, ipv6Prefix netip.Prefix, dnsV4, dnsV6 netip.Addr, mtu uint32, metric uint32) error {
+	// 1. 设置 IPv4 地址、路由与 DNS
 	if err := setUnicastAddresses(luid, windows.AF_INET, []netip.Prefix{ipv4Prefix}); err != nil {
 		return fmt.Errorf("设置 TUN IPv4 地址失败: %w", err)
 	}
@@ -473,11 +510,11 @@ func configureTunInterface(luid uint64, ipv4Prefix, ipv6Prefix netip.Prefix, dns
 	}, metric); err != nil {
 		return fmt.Errorf("设置 TUN IPv4 路由失败: %w", err)
 	}
-	if err := setInterfaceDNS(luid, windows.AF_INET, []netip.Addr{dnsV4}); err != nil {
+	if err := setInterfaceDNS(luid, tunName, windows.AF_INET, []netip.Addr{dnsV4}); err != nil {
 		return fmt.Errorf("设置 TUN DNS 失败: %w", err)
 	}
 
-	// 2. 设置 IPv6 地址与路由（防止 IPv6 旁路泄漏校园网流量）
+	// 2. 设置 IPv6 地址、路由与 DNS（防止 IPv6 旁路泄漏校园网流量及 DNS 查询）
 	if ipv6Prefix.IsValid() {
 		if err := setUnicastAddresses(luid, windows.AF_INET6, []netip.Prefix{ipv6Prefix}); err == nil {
 			_ = configureIPInterface(luid, windows.AF_INET6, mtu, metric)
@@ -485,21 +522,25 @@ func configureTunInterface(luid uint64, ipv4Prefix, ipv6Prefix netip.Prefix, dns
 				netip.MustParsePrefix("::/1"),
 				netip.MustParsePrefix("8000::/1"),
 			}, metric)
+			if dnsV6.IsValid() && dnsV6.Is6() {
+				_ = setInterfaceDNS(luid, tunName, windows.AF_INET6, []netip.Addr{dnsV6})
+			}
 		}
 	}
-	FlushDNSResolverCache()
 	return nil
 }
 
-func cleanupTunInterface(luid uint64) {
+func cleanupTunInterface(luid uint64, tunName string) {
 	if luid == 0 {
 		return
 	}
+	// 先清空接口 DNS，再清理路由和单播地址（DNS 缓存刷新由调用方在销毁适配器后统一执行）
+	_ = setInterfaceDNS(luid, tunName, windows.AF_INET, nil)
+	_ = setInterfaceDNS(luid, tunName, windows.AF_INET6, nil)
 	_ = flushRoutes(luid, windows.AF_INET)
 	_ = flushRoutes(luid, windows.AF_INET6)
 	_ = flushUnicastAddresses(luid, windows.AF_INET)
 	_ = flushUnicastAddresses(luid, windows.AF_INET6)
-	FlushDNSResolverCache()
 }
 
 // FlushDNSResolverCache 清空 Windows 本地 DNS 缓存，避免 FakeIP 在启停 TUN 后残留。
@@ -641,7 +682,11 @@ func getIPForwardRows(family uint16) ([]mibIPforwardRow2, error) {
 	return out, nil
 }
 
-func setInterfaceDNS(luid uint64, family uint16, servers []netip.Addr) error {
+func setInterfaceDNS(luid uint64, tunName string, family uint16, servers []netip.Addr) error {
+	// 旧版 Windows 10 (< Build 19041) 缺少 SetInterfaceDnsSettings，降级使用 netsh
+	if err := procSetInterfaceDnsSettings.Find(); err != nil {
+		return setInterfaceDNSViaNetsh(tunName, family, servers)
+	}
 	var guid windows.GUID
 	r1, _, err := procConvertInterfaceLUIDToGUID.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&guid)))
 	if r1 != 0 {
@@ -652,31 +697,68 @@ func setInterfaceDNS(luid uint64, family uint16, servers []netip.Addr) error {
 	}
 	var list []string
 	for _, s := range servers {
-		list = append(list, s.String())
+		if s.IsValid() {
+			list = append(list, s.String())
+		}
 	}
 	nsPtr, err := windows.UTF16PtrFromString(strings.Join(list, ","))
 	if err != nil {
 		return err
 	}
 	emptyPtr, _ := windows.UTF16PtrFromString("")
-	settings := dnsInterfaceSettings{
-		Version:    dnsInterfaceSettingsVersion1,
-		Flags:      dnsInterfaceSettingsFlagNameserver | dnsInterfaceSettingsFlagSearchList,
-		NameServer: nsPtr,
-		SearchList: emptyPtr,
-	}
-	if family == windows.AF_INET6 {
-		settings.Flags |= dnsInterfaceSettingsFlagIPv6
-	}
-	if err := procSetInterfaceDnsSettings.Find(); err != nil {
-		return err
-	}
-	r2, _, callErr := procSetInterfaceDnsSettings.Call(uintptr(unsafe.Pointer(&guid)), uintptr(unsafe.Pointer(&settings)))
-	if r2 != 0 {
-		if callErr != nil && callErr != windows.ERROR_SUCCESS {
-			return callErr
+
+	callSet := func(flags uint64) uintptr {
+		settings := dnsInterfaceSettings{
+			Version:             dnsInterfaceSettingsVersion1,
+			Flags:               flags,
+			NameServer:          nsPtr,
+			SearchList:          emptyPtr,
+			RegistrationEnabled: 0,
+			EnableLLMNR:         0,
 		}
+		r2, _, _ := procSetInterfaceDnsSettings.Call(uintptr(unsafe.Pointer(&guid)), uintptr(unsafe.Pointer(&settings)))
+		return r2
+	}
+
+	baseFlags := uint64(dnsInterfaceSettingsFlagNameserver | dnsInterfaceSettingsFlagSearchList)
+	fallbackFlags := baseFlags
+	if family == windows.AF_INET6 {
+		fallbackFlags |= dnsInterfaceSettingsFlagIPv6
+	}
+	flags := fallbackFlags
+	if family == windows.AF_INET && len(list) > 0 {
+		flags |= dnsInterfaceSettingsFlagRegistrationEnabled | dnsInterfaceSettingsFlagEnableLLMNR
+	}
+
+	r2 := callSet(flags)
+	if r2 == uintptr(windows.ERROR_INVALID_PARAMETER) && flags != fallbackFlags {
+		r2 = callSet(fallbackFlags)
+	}
+	if r2 != 0 {
 		return windows.Errno(r2)
+	}
+	return nil
+}
+
+func setInterfaceDNSViaNetsh(tunName string, family uint16, servers []netip.Addr) error {
+	name := strings.TrimSpace(tunName)
+	if name == "" {
+		return fmt.Errorf("empty TUN adapter name for netsh")
+	}
+	proto := "ipv4"
+	if family == windows.AF_INET6 {
+		proto = "ipv6"
+	}
+	var args []string
+	if len(servers) == 0 {
+		args = []string{"interface", proto, "set", "dnsservers", "name=" + name, "source=dhcp"}
+	} else {
+		args = []string{"interface", proto, "set", "dnsservers", "name=" + name, "source=static", "address=" + servers[0].String(), "validate=no"}
+	}
+	cmd := exec.Command("netsh", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("netsh dns failed (%s): %w", strings.TrimSpace(string(out)), err)
 	}
 	return nil
 }

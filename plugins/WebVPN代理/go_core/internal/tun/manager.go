@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,7 +44,7 @@ import (
 
 const (
 	tunStackNICID = tcpip.NICID(1)
-	tunMetric     = uint32(10) // 低于物理网卡自动跃点(20+)，高于 Clash TUN(0/1) 实现自动让路兼容
+	tunMetric     = uint32(5) // 低于物理网卡及常见 10GbE 跃点(10+)，高于 Clash TUN(0/1) 实现自动让路兼容
 )
 
 // TunStatus 暴露给控制面板和托盘展示当前 TUN 运行状态与多网卡兼容拓扑。
@@ -54,6 +55,7 @@ type TunStatus struct {
 	AdapterName      string   `json:"adapter_name"`
 	IPv4             string   `json:"ipv4"`
 	DNSv4            string   `json:"dns_v4"`
+	DNSv6            string   `json:"dns_v6,omitempty"`
 	MTU              int      `json:"mtu"`
 	Error            string   `json:"error,omitempty"`
 	PrimaryPhysName  string   `json:"primary_phys_name,omitempty"`
@@ -80,6 +82,7 @@ type Manager struct {
 	running         bool
 	lastErr         string
 	adapter         *wintun.Adapter
+	adapterName     string
 	session         wintun.Session
 	readWait        windows.Handle
 	luid            uint64
@@ -121,8 +124,20 @@ func NewManager(store *config.Store, proxySrv *proxy.Server, tracker *traffic.Tr
 		m.upstreamDNSServers,
 		m.DirectDialContext,
 		m.emitLog,
-		func() { m.proxySrv.AddBlocked() },
+		func() {
+			if m.proxySrv != nil {
+				m.proxySrv.AddBlocked()
+			}
+		},
 	)
+	m.dnsHandler.SetAutoBypassChecker(func(host string) bool {
+		if m.proxySrv == nil {
+			return false
+		}
+		_, bypassed := m.proxySrv.IsAutoBypassed(host)
+		return bypassed
+	})
+	m.dnsHandler.SetBlockLogFunc(m.emitBlockRateLimited)
 	m.RefreshNetworkState()
 	return m
 }
@@ -170,20 +185,41 @@ func (m *Manager) IsEnabledOrStandby() bool {
 	return m.desiredRunning
 }
 
-// OnRuleChanged 在分流规则或直连透传开关变更时清空 FakeIP 映射与系统 DNS 缓存，使新规则立即生效。
+// OnRuleChanged 在分流规则或直连透传开关变更时清空真实 DNS 缓存与系统 DNS 缓存，保留 FakeIP 反查映射以避免在途/缓存连接黑洞与串域名。
 func (m *Manager) OnRuleChanged() {
-	m.fakePool.Clear()
+	if m.dnsHandler != nil {
+		m.dnsHandler.ClearCache()
+	}
 	if m.IsRunning() {
 		FlushDNSResolverCache()
 	}
+}
+
+func primaryPhysChanged(a, b *NICInfo) bool {
+	if a == nil && b == nil {
+		return false
+	}
+	if a == nil || b == nil {
+		return true
+	}
+	if a.LUID != b.LUID {
+		return true
+	}
+	return !slices.Equal(a.IPv4Addrs, b.IPv4Addrs) ||
+		!slices.Equal(a.DNSv4, b.DNSv4) ||
+		!slices.Equal(a.DNSv6, b.DNSv6)
 }
 
 func (m *Manager) RefreshNetworkState() NetworkSnapshot {
 	cfg := m.store.Get()
 	snap := DiscoverNetworkState(cfg.TunName)
 	m.netMu.Lock()
+	changed := primaryPhysChanged(m.netSnap.PrimaryPhys, snap.PrimaryPhys)
 	m.netSnap = snap
 	m.netMu.Unlock()
+	if changed && m.dnsHandler != nil {
+		m.dnsHandler.ClearCache()
+	}
 	return snap
 }
 
@@ -195,10 +231,31 @@ func (m *Manager) NetworkSnapshot() NetworkSnapshot {
 
 func (m *Manager) upstreamDNSServers() []string {
 	snap := m.NetworkSnapshot()
-	if snap.PrimaryPhys != nil && len(snap.PrimaryPhys.DNSv4) > 0 {
-		return append([]string(nil), snap.PrimaryPhys.DNSv4...)
+	seen := make(map[string]struct{}, 6)
+	var servers []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		servers = append(servers, s)
 	}
-	return []string{"223.5.5.5", "114.114.114.114"}
+	if snap.PrimaryPhys != nil {
+		for _, s := range snap.PrimaryPhys.DNSv4 {
+			add(s)
+		}
+		for _, s := range snap.PrimaryPhys.DNSv6 {
+			add(s)
+		}
+	}
+	add("223.5.5.5")
+	add("114.114.114.114")
+	return servers
 }
 
 // DirectDialContext 在本程序 TUN 运行时或检测到 Clash TUN 且未启用上游中转时：
@@ -214,6 +271,10 @@ func (m *Manager) DirectDialContext(ctx context.Context, network, addr string) (
 			return (&net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
 		}
 		if ip, perr := netip.ParseAddr(cleanHost); perr == nil {
+			ip = ip.Unmap()
+			if IsFakeIP(ip) || IsReservedFakeOrBenchmarkIP(ip) {
+				return nil, fmt.Errorf("拒绝向保留/FakeIP 地址 %s 直接拨号", ip)
+			}
 			isIP = true
 			if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 				return (&net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
@@ -222,8 +283,15 @@ func (m *Manager) DirectDialContext(ctx context.Context, network, addr string) (
 	}
 
 	cfg := m.store.Get()
+	tunRunning := m.IsRunning()
 	snap := m.NetworkSnapshot()
-	needPhysBind := (m.IsRunning() || (snap.ClashTUNActive && !cfg.UseUpstreamProxy)) &&
+	if tunRunning && (snap.PrimaryPhys == nil || snap.PrimaryPhys.Index == 0) {
+		snap = m.RefreshNetworkState()
+		if snap.PrimaryPhys == nil || snap.PrimaryPhys.Index == 0 {
+			return nil, fmt.Errorf("TUN 运行中但未检测到可用物理出口网卡，已拒绝未绑定拨号以防止自环")
+		}
+	}
+	needPhysBind := (tunRunning || (snap.ClashTUNActive && !cfg.UseUpstreamProxy)) &&
 		snap.PrimaryPhys != nil && snap.PrimaryPhys.Index != 0
 
 	dialer := &net.Dialer{
@@ -237,11 +305,16 @@ func (m *Manager) DirectDialContext(ctx context.Context, network, addr string) (
 		dialer.Control = func(netw, _ string, c syscall.RawConn) error {
 			return BindSocketToInterface(netw, c, idx4, idx6)
 		}
-		// 若目标为域名（如 webvpn.stu.edu.cn），经物理网卡真实 DNS 解析，绕过 Clash TUN Fake-IP
+		// 若目标为域名（如 webvpn.stu.edu.cn），经物理网卡真实 DNS 解析，绕过 Fake-IP；失败时严禁回退系统 DNS
 		if !isIP && cleanHost != "" && port != "" && m.dnsHandler != nil {
-			if realIP, rerr := m.dnsHandler.ResolveRealIPv4(ctx, cleanHost); rerr == nil && realIP.IsValid() {
-				dialAddr = net.JoinHostPort(realIP.String(), port)
+			realIP, rerr := m.dnsHandler.ResolveRealIP(ctx, network, cleanHost)
+			if rerr != nil || !realIP.IsValid() {
+				if rerr == nil {
+					rerr = fmt.Errorf("empty resolved IP")
+				}
+				return nil, fmt.Errorf("物理网卡解析 %s 失败: %w", cleanHost, rerr)
 			}
+			dialAddr = net.JoinHostPort(realIP.String(), port)
 		}
 	}
 	return dialer.DialContext(ctx, network, dialAddr)
@@ -331,7 +404,7 @@ func (m *Manager) startAdapter() error {
 		m.emitLog("TUN", "info", "已识别虚拟网卡并保留其独立网段路由: %s", strings.Join(names, ", "))
 	}
 
-	wt, err := wintun.CreateAdapter(tunName, "STU-WebVPN", nil)
+	wt, err := wintun.CreateAdapter(tunName, "STU-WebVPN", &stuWebVPNAdapterGUID)
 	if err != nil {
 		err = fmt.Errorf("创建 Wintun 虚拟网卡失败: %w", err)
 		m.setLastErr(err.Error())
@@ -349,9 +422,10 @@ func (m *Manager) startAdapter() error {
 	v4Prefix := netip.MustParsePrefix(tunAdapterIPv4 + "/30")
 	v6Prefix := netip.MustParsePrefix(tunAdapterIPv6 + "/64")
 	dns4 := netip.MustParseAddr(tunAdapterDNS4)
-	if err := configureTunInterface(luid, v4Prefix, v6Prefix, dns4, uint32(mtu), tunMetric); err != nil {
+	dns6 := netip.MustParseAddr(tunAdapterDNS6)
+	if err := configureTunInterface(luid, tunName, v4Prefix, v6Prefix, dns4, dns6, uint32(mtu), tunMetric); err != nil {
 		sess.End()
-		cleanupTunInterface(luid)
+		cleanupTunInterface(luid, tunName)
 		_ = wt.Close()
 		m.setLastErr(err.Error())
 		return err
@@ -384,7 +458,7 @@ func (m *Manager) startAdapter() error {
 	if tcperr := s.CreateNIC(tunStackNICID, ep); tcperr != nil {
 		s.Close()
 		sess.End()
-		cleanupTunInterface(luid)
+		cleanupTunInterface(luid, tunName)
 		_ = wt.Close()
 		err = fmt.Errorf("初始化 gVisor 协议栈 NIC 失败: %v", tcperr)
 		m.setLastErr(err.Error())
@@ -406,6 +480,7 @@ func (m *Manager) startAdapter() error {
 	stopCh := make(chan struct{})
 	m.mu.Lock()
 	m.adapter = wt
+	m.adapterName = tunName
 	m.session = sess
 	m.readWait = sess.ReadWaitEvent()
 	m.luid = luid
@@ -421,8 +496,11 @@ func (m *Manager) startAdapter() error {
 	go m.readFromWintunLoop(stopCh, sess, sess.ReadWaitEvent(), ep)
 	go m.writeToWintunLoop(stopCh, sess, ep)
 
-	m.emitLog("TUN", "ok", "TUN 虚拟网卡 [%s] 已启动 (%s/30, DNS %s, MTU %d)", tunName, tunAdapterIPv4, tunAdapterDNS4, mtu)
-	log.Printf("[TUN] 已启动虚拟网卡 %s (%s/30, DNS %s)", tunName, tunAdapterIPv4, tunAdapterDNS4)
+	// 在 Wintun 收发循环就绪后再清空系统 DNS 缓存，确保新查询能被立即接管
+	FlushDNSResolverCache()
+
+	m.emitLog("TUN", "ok", "TUN 虚拟网卡 [%s] 已启动 (%s/30, DNS %s / %s, MTU %d)", tunName, tunAdapterIPv4, tunAdapterDNS4, tunAdapterDNS6, mtu)
+	log.Printf("[TUN] 已启动虚拟网卡 %s (%s/30, DNS %s / %s)", tunName, tunAdapterIPv4, tunAdapterDNS4, tunAdapterDNS6)
 	m.notifyChange()
 	return nil
 }
@@ -450,12 +528,14 @@ func (m *Manager) stopAdapter(logStandby bool) {
 	sess := m.session
 	readWait := m.readWait
 	wt := m.adapter
+	tunName := m.adapterName
 	luid := m.luid
 	ep := m.ep
 	s := m.ipStack
 
 	m.stopCh = nil
 	m.adapter = nil
+	m.adapterName = ""
 	m.luid = 0
 	m.ep = nil
 	m.ipStack = nil
@@ -478,11 +558,16 @@ func (m *Manager) stopAdapter(logStandby bool) {
 	if sess != (wintun.Session{}) {
 		sess.End()
 	}
-	cleanupTunInterface(luid)
+	cleanupTunInterface(luid, tunName)
 	if wt != nil {
 		_ = wt.Close()
 	}
+	// 适配器销毁后再清空系统 DNS 缓存和内存映射，避免关闭瞬间残留 FakeIP
+	FlushDNSResolverCache()
 	m.fakePool.Clear()
+	if m.dnsHandler != nil {
+		m.dnsHandler.ClearCache()
+	}
 	debug.FreeOSMemory()
 	m.emitLog("TUN", "info", "TUN 虚拟网卡已关闭并清理路由与 DNS 缓存")
 	log.Printf("[TUN] 已关闭并清理")
@@ -512,6 +597,7 @@ func (m *Manager) Status() TunStatus {
 		AdapterName:     cfg.TunName,
 		IPv4:            tunAdapterIPv4 + "/30",
 		DNSv4:           tunAdapterDNS4,
+		DNSv6:           tunAdapterDNS6,
 		MTU:             cfg.TunMTU,
 		Error:           lastErr,
 		ClashTUNActive:  snap.ClashTUNActive,
@@ -714,19 +800,28 @@ func (m *Manager) processTCPConn(clientConn net.Conn, dstIP netip.Addr, dstPort 
 		baseHost = fakeDomain
 	}
 
-	// 1. 截获 TCP 53 DNS 查询
-	if dstPort == 53 && (!isFake || dstIP.String() == tunAdapterDNS4) {
-		m.handleTCPDNS(clientConn)
-		return
-	}
+	isOurDNS := dstIP.String() == tunAdapterDNS4 || strings.EqualFold(dstIP.String(), tunAdapterDNS6)
 
-	// 2. 其他虚拟网卡（Tailscale / ZeroTier / WSL / VMware 等）所属网段：直接透传，不送 WebVPN
-	if !isFake && m.isVirtualSubnet(dstIP) {
+	// 1. 其他虚拟网卡（Tailscale / ZeroTier / WSL / VMware 等）所属网段优先透传，不劫持其内部 DNS
+	if !isFake && !isOurDNS && m.isVirtualSubnet(dstIP) {
 		m.passthroughTUNDirect(clientConn, baseHost, dstIP, dstPort, "虚拟网卡网段直连")
 		return
 	}
 
-	// 3. 首包嗅探，判断是否为支持走 WebVPN 的协议（TLS 或 明文 HTTP）
+	// 2. 截获 TCP 53 DNS 查询
+	if dstPort == 53 && (!isFake || isOurDNS) {
+		m.handleTCPDNS(clientConn)
+		return
+	}
+
+	// 3. 拦截 DoT (TCP 853)，引导客户端回落至 TUN 53 端口
+	if !isFake && dstPort == 853 {
+		m.emitBlockRateLimited("dot:"+baseHost, "TUN TCP %s:853 (DoT) -> 已拦截以引导回落至 TUN DNS", baseHost)
+		_ = clientConn.Close()
+		return
+	}
+
+	// 4. 首包嗅探，判断是否为支持走 WebVPN 的协议（TLS 或 明文 HTTP）
 	peekBuf := make([]byte, 2048)
 	_ = clientConn.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
 	n, readErr := clientConn.Read(peekBuf)
@@ -803,8 +898,13 @@ func (m *Manager) passthroughTUNDirect(clientConn net.Conn, targetHost string, d
 	m.tcpDirectCount.Add(1)
 	realIP := dstIP
 	if IsFakeIP(dstIP) {
+		if parsed, perr := netip.ParseAddr(targetHost); perr == nil && (IsFakeIP(parsed) || IsReservedFakeOrBenchmarkIP(parsed)) {
+			m.emitLog("DIRECT", "warn", "TUN TCP %s:%d -> FakeIP 映射已失效，拒绝外拨", targetHost, dstPort)
+			_ = clientConn.Close()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		resolved, err := m.dnsHandler.ResolveRealIPv4(ctx, targetHost)
+		resolved, err := m.dnsHandler.ResolveRealIP(ctx, "tcp", targetHost)
 		cancel()
 		if err != nil {
 			m.emitLog("DIRECT", "warn", "TUN TCP %s:%d -> 解析真实地址失败: %v", targetHost, dstPort, err)
@@ -833,25 +933,33 @@ func (m *Manager) passthroughTUNDirect(clientConn net.Conn, targetHost string, d
 
 func (m *Manager) handleTCPDNS(clientConn net.Conn) {
 	defer clientConn.Close()
-	_ = clientConn.SetDeadline(time.Now().Add(8 * time.Second))
+	const maxQueriesPerConn = 32
 	var lenBuf [2]byte
-	if _, err := io.ReadFull(clientConn, lenBuf[:]); err != nil {
-		return
+	for i := 0; i < maxQueriesPerConn; i++ {
+		_ = clientConn.SetDeadline(time.Now().Add(8 * time.Second))
+		if _, err := io.ReadFull(clientConn, lenBuf[:]); err != nil {
+			return
+		}
+		qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if qLen <= 0 || qLen > 65535 {
+			return
+		}
+		query := make([]byte, qLen)
+		if _, err := io.ReadFull(clientConn, query); err != nil {
+			return
+		}
+		resp, err := m.dnsHandler.HandlePacketProto(query, true)
+		if err != nil || len(resp) == 0 || len(resp) > 65535 {
+			return
+		}
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
+		frame := make([]byte, 2+len(resp))
+		copy(frame[:2], lenBuf[:])
+		copy(frame[2:], resp)
+		if _, err := clientConn.Write(frame); err != nil {
+			return
+		}
 	}
-	qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if qLen <= 0 || qLen > 65535 {
-		return
-	}
-	query := make([]byte, qLen)
-	if _, err := io.ReadFull(clientConn, query); err != nil {
-		return
-	}
-	resp, err := m.dnsHandler.HandlePacket(query)
-	if err != nil || len(resp) == 0 {
-		return
-	}
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(resp)))
-	_, _ = clientConn.Write(append(lenBuf[:], resp...))
 }
 
 func (m *Manager) handleUDP(r *udp.ForwarderRequest) bool {
@@ -871,8 +979,35 @@ func (m *Manager) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
-	// 2. 拦截 DNS 查询 (UDP 53)
-	if dstPort == 53 {
+	fakeDomain, isFake := m.fakePool.Lookup(dstIP)
+	targetHost := dstIP.String()
+	if isFake && fakeDomain != "" {
+		targetHost = fakeDomain
+	} else if !isFake && m.dnsHandler != nil {
+		if resolvedDomain, found := m.dnsHandler.LookupResolvedDomain(dstIP); found {
+			targetHost = resolvedDomain
+		}
+	}
+
+	isOurDNS := dstIP.String() == tunAdapterDNS4 || strings.EqualFold(dstIP.String(), tunAdapterDNS6)
+	isVirtSubnet := !isFake && !isOurDNS && m.isVirtualSubnet(dstIP)
+
+	// 2. 其他虚拟网卡子网（如 Tailscale/ZeroTier）优先透传，不劫持其内部 DNS
+	if isVirtSubnet {
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		r.Packet().DecRef()
+		if err != nil {
+			return false
+		}
+		m.udpDirectCount.Add(1)
+		uConn := gonet.NewUDPConn(&wq, ep)
+		go m.handleDirectUDPSession(uConn, targetHost, dstIP, dstPort)
+		return true
+	}
+
+	// 3. 拦截 DNS 查询 (UDP 53)
+	if dstPort == 53 && (!isFake || isOurDNS) {
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		r.Packet().DecRef()
@@ -884,27 +1019,30 @@ func (m *Manager) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
-	fakeDomain, isFake := m.fakePool.Lookup(dstIP)
-	targetHost := dstIP.String()
-	if isFake && fakeDomain != "" {
-		targetHost = fakeDomain
+	// 4. 拦截 DoQ (UDP 853)，引导客户端回落至 TUN 53 端口
+	if !isFake && dstPort == 853 {
+		r.Packet().DecRef()
+		m.emitBlockRateLimited("doq:"+targetHost, "TUN UDP %s:853 (DoQ) -> 已拦截以引导回落至 TUN DNS", targetHost)
+		return true
 	}
 
 	cfg := m.store.Get()
 	rt := router.New(cfg)
 
-	// 3. QUIC (UDP 443) 命中 WebVPN 目标时主动丢弃，迫使浏览器平滑回退到 TCP 443 走 WebVPN（绝不泄漏校园网流量）
+	// 5. QUIC (UDP 443) 命中 WebVPN 目标且未被自动旁路时主动丢弃，迫使浏览器回退到 TCP 443 走 WebVPN
 	if dstPort == 443 && rt.ShouldProxy(targetHost) {
-		r.Packet().DecRef()
-		return true
+		bypassed := false
+		if m.proxySrv != nil {
+			_, bypassed = m.proxySrv.IsAutoBypassed(targetHost)
+		}
+		if !(bypassed && cfg.DirectPassthrough) {
+			r.Packet().DecRef()
+			return true
+		}
 	}
 
-	// 4. 其他虚拟网卡子网（如 Tailscale/ZeroTier）直接透传
-	directRule := rt.DecideDirectRule(targetHost)
-	if !isFake && m.isVirtualSubnet(dstIP) {
-		directRule = router.RouteDirect
-	}
-	if directRule == router.RouteBlock {
+	// 6. 直连规则判定
+	if rt.DecideDirectRule(targetHost) == router.RouteBlock {
 		r.Packet().DecRef()
 		m.proxySrv.AddBlocked()
 		m.emitBlockRateLimited(fmt.Sprintf("udp:%s:%d", targetHost, dstPort), "TUN UDP %s:%d -> 已阻断（非WebVPN协议且直连透传已关闭）", targetHost, dstPort)
@@ -923,19 +1061,49 @@ func (m *Manager) handleUDP(r *udp.ForwarderRequest) bool {
 	return true
 }
 
+var tunDNSBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 4096)
+		return &buf
+	},
+}
+
 func (m *Manager) handleUDPDNS(uConn net.Conn) {
 	defer uConn.Close()
-	buf := make([]byte, 4096)
+	bp := tunDNSBufPool.Get().(*[]byte)
+	defer tunDNSBufPool.Put(bp)
+	buf := *bp
+
+	const maxConcurrentQueries = 16
+	sem := make(chan struct{}, maxConcurrentQueries)
+	var wg sync.WaitGroup
+	var writeMu sync.Mutex
+
 	for {
-		_ = uConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = uConn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 		n, err := uConn.Read(buf)
 		if n > 0 {
-			resp, derr := m.dnsHandler.HandlePacket(buf[:n])
-			if derr == nil && len(resp) > 0 {
-				_, _ = uConn.Write(resp)
+			pktCopy := make([]byte, n)
+			copy(pktCopy, buf[:n])
+			select {
+			case sem <- struct{}{}:
+				wg.Add(1)
+				go func(q []byte) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					resp, derr := m.dnsHandler.HandlePacketProto(q, false)
+					if derr == nil && len(resp) > 0 {
+						writeMu.Lock()
+						_, _ = uConn.Write(resp)
+						writeMu.Unlock()
+					}
+				}(pktCopy)
+			default:
+				// 并发已满时丢弃突发重复查询，避免协程暴涨
 			}
 		}
 		if err != nil {
+			wg.Wait()
 			return
 		}
 	}

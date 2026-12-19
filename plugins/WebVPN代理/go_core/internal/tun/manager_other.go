@@ -22,6 +22,7 @@ type TunStatus struct {
 	AdapterName     string   `json:"adapter_name"`
 	IPv4            string   `json:"ipv4"`
 	DNSv4           string   `json:"dns_v4"`
+	DNSv6           string   `json:"dns_v6,omitempty"`
 	MTU             int      `json:"mtu"`
 	Error           string   `json:"error,omitempty"`
 	PrimaryPhysName string   `json:"primary_phys_name,omitempty"`

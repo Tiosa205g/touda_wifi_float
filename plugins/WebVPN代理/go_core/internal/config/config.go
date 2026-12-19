@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -175,6 +176,7 @@ func fileExists(p string) bool {
 type Store struct {
 	mu          sync.RWMutex
 	cfg         Config
+	version     atomic.Uint64
 	dataDir     string
 	configPath  string
 	cookiePath  string
@@ -198,6 +200,7 @@ func NewStore(dataDir string) *Store {
 func (s *Store) DataDir() string    { return s.dataDir }
 func (s *Store) ConfigPath() string { return s.configPath }
 func (s *Store) CookiePath() string { return s.cookiePath }
+func (s *Store) Version() uint64    { return s.version.Load() }
 
 func (s *Store) loadConfigFile() {
 	raw, err := os.ReadFile(s.configPath)
@@ -294,6 +297,7 @@ func (s *Store) Get() Config {
 func (s *Store) Update(fn func(c *Config)) error {
 	s.mu.Lock()
 	fn(&s.cfg)
+	s.version.Add(1)
 	cfgCopy := s.cfg
 	s.mu.Unlock()
 	return s.saveConfig(cfgCopy)
@@ -303,6 +307,7 @@ func (s *Store) Update(fn func(c *Config)) error {
 func (s *Store) ApplyRuntimeOverride(fn func(c *Config)) {
 	s.mu.Lock()
 	fn(&s.cfg)
+	s.version.Add(1)
 	s.mu.Unlock()
 }
 

@@ -2335,7 +2335,7 @@ class Plugin:
                     'X-Control-Token': self._control_token,
                     'Connection': 'close',
                 },
-                timeout=0.5,
+                timeout=0.8,
             )
         except Exception:
             pass
@@ -2345,7 +2345,7 @@ class Plugin:
             proc = self._proc
             if proc is not None:
                 try:
-                    proc.wait(timeout=0.6)
+                    proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     try:
                         proc.terminate()
