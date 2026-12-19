@@ -414,10 +414,10 @@ func DiscoverNetworkState(ourTunName string) NetworkSnapshot {
 			}
 			copyInfo := info
 			if info.HasDefaultV4 {
-				if bestPhys == nil || info.DefaultMetric < bestPhys.DefaultMetric {
+				if isBetterPrimaryPhys(&copyInfo, bestPhys) {
 					bestPhys = &copyInfo
 				}
-			} else if fallbackPhys == nil || info.Metric < fallbackPhys.Metric {
+			} else if isBetterPrimaryPhys(&copyInfo, fallbackPhys) {
 				fallbackPhys = &copyInfo
 			}
 		}
@@ -429,6 +429,22 @@ func DiscoverNetworkState(ourTunName string) NetworkSnapshot {
 		snap.PrimaryPhys = fallbackPhys
 	}
 	return snap
+}
+
+func isBetterPrimaryPhys(cand, cur *NICInfo) bool {
+	if cur == nil {
+		return true
+	}
+	if cand.HasDefaultV4 != cur.HasDefaultV4 {
+		return cand.HasDefaultV4
+	}
+	if cand.HasDefaultV4 {
+		if cand.DefaultMetric != cur.DefaultMetric {
+			return cand.DefaultMetric < cur.DefaultMetric
+		}
+		return cand.IfType == ifTypePPP && cur.IfType != ifTypePPP
+	}
+	return cand.Metric < cur.Metric
 }
 
 func classifyAdapter(friendly, desc string, ifType uint32, ourTunName string, hasSplitRoute bool) string {
@@ -470,18 +486,22 @@ func BindSocketToInterface(network string, c syscall.RawConn, ifIndexV4, ifIndex
 	err := c.Control(func(fd uintptr) {
 		handle := windows.Handle(fd)
 		if strings.HasSuffix(network, "6") {
-			if ifIndexV6 != 0 {
-				bindErr = windows.SetsockoptInt(handle, windows.IPPROTO_IPV6, ipv6UnicastIF, int(ifIndexV6))
+			if ifIndexV6 == 0 {
+				bindErr = fmt.Errorf("物理出口网卡无可用 IPv6 接口索引，拒绝未绑定拨号")
+				return
 			}
+			bindErr = windows.SetsockoptInt(handle, windows.IPPROTO_IPV6, ipv6UnicastIF, int(ifIndexV6))
 			return
 		}
-		if ifIndexV4 != 0 {
-			var b [4]byte
-			binary.BigEndian.PutUint32(b[:], ifIndexV4)
-			val := *(*int32)(unsafe.Pointer(&b[0]))
-			if err := windows.SetsockoptInt(handle, windows.IPPROTO_IP, ipUnicastIF, int(val)); err != nil {
-				bindErr = err
-			}
+		if ifIndexV4 == 0 {
+			bindErr = fmt.Errorf("物理出口网卡无可用 IPv4 接口索引，拒绝未绑定拨号")
+			return
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], ifIndexV4)
+		val := *(*int32)(unsafe.Pointer(&b[0]))
+		if err := windows.SetsockoptInt(handle, windows.IPPROTO_IP, ipUnicastIF, int(val)); err != nil {
+			bindErr = err
 		}
 		// 双栈 socket 同时尝试绑定 IPv6 索引
 		if network == "tcp" || network == "udp" {
@@ -497,33 +517,37 @@ func BindSocketToInterface(network string, c syscall.RawConn, ifIndexV4, ifIndex
 }
 
 func configureTunInterface(luid uint64, tunName string, ipv4Prefix, ipv6Prefix netip.Prefix, dnsV4, dnsV6 netip.Addr, mtu uint32, metric uint32) error {
-	// 1. 设置 IPv4 地址、路由与 DNS
-	if err := setUnicastAddresses(luid, windows.AF_INET, []netip.Prefix{ipv4Prefix}); err != nil {
-		return fmt.Errorf("设置 TUN IPv4 地址失败: %w", err)
-	}
-	if err := configureIPInterface(luid, windows.AF_INET, mtu, metric); err != nil {
-		return fmt.Errorf("设置 TUN IPv4 接口参数失败: %w", err)
-	}
+	// 1. 先配置 IPv4 路由再配置单播地址（避免 setRoutes 内的 flushRoutes 误删 CreateUnicastIpAddressEntry 自动生成的本地 /32 路由，导致 Windows 丢弃所有回包）
 	if err := setRoutes(luid, windows.AF_INET, []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/1"),
 		netip.MustParsePrefix("128.0.0.0/1"),
 	}, metric); err != nil {
 		return fmt.Errorf("设置 TUN IPv4 路由失败: %w", err)
 	}
+	if err := setUnicastAddresses(luid, windows.AF_INET, []netip.Prefix{ipv4Prefix}); err != nil {
+		_ = flushRoutes(luid, windows.AF_INET)
+		return fmt.Errorf("设置 TUN IPv4 地址失败: %w", err)
+	}
+	if err := configureIPInterface(luid, windows.AF_INET, mtu, metric); err != nil {
+		return fmt.Errorf("设置 TUN IPv4 接口参数失败: %w", err)
+	}
 	if err := setInterfaceDNS(luid, tunName, windows.AF_INET, []netip.Addr{dnsV4}); err != nil {
 		return fmt.Errorf("设置 TUN DNS 失败: %w", err)
 	}
 
-	// 2. 设置 IPv6 地址、路由与 DNS（防止 IPv6 旁路泄漏校园网流量及 DNS 查询）
+	// 2. 设置 IPv6 路由、地址与 DNS（防止 IPv6 旁路泄漏校园网流量及 DNS 查询；先路由后地址，地址失败时回滚路由）
 	if ipv6Prefix.IsValid() {
-		if err := setUnicastAddresses(luid, windows.AF_INET6, []netip.Prefix{ipv6Prefix}); err == nil {
-			_ = configureIPInterface(luid, windows.AF_INET6, mtu, metric)
-			_ = setRoutes(luid, windows.AF_INET6, []netip.Prefix{
-				netip.MustParsePrefix("::/1"),
-				netip.MustParsePrefix("8000::/1"),
-			}, metric)
-			if dnsV6.IsValid() && dnsV6.Is6() {
-				_ = setInterfaceDNS(luid, tunName, windows.AF_INET6, []netip.Addr{dnsV6})
+		if err := setRoutes(luid, windows.AF_INET6, []netip.Prefix{
+			netip.MustParsePrefix("::/1"),
+			netip.MustParsePrefix("8000::/1"),
+		}, metric); err == nil {
+			if err := setUnicastAddresses(luid, windows.AF_INET6, []netip.Prefix{ipv6Prefix}); err != nil {
+				_ = flushRoutes(luid, windows.AF_INET6)
+			} else {
+				_ = configureIPInterface(luid, windows.AF_INET6, mtu, metric)
+				if dnsV6.IsValid() && dnsV6.Is6() {
+					_ = setInterfaceDNS(luid, tunName, windows.AF_INET6, []netip.Addr{dnsV6})
+				}
 			}
 		}
 	}
@@ -643,7 +667,7 @@ func setRoutes(luid uint64, family uint16, prefixes []netip.Prefix, metric uint3
 		}
 		row.Metric = metric
 		r1, _, err := procCreateIPForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
-		if r1 != 0 {
+		if r1 != 0 && r1 != uintptr(windows.ERROR_OBJECT_ALREADY_EXISTS) {
 			if err != nil && err != windows.ERROR_SUCCESS {
 				return err
 			}
@@ -651,6 +675,10 @@ func setRoutes(luid uint64, family uint16, prefixes []netip.Prefix, metric uint3
 		}
 	}
 	return nil
+}
+
+func shouldFlushRouteRow(row mibIPforwardRow2, luid uint64) bool {
+	return row.InterfaceLUID == luid && !row.Loopback
 }
 
 func flushRoutes(luid uint64, family uint16) error {
@@ -662,7 +690,7 @@ func flushRoutes(luid uint64, family uint16) error {
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(tab)))
 	rows := unsafe.Slice(&tab.table[0], tab.numEntries)
 	for i := range rows {
-		if rows[i].InterfaceLUID == luid {
+		if shouldFlushRouteRow(rows[i], luid) {
 			_, _, _ = procDeleteIPForwardEntry2.Call(uintptr(unsafe.Pointer(&rows[i])))
 		}
 	}

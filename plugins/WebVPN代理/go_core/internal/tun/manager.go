@@ -249,8 +249,10 @@ func (m *Manager) upstreamDNSServers() []string {
 		for _, s := range snap.PrimaryPhys.DNSv4 {
 			add(s)
 		}
-		for _, s := range snap.PrimaryPhys.DNSv6 {
-			add(s)
+		if snap.PrimaryPhys.IPv6Index != 0 && snap.PrimaryPhys.HasDefaultV6 {
+			for _, s := range snap.PrimaryPhys.DNSv6 {
+				add(s)
+			}
 		}
 	}
 	add("223.5.5.5")
@@ -1075,21 +1077,27 @@ func (m *Manager) handleUDPDNS(uConn net.Conn) {
 	buf := *bp
 
 	const maxConcurrentQueries = 16
+	const idleTimeout = 5 * time.Second
+	const maxSessionDuration = 30 * time.Second
 	sem := make(chan struct{}, maxConcurrentQueries)
 	var wg sync.WaitGroup
 	var writeMu sync.Mutex
+	var inFlight atomic.Int32
+	sessionStart := time.Now()
 
 	for {
-		_ = uConn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+		_ = uConn.SetReadDeadline(time.Now().Add(idleTimeout))
 		n, err := uConn.Read(buf)
 		if n > 0 {
 			pktCopy := make([]byte, n)
 			copy(pktCopy, buf[:n])
 			select {
 			case sem <- struct{}{}:
+				inFlight.Add(1)
 				wg.Add(1)
 				go func(q []byte) {
 					defer wg.Done()
+					defer inFlight.Add(-1)
 					defer func() { <-sem }()
 					resp, derr := m.dnsHandler.HandlePacketProto(q, false)
 					if derr == nil && len(resp) > 0 {
@@ -1103,6 +1111,9 @@ func (m *Manager) handleUDPDNS(uConn net.Conn) {
 			}
 		}
 		if err != nil {
+			if isTimeoutErr(err) && inFlight.Load() > 0 && time.Since(sessionStart) < maxSessionDuration {
+				continue
+			}
 			wg.Wait()
 			return
 		}

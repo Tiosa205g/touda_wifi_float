@@ -9,11 +9,21 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/metacubex/gvisor/pkg/buffer"
+	"github.com/metacubex/gvisor/pkg/tcpip"
+	"github.com/metacubex/gvisor/pkg/tcpip/checksum"
+	"github.com/metacubex/gvisor/pkg/tcpip/header"
+	"github.com/metacubex/gvisor/pkg/tcpip/link/channel"
+	"github.com/metacubex/gvisor/pkg/tcpip/network/ipv4"
+	"github.com/metacubex/gvisor/pkg/tcpip/network/ipv6"
+	"github.com/metacubex/gvisor/pkg/tcpip/stack"
+	"github.com/metacubex/gvisor/pkg/tcpip/transport/udp"
 	"golang.org/x/net/dns/dnsmessage"
 	"stu-webvpn4all/internal/config"
 )
@@ -183,6 +193,9 @@ func TestNICClassificationAndStructSizes(t *testing.T) {
 	}
 	if sz := unsafe.Sizeof(dnsInterfaceSettings{}); sz != 64 {
 		t.Fatalf("unexpected dnsInterfaceSettings size: got %d, want 64", sz)
+	}
+	if sz := unsafe.Sizeof(mibIPInterfaceRow{}); sz != 176 {
+		t.Fatalf("unexpected mibIPInterfaceRow size: got %d, want 176", sz)
 	}
 
 	cases := []struct {
@@ -618,5 +631,446 @@ func TestDirectDialContextFailClosed(t *testing.T) {
 		}
 	} else if err != nil {
 		t.Fatalf("expected DirectDialContext to succeed after refreshing live physical NIC %s, got: %v", m.NetworkSnapshot().PrimaryPhys.Name, err)
+	}
+}
+
+func TestShouldFlushRouteRowSkipsLoopback(t *testing.T) {
+	const luid = uint64(0x123456)
+	if !shouldFlushRouteRow(mibIPforwardRow2{InterfaceLUID: luid, Loopback: false}, luid) {
+		t.Fatalf("expected non-loopback route on matching LUID to be flushed")
+	}
+	if shouldFlushRouteRow(mibIPforwardRow2{InterfaceLUID: luid, Loopback: true}, luid) {
+		t.Fatalf("expected loopback route on matching LUID to be preserved")
+	}
+	if shouldFlushRouteRow(mibIPforwardRow2{InterfaceLUID: luid + 1, Loopback: false}, luid) {
+		t.Fatalf("expected route on different LUID to be preserved")
+	}
+}
+
+func TestIsBetterPrimaryPhysPPPoE(t *testing.T) {
+	ethDefault := &NICInfo{Name: "以太网", IfType: ifTypeEthernetCSMACD, HasDefaultV4: true, DefaultMetric: 25, Metric: 25}
+	pppDefault := &NICInfo{Name: "宽带连接", IfType: ifTypePPP, HasDefaultV4: true, DefaultMetric: 25, Metric: 25}
+	ethBetter := &NICInfo{Name: "以太网2", IfType: ifTypeEthernetCSMACD, HasDefaultV4: true, DefaultMetric: 10, Metric: 10}
+	noDefault := &NICInfo{Name: "备用", IfType: ifTypePPP, HasDefaultV4: false, Metric: 5}
+
+	if !isBetterPrimaryPhys(pppDefault, ethDefault) {
+		t.Fatalf("expected PPPoE to beat Ethernet when DefaultMetric ties")
+	}
+	if isBetterPrimaryPhys(ethDefault, pppDefault) {
+		t.Fatalf("expected Ethernet not to displace PPPoE when DefaultMetric ties")
+	}
+	if !isBetterPrimaryPhys(ethBetter, pppDefault) {
+		t.Fatalf("expected strictly lower DefaultMetric to win over PPPoE")
+	}
+	if !isBetterPrimaryPhys(ethDefault, noDefault) {
+		t.Fatalf("expected HasDefaultV4 NIC to beat non-default NIC")
+	}
+	if isBetterPrimaryPhys(noDefault, ethDefault) {
+		t.Fatalf("expected non-default NIC not to beat HasDefaultV4 NIC")
+	}
+}
+
+func TestDNSHandlerIPv6TunReversePTR(t *testing.T) {
+	store := config.NewStore(t.TempDir())
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeCampus
+		c.DirectPassthrough = true
+	})
+
+	var upstreamHits atomic.Int64
+	h := NewDNSHandler(
+		store,
+		NewFakeIPPool(),
+		func() []string { return []string{"127.0.0.1:53"} },
+		func(ctx context.Context, network, addr string) (net.Conn, error) {
+			upstreamHits.Add(1)
+			return nil, fmt.Errorf("upstream must not be called for TUN IPv6 PTR")
+		},
+		nil,
+		nil,
+	)
+
+	ptr6 := "2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.1.1.8.9.1.d.f.ip6.arpa"
+	respRaw, err := h.HandlePacket(buildDNSQueryPacket(ptr6, dnsmessage.TypePTR))
+	if err != nil {
+		t.Fatalf("IPv6 TUN PTR query failed: %v", err)
+	}
+	var p dnsmessage.Parser
+	hdr, err := p.Start(respRaw)
+	if err != nil {
+		t.Fatalf("parse IPv6 TUN PTR response: %v", err)
+	}
+	_ = p.SkipAllQuestions()
+	_ = p.SkipAllAnswers()
+	auth, _ := p.AllAuthorities()
+	if hdr.RCode != dnsmessage.RCodeNameError || len(auth) != 1 || auth[0].Header.Type != dnsmessage.TypeSOA {
+		t.Fatalf("expected NXDOMAIN with SOA for IPv6 TUN PTR, got rcode=%v auth=%d", hdr.RCode, len(auth))
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits for IPv6 TUN PTR, got %d", upstreamHits.Load())
+	}
+}
+
+type mockDNSTimeoutErr struct{}
+
+func (mockDNSTimeoutErr) Error() string   { return "i/o timeout" }
+func (mockDNSTimeoutErr) Timeout() bool   { return true }
+func (mockDNSTimeoutErr) Temporary() bool { return true }
+
+type mockPacketConn struct {
+	inCh   chan []byte
+	outCh  chan []byte
+	done   chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	readDL time.Time
+}
+
+func newMockPacketConn() *mockPacketConn {
+	return &mockPacketConn{
+		inCh:  make(chan []byte, 8),
+		outCh: make(chan []byte, 8),
+		done:  make(chan struct{}),
+	}
+}
+
+func (c *mockPacketConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	dl := c.readDL
+	c.mu.Unlock()
+	var timer *time.Timer
+	var tch <-chan time.Time
+	if !dl.IsZero() {
+		d := time.Until(dl)
+		if d <= 0 {
+			return 0, mockDNSTimeoutErr{}
+		}
+		timer = time.NewTimer(d)
+		defer timer.Stop()
+		tch = timer.C
+	}
+	select {
+	case pkt := <-c.inCh:
+		return copy(b, pkt), nil
+	case <-tch:
+		return 0, mockDNSTimeoutErr{}
+	case <-c.done:
+		return 0, io.EOF
+	}
+}
+
+func (c *mockPacketConn) Write(b []byte) (int, error) {
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	select {
+	case c.outCh <- cp:
+		return len(b), nil
+	case <-c.done:
+		return 0, io.ErrClosedPipe
+	}
+}
+
+func (c *mockPacketConn) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return nil
+}
+
+func (c *mockPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(198, 19, 254, 2), Port: 53} }
+func (c *mockPacketConn) RemoteAddr() net.Addr               { return &net.UDPAddr{IP: net.IPv4(198, 19, 254, 1), Port: 54321} }
+func (c *mockPacketConn) SetDeadline(t time.Time) error      { return c.SetReadDeadline(t) }
+func (c *mockPacketConn) SetReadDeadline(t time.Time) error  { c.mu.Lock(); c.readDL = t; c.mu.Unlock(); return nil }
+func (c *mockPacketConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func TestHandleUDPDNSNoDropDuringSlowUpstream(t *testing.T) {
+	slowAddr, closeSlow := startMockUDPDNSServer(t, func(query []byte) []byte {
+		time.Sleep(600 * time.Millisecond)
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(query)
+		q, _ := p.Question()
+		out, _ := buildDNSNegativeResponse(hdr, q, dnsmessage.RCodeNameError, 5)
+		return out
+	})
+	defer closeSlow()
+
+	store := config.NewStore(t.TempDir())
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeCampus
+		c.DirectPassthrough = true
+	})
+
+	m := NewManager(store, nil, nil, nil, nil)
+	m.dnsHandler = NewDNSHandler(
+		store,
+		m.fakePool,
+		func() []string { return []string{slowAddr} },
+		nil,
+		nil,
+		nil,
+	)
+
+	conn := newMockPacketConn()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		m.handleUDPDNS(conn)
+	}()
+
+	buildQueryWithID := func(id uint16, domain string, qtype dnsmessage.Type) []byte {
+		msg := dnsmessage.Message{
+			Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName(domain + "."),
+				Type:  qtype,
+				Class: dnsmessage.ClassINET,
+			}},
+		}
+		b, _ := msg.Pack()
+		return b
+	}
+
+	// Query 1: 慢上游 PTR
+	conn.inCh <- buildQueryWithID(0x1001, "8.8.8.8.in-addr.arpa", dnsmessage.TypePTR)
+	time.Sleep(80 * time.Millisecond)
+
+	// Query 2: 在 Query 1 仍在途时通过同一 UDP 连接发送 oa.stu.edu.cn A
+	q2Sent := time.Now()
+	conn.inCh <- buildQueryWithID(0x1002, "oa.stu.edu.cn", dnsmessage.TypeA)
+
+	gotQ1 := false
+	gotQ2 := false
+	deadline := time.After(3 * time.Second)
+	for !(gotQ1 && gotQ2) {
+		select {
+		case resp := <-conn.outCh:
+			var p dnsmessage.Parser
+			hdr, err := p.Start(resp)
+			if err != nil {
+				t.Fatalf("parse dns response: %v", err)
+			}
+			switch hdr.ID {
+			case 0x1002:
+				if elapsed := time.Since(q2Sent); elapsed > 400*time.Millisecond {
+					t.Fatalf("expected FakeIP query to reply promptly without head-of-line blocking, took %v", elapsed)
+				}
+				_ = p.SkipAllQuestions()
+				ans, err := p.AllAnswers()
+				if err != nil || len(ans) != 1 || !IsFakeIP(netip.AddrFrom4(ans[0].Body.(*dnsmessage.AResource).A)) {
+					t.Fatalf("expected FakeIP A record for oa.stu.edu.cn, got %d answers (err=%v)", len(ans), err)
+				}
+				gotQ2 = true
+			case 0x1001:
+				if hdr.RCode != dnsmessage.RCodeNameError {
+					t.Fatalf("expected NXDOMAIN for slow PTR query, got %v", hdr.RCode)
+				}
+				gotQ1 = true
+			default:
+				t.Fatalf("unexpected DNS txID: 0x%x", hdr.ID)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for responses (gotQ1=%v gotQ2=%v)", gotQ1, gotQ2)
+		}
+	}
+
+	// 空闲后应自动退出
+	select {
+	case <-exited:
+	case <-time.After(7 * time.Second):
+		_ = conn.Close()
+		t.Fatalf("handleUDPDNS did not exit cleanly after idle timeout")
+	}
+}
+
+func buildRawIPv4UDP(srcIP, dstIP [4]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := header.UDPMinimumSize + len(payload)
+	totalLen := header.IPv4MinimumSize + udpLen
+	pkt := make([]byte, totalLen)
+
+	ip := header.IPv4(pkt)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(srcIP),
+		DstAddr:     tcpip.AddrFrom4(dstIP),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	u := header.UDP(pkt[header.IPv4MinimumSize:])
+	u.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(udpLen),
+	})
+	copy(pkt[header.IPv4MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := u.CalculateChecksum(checksum.Combine(
+		header.PseudoHeaderChecksum(header.UDPProtocolNumber, tcpip.AddrFrom4(srcIP), tcpip.AddrFrom4(dstIP), uint16(udpLen)),
+		checksum.Checksum(payload, 0),
+	))
+	if xsum != 0xffff {
+		xsum = ^xsum
+	}
+	u.SetChecksum(xsum)
+	return pkt
+}
+
+func buildRawIPv6UDP(srcIP, dstIP [16]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := header.UDPMinimumSize + len(payload)
+	totalLen := header.IPv6MinimumSize + udpLen
+	pkt := make([]byte, totalLen)
+
+	ip6 := header.IPv6(pkt)
+	ip6.Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(udpLen),
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           tcpip.AddrFrom16(srcIP),
+		DstAddr:           tcpip.AddrFrom16(dstIP),
+	})
+
+	u := header.UDP(pkt[header.IPv6MinimumSize:])
+	u.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(udpLen),
+	})
+	copy(pkt[header.IPv6MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := u.CalculateChecksum(checksum.Combine(
+		header.PseudoHeaderChecksum(header.UDPProtocolNumber, tcpip.AddrFrom16(srcIP), tcpip.AddrFrom16(dstIP), uint16(udpLen)),
+		checksum.Checksum(payload, 0),
+	))
+	if xsum != 0xffff {
+		xsum = ^xsum
+	}
+	u.SetChecksum(xsum)
+	return pkt
+}
+
+func TestGVisorUDPDNSRoundtrip(t *testing.T) {
+	store := config.NewStore(t.TempDir())
+	_ = store.Update(func(c *config.Config) {
+		c.Mode = config.ModeCampus
+		c.DirectPassthrough = false
+	})
+	m := NewManager(store, nil, nil, nil, nil)
+
+	ep := channel.New(256, 1500, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocol,
+			ipv6.NewProtocol,
+		},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			udp.NewProtocol,
+		},
+	})
+	defer s.Close()
+	defer ep.Close()
+
+	if tcperr := s.CreateNIC(tunStackNICID, ep); tcperr != nil {
+		t.Fatalf("CreateNIC failed: %v", tcperr)
+	}
+	_ = s.SetSpoofing(tunStackNICID, true)
+	_ = s.SetPromiscuousMode(tunStackNICID, true)
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: tunStackNICID},
+		{Destination: header.IPv6EmptySubnet, NIC: tunStackNICID},
+	})
+	udpFwd := udp.NewForwarder(s, m.handleUDP)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+
+	queryPayload := buildDNSQueryPacket("oa.stu.edu.cn", dnsmessage.TypeA)
+	cases := []struct {
+		name  string
+		proto tcpip.NetworkProtocolNumber
+		pkt   []byte
+	}{
+		{
+			name:  "IPv4 to TUN DNS 198.19.254.2:53",
+			proto: ipv4.ProtocolNumber,
+			pkt:   buildRawIPv4UDP([4]byte{198, 19, 254, 1}, [4]byte{198, 19, 254, 2}, 54321, 53, queryPayload),
+		},
+		{
+			name:  "IPv4 to external DNS 8.8.8.8:53",
+			proto: ipv4.ProtocolNumber,
+			pkt:   buildRawIPv4UDP([4]byte{198, 19, 254, 1}, [4]byte{8, 8, 8, 8}, 54322, 53, queryPayload),
+		},
+		{
+			name:  "IPv6 to TUN DNS [fd19:8118::2]:53",
+			proto: ipv6.ProtocolNumber,
+			pkt: buildRawIPv6UDP(
+				netip.MustParseAddr(tunAdapterIPv6).As16(),
+				netip.MustParseAddr(tunAdapterDNS6).As16(),
+				54323, 53, queryPayload,
+			),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(tc.pkt),
+			})
+			ep.InjectInbound(tc.proto, pb)
+			pb.DecRef()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			outPkt := ep.ReadContext(ctx)
+			if outPkt == nil {
+				t.Fatalf("timed out waiting for outbound DNS reply packet")
+			}
+			defer outPkt.DecRef()
+
+			view := outPkt.ToView()
+			defer view.Release()
+			raw := view.AsSlice()
+			if len(raw) < 28 {
+				t.Fatalf("outbound packet too short: %d bytes", len(raw))
+			}
+
+			var dnsResp []byte
+			switch raw[0] >> 4 {
+			case 4:
+				ip := header.IPv4(raw)
+				if !ip.IsChecksumValid() {
+					t.Fatalf("invalid IPv4 checksum in reply")
+				}
+				hlen := int(ip.HeaderLength())
+				u := header.UDP(raw[hlen:])
+				dnsResp = raw[hlen+header.UDPMinimumSize:]
+				lenOK, csumOK := header.UDPValid(u, func() uint16 { return checksum.Checksum(dnsResp, 0) }, uint16(len(dnsResp)), ipv4.ProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), false)
+				if !lenOK || !csumOK {
+					t.Fatalf("invalid IPv4 UDP reply header (lenOK=%v csumOK=%v)", lenOK, csumOK)
+				}
+			case 6:
+				ip6 := header.IPv6(raw)
+				u := header.UDP(raw[header.IPv6MinimumSize:])
+				dnsResp = raw[header.IPv6MinimumSize+header.UDPMinimumSize:]
+				lenOK, csumOK := header.UDPValid(u, func() uint16 { return checksum.Checksum(dnsResp, 0) }, uint16(len(dnsResp)), ipv6.ProtocolNumber, ip6.SourceAddress(), ip6.DestinationAddress(), false)
+				if !lenOK || !csumOK {
+					t.Fatalf("invalid IPv6 UDP reply header (lenOK=%v csumOK=%v)", lenOK, csumOK)
+				}
+			default:
+				t.Fatalf("unexpected IP version: %d", raw[0]>>4)
+			}
+
+			var p dnsmessage.Parser
+			hdr, err := p.Start(dnsResp)
+			if err != nil {
+				t.Fatalf("parse DNS reply failed: %v", err)
+			}
+			if !hdr.Response || hdr.RCode != dnsmessage.RCodeSuccess {
+				t.Fatalf("unexpected DNS reply header: resp=%v rcode=%v", hdr.Response, hdr.RCode)
+			}
+			_ = p.SkipAllQuestions()
+			ans, err := p.AllAnswers()
+			if err != nil || len(ans) != 1 {
+				t.Fatalf("expected 1 FakeIP answer, got %d (err=%v)", len(ans), err)
+			}
+			gotIP := netip.AddrFrom4(ans[0].Body.(*dnsmessage.AResource).A)
+			if !IsFakeIP(gotIP) {
+				t.Fatalf("expected FakeIP answer, got %s", gotIP)
+			}
+		})
 	}
 }

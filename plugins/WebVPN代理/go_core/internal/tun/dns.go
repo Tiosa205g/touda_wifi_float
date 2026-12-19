@@ -348,7 +348,7 @@ func (h *DNSHandler) HandlePacketProto(rawQuery []byte, isTCP bool) ([]byte, err
 		return buildDNSNegativeResponse(hdr, q, dnsmessage.RCodeNameError, fakeIPTTL)
 	}
 
-	// Step 2: 本地拦截 FakeIP 反向 PTR (*.19.198.in-addr.arpa)，绝不泄漏到公网 DNS
+	// Step 2: 本地拦截 FakeIP 反向 PTR (*.19.198.in-addr.arpa) 与 TUN IPv6 DNS 反向 PTR (*.8.1.1.8.9.1.d.f.ip6.arpa)，绝不泄漏到公网 DNS
 	if strings.HasSuffix(qname, ".19.198.in-addr.arpa") || qname == "19.198.in-addr.arpa" {
 		if q.Type == dnsmessage.TypePTR {
 			if ip, ok := parseFakeIPReversePTR(qname); ok && h.pool != nil {
@@ -359,6 +359,9 @@ func (h *DNSHandler) HandlePacketProto(rawQuery []byte, isTCP bool) ([]byte, err
 				}
 			}
 		}
+		return buildDNSNegativeResponse(hdr, q, dnsmessage.RCodeNameError, fakeIPTTL)
+	}
+	if strings.HasSuffix(qname, ".8.1.1.8.9.1.d.f.ip6.arpa") || qname == "8.1.1.8.9.1.d.f.ip6.arpa" {
 		return buildDNSNegativeResponse(hdr, q, dnsmessage.RCodeNameError, fakeIPTTL)
 	}
 
