@@ -322,17 +322,45 @@ if __name__ == "__main__":
     QLocalServer.removeServer(_SINGLE_INSTANCE_IPC)
     if ipc_server.listen(_SINGLE_INSTANCE_IPC):
         def _on_ipc_connection():
+            from PySide6.QtCore import QTimer
+
             conn = ipc_server.nextPendingConnection()
             if conn is None:
                 return
-            conn.waitForReadyRead(200)
-            try:
-                conn.readAll()
-            finally:
-                conn.disconnectFromServer()
-                conn.deleteLater()
             win.reveal_and_raise()
             win.activateWindow()
+
+            cleaned = [False]
+
+            def _cleanup_conn():
+                if cleaned[0]:
+                    return
+                cleaned[0] = True
+                try:
+                    if conn.bytesAvailable() > 0:
+                        conn.readAll()
+                except Exception:
+                    pass
+                try:
+                    conn.disconnectFromServer()
+                except Exception:
+                    pass
+                try:
+                    conn.deleteLater()
+                except Exception:
+                    pass
+
+            def _drain_conn():
+                try:
+                    if conn.bytesAvailable() > 0:
+                        conn.readAll()
+                except Exception:
+                    pass
+
+            _drain_conn()
+            conn.readyRead.connect(_drain_conn)
+            conn.disconnected.connect(_cleanup_conn)
+            QTimer.singleShot(300, _cleanup_conn)
 
         ipc_server.newConnection.connect(_on_ipc_connection)
 

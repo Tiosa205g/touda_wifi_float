@@ -670,3 +670,305 @@ def test_multi_window_stress_theme_resize_polling_and_bg_burst(qapp, tmp_path, m
         assert len(_ACTIVE_BG_TASKS) == 0
     slow_release.set()
     _pump(qapp, 100)
+
+
+def test_webvpn_trust_clash_override_dispatches_host_ui_to_main_thread(qapp, tmp_path, monkeypatch):
+    """非主线程调用 set_trust_clash_override 时，宿主 refresh_network_display 必须在 Qt 主线程执行，且并发写不损坏配置。"""
+    import tomlkit
+    from PySide6.QtCore import QThread
+
+    temp_cfg = tmp_path / "proxy_config.toml"
+    monkeypatch.setattr(proxy_mod, "PLUGIN_CFG", temp_cfg)
+
+    refresh_threads = []
+
+    class _FakeParent:
+        def refresh_network_display(self):
+            refresh_threads.append(QThread.currentThread())
+
+    plg = proxy_mod.Plugin()
+    plg.api = SimpleNamespace(parent=_FakeParent(), pm=None, logger=MagicMock())
+    plg._ensure_env_switch_attrs()
+
+    errors = []
+
+    def _worker(idx: int):
+        try:
+            plg.set_trust_clash_override(idx % 2 == 0)
+            plg.set_poll_log_enabled(idx % 2 == 1)
+        except Exception as e:
+            errors.append(e)
+
+    try:
+        threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert not errors
+
+        deadline = time.monotonic() + 2.0
+        while len(refresh_threads) < 6 and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+
+        assert len(refresh_threads) == 6
+        assert all(th is qapp.thread() for th in refresh_threads)
+        parsed = tomlkit.loads(temp_cfg.read_text(encoding="utf-8"))
+        assert "trust_clash_override" in parsed["proxy"]
+        assert "enable_poll_log" in parsed["proxy"]
+    finally:
+        relay = getattr(plg, "_host_notify_relay", None)
+        if relay is not None:
+            relay.deleteLater()
+            plg._host_notify_relay = None
+        _pump(qapp, 20)
+
+
+def test_traffic_monitor_slow_nic_reader_does_not_block_main_thread_controls():
+    """后台 sample_once() 阻塞在慢 NIC 读取上时，主线程控制方法仍应毫秒级返回。"""
+    from src.traffic_monitor import NicRow, SystemTrafficSampler, TrafficMonitor
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_reader():
+        entered.set()
+        release.wait(timeout=2.0)
+        return [NicRow(luid=1, alias="WLAN", description="Wi-Fi", in_octets=100, out_octets=200)]
+
+    sampler = SystemTrafficSampler(reader=_slow_reader)
+    mon = TrafficMonitor(interval_sec=1.0)
+    mon._sys_sampler = sampler
+    mon.set_enabled(True)
+
+    t = threading.Thread(target=mon.sample_once, daemon=True)
+    t.start()
+    assert entered.wait(timeout=1.0)
+
+    t0 = time.perf_counter()
+    mon.set_enabled(False)
+    mon.reset_session()
+    _ = mon.get_last_snapshot()
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 100, f"TrafficMonitor controls blocked {elapsed_ms:.1f}ms"
+
+    release.set()
+    t.join(timeout=2.0)
+
+
+def test_wifi_and_webvpn_close_nonblocking_under_held_lock():
+    """后台持有 _lock 期间，主线程 wifi.close() / webvpn.close() 必须非阻塞返回并在解锁后延迟关闭 session。"""
+    from src.touda import wifi as WifiClient
+
+    for client in (
+        WifiClient("u", "p"),
+        webvpn("u", "p", "JBSWY3DPEHPK3PXP", twfid="t"),
+    ):
+        closed = []
+        orig_close = client.session.close
+
+        def _spy_close(oc=orig_close, arr=closed):
+            arr.append(True)
+            oc()
+
+        client.session.close = _spy_close
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _hold(c=client, en=entered, rel=release):
+            with c._session_op():
+                en.set()
+                rel.wait(timeout=1.5)
+
+        t = threading.Thread(target=_hold, daemon=True)
+        t.start()
+        assert entered.wait(timeout=1.0)
+
+        t0 = time.perf_counter()
+        client.close()
+        dt_ms = (time.perf_counter() - t0) * 1000
+        assert dt_ms < 50, f"{type(client).__name__}.close blocked {dt_ms:.1f}ms"
+        assert closed == []
+
+        release.set()
+        t.join(timeout=1.5)
+        assert closed == [True]
+
+
+def test_switch_ip_large_subnet_o1_slicing():
+    """对 /8 超大网段执行 select_subnet_scan_ips 应在毫秒级 O(1) 返回包含当前 IP 的 254 个地址。"""
+    import ipaddress
+
+    net8 = ipaddress.IPv4Network("10.0.0.0/8", strict=False)
+    t0 = time.perf_counter()
+    ips = ip_mod.select_subnet_scan_ips(net8, "10.20.30.40", max_scan=254)
+    dt_ms = (time.perf_counter() - t0) * 1000
+    assert dt_ms < 100, f"select_subnet_scan_ips took {dt_ms:.1f}ms"
+    assert len(ips) == 254
+    assert "10.20.30.40" in ips
+    assert ip_mod.select_subnet_scan_ips(ipaddress.IPv4Network("10.0.0.1/32")) == []
+
+
+def test_totp_vault_batch_import_saves_once(tmp_path):
+    """批量导入 20 条 TOTP 时应只执行 1 次 vault.save() 原子落盘。"""
+    import pyotp
+
+    vault = totp_mod.TotpVault(tmp_path / "vault.json")
+    save_calls = []
+    orig_save = vault.save
+
+    def _spy_save():
+        save_calls.append(True)
+        orig_save()
+
+    vault.save = _spy_save
+    items = [{"name": f"Acct {i}", "secret": pyotp.random_base32()} for i in range(20)]
+    added = vault.import_plain_entries(items)
+    assert added == 20
+    assert len(save_calls) == 1
+
+
+def test_rich_html_browser_caches_scaled_images_across_relayouts(qapp):
+    """同一视口宽度下连续触发 _do_relayout()，已应用的图片不得重复解码/缩放。"""
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+    from plugin_sdk import RichHtmlBrowser
+
+    img = QImage(32, 32, QImage.Format_ARGB32)
+    img.fill(QColor("#336699"))
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "PNG")
+    png_bytes = bytes(buf.data())
+
+    browser = RichHtmlBrowser()
+    browser.resize(420, 300)
+    browser.show()
+    qapp.processEvents()
+    calls = []
+    orig_scale = browser._to_scaled_image
+
+    def _spy_scale(data, key=""):
+        calls.append(key)
+        return orig_scale(data, key=key)
+
+    browser._to_scaled_image = _spy_scale
+    browser._put_res("https://example.com/a.png", png_bytes)
+    browser._do_relayout()
+    assert len(calls) == 1
+    assert "https://example.com/a.png" in browser._decoded_res
+    browser._do_relayout()
+    assert len(calls) == 1
+    browser.release_resources()
+    browser.close()
+    qapp.processEvents()
+
+
+def test_notify_hub_off_thread_dispatches_to_main_thread(qapp, monkeypatch):
+    """工作线程调用 NotifyHub.notify() 时必须排队回 Qt 主线程执行弹窗创建。"""
+    from PySide6.QtCore import QThread
+    from plugin_sdk import get_notifier
+
+    hub = get_notifier()
+    seen_threads = []
+    monkeypatch.setattr(
+        hub,
+        "_notify_on_main",
+        lambda title, body, on_click=None, msecs=10000: seen_threads.append(
+            (QThread.currentThread(), title, body)
+        ),
+    )
+
+    t = threading.Thread(target=lambda: hub.notify("hi", "body"), daemon=True)
+    t.start()
+    t.join(timeout=2.0)
+
+    deadline = time.monotonic() + 2.0
+    while not seen_threads and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+
+    assert len(seen_threads) == 1
+    assert seen_threads[0][0] is qapp.thread()
+    assert seen_threads[0][1:] == ("hi", "body")
+
+
+def test_service_page_channel_generation_drops_stale_response_and_clears_busy(qapp, monkeypatch):
+    """同一 channel 并发发起两次请求时，旧请求后返回必须被丢弃且 _busy_count 正确归零。"""
+    import stu_assistant_core.service_module as svc_mod
+
+    page = svc_mod.ServicePageWidget.__new__(svc_mod.ServicePageWidget)
+    page._disposed = False
+    page._account_gen = 0
+    page._busy_count = 0
+    page._req_gens = {}
+    busy_events = []
+    page._set_busy = lambda delta: (
+        setattr(page, "_busy_count", max(0, page._busy_count + delta)),
+        busy_events.append(delta),
+    )
+
+    callbacks = []
+    monkeypatch.setattr(
+        svc_mod,
+        "run_bg",
+        lambda fn, label, cb, **kw: callbacks.append(cb),
+    )
+
+    results = []
+    page._run_task("first", lambda: "old", lambda r: results.append(r), channel="smartcard_tx")
+    page._run_task("second", lambda: "new", lambda r: results.append(r), channel="smartcard_tx")
+    assert page._busy_count == 2
+    assert len(callbacks) == 2
+
+    # 新请求先完成，旧请求后完成
+    callbacks[1]("new")
+    callbacks[0]("old")
+    assert results == ["new"]
+    assert page._busy_count == 0
+    assert busy_events == [1, 1, -1, -1]
+
+
+def test_update_checker_race_uses_daemon_threads(monkeypatch):
+    """update_checker 的竞速源与 CHANGELOG 拉取必须使用 daemon 线程，避免退出时挂起。"""
+    import src.update_checker as uc
+
+    observed_daemon = []
+
+    def _source_ok(ver):
+        observed_daemon.append(threading.current_thread().daemon)
+        return ("v9.9.9", "https://example.com", "notes", "2026-01-01")
+
+    def _source_slow(ver):
+        observed_daemon.append(threading.current_thread().daemon)
+        time.sleep(0.05)
+        raise RuntimeError("slow fail")
+
+    name, res = uc._race_sources(
+        [("github_atom", _source_ok), ("gh_mirror", _source_slow)],
+        "v1.0.0",
+    )
+    assert name == "github_atom"
+    assert res[0] == "v9.9.9"
+    assert observed_daemon and all(observed_daemon)
+
+    ch_daemon = []
+
+    class _FakeResp:
+        status_code = 200
+        text = "## v9.9.9\n- ok\n"
+        encoding = "utf-8"
+
+        @property
+        def content(self):
+            return self.text.encode("utf-8")
+
+    def _fake_get(url, timeout=4.0, **kw):
+        ch_daemon.append(threading.current_thread().daemon)
+        return _FakeResp()
+
+    monkeypatch.setattr(uc, "_http_get", _fake_get)
+    sec = uc._fetch_changelog_for_ref("v9.9.9", "v9.9.9", timeout=1.0)
+    assert "ok" in sec
+    assert ch_daemon and all(ch_daemon)

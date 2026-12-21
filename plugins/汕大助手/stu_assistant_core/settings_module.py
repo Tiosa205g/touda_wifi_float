@@ -235,18 +235,32 @@ class AssistantSettingsPage(QScrollArea):
         oa_poll = int(self.cmbOaPoll.currentData() or 0)
         oa_ps = int(self.cmbOaPagesize.currentData() or 0)
         oa_scope = int(self.cmbOaScope.currentData() if self.cmbOaScope.currentData() is not None else oa_module.DEFAULT_SEARCH_SCOPE)
-        oa_module._set_cfg("oa", "poll_minutes", oa_poll)
-        oa_module._set_cfg("oa", "auto_pagesize", oa_ps == 0)
+        oa_updates = {
+            "poll_minutes": oa_poll,
+            "auto_pagesize": oa_ps == 0,
+        }
         if oa_ps > 0:
-            oa_module._set_cfg("oa", "pagesize", oa_ps)
-        oa_module._set_search_scope(oa_scope)
+            oa_updates["pagesize"] = oa_ps
+        if oa_scope in oa_module._VALID_SEARCH_SCOPES:
+            oa_updates["search_scope"] = oa_scope
 
         mail_poll = int(self.cmbMailPoll.currentData() or 0)
         mail_ps = int(self.cmbMailPagesize.currentData() or 0)
-        mail_module._set_cfg("mail", "poll_minutes", mail_poll)
-        mail_module._set_cfg("mail", "auto_pagesize", mail_ps == 0)
+        mail_updates = {
+            "poll_minutes": mail_poll,
+            "auto_pagesize": mail_ps == 0,
+        }
         if mail_ps > 0:
-            mail_module._set_cfg("mail", "pagesize", mail_ps)
+            mail_updates["pagesize"] = mail_ps
+
+        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG:
+            oa_module._cfg_obj().write_many(
+                {"oa": oa_updates, "mail": mail_updates},
+                reload_first=False,
+            )
+        else:
+            oa_module._cfg_obj().write_many({"oa": oa_updates}, reload_first=False)
+            mail_module._cfg_obj().write_many({"mail": mail_updates}, reload_first=False)
 
         self.plugin.apply_settings()
         show_toast("success", "已保存", "汕大助手设置已生效", parent=self.window(), logger=self.plugin.api.logger)

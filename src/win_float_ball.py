@@ -597,6 +597,9 @@ class FloatBall(QWidget):
         self._adapter_probe_timer.setSingleShot(True)
         self._adapter_probe_timer.setInterval(1800)
         self._adapter_probe_timer.timeout.connect(self._on_adapter_reprobe_timeout)
+        self._adapter_reprobe_inflight: bool = False
+        self._adapter_reprobe_pending: bool = False
+        self._off_campus_refresh_inflight: bool = False
         self.traffic_monitor: Optional[TrafficMonitor] = None
         self._traffic_ready: bool = False
         self._last_traffic_snapshot: Optional[TrafficSnapshot] = None
@@ -821,6 +824,11 @@ class FloatBall(QWidget):
     def _on_adapter_reprobe_timeout(self):
         if self.get_network_mode() != NETWORK_MODE_AUTO:
             return
+        if getattr(self, "_adapter_reprobe_inflight", False):
+            self._adapter_reprobe_pending = True
+            return
+        self._adapter_reprobe_inflight = True
+        self._adapter_reprobe_pending = False
 
         def _probe():
             res = probe_campus_network_detail(timeout=2.5)
@@ -840,14 +848,18 @@ class FloatBall(QWidget):
             return ("off_campus", res.definite)
 
         def _done(res):
-            if isinstance(res, Exception) or not isinstance(res, tuple):
-                return
-            kind, _payload = res
-            timer = getattr(self, "update_timer", None)
-            if timer is not None:
-                timer._consecutive_probe_timeouts = 0
-                timer._off_campus_ticks = 0
-            self.set_on_campus_detected(kind == "campus")
+            self._adapter_reprobe_inflight = False
+            pending = bool(getattr(self, "_adapter_reprobe_pending", False))
+            self._adapter_reprobe_pending = False
+            if not isinstance(res, Exception) and isinstance(res, tuple):
+                kind, _payload = res
+                timer = getattr(self, "update_timer", None)
+                if timer is not None:
+                    timer._consecutive_probe_timeouts = 0
+                    timer._off_campus_ticks = 0
+                self.set_on_campus_detected(kind == "campus")
+            if pending:
+                QTimer.singleShot(0, self._on_adapter_reprobe_timeout)
 
         touda.run_bg(_probe, "网卡变更校园网复检", _done)
 
@@ -898,6 +910,10 @@ class FloatBall(QWidget):
 
     def refresh_off_campus_status(self, *, probe_campus: bool = False):
         """校外态双击刷新：后台刷新 WebVPN 登录与代理状态，自动模式下顺带轻探测一次校园网。"""
+        if getattr(self, "_off_campus_refresh_inflight", False):
+            return
+        self._off_campus_refresh_inflight = True
+
         def _task():
             if probe_campus and self.get_network_mode() == NETWORK_MODE_AUTO:
                 probe = probe_campus_network_detail(timeout=2.5)
@@ -919,6 +935,7 @@ class FloatBall(QWidget):
             return ("off_campus", bool(self.webvpn.twfid))
 
         def _done(res):
+            self._off_campus_refresh_inflight = False
             if isinstance(res, Exception):
                 return
             if isinstance(res, tuple) and res[0] == "campus":
@@ -1969,7 +1986,10 @@ class FloatBall(QWidget):
     def _on_twfid_update(self, twfid: str):
         """主线程槽：保存最新的 TWFID"""
         try:
-            self.main_cfg.write("webvpn", "twfid", twfid)
+            try:
+                self.main_cfg.write("webvpn", "twfid", twfid, fsync=False)
+            except TypeError:
+                self.main_cfg.write("webvpn", "twfid", twfid)
         except Exception:
             logger.exception("保存 TWFID 失败")
 

@@ -1163,35 +1163,43 @@ class PowerPageWidget(QWidget):
             self.lblGroupSummary.setText("\n".join(summary_lines) if summary_lines else "检测到待缴账单：")
 
             merged_rows = [("待核对", r) for r in check_rows] + [("待缴费", r) for r in pay_rows]
-            self.tableMeters.setRowCount(len(merged_rows))
-            self.tableMeters.setVisible(bool(merged_rows))
-            for r_idx, (kind, row) in enumerate(merged_rows):
-                vals = [
-                    kind,
-                    row["address"],
-                    row["meter_name"],
-                    f"{row['previous_code']:.2f}",
-                    f"{row['current_code']:.2f}",
-                    f"{row['used']:.2f}",
-                    f"{row['derate']:.2f}",
-                    f"{row['receivable']:.2f}",
-                    row["count_date"],
-                ]
-                for c_idx, txt in enumerate(vals):
-                    item = QTableWidgetItem(txt)
-                    if c_idx in (0, 2, 3, 4, 5, 6, 7):
-                        item.setTextAlignment(Qt.AlignCenter)
-                    self.tableMeters.setItem(r_idx, c_idx, item)
+            self.tableMeters.setUpdatesEnabled(False)
+            try:
+                self.tableMeters.setRowCount(len(merged_rows))
+                self.tableMeters.setVisible(bool(merged_rows))
+                for r_idx, (kind, row) in enumerate(merged_rows):
+                    vals = [
+                        kind,
+                        row["address"],
+                        row["meter_name"],
+                        f"{row['previous_code']:.2f}",
+                        f"{row['current_code']:.2f}",
+                        f"{row['used']:.2f}",
+                        f"{row['derate']:.2f}",
+                        f"{row['receivable']:.2f}",
+                        row["count_date"],
+                    ]
+                    for c_idx, txt in enumerate(vals):
+                        item = QTableWidgetItem(txt)
+                        if c_idx in (0, 2, 3, 4, 5, 6, 7):
+                            item.setTextAlignment(Qt.AlignCenter)
+                        self.tableMeters.setItem(r_idx, c_idx, item)
+            finally:
+                self.tableMeters.setUpdatesEnabled(True)
 
             self.selfPayBox.setVisible(bool(self_pay))
-            self.tableSelfPay.setRowCount(len(self_pay))
-            for r_idx, sp in enumerate(self_pay):
-                vals = [sp["payer"], sp["card_no"], sp["period"], f"{sp['amount']:.2f}"]
-                for c_idx, txt in enumerate(vals):
-                    item = QTableWidgetItem(txt)
-                    if c_idx in (0, 3):
-                        item.setTextAlignment(Qt.AlignCenter)
-                    self.tableSelfPay.setItem(r_idx, c_idx, item)
+            self.tableSelfPay.setUpdatesEnabled(False)
+            try:
+                self.tableSelfPay.setRowCount(len(self_pay))
+                for r_idx, sp in enumerate(self_pay):
+                    vals = [sp["payer"], sp["card_no"], sp["period"], f"{sp['amount']:.2f}"]
+                    for c_idx, txt in enumerate(vals):
+                        item = QTableWidgetItem(txt)
+                        if c_idx in (0, 3):
+                            item.setTextAlignment(Qt.AlignCenter)
+                        self.tableSelfPay.setItem(r_idx, c_idx, item)
+            finally:
+                self.tableSelfPay.setUpdatesEnabled(True)
 
             # 若存在待核对/待缴，自动切换到待办视图提示用户
             self._switch_sub("pending")
@@ -1220,27 +1228,31 @@ class PowerPageWidget(QWidget):
         unpaid_color = QColor(str(p["error_fg"]))
         paid_color = QColor(str(p["success_fg"]))
 
-        self.tableHistory.setRowCount(len(filtered))
-        for r_idx, rec in enumerate(filtered):
-            vals = [
-                rec.get("count_date", ""),
-                rec.get("address", ""),
-                f"{_safe_float(rec.get('pay_amount')):.2f}",
-                rec.get("status", ""),
-                rec.get("pay_time", ""),
-                rec.get("operator", ""),
-                rec.get("meter_prop", ""),
-            ]
-            for c_idx, txt in enumerate(vals):
-                item = QTableWidgetItem(txt)
-                if c_idx in (2, 3, 4, 5, 6):
-                    item.setTextAlignment(Qt.AlignCenter)
-                if c_idx == 3:
-                    if txt == "未缴费":
-                        item.setForeground(QBrush(unpaid_color))
-                    elif txt == "已缴费":
-                        item.setForeground(QBrush(paid_color))
-                self.tableHistory.setItem(r_idx, c_idx, item)
+        self.tableHistory.setUpdatesEnabled(False)
+        try:
+            self.tableHistory.setRowCount(len(filtered))
+            for r_idx, rec in enumerate(filtered):
+                vals = [
+                    rec.get("count_date", ""),
+                    rec.get("address", ""),
+                    f"{_safe_float(rec.get('pay_amount')):.2f}",
+                    rec.get("status", ""),
+                    rec.get("pay_time", ""),
+                    rec.get("operator", ""),
+                    rec.get("meter_prop", ""),
+                ]
+                for c_idx, txt in enumerate(vals):
+                    item = QTableWidgetItem(txt)
+                    if c_idx in (2, 3, 4, 5, 6):
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if c_idx == 3:
+                        if txt == "未缴费":
+                            item.setForeground(QBrush(unpaid_color))
+                        elif txt == "已缴费":
+                            item.setForeground(QBrush(paid_color))
+                    self.tableHistory.setItem(r_idx, c_idx, item)
+        finally:
+            self.tableHistory.setUpdatesEnabled(True)
 
     def refresh_theme(self):
         p = theme_palette()

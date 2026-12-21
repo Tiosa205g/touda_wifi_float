@@ -7,6 +7,7 @@ import logging
 import os
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 import weakref
@@ -19,7 +20,7 @@ import pluggy
 import requests
 import tomlkit
 
-from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -79,8 +80,34 @@ _TRACKED_MANUAL_SETTING_KEYS = frozenset({
 })
 
 
-def _ensure_config() -> dict:
-    """读取或初始化插件 config.toml"""
+_CFG_LOCK = threading.Lock()
+
+
+def _atomic_dump_cfg(data: dict):
+    PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
+    content = tomlkit.dumps(data)
+    fd, tmp_path = tempfile.mkstemp(prefix='.cfg_', suffix='.tmp', dir=str(PLUGIN_CFG.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+            f.flush()
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, PLUGIN_CFG)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _ensure_config_locked() -> dict:
     data = {}
     if PLUGIN_CFG.exists():
         try:
@@ -101,12 +128,30 @@ def _ensure_config() -> dict:
 
     if changed or not PLUGIN_CFG.exists():
         try:
-            PLUGIN_CFG.parent.mkdir(parents=True, exist_ok=True)
-            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-                tomlkit.dump(data, f)
+            _atomic_dump_cfg(data)
         except Exception:
             pass
     return data
+
+
+def _ensure_config() -> dict:
+    """读取或初始化插件 config.toml（线程安全 + 原子写）"""
+    with _CFG_LOCK:
+        return _ensure_config_locked()
+
+
+def _update_proxy_cfg_field(key: str, value) -> tuple[bool, str]:
+    """线程安全地原子更新 config.toml 中 [proxy] 节的单个字段"""
+    with _CFG_LOCK:
+        data = _ensure_config_locked()
+        if 'proxy' not in data or not isinstance(data['proxy'], dict):
+            data['proxy'] = {}
+        data['proxy'][key] = value
+        try:
+            _atomic_dump_cfg(data)
+        except Exception as e:
+            return False, f'保存配置失败: {e}'
+    return True, ''
 
 
 def _toast(kind: str, title: str, content: str, duration: int = 3000, parent=None, logger=None):
@@ -127,6 +172,31 @@ class _TwfidReceiver(QObject):
     def on_twfid(self, twfid: str):
         if callable(self._cb):
             self._cb(twfid)
+
+
+class _HostNotifyRelay(QObject):
+    """将后台线程对宿主 UI 刷新的请求通过 QueuedConnection 安全投递至 Qt 主线程"""
+
+    _display_sig = Signal()
+    _proxy_changed_sig = Signal()
+
+    def __init__(self, on_display, on_proxy_changed):
+        super().__init__()
+        app = QApplication.instance()
+        if app is not None and self.thread() is not app.thread():
+            self.moveToThread(app.thread())
+        self._on_display = on_display
+        self._on_proxy_changed = on_proxy_changed
+        self._display_sig.connect(self._handle_display, Qt.QueuedConnection)
+        self._proxy_changed_sig.connect(self._handle_proxy_changed, Qt.QueuedConnection)
+
+    def _handle_display(self):
+        if callable(self._on_display):
+            self._on_display()
+
+    def _handle_proxy_changed(self):
+        if callable(self._on_proxy_changed):
+            self._on_proxy_changed()
 
 
 class _ReloginCallbackServer:
@@ -615,6 +685,8 @@ class WebVPNProxyDialog(FramelessDialog):
 
         def done(res):
             self._busy = False
+            if self._disposed:
+                return
             if isinstance(res, Exception):
                 _toast('error', f'{label}失败', str(res), parent=self, logger=self.plugin.api.logger)
             elif isinstance(res, tuple) and len(res) >= 2 and not res[0]:
@@ -706,6 +778,8 @@ class WebVPNProxyDialog(FramelessDialog):
 
         def done(res):
             self._busy = False
+            if self._disposed:
+                return
             if isinstance(res, Exception):
                 _toast('error', '获取失败', str(res), parent=self, logger=self.plugin.api.logger)
                 return
@@ -1306,6 +1380,7 @@ class Plugin:
         self._stop_requested = False
         self._last_status_sig = None
         self._env_switch_lock = threading.Lock()
+        self._env_state_lock = threading.Lock()
         self._env_gen = 0
         self._last_env_in_proxy: Optional[bool] = None
         self._auto_switched_on = False
@@ -1313,6 +1388,11 @@ class Plugin:
         self._off_campus_applied_state: Optional[dict] = None
         self._manual_changed_while_off_campus = False
         self._in_auto_switch_mutation = False
+        self._host_notify_relay_lock = threading.Lock()
+        self._host_notify_relay = _HostNotifyRelay(
+            self._notify_host_network_display_main,
+            self._notify_host_proxy_changed_main,
+        )
 
         self._reload_cfg()
         self._data_dir = os.path.join(api.CFG_DIR, 'webvpn_proxy')
@@ -1665,6 +1745,10 @@ class Plugin:
         """兼容单测中未调用 start() 直接构造 Plugin() 的场景，按需补齐状态字段。"""
         if not hasattr(self, '_env_switch_lock'):
             self._env_switch_lock = threading.Lock()
+        if not hasattr(self, '_env_state_lock'):
+            self._env_state_lock = threading.Lock()
+        if not hasattr(self, '_host_notify_relay_lock'):
+            self._host_notify_relay_lock = threading.Lock()
         if not hasattr(self, '_env_gen'):
             self._env_gen = 0
         if not hasattr(self, '_last_env_in_proxy'):
@@ -1755,21 +1839,23 @@ class Plugin:
 
     def _clear_auto_switch_state(self):
         self._ensure_env_switch_attrs()
-        self._auto_switched_on = False
-        self._campus_snapshot = None
-        self._off_campus_applied_state = None
-        self._manual_changed_while_off_campus = False
+        with self._env_state_lock:
+            self._auto_switched_on = False
+            self._campus_snapshot = None
+            self._off_campus_applied_state = None
+            self._manual_changed_while_off_campus = False
         self._remove_auto_switch_state_file()
 
     def _mark_manual_proxy_change(self, reason: str = ''):
         """记录校外期间用户的手动代理变动，取消后续回校自动覆盖。"""
         self._ensure_env_switch_attrs()
-        if not self._auto_switched_on or self._in_auto_switch_mutation:
-            return
-        self._manual_changed_while_off_campus = True
-        self._auto_switched_on = False
-        self._campus_snapshot = None
-        self._off_campus_applied_state = None
+        with self._env_state_lock:
+            if not self._auto_switched_on or self._in_auto_switch_mutation:
+                return
+            self._manual_changed_while_off_campus = True
+            self._auto_switched_on = False
+            self._campus_snapshot = None
+            self._off_campus_applied_state = None
         self._remove_auto_switch_state_file()
         sdk = getattr(self, 'sdk', None)
         if sdk is not None:
@@ -1856,7 +1942,8 @@ class Plugin:
                                     if before_state.get(k) != v
                                 }
                                 if need_mode or need_settings or started_by_auto:
-                                    self._in_auto_switch_mutation = True
+                                    with self._env_state_lock:
+                                        self._in_auto_switch_mutation = True
                                     try:
                                         ok_mode = True
                                         ok_set = True
@@ -1869,16 +1956,18 @@ class Plugin:
                                             ok_set, _ = self.update_settings(req_settings, _from_auto=True)
                                         after_st = self.fetch_status()
                                     finally:
-                                        self._in_auto_switch_mutation = False
+                                        with self._env_state_lock:
+                                            self._in_auto_switch_mutation = False
 
                                     applied_state = self._extract_switch_state(after_st)
                                     if (ok_mode or ok_set or started_by_auto) and applied_state is not None:
                                         campus_snapshot = dict(before_state)
                                         campus_snapshot['daemon_started_by_auto'] = started_by_auto
-                                        self._campus_snapshot = campus_snapshot
-                                        self._off_campus_applied_state = applied_state
-                                        self._manual_changed_while_off_campus = False
-                                        self._auto_switched_on = True
+                                        with self._env_state_lock:
+                                            self._campus_snapshot = campus_snapshot
+                                            self._off_campus_applied_state = applied_state
+                                            self._manual_changed_while_off_campus = False
+                                            self._auto_switched_on = True
                                         self._save_auto_switch_state()
                                         sdk = getattr(self, 'sdk', None)
                                         if sdk is not None:
@@ -1898,22 +1987,23 @@ class Plugin:
                         return False
                     self._last_env_in_proxy = False
 
-                    if self._manual_changed_while_off_campus:
+                    with self._env_state_lock:
+                        manual_changed = self._manual_changed_while_off_campus
+                        auto_on = self._auto_switched_on
+                        snap_ref = self._campus_snapshot
+                        applied_ref = self._off_campus_applied_state
+                    if manual_changed:
                         self._clear_auto_switch_state()
                         sdk = getattr(self, 'sdk', None)
                         if sdk is not None:
                             sdk.logger_info('校外期间存在手动代理调整，回校保持当前代理设置不变')
                         return True
 
-                    if not (self.auto_switch_off_campus and self._auto_switched_on and self._campus_snapshot):
+                    if not (self.auto_switch_off_campus and auto_on and snap_ref):
                         return True
 
-                    snapshot = dict(self._campus_snapshot)
-                    expected_applied = (
-                        dict(self._off_campus_applied_state)
-                        if self._off_campus_applied_state is not None
-                        else None
-                    )
+                    snapshot = dict(snap_ref)
+                    expected_applied = dict(applied_ref) if applied_ref is not None else None
 
                     cur_st = self.fetch_status()
                     if cur_st is None and self.auto_start:
@@ -1974,7 +2064,20 @@ class Plugin:
 
             _run_bg(_revert_on_campus, '回校恢复代理设置', self._on_env_switch_done)
 
-    def _notify_host_network_display(self):
+    def _get_host_notify_relay(self) -> _HostNotifyRelay:
+        self._ensure_env_switch_attrs()
+        with self._host_notify_relay_lock:
+            relay = getattr(self, '_host_notify_relay', None)
+            app = QApplication.instance()
+            if relay is None or (app is not None and relay.thread() is not app.thread()):
+                relay = _HostNotifyRelay(
+                    self._notify_host_network_display_main,
+                    self._notify_host_proxy_changed_main,
+                )
+                self._host_notify_relay = relay
+            return relay
+
+    def _notify_host_network_display_main(self):
         parent = getattr(getattr(self, 'api', None), 'parent', None)
         fn = getattr(parent, 'refresh_network_display', None)
         if callable(fn):
@@ -1982,6 +2085,16 @@ class Plugin:
                 fn()
             except Exception:
                 pass
+
+    def _notify_host_network_display(self):
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() is not app.thread():
+            try:
+                self._get_host_notify_relay()._display_sig.emit()
+            except RuntimeError:
+                pass
+            return
+        self._notify_host_network_display_main()
 
     def _notify_host_popover_shortcuts(self):
         pm = getattr(getattr(self, 'api', None), 'pm', None)
@@ -1991,9 +2104,8 @@ class Plugin:
             except Exception:
                 pass
 
-    def _notify_host_proxy_changed(self):
-        """主线程回调：同步刷新悬浮球显示、菜单指纹、浮卡快捷入口与实时流量快照。"""
-        self._notify_host_network_display()
+    def _notify_host_proxy_changed_main(self):
+        self._notify_host_network_display_main()
         self._notify_host_popover_shortcuts()
         parent = getattr(getattr(self, 'api', None), 'parent', None)
         if parent is not None:
@@ -2007,6 +2119,17 @@ class Plugin:
                     mon.refresh_now()
                 except Exception:
                     pass
+
+    def _notify_host_proxy_changed(self):
+        """同步刷新悬浮球显示、菜单指纹、浮卡快捷入口与实时流量快照（非主线程自动排队回主线程）。"""
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() is not app.thread():
+            try:
+                self._get_host_notify_relay()._proxy_changed_sig.emit()
+            except RuntimeError:
+                pass
+            return
+        self._notify_host_proxy_changed_main()
 
     @hook
     def get_popover_shortcuts(self) -> list[dict]:
@@ -2164,15 +2287,9 @@ class Plugin:
         )
 
     def set_auto_start(self, enabled: bool) -> tuple[bool, str]:
-        data = _ensure_config()
-        if 'proxy' not in data or not isinstance(data['proxy'], dict):
-            data['proxy'] = {}
-        data['proxy']['auto_start'] = bool(enabled)
-        try:
-            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-                tomlkit.dump(data, f)
-        except Exception as e:
-            return False, f'保存配置失败: {e}'
+        ok, err = _update_proxy_cfg_field('auto_start', bool(enabled))
+        if not ok:
+            return False, err
         self.auto_start = bool(enabled)
         return True, '已开启随主程序自动启动代理内核' if enabled else '已关闭随主程序自动启动代理内核'
 
@@ -2203,44 +2320,26 @@ class Plugin:
         self.trust_clash_override = bool(sec.get('trust_clash_override', False))
 
     def set_auto_switch_off_campus(self, enabled: bool) -> tuple[bool, str]:
-        data = _ensure_config()
-        if 'proxy' not in data or not isinstance(data['proxy'], dict):
-            data['proxy'] = {}
-        data['proxy']['auto_switch_off_campus'] = bool(enabled)
-        try:
-            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-                tomlkit.dump(data, f)
-        except Exception as e:
-            return False, f'保存配置失败: {e}'
+        ok, err = _update_proxy_cfg_field('auto_switch_off_campus', bool(enabled))
+        if not ok:
+            return False, err
         self.auto_switch_off_campus = bool(enabled)
         if not self.auto_switch_off_campus:
             self._clear_auto_switch_state()
         return True, '已开启校外自动切换 / 回校自动恢复原代理模式' if enabled else '已关闭校外自动切换'
 
     def set_trust_clash_override(self, enabled: bool) -> tuple[bool, str]:
-        data = _ensure_config()
-        if 'proxy' not in data or not isinstance(data['proxy'], dict):
-            data['proxy'] = {}
-        data['proxy']['trust_clash_override'] = bool(enabled)
-        try:
-            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-                tomlkit.dump(data, f)
-        except Exception as e:
-            return False, f'保存配置失败: {e}'
+        ok, err = _update_proxy_cfg_field('trust_clash_override', bool(enabled))
+        if not ok:
+            return False, err
         self.trust_clash_override = bool(enabled)
         self._notify_host_network_display()
         return True, '已将 Clash 扩展脚本接力纳入代理生效判定' if enabled else '已恢复严格系统代理/TUN 接管判定'
 
     def set_poll_log_enabled(self, enabled: bool) -> tuple[bool, str]:
-        data = _ensure_config()
-        if 'proxy' not in data or not isinstance(data['proxy'], dict):
-            data['proxy'] = {}
-        data['proxy']['enable_poll_log'] = bool(enabled)
-        try:
-            with open(PLUGIN_CFG, 'w', encoding='utf-8') as f:
-                tomlkit.dump(data, f)
-        except Exception as e:
-            return False, f'保存配置失败: {e}'
+        ok, err = _update_proxy_cfg_field('enable_poll_log', bool(enabled))
+        if not ok:
+            return False, err
         self.enable_poll_log = bool(enabled)
         return True, '已开启轮询调试日志 (DEBUG)' if enabled else '已禁用状态轮询日志'
 
@@ -2265,6 +2364,14 @@ class Plugin:
             except Exception:
                 pass
             self._twfid_receiver = None
+
+        relay = getattr(self, '_host_notify_relay', None)
+        if relay is not None:
+            try:
+                relay.deleteLater()
+            except Exception:
+                pass
+            self._host_notify_relay = None
 
         if self._dialog is not None:
             try:
@@ -2326,15 +2433,20 @@ class Plugin:
     def _set_cached_status(self, st: Optional[dict]):
         with self._status_lock:
             self._cached_status = st
-        if (
-            isinstance(st, dict)
-            and getattr(self, '_auto_switched_on', False)
-            and not getattr(self, '_in_auto_switch_mutation', False)
-            and getattr(self, '_off_campus_applied_state', None) is not None
-        ):
-            cur_state = self._extract_switch_state(st)
-            if cur_state != self._off_campus_applied_state or bool(st.get('system_proxy_occupied')):
-                self._mark_manual_proxy_change('external_status_diff')
+        self._ensure_env_switch_attrs()
+        should_mark = False
+        if isinstance(st, dict):
+            with self._env_state_lock:
+                if (
+                    self._auto_switched_on
+                    and not self._in_auto_switch_mutation
+                    and self._off_campus_applied_state is not None
+                ):
+                    cur_state = self._extract_switch_state(st)
+                    if cur_state != self._off_campus_applied_state or bool(st.get('system_proxy_occupied')):
+                        should_mark = True
+        if should_mark:
+            self._mark_manual_proxy_change('external_status_diff')
 
     # ── 守护进程启停 ──
 

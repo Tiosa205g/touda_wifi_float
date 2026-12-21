@@ -89,6 +89,7 @@ MAIL_FOLDERS = [
 # 必须按账号隔离，避免切换账号或在写邮件里更换发件账号时串用旧账号令牌
 _TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
 _TOKEN_LOCK = threading.Lock()
+_TOKEN_FLIGHT_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
 
 # =========================================================================
@@ -119,8 +120,12 @@ def _get_cfg(section: str, option: str, default=None):
         return default
 
 
-def _set_cfg(section: str, option: str, value):
-    _cfg_obj().write(section, option, value, reload_first=False)
+def _set_cfg(section: str, option: str, value, *, fsync: bool = True):
+    _cfg_obj().write(section, option, value, reload_first=False, fsync=fsync)
+
+
+def _set_cfg_many(updates: dict[str, dict], *, fsync: bool = True):
+    _cfg_obj().write_many(updates, reload_first=False, fsync=fsync)
 
 
 def _get_poll_minutes() -> int:
@@ -181,7 +186,7 @@ def _get_splitter_left(default_w: int = 400) -> int:
 def _save_splitter_left(w: int):
     try:
         if w >= 280:
-            _set_cfg('window', 'inbox_split_left', int(w))
+            _set_cfg('window', 'inbox_split_left', int(w), fsync=False)
     except Exception:
         pass
 
@@ -192,7 +197,7 @@ def _get_last_dt() -> str:
 
 
 def _set_last_dt(v: str):
-    _set_cfg('mail', 'last_dt', v)
+    _set_cfg('mail', 'last_dt', v, fsync=False)
 
 
 def _get_last_account() -> str:
@@ -235,13 +240,25 @@ def _get_notified_uids() -> list:
 
 def _reset_poll_state(account: str):
     """切换账号时重置轮询水位与去重集合，避免跨账号串状态"""
-    _set_last_account(account)
-    _set_last_dt('')
-    _set_cfg('mail', 'notified_uids', '[]')
+    _set_cfg_many(
+        {
+            'mail': {
+                'last_account': (account or '').strip().lower(),
+                'last_dt': '',
+                'notified_uids': '[]',
+            }
+        },
+        fsync=False,
+    )
 
 
 def _register_notified(uids) -> None:
     """登记已提醒/基线 uid，超出上限丢弃最旧的"""
+    _register_notified_and_dt(uids, last_dt=None)
+
+
+def _register_notified_and_dt(uids, last_dt: str | None = None) -> None:
+    """批量登记已提醒/基线 uid，并可选同步更新水位（单次原子写入，避免连续多次 fsync）"""
     cur = _get_notified_uids()
     changed = False
     for u in uids:
@@ -249,9 +266,13 @@ def _register_notified(uids) -> None:
         if u and u not in cur:
             cur.append(u)
             changed = True
+    mail_updates: dict = {}
     if changed:
-        _set_cfg('mail', 'notified_uids',
-                 json.dumps(cur[-NOTIFIED_UIDS_MAX:], ensure_ascii=False))
+        mail_updates['notified_uids'] = json.dumps(cur[-NOTIFIED_UIDS_MAX:], ensure_ascii=False)
+    if last_dt is not None:
+        mail_updates['last_dt'] = last_dt
+    if mail_updates:
+        _set_cfg_many({'mail': mail_updates}, fsync=False)
 
 
 def _item_keys(it: dict) -> list:
@@ -284,7 +305,7 @@ def _append_notify_log(entries: list):
     log = _load_notify_log()
     log = list(log) + list(entries)
     log = log[-NOTIFY_LOG_MAX:]
-    _set_cfg('notify', 'mail_log_json', json.dumps(log, ensure_ascii=False))
+    _set_cfg('notify', 'mail_log_json', json.dumps(log, ensure_ascii=False), fsync=False)
 
 
 # =========================================================================
@@ -395,54 +416,72 @@ def _cache_token(cache_key: str, account: str, token_resp: dict):
             pass
 
 
+def _get_token_flight_lock(key: tuple[str, str]) -> threading.Lock:
+    with _TOKEN_LOCK:
+        lk = _TOKEN_FLIGHT_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _TOKEN_FLIGHT_LOCKS[key] = lk
+        return lk
+
+
 def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> str:
-    """获取访问令牌：按账号隔离的内存缓存 → 按账号隔离的刷新令牌 → ROPC 密码流"""
+    """获取访问令牌：按账号隔离的内存缓存 → 单飞锁 → 刷新令牌 → ROPC 密码流"""
     acct_low = (account or '').strip().lower()
+    tok_key = (cache_key, acct_low)
     now = time.time()
     with _TOKEN_LOCK:
-        cached = _TOKEN_CACHE.get((cache_key, acct_low))
+        cached = _TOKEN_CACHE.get(tok_key)
     if cached and cached[1] > now + 60:
         return cached[0]
 
-    with _borrow_http_session() as s:
-        refresh = ''
-        if acct_low:
-            refresh = str(_get_cfg('mail', _refresh_cfg_key(cache_key, acct_low), '') or '')
-        if refresh:
+    flight_lock = _get_token_flight_lock(tok_key)
+    with flight_lock:
+        now = time.time()
+        with _TOKEN_LOCK:
+            cached = _TOKEN_CACHE.get(tok_key)
+        if cached and cached[1] > now + 60:
+            return cached[0]
+
+        with _borrow_http_session() as s:
+            refresh = ''
+            if acct_low:
+                refresh = str(_get_cfg('mail', _refresh_cfg_key(cache_key, acct_low), '') or '')
+            if refresh:
+                try:
+                    r = s.post(TOKEN_URL, data={
+                        'grant_type': 'refresh_token', 'client_id': CLIENT_ID,
+                        'refresh_token': refresh, 'scope': scope,
+                    }, timeout=(8, 15))
+                    j = r.json()
+                    if 'access_token' in j:
+                        _cache_token(cache_key, acct_low, j)
+                        return j['access_token']
+                    # refresh_token 失效时清理，避免每次都多一次无用请求
+                    _invalidate_token(cache_key, acct_low, clear_refresh=True)
+                except Exception:
+                    pass
+
+            if not account or not password:
+                raise MailError('未配置邮箱账号或密码，请先在「设置」中填写')
+
             try:
                 r = s.post(TOKEN_URL, data={
-                    'grant_type': 'refresh_token', 'client_id': CLIENT_ID,
-                    'refresh_token': refresh, 'scope': scope,
+                    'grant_type': 'password', 'client_id': CLIENT_ID,
+                    'username': account, 'password': password, 'scope': scope,
                 }, timeout=(8, 15))
+            except requests.RequestException as e:
+                raise MailError(f'无法连接身份服务器：{e}') from e
+
+            try:
                 j = r.json()
-                if 'access_token' in j:
-                    _cache_token(cache_key, acct_low, j)
-                    return j['access_token']
-                # refresh_token 失效时清理，避免每次都多一次无用请求
-                _invalidate_token(cache_key, acct_low, clear_refresh=True)
-            except Exception:
-                pass
-
-        if not account or not password:
-            raise MailError('未配置邮箱账号或密码，请先在「设置」中填写')
-
-        try:
-            r = s.post(TOKEN_URL, data={
-                'grant_type': 'password', 'client_id': CLIENT_ID,
-                'username': account, 'password': password, 'scope': scope,
-            }, timeout=(8, 15))
-        except requests.RequestException as e:
-            raise MailError(f'无法连接身份服务器：{e}') from e
-
-        try:
-            j = r.json()
-        except Exception as e:
-            raise MailError(f'身份服务器返回异常 HTTP {r.status_code}') from e
-        if 'access_token' not in j:
-            desc = j.get('error_description') or j.get('error') or str(r.status_code)
-            raise MailError(_friendly_aad_err(desc))
-        _cache_token(cache_key, acct_low, j)
-        return j['access_token']
+            except Exception as e:
+                raise MailError(f'身份服务器返回异常 HTTP {r.status_code}') from e
+            if 'access_token' not in j:
+                desc = j.get('error_description') or j.get('error') or str(r.status_code)
+                raise MailError(_friendly_aad_err(desc))
+            _cache_token(cache_key, acct_low, j)
+            return j['access_token']
 
 
 def _fmt_dt(iso: str) -> str:
@@ -1722,29 +1761,33 @@ class MailPageWidget(QWidget):
     def _fill_table(self, items):
         preserve_uid = self._preserve_uid
         self._preserve_uid = None
-        self.table.setRowCount(0)
         is_outbound = self._folder in ('sentitems', 'drafts')
-        for it in items:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            for it in items:
+                r = self.table.rowCount()
+                self.table.insertRow(r)
 
-            peer_raw = it.get('to', '') if is_outbound else it.get('from', '')
-            from_item = QTableWidgetItem(self._short_addr(peer_raw))
-            subject_raw = str(it.get('subject', ''))
-            if it.get('has_attachments'):
-                subject_display = f'[附件] {subject_raw}'
-            else:
-                subject_display = subject_raw
-            subj_item = QTableWidgetItem(subject_display)
-            date_str = str(it.get('date') or '')
-            date_item = QTableWidgetItem(date_str[5:] if len(date_str) >= 16 else date_str)
-            for item in (from_item, subj_item, date_item):
-                item.setData(Qt.UserRole, it.get('uid'))
-            subj_item.setData(self._RAW_SUBJ_ROLE, subject_display)
-            self.table.setItem(r, 0, from_item)
-            self.table.setItem(r, 1, subj_item)
-            self.table.setItem(r, 2, date_item)
-            self._set_row_seen_style(r, bool(it.get('seen', True)))
+                peer_raw = it.get('to', '') if is_outbound else it.get('from', '')
+                from_item = QTableWidgetItem(self._short_addr(peer_raw))
+                subject_raw = str(it.get('subject', ''))
+                if it.get('has_attachments'):
+                    subject_display = f'[附件] {subject_raw}'
+                else:
+                    subject_display = subject_raw
+                subj_item = QTableWidgetItem(subject_display)
+                date_str = str(it.get('date') or '')
+                date_item = QTableWidgetItem(date_str[5:] if len(date_str) >= 16 else date_str)
+                for item in (from_item, subj_item, date_item):
+                    item.setData(Qt.UserRole, it.get('uid'))
+                subj_item.setData(self._RAW_SUBJ_ROLE, subject_display)
+                self.table.setItem(r, 0, from_item)
+                self.table.setItem(r, 1, subj_item)
+                self.table.setItem(r, 2, date_item)
+                self._set_row_seen_style(r, bool(it.get('seen', True)))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         if items and not self._open_uid_target:
             if preserve_uid and any(str(it.get('uid')) == preserve_uid for it in items):
@@ -2060,13 +2103,14 @@ class MailPageWidget(QWidget):
 
     def _run_flag_job(self, op, done_msg: str):
         plugin = self.plugin
+        gen = self._account_gen
 
         def job():
             op(plugin.make_client())
             return True
 
         def done(result):
-            if self._closed:
+            if self._closed or gen != self._account_gen:
                 return
             if isinstance(result, Exception):
                 self._set_status(f'操作失败: {result}')

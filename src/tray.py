@@ -430,13 +430,20 @@ class Tray(QSystemTrayIcon):
         except Exception:
             logger.exception("等待后台任务结束异常")
 
-        # 关闭网络会话连接池，释放 socket/内存资源
+        # 关闭网络会话连接池，释放 socket/内存资源（优先非阻塞 close，避免退出时与卡住线程竞争）
         try:
             if parent is not None:
-                if hasattr(parent, 'wifi') and parent.wifi is not None:
-                    parent.wifi.session.close()
-                if hasattr(parent, 'webvpn') and parent.webvpn is not None:
-                    parent.webvpn.session.close()
+                for attr in ('wifi', 'webvpn'):
+                    client = getattr(parent, attr, None)
+                    if client is None:
+                        continue
+                    close_fn = getattr(client, 'close', None)
+                    if callable(close_fn):
+                        close_fn()
+                    else:
+                        sess = getattr(client, 'session', None)
+                        if sess is not None:
+                            sess.close()
         except Exception:
             pass
 

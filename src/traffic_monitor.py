@@ -389,13 +389,21 @@ class SystemTrafficSampler:
         self._prev.clear()
         self._prev_ts = None
 
-    def sample(self, now: Optional[float] = None) -> tuple[TrafficRate, tuple[str, ...], tuple[float, ...], tuple[float, ...]]:
-        ts = time.monotonic() if now is None else float(now)
+    def read_rows(self) -> list[NicRow]:
         try:
-            rows = self._reader()
+            return self._reader()
         except Exception:
             logger.exception("读取网卡流量计数失败")
-            rows = []
+            return []
+
+    def sample(
+        self,
+        now: Optional[float] = None,
+        rows: Optional[list[NicRow]] = None,
+    ) -> tuple[TrafficRate, tuple[str, ...], tuple[float, ...], tuple[float, ...]]:
+        ts = time.monotonic() if now is None else float(now)
+        if rows is None:
+            rows = self.read_rows()
 
         cur: dict[int, tuple[int, int]] = {}
         names: list[str] = []
@@ -657,7 +665,8 @@ class TrafficMonitor(QObject):
         self._wake_event.set()
 
     def _collect_proxy_raw(self) -> Optional[dict]:
-        pm = self._pm
+        with self._lock:
+            pm = self._pm
         if pm is None:
             return None
         getter = getattr(pm, "get_traffic_providers", None)
@@ -691,8 +700,9 @@ class TrafficMonitor(QObject):
     def sample_once(self) -> TrafficSnapshot:
         now = time.monotonic()
         proxy_raw = self._collect_proxy_raw()
+        sys_rows = self._sys_sampler.read_rows()
         with self._lock:
-            sys_rate, adapters, hist_d, hist_u = self._sys_sampler.sample(now=now)
+            sys_rate, adapters, hist_d, hist_u = self._sys_sampler.sample(now=now, rows=sys_rows)
             proxy_snap, p_hist_d, p_hist_u = self._proxy_sampler.sample(proxy_raw, now=now)
             snap = TrafficSnapshot(
                 timestamp=now,

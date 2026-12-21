@@ -781,18 +781,23 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self.set_unread(result.get("unseen") or 0)
             baseline = result.get("baseline")
             if baseline is not None:
+                all_keys = []
                 for it in (result.get("baseline_items") or []):
-                    mail_module._register_notified(mail_module._item_keys(it))
-                if baseline:
-                    mail_module._set_last_dt(self._newest_iso(baseline, result))
+                    all_keys.extend(mail_module._item_keys(it))
+                last_dt = self._newest_iso(baseline, result) if baseline else None
+                mail_module._register_notified_and_dt(all_keys, last_dt=last_dt)
                 return
             new_items = result.get("new") or []
             if not new_items:
                 return
             fresh = mail_module._filter_fresh(new_items)
-            mail_module._set_last_dt(self._newest_iso(None, {"new": new_items}))
+            all_keys = []
             for it in new_items:
-                mail_module._register_notified(mail_module._item_keys(it))
+                all_keys.extend(mail_module._item_keys(it))
+            mail_module._register_notified_and_dt(
+                all_keys,
+                last_dt=self._newest_iso(None, {"new": new_items}),
+            )
             if fresh:
                 self._show_mail_notify(fresh)
 

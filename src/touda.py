@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import ipaddress
 import json
 import logging
@@ -98,6 +99,9 @@ def start_worker_in_thread(
         (thread, worker): 可供调用方按需连接更多信号
     """
     thread = QThread()
+    app = QApplication.instance()
+    if app is not None and thread.thread() is not app.thread():
+        thread.moveToThread(app.thread())
     thread.setObjectName(name_prefix + "_thread")
     worker = Worker(callable_func)
     worker.moveToThread(thread)
@@ -273,6 +277,8 @@ class webvpn(QObject):
         self._state_lock = threading.Lock()
         self._session_epoch = 0
         self._session_reset_pending = False
+        self._close_pending = False
+        self._active_ops = 0
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
@@ -338,18 +344,56 @@ class webvpn(QObject):
         cls._password = password
         cls._key = key
 
+    @contextmanager
+    def _session_op(self):
+        with self._lock:
+            with self._state_lock:
+                self._active_ops += 1
+            try:
+                yield
+            finally:
+                should_close = False
+                with self._state_lock:
+                    self._active_ops -= 1
+                    if self._active_ops == 0 and self._close_pending:
+                        should_close = True
+                        self._close_pending = False
+                if should_close:
+                    try:
+                        self.session.close()
+                    except Exception:
+                        pass
+
+    def close(self):
+        """非阻塞关闭 HTTP session（若后台请求持锁则延后到其释放锁时关闭）"""
+        with self._state_lock:
+            self._close_pending = True
+        if self._lock.acquire(blocking=False):
+            try:
+                with self._state_lock:
+                    should_close = self._close_pending and self._active_ops == 0
+                    if should_close:
+                        self._close_pending = False
+                if should_close:
+                    try:
+                        self.session.close()
+                    except Exception:
+                        pass
+            finally:
+                self._lock.release()
+
     def autoLogin(self):
         """
         如果twfid能用则直接使用twfid登录，否则使用用户名和密码登录
         """
-        with self._lock:
+        with self._session_op():
             if not self.getState():
                 self.login()
                 return self.getState()
             return True
 
     def login(self):
-        with self._lock:
+        with self._session_op():
             return self._login()
 
     def _flush_pending_reset_locked(self) -> int:
@@ -488,7 +532,7 @@ class webvpn(QObject):
                 self._lock.release()
 
     def getState(self):
-        with self._lock:
+        with self._session_op():
             start_epoch = self._flush_pending_reset_locked()
             try:
                 r = self.session.get(
@@ -523,7 +567,7 @@ class webvpn(QObject):
         vpn_url = get_vpn_url(url)
         if not vpn_url:
             raise ValueError(f"无效的 WebVPN 目标地址: {url}")
-        with self._lock:
+        with self._session_op():
             if not self.getState():
                 res = self._login()
                 if not self.twfid:
@@ -537,7 +581,7 @@ class webvpn(QObject):
         target = str(url or "").strip()
         if not target:
             raise ValueError("无效的 WebVPN 重定向地址")
-        with self._lock:
+        with self._session_op():
             if not self.getState():
                 res = self._login()
                 if not self.twfid:
@@ -761,6 +805,9 @@ class wifi(QObject):
 
         # 可重入锁：串行化轮询线程/切换账号线程/启动登录线程对 session 的并发访问
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._close_pending = False
+        self._active_ops = 0
         self._netms_cred: tuple[str, str] | None = None
         self.last_error: str = ""
         self.last_state_ok: bool = False
@@ -801,11 +848,49 @@ class wifi(QObject):
         cls._name = name
         cls._password = password
 
+    @contextmanager
+    def _session_op(self):
+        with self._lock:
+            with self._state_lock:
+                self._active_ops += 1
+            try:
+                yield
+            finally:
+                should_close = False
+                with self._state_lock:
+                    self._active_ops -= 1
+                    if self._active_ops == 0 and self._close_pending:
+                        should_close = True
+                        self._close_pending = False
+                if should_close:
+                    try:
+                        self.session.close()
+                    except Exception:
+                        pass
+
+    def close(self):
+        """非阻塞关闭 HTTP session（若后台请求持锁则延后到其释放锁时关闭）"""
+        with self._state_lock:
+            self._close_pending = True
+        if self._lock.acquire(blocking=False):
+            try:
+                with self._state_lock:
+                    should_close = self._close_pending and self._active_ops == 0
+                    if should_close:
+                        self._close_pending = False
+                if should_close:
+                    try:
+                        self.session.close()
+                    except Exception:
+                        pass
+            finally:
+                self._lock.release()
+
     def logout(self):
         """
         注销登录
         """
-        with self._lock:
+        with self._session_op():
             try:
                 r = self.session.post(
                     self.url,
@@ -829,7 +914,7 @@ class wifi(QObject):
         return self.login(logout_first=True)
 
     def login(self, logout_first: bool = True) -> bool:
-        with self._lock:
+        with self._session_op():
             return self._login(logout_first=logout_first)
 
     def _login(self, logout_first: bool = True) -> bool:
@@ -898,7 +983,7 @@ class wifi(QObject):
         """
         获取当前登录状态；可选传入已预取的 userflux 正文或 online_check 结果避免重复请求。
         """
-        with self._lock:
+        with self._session_op():
             return self._get_state(
                 quiet=quiet,
                 prefetched_html=prefetched_html,

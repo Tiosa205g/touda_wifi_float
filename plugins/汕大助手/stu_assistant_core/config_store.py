@@ -36,8 +36,12 @@ def get_cfg(section: str, option: str, default: Any = None, cfg_path: Path | Non
         return default
 
 
-def set_cfg(section: str, option: str, value: Any, cfg_path: Path | None = None):
-    cfg_obj(cfg_path).write(section, option, value, reload_first=False)
+def set_cfg(section: str, option: str, value: Any, cfg_path: Path | None = None, *, fsync: bool = True):
+    cfg_obj(cfg_path).write(section, option, value, reload_first=False, fsync=fsync)
+
+
+def set_cfg_many(updates: dict[str, dict], cfg_path: Path | None = None, *, fsync: bool = True):
+    cfg_obj(cfg_path).write_many(updates, reload_first=False, fsync=fsync)
 
 
 def get_win_size(
@@ -61,8 +65,11 @@ def get_win_size(
 def save_win_size(key: str, w: int, h: int, cfg_path: Path | None = None):
     try:
         if w >= 400 and h >= 320:
-            set_cfg("window", f"{key}_w", int(w), cfg_path=cfg_path)
-            set_cfg("window", f"{key}_h", int(h), cfg_path=cfg_path)
+            set_cfg_many(
+                {"window": {f"{key}_w": int(w), f"{key}_h": int(h)}},
+                cfg_path=cfg_path,
+                fsync=False,
+            )
     except Exception:
         pass
 
@@ -160,8 +167,10 @@ def save_json_list(
     items: list,
     max_len: int | None = None,
     cfg_path: Path | None = None,
+    *,
+    fsync: bool = True,
 ):
     data = list(items)
     if max_len is not None and max_len > 0:
         data = data[-max_len:]
-    set_cfg(section, option, json.dumps(data, ensure_ascii=False), cfg_path=cfg_path)
+    set_cfg(section, option, json.dumps(data, ensure_ascii=False), cfg_path=cfg_path, fsync=fsync)

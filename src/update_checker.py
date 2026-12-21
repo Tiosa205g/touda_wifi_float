@@ -7,9 +7,10 @@
 4. GitHub Releases REST API（兜底源）
 """
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from html import unescape as html_unescape
+import queue
 import re
+import threading
 import time
 from typing import Callable, Optional
 import xml.etree.ElementTree as ET
@@ -238,20 +239,28 @@ def _fetch_changelog_for_ref(ref: str, tag_name: str, timeout: float = 4.0) -> s
             raise UpdateCheckError("CHANGELOG 未匹配到对应版本段落")
         return sec
 
-    pool = ThreadPoolExecutor(max_workers=len(urls))
-    pending = {pool.submit(_one, u) for u in urls}
-    try:
-        while pending:
-            done, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for fut in done:
-                try:
-                    sec = fut.result()
-                    if sec:
-                        return sec
-                except Exception:
-                    pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    out_q: queue.Queue = queue.Queue()
+    remaining = len(urls)
+
+    def _run_one(url: str):
+        try:
+            out_q.put((True, _one(url)))
+        except Exception as e:
+            out_q.put((False, e))
+
+    for u in urls:
+        threading.Thread(
+            target=_run_one,
+            args=(u,),
+            name="update_changelog_fetch",
+            daemon=True,
+        ).start()
+
+    while remaining > 0:
+        ok, payload = out_q.get()
+        remaining -= 1
+        if ok and payload:
+            return payload
     return ""
 
 
@@ -422,54 +431,66 @@ def _race_sources(
     current_version: str,
 ) -> tuple[str, tuple[str, str, str, str]]:
     """并发竞速多个更新源：兼顾响应速度、避免镜像缓存滞后，并尽量保留完整更新说明"""
-    pool = ThreadPoolExecutor(max_workers=len(sources))
-    fut_to_name = {pool.submit(fn, current_version): name for name, fn in sources}
-    pending = set(fut_to_name.keys())
+    out_q: queue.Queue = queue.Queue()
+    remaining = len(sources)
     results: list[tuple[str, tuple[str, str, str, str]]] = []
     errors: list[str] = []
     grace_deadline: Optional[float] = None
 
-    try:
-        while pending:
-            wait_timeout = (
-                None if grace_deadline is None else max(0.0, grace_deadline - time.monotonic())
-            )
-            if wait_timeout is not None and wait_timeout <= 0.0:
-                break
-            done, pending = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
-            if not done:
-                break
-            for fut in done:
-                name = fut_to_name[fut]
-                try:
-                    tag_name, html_url, body, published_at = fut.result()
-                    cleaned_body = _clean_release_body(body)
-                    results.append((name, (tag_name, html_url, cleaned_body, published_at)))
-                except Exception as e:
-                    errors.append(f"{name}: {e}")
+    def _run_source(name: str, fn: Callable[[str], tuple[str, str, str, str]]):
+        try:
+            res = fn(current_version)
+            out_q.put((name, True, res))
+        except Exception as e:
+            out_q.put((name, False, e))
 
-            if results:
-                best_name, best_res = _pick_best_result(results)
-                best_tag, _, best_body, _ = best_res
-                has_update = compare_versions(current_version, best_tag) < 0
-                atom_done = any(n == "github_atom" for n, _ in results)
-                # 权威 GitHub Atom 已完成且已有完整结果时直接返回，无需继续等待慢源
-                if atom_done and (not has_update or bool(best_body)):
-                    return best_name, best_res
-                if pending and grace_deadline is None:
-                    # 镜像/CDN 先到达或当前结果缺少更新说明时，短暂等待其他源补充更新版本或正文
-                    if has_update and not best_body:
-                        grace = 1.5
-                    elif not has_update:
-                        grace = 1.2
-                    else:
-                        grace = 0.8
-                    grace_deadline = time.monotonic() + grace
+    for name, fn in sources:
+        threading.Thread(
+            target=_run_source,
+            args=(name, fn),
+            name=f"update_src_{name}",
+            daemon=True,
+        ).start()
+
+    while remaining > 0:
+        wait_timeout = (
+            None if grace_deadline is None else max(0.0, grace_deadline - time.monotonic())
+        )
+        if wait_timeout is not None and wait_timeout <= 0.0:
+            break
+        try:
+            name, ok, payload = out_q.get(timeout=wait_timeout)
+        except queue.Empty:
+            break
+        remaining -= 1
+
+        if ok:
+            tag_name, html_url, body, published_at = payload
+            cleaned_body = _clean_release_body(body)
+            results.append((name, (tag_name, html_url, cleaned_body, published_at)))
+        else:
+            errors.append(f"{name}: {payload}")
 
         if results:
-            return _pick_best_result(results)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+            best_name, best_res = _pick_best_result(results)
+            best_tag, _, best_body, _ = best_res
+            has_update = compare_versions(current_version, best_tag) < 0
+            atom_done = any(n == "github_atom" for n, _ in results)
+            # 权威 GitHub Atom 已完成且已有完整结果时直接返回，无需继续等待慢源
+            if atom_done and (not has_update or bool(best_body)):
+                return best_name, best_res
+            if remaining > 0 and grace_deadline is None:
+                # 镜像/CDN 先到达或当前结果缺少更新说明时，短暂等待其他源补充更新版本或正文
+                if has_update and not best_body:
+                    grace = 1.5
+                elif not has_update:
+                    grace = 1.2
+                else:
+                    grace = 0.8
+                grace_deadline = time.monotonic() + grace
+
+    if results:
+        return _pick_best_result(results)
 
     raise UpdateCheckError("; ".join(errors) if errors else "所有更新源均不可达")
 

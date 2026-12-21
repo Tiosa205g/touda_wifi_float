@@ -12,7 +12,7 @@ import threading
 import weakref
 import webbrowser
 
-from PySide6.QtCore import QObject, QEvent, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QEvent, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QBrush, QImage, QTextDocument, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QWidget, QStyle, QStyledItemDelegate,
@@ -515,6 +515,20 @@ class _NotifyPopup(QWidget):
                 pass
 
 
+class _NotifyRelay(QObject):
+    """将后台线程的 notify() 调用安全转发至 Qt 主线程创建弹窗"""
+
+    _dispatch = Signal(str, str, object, int)
+
+    def __init__(self, hub: "_NotifyHub"):
+        super().__init__()
+        app = QApplication.instance()
+        if app is not None and self.thread() is not app.thread():
+            self.moveToThread(app.thread())
+        self._hub = hub
+        self._dispatch.connect(self._hub._notify_on_main, Qt.QueuedConnection)
+
+
 class _NotifyHub:
     """通知中枢
 
@@ -528,6 +542,8 @@ class _NotifyHub:
     def __init__(self):
         self._tray = None
         self._connected = False
+        self._relay: Optional[_NotifyRelay] = None
+        self._relay_lock = threading.Lock()
 
     def bind(self, api) -> bool:
         """绑定主程序托盘（幂等，保留兼容）。返回是否绑定成功。"""
@@ -540,13 +556,18 @@ class _NotifyHub:
         self._connected = True
         return True
 
-    def notify(self, title: str, body: str,
-               on_click: Optional[Callable] = None,
-               msecs: int = 10000):
-        """弹出通知（自绘置顶弹窗）。
+    def _get_relay(self) -> _NotifyRelay:
+        with self._relay_lock:
+            relay = self._relay
+            app = QApplication.instance()
+            if relay is None or (app is not None and relay.thread() is not app.thread()):
+                relay = _NotifyRelay(self)
+                self._relay = relay
+            return relay
 
-        on_click: 点击弹窗主体时执行的动作（如打开列表/页面）。
-        """
+    def _notify_on_main(self, title: str, body: str,
+                        on_click: Optional[Callable] = None,
+                        msecs: int = 10000):
         try:
             _NotifyPopup(title, body,
                          on_click=on_click if callable(on_click) else None,
@@ -567,6 +588,27 @@ class _NotifyHub:
                 FramelessDialog.show_message(title, body)
             except Exception:
                 pass
+
+    def notify(self, title: str, body: str,
+               on_click: Optional[Callable] = None,
+               msecs: int = 10000):
+        """弹出通知（自绘置顶弹窗；若从非主线程调用则自动排队到 Qt 主线程执行）。
+
+        on_click: 点击弹窗主体时执行的动作（如打开列表/页面）。
+        """
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() is not app.thread():
+            try:
+                self._get_relay()._dispatch.emit(
+                    str(title),
+                    str(body),
+                    on_click if callable(on_click) else None,
+                    int(msecs),
+                )
+            except RuntimeError:
+                pass
+            return
+        self._notify_on_main(title, body, on_click=on_click, msecs=msecs)
 
 
 _hub = _NotifyHub()
@@ -884,11 +926,19 @@ def _remote_img_worker_loop():
                 data = fetcher(url) or b''
             except Exception:
                 data = b''
+            decoded_img = None
+            if data:
+                try:
+                    img = QImage.fromData(data)
+                    if not img.isNull():
+                        decoded_img = img
+                except Exception:
+                    decoded_img = None
             browser = wref()
             if browser is None or browser._closed or browser._render_gen != gen:
                 continue
             try:
-                browser._remote_img_ready.emit(gen, url, data)
+                browser._remote_img_ready.emit(gen, url, (data, decoded_img))
             except RuntimeError:
                 pass
         except Exception:
@@ -952,6 +1002,9 @@ class RichHtmlBrowser(QTextBrowser):
         self._bg_name = bg_name
         self._res: dict[str, bytes] = {}
         self._res_urls: dict[str, set[str]] = {}
+        self._decoded_res: dict[str, QImage] = {}
+        self._scaled_cache: dict[tuple[str, int], QImage] = {}
+        self._applied_res_limits: dict[str, int] = {}
         self._remote_bad: set[str] = set()
         self._remote_pending: set[str] = set()
         self._relayout_timer: Optional[QTimer] = None
@@ -976,6 +1029,9 @@ class RichHtmlBrowser(QTextBrowser):
         self._render_gen += 1
         self._res = {}
         self._res_urls = {}
+        self._decoded_res = {}
+        self._scaled_cache = {}
+        self._applied_res_limits = {}
         self._remote_pending.clear()
         try:
             self.document().clear()
@@ -994,6 +1050,9 @@ class RichHtmlBrowser(QTextBrowser):
         self._render_gen += 1
         self._res = {}
         self._res_urls = {}
+        self._decoded_res = {}
+        self._scaled_cache = {}
+        self._applied_res_limits = {}
         self._remote_pending.clear()
         try:
             self.document().clear()
@@ -1113,8 +1172,10 @@ class RichHtmlBrowser(QTextBrowser):
                     self._res_urls.setdefault(norm, set()).add(raw_url)
                 data = self._lookup_res(name)
                 if data:
-                    img = self._to_scaled_image(data)
+                    img = self._to_scaled_image(data, key=norm)
                     if img is not None:
+                        if norm:
+                            self._applied_res_limits[norm] = self._current_img_limit()
                         return img
                 if raw_url.startswith(('http://', 'https://')) and self._image_fetcher is not None:
                     if raw_url not in self._remote_bad:
@@ -1137,14 +1198,27 @@ class RichHtmlBrowser(QTextBrowser):
         _ensure_remote_img_workers()
         _REMOTE_IMG_QUEUE.put((weakref.ref(self), self._render_gen, url, self._image_fetcher))
 
-    def _on_remote_img_ready(self, gen: int, url: str, data):
+    def _on_remote_img_ready(self, gen: int, url: str, payload):
         self._remote_pending.discard(url)
         if self._closed or gen != self._render_gen:
             return
+        if isinstance(payload, tuple) and len(payload) == 2:
+            data, decoded_img = payload
+        else:
+            data, decoded_img = payload, None
         if not data:
             self._remote_bad.add(url)
             return
         self._put_res(url, data)
+        k = self._norm_key(url)
+        if k:
+            if decoded_img is not None and not decoded_img.isNull():
+                self._decoded_res[k] = decoded_img
+            else:
+                self._decoded_res.pop(k, None)
+            self._applied_res_limits.pop(k, None)
+            for ck in [ck for ck in self._scaled_cache if ck[0] == k]:
+                self._scaled_cache.pop(ck, None)
         self._schedule_relayout()
 
     def cancel_pending(self):
@@ -1163,6 +1237,9 @@ class RichHtmlBrowser(QTextBrowser):
         self.cancel_pending()
         self._res.clear()
         self._res_urls.clear()
+        self._decoded_res.clear()
+        self._scaled_cache.clear()
+        self._applied_res_limits.clear()
         self._remote_bad.clear()
         try:
             self.document().clear()
@@ -1192,13 +1269,17 @@ class RichHtmlBrowser(QTextBrowser):
             return
         try:
             doc = self.document()
-            # 用真实缩放图覆盖 QTextDocument 缓存中的 1x1 占位图（以及窗口缩放后的旧尺寸图）
+            limit = self._current_img_limit()
+            # 仅对新到达图片或视口宽度变化后的图片执行解码/缩放并写入 QTextDocument，避免 O(N^2) 重复全量缩放
             for k, data in list(self._res.items()):
-                img = self._to_scaled_image(data)
+                if self._applied_res_limits.get(k) == limit:
+                    continue
+                img = self._to_scaled_image(data, key=k)
                 if img is None:
                     continue
                 for raw_url in self._res_urls.get(k, (k,)):
                     doc.addResource(QTextDocument.ImageResource, QUrl(raw_url), img)
+                self._applied_res_limits[k] = limit
             vsb = self.verticalScrollBar()
             hsb = self.horizontalScrollBar()
             vpos = vsb.value() if vsb is not None else 0
@@ -1226,13 +1307,29 @@ class RichHtmlBrowser(QTextBrowser):
             self._last_viewport_w = w
             self._schedule_relayout()
 
-    def _to_scaled_image(self, data: bytes):
-        img = QImage.fromData(data)
-        if img.isNull():
-            return None
-        limit = max(self.viewport().width() - 28, 240)
+    def _current_img_limit(self) -> int:
+        return max(self.viewport().width() - 28, 240)
+
+    def _to_scaled_image(self, data: bytes, key: str = ""):
+        limit = self._current_img_limit()
+        if key:
+            cached_scaled = self._scaled_cache.get((key, limit))
+            if cached_scaled is not None:
+                return cached_scaled
+            img = self._decoded_res.get(key)
+            if img is None:
+                img = QImage.fromData(data)
+                if img.isNull():
+                    return None
+                self._decoded_res[key] = img
+        else:
+            img = QImage.fromData(data)
+            if img.isNull():
+                return None
         if img.width() > limit:
             img = img.scaledToWidth(limit, Qt.SmoothTransformation)
+        if key:
+            self._scaled_cache[(key, limit)] = img
         return img
 
     def _on_anchor_clicked(self, url: QUrl):

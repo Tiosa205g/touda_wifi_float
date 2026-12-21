@@ -1287,8 +1287,46 @@ def run_totp_import_dialog(
         except RuntimeError:
             pass
 
+    decoding = [False]
+
+    def _set_scan_enabled(enabled: bool):
+        for b in (btn_screen, btn_clip, btn_file):
+            try:
+                if shiboken6.isValid(b):
+                    b.setEnabled(enabled)
+            except RuntimeError:
+                pass
+
+    def _decode_async(job_fn, source_name: str, fallback_texts: Optional[list[str]] = None):
+        if decoding[0]:
+            return
+        from src.touda import run_bg
+
+        decoding[0] = True
+        _set_scan_enabled(False)
+        status_lbl.setText(f"{source_name}：正在识别二维码…")
+
+        def _done(res):
+            decoding[0] = False
+            if not shiboken6.isValid(dlg):
+                return
+            _set_scan_enabled(True)
+            if isinstance(res, Exception):
+                if fallback_texts:
+                    _accept_texts(fallback_texts, source_name)
+                    return
+                status_lbl.setText(f"{source_name}：识别失败（{res}）")
+                show_toast("warning", "识别失败", str(res), parent=dlg)
+                return
+            texts = list(res) if res else []
+            if not texts and fallback_texts:
+                texts = list(fallback_texts)
+            _accept_texts(texts, source_name)
+
+        run_bg(job_fn, "totp_qr_decode", _done, log_level=None)
+
     def _on_screen():
-        if capturing[0]:
+        if capturing[0] or decoding[0]:
             return
         capturing[0] = True
         targets = _collect_conceal_targets()
@@ -1308,23 +1346,39 @@ def run_totp_import_dialog(
                 capturing[0] = False
 
             if img is not None and shiboken6.isValid(dlg):
-                texts = decode_qr_from_qimage(img)
-                _accept_texts(texts, "屏幕截屏")
+                _decode_async(lambda im=img: decode_qr_from_qimage(im), "屏幕截屏")
 
         QTimer.singleShot(180, _launch)
 
     def _on_clip():
-        texts = decode_qr_from_clipboard()
-        _accept_texts(texts, "剪贴板")
+        if decoding[0]:
+            return
+        # QClipboard 必须在 UI 主线程读取；图片解码卸载至后台线程（QImage 线程安全）
+        cb = QApplication.clipboard()
+        if cb is None:
+            _accept_texts([], "剪贴板")
+            return
+        img = cb.image()
+        clip_text = (cb.text() or "").strip()
+        fallback = [clip_text] if clip_text else None
+        if img is not None and not img.isNull():
+            _decode_async(
+                lambda im=img: decode_qr_from_qimage(im),
+                "剪贴板",
+                fallback_texts=fallback,
+            )
+            return
+        _accept_texts(fallback or [], "剪贴板")
 
     def _on_file():
+        if decoding[0]:
+            return
         path, _ = QFileDialog.getOpenFileName(
             dlg, "选择包含二维码的图片", "", "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)"
         )
         if not path:
             return
-        texts = decode_qr_from_file(path)
-        _accept_texts(texts, "本地图片")
+        _decode_async(lambda p=path: decode_qr_from_file(p), "本地图片")
 
     def _on_parse_text():
         raw = txt.toPlainText().strip()

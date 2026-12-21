@@ -3,8 +3,10 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 import html
+import os
 import queue
 import re
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
@@ -138,8 +140,8 @@ def _get_cfg(section: str, option: str, default=None):
         return default
 
 
-def _set_cfg(section: str, option: str, value):
-    _cfg_obj().write(section, option, value, reload_first=False)
+def _set_cfg(section: str, option: str, value, *, fsync: bool = True):
+    _cfg_obj().write(section, option, value, reload_first=False, fsync=fsync)
 
 
 def _get_watermark() -> int:
@@ -150,7 +152,7 @@ def _get_watermark() -> int:
 
 
 def _set_watermark(v: int):
-    _set_cfg('oa', 'watermark_docid', int(v))
+    _set_cfg('oa', 'watermark_docid', int(v), fsync=False)
 
 
 def _watermark_initialized() -> bool:
@@ -175,7 +177,7 @@ def _save_read_set(s):
     wm = _get_watermark()
     # 水位已覆盖的记录冗余，裁掉；按 docid 保留最新 READ_SET_MAX 条
     items = sorted({int(x) for x in s if int(x) > wm})[-READ_SET_MAX:]
-    _set_cfg('oa', 'read_docids', items)
+    _set_cfg('oa', 'read_docids', items, fsync=False)
 
 
 def _add_read_docid(v: int) -> bool:
@@ -285,7 +287,7 @@ def _append_notify_log(entries: list):
     log = _load_notify_log()
     log = list(log) + list(entries)
     log = log[-NOTIFY_LOG_MAX:]
-    _set_cfg('notify', 'oa_log_json', json.dumps(log, ensure_ascii=False))
+    _set_cfg('notify', 'oa_log_json', json.dumps(log, ensure_ascii=False), fsync=False)
 
 
 def _html_to_text(html_str: str) -> str:
@@ -380,6 +382,7 @@ class OAClient:
             'webvpn': queue.LifoQueue(maxsize=4),
         }
         self._route_lock = threading.Lock()
+        self._ca_lock = threading.Lock()
         self._preferred_route: str | None = None
         self._preferred_ts: float = 0.0
         self._merged_ca_cache: tuple[str, float, str] | None = None
@@ -461,16 +464,33 @@ class OAClient:
             if not ca_file.exists():
                 return True
             mtime = ca_file.stat().st_mtime
-            if self._merged_ca_cache and self._merged_ca_cache[0] == ca_path and self._merged_ca_cache[1] == mtime:
-                if Path(self._merged_ca_cache[2]).exists():
-                    return self._merged_ca_cache[2]
-            import certifi
-            base_pem = Path(certifi.where()).read_text(encoding='utf-8', errors='ignore')
-            ca_pem = ca_file.read_text(encoding='utf-8', errors='ignore')
-            out_path = str(ca_file.with_name('merged_ca_bundle.pem'))
-            Path(out_path).write_text(base_pem.rstrip() + '\n\n' + ca_pem.strip() + '\n', encoding='utf-8')
-            self._merged_ca_cache = (ca_path, mtime, out_path)
-            return out_path
+            ca_lock = getattr(self, '_ca_lock', None)
+            if ca_lock is None:
+                ca_lock = threading.Lock()
+                self._ca_lock = ca_lock
+            with ca_lock:
+                if self._merged_ca_cache and self._merged_ca_cache[0] == ca_path and self._merged_ca_cache[1] == mtime:
+                    if Path(self._merged_ca_cache[2]).exists():
+                        return self._merged_ca_cache[2]
+                import certifi
+                base_pem = Path(certifi.where()).read_text(encoding='utf-8', errors='ignore')
+                ca_pem = ca_file.read_text(encoding='utf-8', errors='ignore')
+                out_path = str(ca_file.with_name('merged_ca_bundle.pem'))
+                content = base_pem.rstrip() + '\n\n' + ca_pem.strip() + '\n'
+                fd, tmp_path = tempfile.mkstemp(prefix='.ca_', suffix='.tmp', dir=str(ca_file.parent))
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                        f.write(content)
+                        f.flush()
+                    os.replace(tmp_path, out_path)
+                except Exception:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+                self._merged_ca_cache = (ca_path, mtime, out_path)
+                return out_path
         except Exception:
             return True
 
@@ -1697,7 +1717,6 @@ class OAPageWidget(QWidget):
         self.combo_dept.blockSignals(False)
 
     def _fill_table(self, rows):
-        self.table.setRowCount(0)
         wm = self._watermark
         read_set = _load_read_set()
         keep_docid = self._keep_docid
@@ -1707,24 +1726,29 @@ class OAPageWidget(QWidget):
             new_color = QColor(str(get_palette()['error_fg']))
         except Exception:
             new_color = QColor('#e05252')
-        for row in rows:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            docid = int(row['docid'])
-            if keep_docid is not None and docid == int(keep_docid):
-                selected_row = r
-            is_new = docid > wm and docid not in read_set
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            for row in rows:
+                r = self.table.rowCount()
+                self.table.insertRow(r)
+                docid = int(row['docid'])
+                if keep_docid is not None and docid == int(keep_docid):
+                    selected_row = r
+                is_new = docid > wm and docid not in read_set
 
-            title_item = QTableWidgetItem(row['title'])
-            title_item.setData(Qt.UserRole, row['docid'])
-            if is_new:
-                title_item.setForeground(new_color)
-                f = QFont(self.table.font())
-                f.setBold(True)
-                title_item.setFont(f)
-            self.table.setItem(r, 0, title_item)
-            self.table.setItem(r, 1, QTableWidgetItem(row['dept']))
-            self.table.setItem(r, 2, QTableWidgetItem(row['date']))
+                title_item = QTableWidgetItem(row['title'])
+                title_item.setData(Qt.UserRole, row['docid'])
+                if is_new:
+                    title_item.setForeground(new_color)
+                    f = QFont(self.table.font())
+                    f.setBold(True)
+                    title_item.setFont(f)
+                self.table.setItem(r, 0, title_item)
+                self.table.setItem(r, 1, QTableWidgetItem(row['dept']))
+                self.table.setItem(r, 2, QTableWidgetItem(row['date']))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         if rows:
             self.table.selectRow(selected_row)
@@ -1942,22 +1966,26 @@ class NoticeDetailDialog(FramelessDialog):
         if not self._is_maximized:
             _save_win_size('detail', self.width(), self.height())
 
-    def reject(self):
+    def _cleanup_on_close(self):
+        if self._closed:
+            return
         self._closed = True
         self._persist_geometry()
         try:
             self.body_view.release_resources()
         except Exception:
             pass
+
+    def closeEvent(self, event):
+        self._cleanup_on_close()
+        super().closeEvent(event)
+
+    def reject(self):
+        self._cleanup_on_close()
         super().reject()
 
     def accept(self):
-        self._closed = True
-        self._persist_geometry()
-        try:
-            self.body_view.release_resources()
-        except Exception:
-            pass
+        self._cleanup_on_close()
         super().accept()
 
     def _on_theme_changed(self):
@@ -1987,6 +2015,12 @@ class NoticeDetailDialog(FramelessDialog):
                 self._on_loaded(cached)
                 return
 
+        gen = getattr(self, '_load_gen', 0) + 1
+        self._load_gen = gen
+        try:
+            self.btn_refresh.setEnabled(False)
+        except Exception:
+            pass
         self.body_view.show_message('正文加载中…')
         self.att_label.setText('附件加载中…')
         self.att_scroll.setVisible(False)
@@ -1996,11 +2030,17 @@ class NoticeDetailDialog(FramelessDialog):
         def job():
             return _get_oa_client(plugin).fetch_detail(docid)
 
-        run_bg(job, 'oa_detail', self._on_loaded, log_level=None)
+        run_bg(job, 'oa_detail', lambda res, g=gen: self._on_loaded(res, _gen=g), log_level=None)
 
-    def _on_loaded(self, result):
+    def _on_loaded(self, result, _gen: int | None = None):
         if self._closed:
             return
+        if _gen is not None and _gen != getattr(self, '_load_gen', 0):
+            return
+        try:
+            self.btn_refresh.setEnabled(True)
+        except Exception:
+            pass
         if isinstance(result, Exception):
             self.body_view.show_message(f'加载失败：{result}')
             self.meta_label.setText('加载失败')

@@ -44,6 +44,7 @@ from qfluentwidgets import (
 )
 
 from plugin_sdk import PluginMenu, PluginSDK
+from src.touda import run_bg
 from src.totp_utils import (
     ClipboardGuard,
     TotpClockSync,
@@ -290,6 +291,7 @@ class TotpVault:
         algorithm: str = "SHA1",
         pinned: bool = False,
         is_webvpn_link: bool = False,
+        _save: bool = True,
     ) -> dict:
         norm_secret = normalize_secret(secret)
         now = int(time.time())
@@ -315,7 +317,8 @@ class TotpVault:
                 "updated_at": now,
             }
             self._entries.append(entry)
-            self.save()
+            if _save:
+                self.save()
             return dict(entry)
 
     def update_entry(
@@ -496,9 +499,12 @@ class TotpVault:
                     algorithm=str(item.get("algorithm") or "SHA1"),
                     pinned=bool(item.get("pinned", False)),
                     is_webvpn_link=False,
+                    _save=False,
                 )
                 existing_secrets.add((norm_sec, name.lower()))
                 added += 1
+            if added > 0:
+                self.save()
         return added
 
 
@@ -940,7 +946,9 @@ class TotpManagerDialog(FramelessDialog):
         self._manual_resync_pending = False
         self._last_clock_badge_key: Optional[tuple] = None
         self._clock_listener_registered = False
-        self._clock_synced_sig.connect(self._on_clock_synced_ui)
+        self._closed = False
+        self._backup_busy = False
+        self._clock_synced_sig.connect(self._on_clock_synced_ui, Qt.QueuedConnection)
 
         self.setWindowTitle(f"{PLUGIN_NAME} - 动态口令管理")
         self._title_label.setText(f"{PLUGIN_NAME} · 动态口令管理")
@@ -1164,16 +1172,19 @@ class TotpManagerDialog(FramelessDialog):
         super().hideEvent(event)
 
     def closeEvent(self, event):
+        self._closed = True
         self._tick_timer.stop()
         self._unregister_clock_listener()
         super().closeEvent(event)
 
     def accept(self):
+        self._closed = True
         self._tick_timer.stop()
         self._unregister_clock_listener()
         super().accept()
 
     def reject(self):
+        self._closed = True
         self._tick_timer.stop()
         self._unregister_clock_listener()
         super().reject()
@@ -1333,6 +1344,8 @@ class TotpManagerDialog(FramelessDialog):
         show_toast("success", "导入完成", f"共识别 {len(items)} 条，新增 {added} 条令牌", parent=self)
 
     def export_encrypted_backup(self):
+        if getattr(self, "_backup_busy", False):
+            return
         entries = self.plugin.vault.export_plain_entries()
         if not entries:
             show_toast("warning", "无可导出条目", "当前保险库为空或无可读取条目", parent=self)
@@ -1350,37 +1363,72 @@ class TotpManagerDialog(FramelessDialog):
         )
         if not path:
             return
-        try:
-            enc_payload = encrypt_backup_payload(entries, pwd_dlg.passphrase)
+        passphrase = pwd_dlg.passphrase
+        self._backup_busy = True
+        show_toast("info", "正在加密导出", "正在后台加密备份文件…", duration=1500, parent=self)
+
+        def _job():
+            enc_payload = encrypt_backup_payload(entries, passphrase)
             Path(path).write_text(json.dumps(enc_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            show_toast("success", "备份成功", f"已加密导出 {len(entries)} 条令牌至 {path}", parent=self)
-        except Exception as e:
-            show_toast("error", "导出失败", str(e), parent=self)
+            return len(entries)
+
+        def _done(res):
+            self._backup_busy = False
+            if getattr(self, "_closed", False) or not shiboken6.isValid(self):
+                return
+            if isinstance(res, Exception):
+                show_toast("error", "导出失败", str(res), parent=self)
+                return
+            show_toast("success", "备份成功", f"已加密导出 {res} 条令牌至 {path}", parent=self)
+
+        run_bg(_job, "totp_export_backup", _done, log_level=None)
 
     def import_encrypted_backup(self):
+        if getattr(self, "_backup_busy", False):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "选择 TOTP 加密备份文件", "", "JSON 加密备份 (*.json);;所有文件 (*.*)"
         )
         if not path:
             return
-        try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        except Exception as e:
-            show_toast("error", "读取失败", f"无法解析 JSON 文件: {e}", parent=self)
-            return
-        pwd_dlg = _PassphraseDialog("输入备份解密口令", "请输入导出该备份文件时设置的口令：", confirm_mode=False, parent=self)
-        if not pwd_dlg.exec():
-            return
-        try:
-            entries = decrypt_backup_payload(raw, pwd_dlg.passphrase)
-        except ValueError as e:
-            show_toast("error", "解密失败", str(e), parent=self)
-            return
-        added = self.plugin.vault.import_plain_entries(entries)
-        self.plugin.notify_menu_changed()
-        self._reload_groups()
-        self.rebuild_list()
-        show_toast("success", "恢复完成", f"备份包含 {len(entries)} 条，新增导入 {added} 条令牌", parent=self)
+        self._backup_busy = True
+
+        def _read_job():
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+
+        def _on_read(raw):
+            self._backup_busy = False
+            if getattr(self, "_closed", False) or not shiboken6.isValid(self):
+                return
+            if isinstance(raw, Exception):
+                show_toast("error", "读取失败", f"无法解析 JSON 文件: {raw}", parent=self)
+                return
+            pwd_dlg = _PassphraseDialog("输入备份解密口令", "请输入导出该备份文件时设置的口令：", confirm_mode=False, parent=self)
+            if not pwd_dlg.exec():
+                return
+            passphrase = pwd_dlg.passphrase
+            self._backup_busy = True
+            show_toast("info", "正在解密恢复", "正在后台校验并解密备份文件…", duration=1500, parent=self)
+
+            def _decrypt_job():
+                return decrypt_backup_payload(raw, passphrase)
+
+            def _on_decrypted(entries):
+                self._backup_busy = False
+                if getattr(self, "_closed", False) or not shiboken6.isValid(self):
+                    return
+                if isinstance(entries, Exception):
+                    show_toast("error", "解密失败", str(entries), parent=self)
+                    return
+                added = self.plugin.vault.import_plain_entries(entries)
+                self.plugin.notify_menu_changed()
+                self._reload_groups()
+                self.rebuild_list()
+                show_toast("success", "恢复完成", f"备份包含 {len(entries)} 条，新增导入 {added} 条令牌", parent=self)
+
+            run_bg(_decrypt_job, "totp_decrypt_backup", _on_decrypted, log_level=None)
+
+        run_bg(_read_job, "totp_read_backup", _on_read, log_level=None)
 
     def _open_config_dialog(self):
         from ui.components.plugin_config_dialog import PluginConfigDialog

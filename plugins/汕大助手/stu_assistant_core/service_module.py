@@ -1464,7 +1464,7 @@ class DormWifiDialog(FramelessDialog):
         edit_pwd.setPlaceholderText('8~63 位密码')
         btn_save = PushButton(FIF.SAVE, '保存修改', card)
         btn_save.clicked.connect(
-            lambda _c=False, it=item, es=edit_ssid, ep=edit_pwd: self._save_ssid(it, es.text(), ep.text())
+            lambda _c=False, it=item, es=edit_ssid, ep=edit_pwd, bs=btn_save: self._save_ssid(it, es.text(), ep.text(), btn=bs)
         )
         form.addWidget(edit_ssid, 1)
         form.addWidget(edit_pwd, 1)
@@ -1473,10 +1473,13 @@ class DormWifiDialog(FramelessDialog):
         self.ssidLayout.addWidget(card)
 
     def _toggle_ssid(self, item: dict, sw: SwitchButton):
+        sw.setEnabled(False)
+
         def _done(res):
             if self._disposed:
                 return
             try:
+                sw.setEnabled(True)
                 if isinstance(res, Exception) or not res[0]:
                     msg = str(res) if isinstance(res, Exception) else res[1]
                     sw.blockSignals(True)
@@ -1491,15 +1494,19 @@ class DormWifiDialog(FramelessDialog):
 
         run_bg(lambda: self._client.toggle_dorm_ssid(self._openid, item), '切换宿舍Wi-Fi开关', _done)
 
-    def _save_ssid(self, item: dict, ssid: str, pwd: str):
+    def _save_ssid(self, item: dict, ssid: str, pwd: str, btn=None):
         payload = dict(item)
         payload['ssid'] = ssid.strip()
         payload['pwd'] = pwd
+        if btn is not None:
+            btn.setEnabled(False)
 
         def _done(res):
             if self._disposed:
                 return
             try:
+                if btn is not None:
+                    btn.setEnabled(True)
                 if isinstance(res, Exception) or not res[0]:
                     msg = str(res) if isinstance(res, Exception) else res[1]
                     show_toast('warning', '保存失败', msg, parent=self, logger=self._logger)
@@ -1529,6 +1536,7 @@ class ServicePageWidget(QWidget):
         self._initialized = False
         self._account_gen = 0
         self._busy_count = 0
+        self._req_gens: dict[str, int] = {}
         self._bound = False
         self._loaded_tabs: set[str] = set()
         self._current_tab = initial_tab if initial_tab in self._TAB_KEYS else 'smartcard'
@@ -1704,8 +1712,14 @@ class ServicePageWidget(QWidget):
             self.progressBar.stop()
             self.progressBar.setVisible(False)
 
-    def _run_task(self, label: str, fn, on_ok, on_err=None):
+    def _run_task(self, label: str, fn, on_ok, on_err=None, *, channel: Optional[str] = None):
         gen = self._account_gen
+        req_gen = None
+        if channel is not None:
+            if not hasattr(self, '_req_gens'):
+                self._req_gens = {}
+            req_gen = self._req_gens.get(channel, 0) + 1
+            self._req_gens[channel] = req_gen
         self._set_busy(1)
 
         def _done(res):
@@ -1713,6 +1727,8 @@ class ServicePageWidget(QWidget):
                 return
             try:
                 self._set_busy(-1)
+                if channel is not None and req_gen != getattr(self, '_req_gens', {}).get(channel):
+                    return
                 if isinstance(res, Exception):
                     if is_unbound_service_error(res):
                         name, _pwd, _oid = self._current_acc()
@@ -1730,7 +1746,7 @@ class ServicePageWidget(QWidget):
 
         run_bg(fn, label, _done)
 
-    def _run_service_call(self, label: str, fn_with_openid, on_ok, on_err=None):
+    def _run_service_call(self, label: str, fn_with_openid, on_ok, on_err=None, *, channel: Optional[str] = None):
         name, pwd, openid = self._current_acc()
         if not openid:
             return
@@ -1746,7 +1762,7 @@ class ServicePageWidget(QWidget):
                 self._notify_host()
             on_ok(res)
 
-        self._run_task(label, _task, _wrapped_ok, on_err)
+        self._run_task(label, _task, _wrapped_ok, on_err, channel=channel)
 
     def _reset_view_for_account_switch(self):
         """清空 4 个功能页的旧账号展示数据，避免切换瞬间串显旧账号信息。"""
@@ -1781,6 +1797,12 @@ class ServicePageWidget(QWidget):
         """主程序账号切换后重置服务号绑定态与各子页数据。"""
         self._account_gen += 1
         self._busy_count = 0
+        if hasattr(self, '_req_gens'):
+            self._req_gens.clear()
+        try:
+            self.btnBuyLlb.setEnabled(bool(self._llb_radios))
+        except Exception:
+            pass
         try:
             self.progressBar.stop()
             self.progressBar.setVisible(False)
@@ -1935,6 +1957,7 @@ class ServicePageWidget(QWidget):
             lambda: ensure_service_bound(self._service_client(), name, pwd),
             _ok,
             _err,
+            channel='binding',
         )
 
     def _on_bind_action_clicked(self):
@@ -2100,6 +2123,7 @@ class ServicePageWidget(QWidget):
             '查询一卡通余额',
             lambda oid: self._service_client().fetch_smartcard_balance(oid),
             _ok,
+            channel='smartcard_balance',
         )
 
     def query_smartcard_transactions(self):
@@ -2116,23 +2140,27 @@ class ServicePageWidget(QWidget):
 
         def _ok(data: dict):
             recs = data.get('records') or []
-            self.tblTx.setRowCount(len(recs))
             p = theme_palette()
             inc_c = QColor(str(p['success_fg']))
             exp_c = QColor(str(p['error_fg']))
-            for row_i, rec in enumerate(recs):
-                self.tblTx.setItem(row_i, 0, QTableWidgetItem(rec.get('time', '')))
-                amt_item = QTableWidgetItem(rec.get('amount_text', ''))
-                amt_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                amt_val = float(rec.get('amount') or 0.0)
-                if amt_val > 0:
-                    amt_item.setForeground(QBrush(inc_c))
-                elif amt_val < 0:
-                    amt_item.setForeground(QBrush(exp_c))
-                self.tblTx.setItem(row_i, 1, amt_item)
-                self.tblTx.setItem(row_i, 2, QTableWidgetItem(rec.get('tx_type', '')))
-                self.tblTx.setItem(row_i, 3, QTableWidgetItem(rec.get('merchant', '')))
-                self.tblTx.setItem(row_i, 4, QTableWidgetItem(rec.get('remark', '')))
+            self.tblTx.setUpdatesEnabled(False)
+            try:
+                self.tblTx.setRowCount(len(recs))
+                for row_i, rec in enumerate(recs):
+                    self.tblTx.setItem(row_i, 0, QTableWidgetItem(rec.get('time', '')))
+                    amt_item = QTableWidgetItem(rec.get('amount_text', ''))
+                    amt_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    amt_val = float(rec.get('amount') or 0.0)
+                    if amt_val > 0:
+                        amt_item.setForeground(QBrush(inc_c))
+                    elif amt_val < 0:
+                        amt_item.setForeground(QBrush(exp_c))
+                    self.tblTx.setItem(row_i, 1, amt_item)
+                    self.tblTx.setItem(row_i, 2, QTableWidgetItem(rec.get('tx_type', '')))
+                    self.tblTx.setItem(row_i, 3, QTableWidgetItem(rec.get('merchant', '')))
+                    self.tblTx.setItem(row_i, 4, QTableWidgetItem(rec.get('remark', '')))
+            finally:
+                self.tblTx.setUpdatesEnabled(True)
             if recs:
                 self.lblTxSummary.setText(
                     f"共 {data['count']} 笔记录 · 支出 ¥ {data['total_expense']:.2f} · 入账 ¥ {data['total_income']:.2f}"
@@ -2144,6 +2172,7 @@ class ServicePageWidget(QWidget):
             '查询一卡通交易记录',
             lambda oid: self._service_client().fetch_smartcard_transactions(oid, start_d, end_d),
             _ok,
+            channel='smartcard_tx',
         )
 
     def _open_smartcard_lost_dialog(self):
@@ -2245,6 +2274,7 @@ class ServicePageWidget(QWidget):
             '加载流量包列表',
             lambda oid: self._service_client().fetch_llb_packages(oid),
             _ok,
+            channel='llb_packages',
         )
 
     def _on_buy_llb_clicked(self):
@@ -2261,8 +2291,10 @@ class ServicePageWidget(QWidget):
             self,
         ):
             return
+        self.btnBuyLlb.setEnabled(False)
 
         def _ok(res):
+            self.btnBuyLlb.setEnabled(bool(self._llb_radios))
             ok, msg = res
             self.lblLlbResult.setText(msg)
             if ok:
@@ -2273,10 +2305,15 @@ class ServicePageWidget(QWidget):
             else:
                 show_toast('warning', '购买结果', msg, parent=self._toast_host(), logger=self.plugin.api.logger)
 
+        def _err(e):
+            self.btnBuyLlb.setEnabled(bool(self._llb_radios))
+            show_toast('error', '购买流量包失败', str(e), parent=self._toast_host(), logger=self.plugin.api.logger)
+
         self._run_service_call(
             '购买流量包',
             lambda oid: self._service_client().buy_llb_package(oid, selected['value']),
             _ok,
+            _err,
         )
 
     # ── UI 构建：Tab 3 WebVPN 业务 ──
@@ -2387,6 +2424,7 @@ class ServicePageWidget(QWidget):
             '查询 WebVPN 状态',
             lambda oid: self._service_client().fetch_vpn_status(oid),
             self._render_vpn_status,
+            channel='vpn_status',
         )
 
     def _on_apply_vpn_clicked(self):
@@ -2516,30 +2554,35 @@ class ServicePageWidget(QWidget):
             self._mac_items = list(items)
             self.pillMacCount.set_state(f'已绑定 {len(items)} 台', 'info' if items else 'muted')
 
-            self.tblMac.setRowCount(len(items))
-            for idx, item in enumerate(items):
-                self.tblMac.setRowHeight(idx, 38)
-                self.tblMac.setItem(idx, 0, QTableWidgetItem(str(item.get('mac') or '')))
-                self.tblMac.setItem(idx, 1, QTableWidgetItem(str(item.get('remark') or '无')))
-                self.tblMac.setItem(idx, 2, QTableWidgetItem(str(item.get('expireTime') or '-')))
-                time_txt = str(item.get('createTime') or '') or format_epoch_ms(item.get('lastLogin')) or '-'
-                self.tblMac.setItem(idx, 3, QTableWidgetItem(time_txt))
+            self.tblMac.setUpdatesEnabled(False)
+            try:
+                self.tblMac.setRowCount(len(items))
+                for idx, item in enumerate(items):
+                    self.tblMac.setRowHeight(idx, 38)
+                    self.tblMac.setItem(idx, 0, QTableWidgetItem(str(item.get('mac') or '')))
+                    self.tblMac.setItem(idx, 1, QTableWidgetItem(str(item.get('remark') or '无')))
+                    self.tblMac.setItem(idx, 2, QTableWidgetItem(str(item.get('expireTime') or '-')))
+                    time_txt = str(item.get('createTime') or '') or format_epoch_ms(item.get('lastLogin')) or '-'
+                    self.tblMac.setItem(idx, 3, QTableWidgetItem(time_txt))
 
-                cell = QWidget(self.tblMac)
-                cell.setStyleSheet('background: transparent;')
-                cl = QHBoxLayout(cell)
-                cl.setContentsMargins(6, 2, 6, 2)
-                cl.setAlignment(Qt.AlignCenter)
-                btn_del = PushButton('删除', cell)
-                btn_del.setFixedHeight(26)
-                btn_del.clicked.connect(lambda _c=False, it=item: self._on_delete_mac(it))
-                cl.addWidget(btn_del)
-                self.tblMac.setCellWidget(idx, 4, cell)
+                    cell = QWidget(self.tblMac)
+                    cell.setStyleSheet('background: transparent;')
+                    cl = QHBoxLayout(cell)
+                    cl.setContentsMargins(6, 2, 6, 2)
+                    cl.setAlignment(Qt.AlignCenter)
+                    btn_del = PushButton('删除', cell)
+                    btn_del.setFixedHeight(26)
+                    btn_del.clicked.connect(lambda _c=False, it=item: self._on_delete_mac(it))
+                    cl.addWidget(btn_del)
+                    self.tblMac.setCellWidget(idx, 4, cell)
+            finally:
+                self.tblMac.setUpdatesEnabled(True)
 
         self._run_service_call(
             '加载无线 MAC 列表',
             lambda oid: self._service_client().fetch_mac_data(oid),
             _ok,
+            channel='mac_list',
         )
 
     def _open_add_mac_dialog(self):

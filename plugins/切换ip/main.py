@@ -4,6 +4,7 @@ import subprocess
 import re
 import ipaddress
 import socket
+import threading
 import concurrent.futures
 import ctypes
 import sys
@@ -240,6 +241,34 @@ def calc_network(ip_str: str, mask_str: str) -> ipaddress.IPv4Network | None:
         return ipaddress.IPv4Network(f'{ip_str}/{cidr}', strict=False)
     except Exception:
         return None
+
+
+def select_subnet_scan_ips(
+    net: ipaddress.IPv4Network,
+    current_ip: str = '',
+    max_scan: int = 254,
+) -> list[str]:
+    """O(1) 计算子网内待扫描主机 IP 列表（避免对 /8、/16 等大网段执行 list(net.hosts()) 卡死主线程/OOM）。"""
+    limit = max(int(max_scan), 0)
+    if limit <= 0:
+        return []
+    first_int = int(net.network_address) + 1
+    last_int = int(net.broadcast_address) - 1
+    if last_int < first_int:
+        return []
+    total = last_int - first_int + 1
+    if total <= limit:
+        return [str(ipaddress.IPv4Address(addr)) for addr in range(first_int, last_int + 1)]
+    start = first_int
+    if current_ip:
+        try:
+            cur_int = int(ipaddress.IPv4Address(current_ip))
+            if first_int <= cur_int <= last_int:
+                start = max(first_int, min(cur_int - limit // 2, last_int - limit + 1))
+        except ValueError:
+            pass
+    end = start + limit - 1
+    return [str(ipaddress.IPv4Address(addr)) for addr in range(start, end + 1)]
 
 
 def get_current_ip(adapter_name: str = '') -> str | None:
@@ -994,7 +1023,7 @@ class _ScanPoller(QObject):
             self._timer.stop()
             self._timer = None
         if self._pool:
-            self._pool.shutdown(wait=False)
+            self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
         self._fut_map.clear()
 
@@ -1457,6 +1486,7 @@ class DdnsConfigDialog(_FramelessDialog):
 
         self._content_layout.addWidget(self.status_card)
 
+        self._testing = False
         self._load_config()
         run_bg(get_adapters, 'DDNS加载适配器', self._on_adapters_loaded)
 
@@ -1514,6 +1544,8 @@ class DdnsConfigDialog(_FramelessDialog):
             pass
 
     def _test_connection(self):
+        if getattr(self, '_testing', False):
+            return
         ak_id = self.edit_ak_id.text().strip()
         ak_secret = self.edit_ak_secret.text().strip()
         domain = self.edit_domain.text().strip()
@@ -1521,6 +1553,7 @@ class DdnsConfigDialog(_FramelessDialog):
             InfoBar.warning(title='信息不完整',
                             content='请填写 AccessKey ID/Secret 和域名', parent=self)
             return
+        self._testing = True
         self.btn_test.setEnabled(False)
         self.btn_test.setText('测试中…')
         self.status_label.setText('状态: 正在测试…')
@@ -1530,6 +1563,7 @@ class DdnsConfigDialog(_FramelessDialog):
             return ddns_get_records(ak_id, ak_secret, domain)
 
         def on_done(result):
+            self._testing = False
             if self._closed:
                 return
             try:
@@ -1585,6 +1619,9 @@ class DdnsStatusDialog(_FramelessDialog):
     def __init__(self, parent=None):
         super().__init__(parent=parent, title='DDNS 状态')
         self.resize(532, 446)
+        self._ip_req_gen = 0
+        self._dns_req_gen = 0
+        self._updating = False
 
         # 配置信息卡片
         self.cfg_card = CardWidget()
@@ -1667,10 +1704,12 @@ class DdnsStatusDialog(_FramelessDialog):
     def _refresh_ip(self):
         ddns = _get_ddns_config()
         adapter_name = ddns.get('adapter_name', '')
+        gen = getattr(self, '_ip_req_gen', 0) + 1
+        self._ip_req_gen = gen
         self.ip_label.setText('内网 IP: 查询中…')
 
         def on_done(result):
-            if self._closed:
+            if self._closed or gen != getattr(self, '_ip_req_gen', 0):
                 return
             ip = None if isinstance(result, Exception) else result
             try:
@@ -1694,6 +1733,8 @@ class DdnsStatusDialog(_FramelessDialog):
         if not ddns.get('access_key_id'):
             self.record_text.setText('未配置认证信息')
             return
+        gen = getattr(self, '_dns_req_gen', 0) + 1
+        self._dns_req_gen = gen
         self.record_text.setText('正在查询 DNS 记录…')
 
         def job():
@@ -1703,7 +1744,7 @@ class DdnsStatusDialog(_FramelessDialog):
             )
 
         def on_done(result):
-            if self._closed:
+            if self._closed or gen != getattr(self, '_dns_req_gen', 0):
                 return
             try:
                 if isinstance(result, Exception):
@@ -1732,6 +1773,8 @@ class DdnsStatusDialog(_FramelessDialog):
         run_bg(job, 'DDNS查询DNS记录', on_done)
 
     def _do_update(self):
+        if getattr(self, '_updating', False):
+            return
         ddns = _get_ddns_config()
         if not getattr(self, '_current_ip', None):
             InfoBar.warning(title='无内网 IP', content='无法获取适配器 IP，请稍后再试', parent=self)
@@ -1745,6 +1788,7 @@ class DdnsStatusDialog(_FramelessDialog):
         type_ = ddns.get('type', 'A')
         ttl = int(ddns.get('ttl', 600))
 
+        self._updating = True
         self.btn_update.setEnabled(False)
         self.btn_update.setText('同步中…')
         self.record_text.setText('正在同步…')
@@ -1769,6 +1813,7 @@ class DdnsStatusDialog(_FramelessDialog):
             return ('created' if ok else 'error', msg)
 
         def on_done(result):
+            self._updating = False
             if self._closed:
                 return
             try:
@@ -1806,6 +1851,7 @@ class Plugin:
         self.sdk = PluginSDK(api, PLUGIN_NAME)
         self._single_dialogs: dict[str, QDialog] = {}
         self._open_dialogs: list[QDialog] = []
+        self._stop_event = threading.Event()
         self.sdk.logger_info('插件已加载')
         return True
 
@@ -1872,11 +1918,15 @@ class Plugin:
 
     @hook
     def on_disable(self):
+        if hasattr(self, '_stop_event'):
+            self._stop_event.set()
         self._close_open_dialogs()
         self.sdk.logger_info(f'{PLUGIN_NAME} 禁用')
 
     @hook
     def on_exit(self):
+        if hasattr(self, '_stop_event'):
+            self._stop_event.set()
         self._close_open_dialogs()
 
     @hook
@@ -1965,22 +2015,7 @@ class Plugin:
         # 获取子网内所有可用 IP
         from plugin_sdk import PluginSDK
         PluginSDK(self.api, PLUGIN_NAME).logger_info(f'扫描网段: {net}')
-        all_hosts = list(net.hosts())
-        # 限制最大扫描数量，避免 C 类大子网扫描太久
-        max_scan = 254
-        if len(all_hosts) > max_scan:
-            # 取当前 IP 附近 max_scan 个
-            try:
-                cur = ipaddress.IPv4Address(adapter['ip'])
-                idx = all_hosts.index(cur)
-                half = max_scan // 2
-                start = max(0, idx - half)
-                end = min(len(all_hosts), idx + half)
-                ips = [str(h) for h in all_hosts[start:end]]
-            except ValueError:
-                ips = [str(h) for h in all_hosts[:max_scan]]
-        else:
-            ips = [str(h) for h in all_hosts]
+        ips = select_subnet_scan_ips(net, adapter['ip'], max_scan=254)
 
         if not ips:
             logger.info(f'[{PLUGIN_NAME}] 子网内没有可用 IP: {net}')
@@ -2006,14 +2041,20 @@ class Plugin:
         if not ddns_cfg.get('access_key_id') or not ddns_cfg.get('domain'):
             return
 
-        import threading
+        stop_event = getattr(self, '_stop_event', None)
+        if stop_event is None:
+            stop_event = threading.Event()
+            self._stop_event = stop_event
 
         def do_ddns_with_retry():
             for attempt in range(3):
+                if stop_event.is_set():
+                    return
                 try:
                     cur_ip = get_current_ip(adapter_name)
                     if not cur_ip:
-                        time.sleep(5)
+                        if stop_event.wait(5):
+                            return
                         continue
 
                     cfg = dict(ddns_cfg)
@@ -2046,12 +2087,13 @@ class Plugin:
                             return
                 except Exception as e:
                     logger.error(f'[{PLUGIN_NAME}] DDNS 尝试 {attempt+1}/3 失败: {e}')
-                    time.sleep(10)
+                    if stop_event.wait(10):
+                        return
                 else:
                     return
             logger.error(f'[{PLUGIN_NAME}] DDNS 同步失败（3 次重试后放弃）')
 
-        threading.Thread(target=do_ddns_with_retry, daemon=True).start()
+        threading.Thread(target=do_ddns_with_retry, name='switch_ip_ddns_retry', daemon=True).start()
 
     def manual_set_ip(self):
         if not _ensure_admin('手动设置 IP'):
