@@ -670,3 +670,101 @@ def test_stu_assistant_window_does_not_force_stay_on_top(qapp):
         finally:
             win.close()
             qapp.processEvents()
+
+
+def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
+    """汕大助手设置页支持双栏渲染、未保存状态提示、通知日志清空与保存后同步 OA 搜索范围。"""
+    from stu_assistant_core import mail_module, oa_module
+    from stu_assistant_core.settings_module import AssistantSettingsPage
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text(
+            '[oa]\npoll_minutes = 10\nauto_pagesize = true\nsearch_scope = 2000\n'
+            '[mail]\npoll_minutes = 3\nauto_pagesize = true\n',
+            encoding="utf-8",
+        )
+
+        plg = assistant_mod.Plugin()
+        plg.api = MagicMock()
+        plg.api.parent = MagicMock()
+        plg.api.pm = MagicMock()
+        plg.api.logger = MagicMock()
+        plg.sdk = MagicMock()
+        plg.oa_client = MagicMock()
+        plg.service_client = MagicMock()
+        plg.power_client = MagicMock()
+        plg._oa_timer = MagicMock()
+        plg._mail_timer = MagicMock()
+        plg._oa_new_count = 0
+        plg._mail_unread = 0
+        plg._service_login_cache = {"name": "", "ok": False, "ts": 0.0}
+        plg._power_cache = None
+        plg._panel_win = None
+        plg._compose_dlgs = []
+        plg._disabled = False
+
+        prev_theme = qconfig.themeMode.value
+        with patch.object(oa_module, "PLUGIN_CFG", cfg_path), \
+             patch.object(mail_module, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None):
+            oa_module._append_notify_log([
+                {"time": "2026-12-24 10:00:00", "title": "测试 OA 通知"}
+            ])
+            mail_module._append_notify_log([
+                {"time": "2026-12-24 10:05:00", "title": "测试邮件通知"}
+            ])
+
+            win = StuAssistantWindow(plg, initial_module="oa")
+            plg._panel_win = win
+            win.show()
+            try:
+                oa_page = win.get_page("oa")
+                assert oa_page._search_scope == 2000
+
+                win.switch_to_module("settings")
+                spage = win.get_page("settings")
+                assert isinstance(spage, AssistantSettingsPage)
+                qapp.processEvents()
+
+                # 初始无未保存更改，日志统计 2 条
+                assert spage.pillDirty.isVisible() is False
+                assert spage.pillLogCount.text() == "2 条"
+                assert spage.btnClearLog.isEnabled() is True
+
+                # 修改 OA 搜索范围后显示未保存提示
+                idx_5000 = next(
+                    i for i in range(spage.cmbOaScope.count())
+                    if spage.cmbOaScope.itemData(i) == 5000
+                )
+                spage.cmbOaScope.setCurrentIndex(idx_5000)
+                qapp.processEvents()
+                assert spage.pillDirty.isVisible() is True
+
+                # 保存后隐藏未保存提示并同步到已打开的 OA 页面
+                spage._on_save()
+                qapp.processEvents()
+                assert spage.pillDirty.isVisible() is False
+                assert oa_module._get_search_scope() == 5000
+                assert oa_page._search_scope == 5000
+                assert oa_module.SEARCH_SCOPES[oa_page.combo_scope.currentIndex()][0] == 5000
+
+                # 深色与浅色主题均可正常渲染
+                for th in (Theme.DARK, Theme.LIGHT):
+                    setTheme(th)
+                    qapp.processEvents()
+                    img = QImage(spage.size(), QImage.Format_ARGB32)
+                    spage.render(img)
+                    assert not img.isNull()
+
+                # 清空通知日志
+                spage._clear_logs()
+                qapp.processEvents()
+                assert spage.pillLogCount.text() == "0 条"
+                assert spage.btnClearLog.isEnabled() is False
+                assert oa_module._load_notify_log() == []
+                assert mail_module._load_notify_log() == []
+            finally:
+                win.close()
+                setTheme(prev_theme)
+                qapp.processEvents()

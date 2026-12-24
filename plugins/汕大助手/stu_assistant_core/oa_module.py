@@ -26,7 +26,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QBrush
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView, QScrollArea, QFrame,
+    QHeaderView, QAbstractItemView, QScrollArea, QFrame, QSizePolicy,
 )
 from qfluentwidgets import (
     PushButton, PrimaryPushButton, ToolButton, ComboBox, LineEdit,
@@ -62,7 +62,7 @@ MIN_PAGESIZE = 5
 MAX_PAGESIZE = 100
 DEFAULT_POLL_MINUTES = 10
 NOTIFY_LOG_MAX = 20
-READ_SET_MAX = 500      # 逐条已读记录上限（按 docid 保留最新）
+READ_SET_MAX = 2000     # 逐条已读记录上限（按 docid 保留最新）
 DETAIL_CACHE_MAX = 20   # 通知详情内存缓存上限（含正文 HTML 与附件列表）
 ROUTE_CACHE_TTL = 300   # 首选访问通道记忆时长（秒）
 IMAGE_MAX_BYTES = 8 * 1024 * 1024
@@ -830,6 +830,9 @@ class OAPageWidget(QWidget):
         self._keep_docid: int | None = None
         self._depts = [('-1', '全部')]
         self._watermark = _get_watermark()
+        self._latest_global_docid = 0
+        self._head_rows: list[dict] = []
+        self._marking_all_read = False
         self._all_rows: list[dict] = []
 
         # 跨页搜索状态与本地回退缓存（正常运行时优先共享 Plugin._search_cache）
@@ -868,6 +871,7 @@ class OAPageWidget(QWidget):
 
         lbl = BodyLabel('发布单位:', bar)
         lbl.setStyleSheet(f'color: {text}; background: transparent;')
+        self._dept_label = lbl
         bl.addWidget(lbl)
 
         self.combo_dept = ComboBox(bar)
@@ -902,6 +906,7 @@ class OAPageWidget(QWidget):
 
         lbl_scope = CaptionLabel('搜索范围:', self.search_bar)
         lbl_scope.setStyleSheet(f'color: {sec}; background: transparent;')
+        self._scope_label = lbl_scope
         sbl.addWidget(lbl_scope)
 
         self.combo_scope = ComboBox(self.search_bar)
@@ -955,6 +960,7 @@ class OAPageWidget(QWidget):
 
         hint = CaptionLabel('双击或按回车查看通知详情（支持二维码与图片显示）；红色为未读新通知', self)
         hint.setStyleSheet(f'color: {sec}; background: transparent;')
+        self._hint_label = hint
         root_lay.addWidget(hint, 0)
 
         # ── 底部操作与状态行 ──
@@ -962,23 +968,30 @@ class OAPageWidget(QWidget):
         foot.setStyleSheet('background: transparent;')
         fl = QHBoxLayout(foot)
         fl.setContentsMargins(0, 0, 0, 0)
-        fl.setSpacing(8)
+        fl.setSpacing(6)
         self.btn_prev = PushButton(FIF.UP, '上一页', foot)
         self.btn_prev.clicked.connect(lambda *_: self.goto(self._current_page() - 1))
         self.btn_next = PushButton(FIF.DOWN, '下一页', foot)
         self.btn_next.clicked.connect(lambda *_: self.goto(self._current_page() + 1))
-        self.btn_read = PushButton(FIF.ACCEPT, '全部标为已读', foot)
-        self.btn_read.clicked.connect(lambda *_: self.mark_read())
+        self.btn_read_page = PushButton(FIF.ACCEPT, '当前页已读', foot)
+        self.btn_read_page.setToolTip('仅将当前页显示的未读通知标为已读')
+        self.btn_read_page.clicked.connect(lambda *_: self.mark_page_read())
+        self.btn_read = PushButton(FIF.COMPLETED, '全部已读', foot)
+        self.btn_read.setToolTip('将全部 OA 通知标为已读（含所有分页与发布单位）')
+        self.btn_read.clicked.connect(lambda *_: self.mark_all_read())
         self.btn_open = PrimaryPushButton(FIF.LINK, '打开详情', foot)
         self.btn_open.clicked.connect(lambda *_: self.open_selected())
-        for _b in (self.btn_prev, self.btn_next, self.btn_read, self.btn_open):
+        for _b in (self.btn_prev, self.btn_next, self.btn_read_page, self.btn_read, self.btn_open):
             _b.setMinimumWidth(max(_b.sizeHint().width(), _b.minimumSizeHint().width()))
         self.status_label = CaptionLabel('加载中…', foot)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
 
         fl.addWidget(self.btn_prev)
         fl.addWidget(self.btn_next)
         fl.addWidget(self.status_label, 1)
+        fl.addWidget(self.btn_read_page)
         fl.addWidget(self.btn_read)
         fl.addWidget(self.btn_open)
         root_lay.addWidget(foot, 0)
@@ -989,12 +1002,31 @@ class OAPageWidget(QWidget):
         return build_table_stylesheet()
 
     def refresh_theme(self):
-        _, _, sec, _ = _theme_colors()
+        _, text, sec, _ = _theme_colors()
         self.table.setStyleSheet(self._table_style())
-        if getattr(self, 'status_label', None) is not None:
-            self.status_label.setStyleSheet(f'color: {sec}; background: transparent;')
-        if getattr(self, 'page_label', None) is not None:
-            self.page_label.setStyleSheet(f'color: {sec}; background: transparent;')
+        if getattr(self, '_dept_label', None) is not None:
+            self._dept_label.setStyleSheet(f'color: {text}; background: transparent;')
+        for lbl in (
+            getattr(self, '_scope_label', None),
+            getattr(self, 'lbl_coverage', None),
+            getattr(self, '_hint_label', None),
+            getattr(self, 'status_label', None),
+            getattr(self, 'page_label', None),
+        ):
+            if lbl is not None:
+                lbl.setStyleSheet(f'color: {sec}; background: transparent;')
+
+    def sync_settings(self):
+        """从配置重读搜索范围等设置并刷新当前列表。"""
+        scope = _get_search_scope()
+        self._search_scope = scope
+        combo = getattr(self, 'combo_scope', None)
+        if combo is not None:
+            idx = next((i for i, (val, _lbl) in enumerate(SEARCH_SCOPES) if val == scope), 0)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+        self.reload()
 
     # ── 快捷键与关闭保护 ──
 
@@ -1161,6 +1193,11 @@ class OAPageWidget(QWidget):
 
         # 若该单位已有搜索缓存且当前拉的是第 1 页，顺手将最新通知并入缓存头部
         if self._requested_page == 1 and rows:
+            if fwdw_key == '-1':
+                self._head_rows = list(rows)
+                row_docids = [int(r['docid']) for r in rows if r.get('docid')]
+                if row_docids:
+                    self._latest_global_docid = max(self._latest_global_docid, max(row_docids))
             entry = self._get_cache_entry(fwdw_key, create=False)
             if entry is not None and entry['rows']:
                 self._merge_head_rows(entry, rows, self._total_count, allow_reset=False)
@@ -1176,6 +1213,8 @@ class OAPageWidget(QWidget):
         if not _watermark_initialized() and rows:
             self._watermark = max(r['docid'] for r in rows)
             _set_watermark(self._watermark)
+        else:
+            self._watermark = _get_watermark()
 
         self._page = self._requested_page
         if not self._is_cross_page_search():
@@ -1531,9 +1570,14 @@ class OAPageWidget(QWidget):
             return
 
         entry = self._get_cache_entry(fwdw, create=True)
+        head_rows = result.get('rows') or []
+        if fwdw == '-1' and head_rows:
+            head_docids = [int(r['docid']) for r in head_rows if r.get('docid')]
+            if head_docids:
+                self._latest_global_docid = max(self._latest_global_docid, max(head_docids))
         self._merge_head_rows(
             entry,
-            result.get('rows') or [],
+            head_rows,
             int(result.get('total_count') or 0),
             allow_reset=True,
         )
@@ -1585,6 +1629,10 @@ class OAPageWidget(QWidget):
 
         entry = self._get_cache_entry(fwdw, create=True)
         self._append_batch_rows(entry, result, req_page)
+        if fwdw == '-1' and entry['rows']:
+            batch_docids = [int(r['docid']) for r in entry['rows'] if r.get('docid')]
+            if batch_docids:
+                self._latest_global_docid = max(self._latest_global_docid, max(batch_docids))
 
         depts = result.get('depts') or []
         if depts and len(self._depts) <= 1:
@@ -1696,10 +1744,16 @@ class OAPageWidget(QWidget):
                 f'第 {self._page} / {self._total_pages} 页 · 共 {self._total_count} 条')
 
     def _sync_unread_badge(self):
+        if self._head_rows:
+            rows = self._head_rows
+        elif self._page == 1 and self._browse_fwdw == '-1':
+            rows = self._all_rows
+        else:
+            return
         wm = self._watermark
         read_set = _load_read_set()
         unread = sum(
-            1 for r in self._all_rows
+            1 for r in rows
             if int(r['docid']) > wm and int(r['docid']) not in read_set
         )
         self.plugin.set_new_count(unread)
@@ -1756,6 +1810,7 @@ class OAPageWidget(QWidget):
     def _set_status(self, msg: str):
         try:
             self.status_label.setText(msg)
+            self.status_label.setToolTip(msg)
         except RuntimeError:
             pass
 
@@ -1809,43 +1864,148 @@ class OAPageWidget(QWidget):
                 break
         if self._page == 1 and self._browse_fwdw == '-1':
             self._sync_unread_badge()
+        elif self._head_rows:
+            self._sync_unread_badge()
 
-    def mark_read(self):
-        if self._is_cross_page_search():
-            wm = self._watermark
-            read_set = _load_read_set()
-            changed = 0
-            for r in self._search_matches:
-                did = int(r.get('docid') or 0)
-                if did > wm and did not in read_set:
-                    read_set.add(did)
-                    changed += 1
-            if changed:
-                _save_read_set(read_set)
+    def _current_page_docids(self) -> list[int]:
+        docids: list[int] = []
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 0)
+            if item is not None:
+                v = item.data(Qt.UserRole)
+                if v:
+                    docids.append(int(v))
+        return docids
+
+    def _collect_local_max_docid(self) -> int:
+        candidates = [
+            int(self._watermark or 0),
+            _get_watermark(),
+            _get_notified(),
+            int(self._latest_global_docid or 0),
+        ]
+        for group in (self._head_rows, self._all_rows, self._search_matches):
+            for r in group:
+                if r.get('docid'):
+                    candidates.append(int(r['docid']))
+        global_entry = self._get_cache_entry('-1', create=False)
+        if global_entry and global_entry.get('rows'):
+            for r in global_entry['rows']:
+                if r.get('docid'):
+                    candidates.append(int(r['docid']))
+        candidates.extend(self._current_page_docids())
+        return max(candidates) if candidates else 0
+
+    def mark_page_read(self):
+        """仅将当前页显示的未读通知标为已读，不推进全局已读位置。"""
+        if _watermark_initialized():
+            self._watermark = _get_watermark()
+        wm = self._watermark
+        read_set = _load_read_set()
+        changed = 0
+        for did in self._current_page_docids():
+            if did > wm and did not in read_set:
+                read_set.add(did)
+                changed += 1
+        if changed:
+            _save_read_set(read_set)
+            self._keep_docid = self._selected_docid()
+            if self._is_cross_page_search():
                 self._render_search_results()
-                if self._browse_fwdw == '-1' and self._page == 1:
-                    self._sync_unread_badge()
-                self._set_status(f'已将当前搜索命中的 {changed} 条未读通知标为已读')
             else:
-                self._set_status('当前搜索命中的通知均已读')
+                self._apply_filter()
+            self._sync_unread_badge()
+            self._set_status(f'已将当前页 {changed} 条未读通知标为已读')
+        else:
+            self._set_status('当前页通知均已读')
+
+    def _apply_mark_all_read(
+        self,
+        latest_docid: int,
+        *,
+        remote_rows: list[dict] | None = None,
+        fallback: bool = False,
+    ):
+        if remote_rows:
+            self._head_rows = list(remote_rows)
+            row_docids = [int(r['docid']) for r in remote_rows if r.get('docid')]
+            if row_docids:
+                max_remote = max(row_docids)
+                self._latest_global_docid = max(self._latest_global_docid, max_remote)
+                latest_docid = max(int(latest_docid or 0), max_remote)
+
+        final_docid = max(int(latest_docid or 0), self._collect_local_max_docid())
+        if final_docid > 0:
+            self._watermark = final_docid
+            new_notified = max(_get_notified(), final_docid)
+            _cfg_obj().write_many(
+                {
+                    'oa': {
+                        'watermark_docid': final_docid,
+                        'read_docids': [],
+                        'notified_docid': new_notified,
+                    }
+                },
+                reload_first=False,
+                fsync=False,
+            )
+            self.plugin.set_new_count(0)
+
+        if self._closed:
             return
 
-        docids = [int(r['docid']) for r in self._all_rows if r.get('docid')]
-        if not docids:
-            for r in range(self.table.rowCount()):
-                item = self.table.item(r, 0)
-                if item is not None:
-                    v = item.data(Qt.UserRole)
-                    if v:
-                        docids.append(int(v))
-        if docids:
-            self._watermark = max(self._watermark, max(docids))
-            _set_watermark(self._watermark)
-            # 水位已覆盖全部可见通知，清掉冗余的逐条已读记录
-            _save_read_set(_load_read_set())
+        self._keep_docid = self._selected_docid()
+        if self._is_cross_page_search():
+            self._render_search_results()
+        else:
             self._apply_filter()
-            self.plugin.set_new_count(0)
-        self._set_status(f'已全部标为已读（水位 docid={self._watermark}）')
+
+        if final_docid <= 0:
+            self._set_status('暂无可标记的通知')
+        elif fallback:
+            self._set_status('网络异常，已将当前已知通知标为已读')
+        else:
+            self._set_status('已全部标为已读')
+
+    def _set_mark_buttons_enabled(self, enabled: bool):
+        for btn in (self.btn_read, self.btn_read_page):
+            try:
+                btn.setEnabled(enabled)
+            except RuntimeError:
+                pass
+
+    def mark_all_read(self):
+        """将全部 OA 通知（含所有分页与发布单位）标为已读。"""
+        if self._marking_all_read:
+            return
+        self._marking_all_read = True
+        self._set_mark_buttons_enabled(False)
+        self._set_status('正在标记全部通知为已读…')
+        plugin = self.plugin
+
+        def job():
+            return _get_oa_client(plugin).fetch_page(1, '-1', DEFAULT_PAGESIZE)
+
+        def done(result):
+            self._marking_all_read = False
+            if not self._closed:
+                self._set_mark_buttons_enabled(True)
+            if isinstance(result, Exception):
+                local_max = self._collect_local_max_docid()
+                if local_max > 0:
+                    self._apply_mark_all_read(local_max, fallback=True)
+                elif not self._closed:
+                    self._set_status(f'标记全部已读失败: {result}')
+                return
+            rows = (result.get('rows') or []) if isinstance(result, dict) else []
+            row_docids = [int(r['docid']) for r in rows if r.get('docid')]
+            remote_max = max(row_docids) if row_docids else 0
+            self._apply_mark_all_read(remote_max, remote_rows=rows or None)
+
+        run_bg(job, 'oa_mark_all', done, log_level=None)
+
+    def mark_read(self):
+        self.mark_all_read()
 
     def open_selected(self):
         docid = self._selected_docid()
@@ -2147,6 +2307,7 @@ class NoticeDetailDialog(FramelessDialog):
     def _set_status(self, msg: str):
         try:
             self.status_label.setText(msg)
+            self.status_label.setToolTip(msg)
         except RuntimeError:
             pass
 

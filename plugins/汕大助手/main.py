@@ -918,7 +918,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 if not win._closed and win.isVisible():
                     oa_page = win.get_page("oa")
                     if oa_page is not None:
-                        oa_page.reload()
+                        if hasattr(oa_page, "sync_settings"):
+                            oa_page.sync_settings()
+                        else:
+                            oa_page.reload()
                     mail_page = win.get_page("mail")
                     if mail_page is not None:
                         mail_page.reload()

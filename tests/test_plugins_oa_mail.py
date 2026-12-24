@@ -1001,13 +1001,22 @@ def test_oa_cross_page_search_cache_expand_pagination_and_mark_read(qapp):
                     if isinstance(w, QAbstractButton) and not isinstance(w, ComboBox):
                         assert w.width() >= w.minimumSizeHint().width() - 2
 
-            # 5) 搜索模式下「全部标为已读」只标中命中的未读，不推进水位误标其他未读通知
+            # 5) 搜索模式下「当前页已读」只标中当前页命中的未读，不推进水位误标其他未读通知
             oa_mod._set_watermark(60000 - 10)  # docid 59991..60000 为未读，其中仅 i=5 (59995) 命中「奖学金」
             dlg._watermark = 60000 - 10
-            dlg.mark_read()
+            dlg.mark_page_read()
             assert oa_mod._get_watermark() == 60000 - 10  # 水位未推进
             assert oa_mod._is_read(60000 - 5) is True     # 命中的未读已标已读
             assert oa_mod._is_read(60000 - 1) is False    # 未命中的其他新通知仍为未读
+
+            # 5b) 搜索模式下「全部已读」将全部通知（含未命中的）标为已读且不展示水位/docid 提示
+            dlg.mark_all_read()
+            assert oa_mod._get_watermark() == 60000
+            assert oa_mod._is_read(60000 - 1) is True
+            assert oa_mod._load_read_set() == set()
+            assert "已全部标为已读" in dlg.status_label.text()
+            assert "水位" not in dlg.status_label.text()
+            assert "docid=" not in dlg.status_label.text()
 
             # 6) 切换发布单位「教务处」：搜索该单位历史（1500 条 < 2000，2 批即搜完 exhausted=True）
             dlg.combo_dept.setCurrentIndex(1)
@@ -1203,6 +1212,123 @@ def test_oa_resize_during_search_then_clear_syncs_browse_row_count(qapp):
             assert dlg.table.rowCount() == ps_shrunk
             assert dlg._pagesize == ps_shrunk
             assert dlg._browse_pagesize == ps_shrunk
+
+            dlg.close()
+
+
+def test_oa_mark_page_read_and_mark_all_read_across_pages_and_depts(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        oa_cfg = Path(td) / "oa.toml"
+        all_rows = [
+            {
+                "docid": 70060 - i,
+                "title": f"测试通知 #{i}",
+                "dept": "教务处" if i % 2 == 0 else "学生处",
+                "date": "2026-12-20",
+            }
+            for i in range(60)
+        ]
+        dept_rows = [r for r in all_rows if r["dept"] == "教务处"]
+        fetch_calls = []
+        fail_global = {"enabled": False}
+
+        def fake_run_bg(job, name, callback, **kwargs):
+            try:
+                callback(job())
+            except Exception as e:
+                callback(e)
+
+        def fake_fetch_page(page, fwdw, pagesize):
+            fetch_calls.append((page, fwdw, pagesize))
+            if fail_global["enabled"] and page == 1 and fwdw == "-1":
+                raise RuntimeError("network offline")
+            src = dept_rows if fwdw == "10" else all_rows
+            start = (page - 1) * pagesize
+            chunk = src[start:start + pagesize]
+            return {
+                "rows": chunk,
+                "total_count": len(src),
+                "total_pages": max(1, (len(src) + pagesize - 1) // pagesize),
+                "depts": [("-1", "全部"), ("10", "教务处")],
+            }
+
+        fake_oa = MagicMock()
+        fake_oa.client = MagicMock()
+        fake_oa.client.fetch_page.side_effect = fake_fetch_page
+
+        with patch.object(oa_mod, "PLUGIN_CFG", oa_cfg), patch.object(
+            oa_mod, "run_bg", fake_run_bg
+        ):
+            oa_mod._cfg_obj().write_many(
+                {"oa": {"auto_pagesize": False, "pagesize": 20, "watermark_docid": 70000}},
+                reload_first=False,
+            )
+            dlg = oa_mod.OAPageWidget(fake_oa)
+            dlg.resize(900, 620)
+            dlg.show()
+            qapp.processEvents()
+
+            # 第 1 页（70060..70041）点击「当前页已读」：只标第 1 页，水位不变，第 2 页仍未读
+            dlg.mark_page_read()
+            assert oa_mod._get_watermark() == 70000
+            assert all(oa_mod._is_read(70060 - i) for i in range(20))
+            assert all(not oa_mod._is_read(70060 - i) for i in range(20, 60))
+            assert "当前页 20 条" in dlg.status_label.text()
+            assert "水位" not in dlg.status_label.text()
+            assert "docid=" not in dlg.status_label.text()
+
+            # 翻到第 2 页（70040..70021）点击「当前页已读」：第 3 页仍未读
+            dlg.goto(2)
+            qapp.processEvents()
+            dlg.mark_page_read()
+            assert oa_mod._get_watermark() == 70000
+            assert all(oa_mod._is_read(70060 - i) for i in range(40))
+            assert all(not oa_mod._is_read(70060 - i) for i in range(40, 60))
+
+            # 在第 2 页点击「全部已读」：触发全局第 1 页拉取并全部标为已读
+            calls_before = len(fetch_calls)
+            fake_oa.set_new_count.reset_mock()
+            dlg.mark_all_read()
+            assert len(fetch_calls) == calls_before + 1
+            assert fetch_calls[-1][:2] == (1, "-1")
+            assert oa_mod._get_watermark() == 70060
+            assert oa_mod._get_notified() == 70060
+            assert oa_mod._load_read_set() == set()
+            assert all(oa_mod._is_read(70060 - i) for i in range(60))
+            fake_oa.set_new_count.assert_called_with(0)
+            assert dlg.status_label.text() == "已全部标为已读"
+            assert "水位" not in dlg.status_label.text()
+            assert "docid=" not in dlg.status_label.text()
+
+            # 在按发布单位筛选（fwdw='10'）下点击「全部已读」：仍拉取全局第 1 页覆盖所有单位新通知
+            oa_mod._set_watermark(70000)
+            dlg._watermark = 70000
+            all_rows.insert(0, {"docid": 70099, "title": "新发布全局通知", "dept": "党政办公室", "date": "2026-12-24"})
+            dlg.combo_dept.setCurrentIndex(1)
+            qapp.processEvents()
+            calls_before = len(fetch_calls)
+            fake_oa.set_new_count.reset_mock()
+            dlg.mark_all_read()
+            assert fetch_calls[-1][:2] == (1, "-1")
+            assert len(fetch_calls) == calls_before + 1
+            assert oa_mod._get_watermark() == 70099
+            assert oa_mod._get_notified() == 70099
+            assert oa_mod._load_read_set() == set()
+            fake_oa.set_new_count.assert_called_with(0)
+            assert "水位" not in dlg.status_label.text()
+            assert "docid=" not in dlg.status_label.text()
+
+            # 网络异常时优雅回退到本地已知最大 docid 并恢复按钮启用态
+            oa_mod._set_watermark(70000)
+            dlg._watermark = 70000
+            fail_global["enabled"] = True
+            dlg.mark_all_read()
+            assert dlg.btn_read.isEnabled() is True
+            assert dlg.btn_read_page.isEnabled() is True
+            assert oa_mod._get_watermark() == 70099
+            assert "网络异常" in dlg.status_label.text()
+            assert "水位" not in dlg.status_label.text()
+            assert "docid=" not in dlg.status_label.text()
 
             dlg.close()
 
