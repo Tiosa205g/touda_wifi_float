@@ -972,3 +972,104 @@ def test_update_checker_race_uses_daemon_threads(monkeypatch):
     sec = uc._fetch_changelog_for_ref("v9.9.9", "v9.9.9", timeout=1.0)
     assert "ok" in sec
     assert ch_daemon and all(ch_daemon)
+
+
+def test_single_instance_wake_burst_and_modal_safety(qapp):
+    """连续 20 次跨线程/跨事件唤醒冲击主窗口（含隐藏态与模态弹窗态），验证无卡死、合并投递且不抢模态焦点。"""
+    old_cwd = os.getcwd()
+    try:
+        spec = importlib.util.spec_from_file_location("touda_app_main", str(REPO_ROOT / "main.py"))
+        assert spec and spec.loader
+        app_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app_main)
+    finally:
+        os.chdir(old_cwd)
+
+    pid = os.getpid()
+    ev_name = f"Local\\ToudaWiFiFloat_StressWake_{pid}"
+    pipe_name = f"ToudaWiFiFloat_StressPipe_{pid}"
+
+    win = MagicMock()
+    win.isHidden.return_value = False
+    win.testAttribute.return_value = False
+    win.reveal_calls = 0
+
+    def _reveal():
+        win.reveal_calls += 1
+
+    win.reveal_and_raise.side_effect = _reveal
+    win.activateWindow = MagicMock()
+
+    relay = app_main._create_wake_relay(win, qapp)
+    srv = app_main._SingleInstanceWakeServer(
+        on_wake=relay.wake_requested.emit,
+        event_name=ev_name,
+        pipe_name=pipe_name,
+    )
+    assert srv.start() is True
+
+    last_tick = [time.perf_counter()]
+    max_gap_ms = [0.0]
+
+    def _hb():
+        now = time.perf_counter()
+        gap = (now - last_tick[0]) * 1000.0
+        if gap > max_gap_ms[0]:
+            max_gap_ms[0] = gap
+        last_tick[0] = now
+
+    hb = QTimer()
+    hb.setInterval(15)
+    hb.timeout.connect(_hb)
+    hb.start()
+
+    try:
+        # 1. 正常/突发 20 次唤醒信号：必须保持心跳流畅、合并执行且绝不对 FloatBall 调用 activateWindow
+        def _burst():
+            for _ in range(20):
+                app_main._notify_existing_instance(server_name=pipe_name, event_name=ev_name)
+                time.sleep(0.002)
+
+        t = threading.Thread(target=_burst, daemon=True)
+        t.start()
+        t.join(timeout=3.0)
+        _pump(qapp, 120)
+
+        assert win.reveal_calls >= 1
+        assert win.reveal_calls < 20, f"expected wake coalescing, got {win.reveal_calls}"
+        win.activateWindow.assert_not_called()
+        assert max_gap_ms[0] < 200.0, f"event loop stalled: max_gap={max_gap_ms[0]:.1f}ms"
+
+        # 2. 活动模态弹窗期间收到唤醒：仅唤醒模态窗口，不得对宿主悬浮球调用 reveal_and_raise/activateWindow
+        win.reveal_calls = 0
+        win.isHidden.return_value = True
+        win.setHidden.reset_mock()
+        modal = FramelessDialog(parent=None)
+        modal.setWindowTitle("模态焦点保护")
+
+        def _wake_during_modal():
+            time.sleep(0.03)
+            app_main._notify_existing_instance(server_name=pipe_name, event_name=ev_name)
+
+        t_m = threading.Thread(target=_wake_during_modal, daemon=True)
+        t_m.start()
+        QTimer.singleShot(200, modal.accept)
+        modal.exec()
+        t_m.join(timeout=2.0)
+        _pump(qapp, 40)
+
+        assert win.reveal_calls == 0
+        win.setHidden.assert_called_with(False)
+        win.activateWindow.assert_not_called()
+        if shiboken6.isValid(modal):
+            modal.close()
+    finally:
+        hb.stop()
+        relay.shutdown()
+        t0 = time.perf_counter()
+        srv.stop(timeout=0.3)
+        stop_ms = (time.perf_counter() - t0) * 1000.0
+        relay.deleteLater()
+        _pump(qapp, 20)
+        assert stop_ms < 250.0, f"wake server stop too slow: {stop_ms:.1f}ms"
+

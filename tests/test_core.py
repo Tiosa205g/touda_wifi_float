@@ -1288,3 +1288,266 @@ def test_webvpn_plugin_control_proxy_and_traffic_switch_fields(monkeypatch):
     assert plg.on_setting.call_count == 2
 
 
+def test_webvpn_status_resilience_concurrency_and_traffic_recovery(monkeypatch):
+    """验证 fetch_status 并发锁保护、瞬态超时/连接重置容错与 get_traffic_stats 状态收敛恢复。"""
+    import threading
+    import time
+    from http.client import RemoteDisconnected
+    import requests
+    from src.plugin_manager import Manager, discover_plugins
+
+    recs = discover_plugins(str(REPO_ROOT / "plugins"))
+    rec = next(r for r in recs if r["id"] == "WebVPN代理")
+    plg = rec["cls"]()
+    plg.api = MagicMock()
+    plg.control_port = 18119
+    plg._status_lock = threading.Lock()
+    plg._traffic_lock = threading.Lock()
+    plg._http_lock = threading.RLock()
+    plg._http_close_pending = False
+    plg._traffic_close_pending = False
+    plg._stop_requested = False
+    plg._cached_status = None
+    plg._proc = None
+    plg._http = MagicMock()
+    plg._traffic_http = MagicMock()
+    plg._ensure_env_switch_attrs()
+
+    # 1. fetch_status：首次 ReadTimeout 保留缓存，连续两次 ReadTimeout 才清空
+    ok_status = {
+        "proxy_running": True,
+        "system_proxy_active": True,
+        "system_proxy_occupied": False,
+        "system_proxy_external": "",
+        "config": {"mode": "campus", "tun_enabled": False, "direct_passthrough": True},
+        "tun_status": {"running": False, "standby_for_clash": False, "desired_enabled": False},
+        "traffic": {"proxy_up_bytes": 10, "proxy_down_bytes": 20},
+    }
+    plg._http.get.return_value = MagicMock(status_code=200, json=lambda: ok_status)
+    assert plg.fetch_status() == ok_status
+
+    plg._http.get.side_effect = requests.exceptions.ReadTimeout("slow netsh")
+    assert plg.fetch_status() == ok_status
+    assert plg.get_cached_status() == ok_status
+    assert plg.fetch_status() is None
+    assert plg.get_cached_status() is None
+
+    # 2. RemoteDisconnected 自动携带 Connection: close 重试一次成功
+    call_kwargs = []
+
+    def _flaky_get(url, **kwargs):
+        call_kwargs.append(dict(kwargs))
+        if len(call_kwargs) == 1:
+            raise requests.exceptions.ConnectionError(RemoteDisconnected("closed"))
+        return MagicMock(status_code=200, json=lambda: ok_status)
+
+    plg._http.get.side_effect = _flaky_get
+    assert plg.fetch_status() == ok_status
+    assert len(call_kwargs) == 2
+    assert call_kwargs[1].get("headers", {}).get("Connection") == "close"
+
+    # 3. ConnectionRefusedError 立即判定离线并清缓存
+    plg._http.get.side_effect = requests.exceptions.ConnectionError(
+        ConnectionRefusedError(10061, "connection refused")
+    )
+    assert plg.fetch_status() is None
+    assert plg.get_cached_status() is None
+
+    # 4. 并发锁保护：先发起的慢失败请求不得在释放锁后覆盖后完成的成功缓存
+    slow_entered = threading.Event()
+    slow_release = threading.Event()
+
+    def _slow_then_fast(url, **kwargs):
+        if not slow_entered.is_set():
+            slow_entered.set()
+            slow_release.wait(timeout=1.5)
+            raise requests.exceptions.ConnectionError("old fail")
+        return MagicMock(status_code=200, json=lambda: ok_status)
+
+    plg._http.get.side_effect = _slow_then_fast
+    t_slow = threading.Thread(target=plg.fetch_status, daemon=True)
+    t_slow.start()
+    assert slow_entered.wait(timeout=1.0)
+    t_fast = threading.Thread(target=plg.fetch_status, daemon=True)
+    t_fast.start()
+    time.sleep(0.05)
+    slow_release.set()
+    t_slow.join(timeout=2.0)
+    t_fast.join(timeout=2.0)
+    assert plg.get_cached_status() == ok_status
+
+    # 5. get_traffic_stats：受管进程存活但缓存为空时可从 /traffic 恢复，并触发去抖复同步
+    resync_calls = []
+    plg._trigger_status_resync = lambda delay_ms=0, **kw: resync_calls.append(delay_ms)
+    notify_calls = []
+    plg._notify_host_proxy_changed = lambda: notify_calls.append(True)
+
+    plg._set_cached_status(None)
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    plg._proc = fake_proc
+    plg._starting_daemon = False
+    plg._traffic_http.get.side_effect = None
+    plg._traffic_http.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "active": True,
+            "mode": "all",
+            "proxy_running": True,
+            "tun_running": True,
+            "tun_standby_for_clash": False,
+            "traffic": {"proxy_up_bytes": 50, "proxy_down_bytes": 100},
+        },
+    )
+    recovered = plg.get_traffic_stats()
+    assert recovered["running"] is True
+    assert recovered["tun_running"] is True
+    assert recovered["tun_standby_for_clash"] is False
+    assert resync_calls == [0]
+
+    # 6. tun_running=True 时清除过期的 standby_for_clash，且字段漂移触发复同步
+    resync_calls.clear()
+    plg._set_cached_status({
+        "proxy_running": False,
+        "system_proxy_active": False,
+        "config": {"mode": "campus", "tun_enabled": True, "direct_passthrough": True},
+        "tun_status": {"running": False, "standby_for_clash": True, "desired_enabled": True},
+    })
+    stats_drift = plg.get_traffic_stats()
+    assert stats_drift["tun_running"] is True
+    assert stats_drift["tun_standby_for_clash"] is False
+    assert stats_drift["mode"] == "all"
+    assert resync_calls == [0]
+
+    # 7. get_traffic_stats：遇 ConnectionRefusedError 立即收敛为未运行并清缓存
+    plg._traffic_http.get.side_effect = requests.exceptions.ConnectionError(
+        ConnectionRefusedError(10061, "refused")
+    )
+    stats_dead = plg.get_traffic_stats()
+    assert stats_dead["running"] is False
+    assert plg.get_cached_status() is None
+    assert len(notify_calls) == 1
+
+    # 8. get_traffic_stats：连续两次 ReadTimeout 才判定离线
+    plg._set_cached_status(ok_status)
+    plg._traffic_fail_count = 0
+    notify_calls.clear()
+    plg._traffic_http.get.side_effect = requests.exceptions.ReadTimeout("timeout")
+    assert plg.get_traffic_stats()["running"] is True
+    assert plg.get_cached_status() == ok_status
+    assert plg.get_traffic_stats()["running"] is False
+    assert plg.get_cached_status() is None
+    assert len(notify_calls) == 1
+
+    # 9. get_cached_proxy_panel_state 与 Manager.get_proxy_panel_state
+    plg._set_cached_status({
+        "proxy_running": False,
+        "system_proxy_active": False,
+        "config": {"mode": "all", "tun_enabled": True, "direct_passthrough": False},
+        "tun_status": {"running": False, "standby_for_clash": True, "desired_enabled": True},
+        "clash_bridge_active": False,
+    })
+    mgr = Manager.__new__(Manager)
+    mgr.plugins = [{"id": "WebVPN代理", "name": "WebVPN全局代理", "object": plg}]
+    panel_st = mgr.get_proxy_panel_state()
+    assert panel_st is not None
+    assert panel_st["running"] is True
+    assert panel_st["tun_standby_for_clash"] is True
+    assert panel_st["tun_running"] is False
+    assert panel_st["direct_passthrough"] is False
+
+    plg._set_cached_status(None)
+    stopped_st = mgr.get_proxy_panel_state()
+    assert stopped_st is not None and stopped_st["running"] is False
+
+
+def test_single_instance_wake_event_and_legacy_pipe_cross_process():
+    """验证 Win32 命名事件与重叠兼容管道跨进程唤醒毫秒级返回且退出无阻塞。"""
+    import time
+
+    pid = os.getpid()
+    ev_name = f"Local\\ToudaWiFiFloat_PytestWake_{pid}"
+    pipe_name = f"ToudaWiFiFloat_PytestPipe_{pid}"
+
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys, time; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                f"from main import _SingleInstanceWakeServer; "
+                f"hits = []; "
+                f"srv = _SingleInstanceWakeServer(lambda: (hits.append(time.monotonic()), print('WAKE:' + str(len(hits)), flush=True)), event_name={ev_name!r}, pipe_name={pipe_name!r}); "
+                f"assert srv.start(); "
+                f"print('READY', flush=True); "
+                f"sys.stdin.readline(); "
+                f"t0 = time.perf_counter(); srv.stop(timeout=0.3); "
+                f"print(f'STOPPED:{{(time.perf_counter()-t0)*1000:.1f}}', flush=True)"
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    try:
+        assert server.stdout.readline().strip() == "READY"
+
+        # 1. 首选命名事件路径连续唤醒 3 次
+        for i in range(1, 4):
+            t0 = time.perf_counter()
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                        f"from main import _notify_existing_instance; "
+                        f"assert _notify_existing_instance(server_name={pipe_name!r}, event_name={ev_name!r}) is True"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(REPO_ROOT),
+                timeout=5,
+            )
+            assert res.returncode == 0, res.stderr
+            assert server.stdout.readline().strip() == f"WAKE:{i}"
+            assert (time.perf_counter() - t0) < 3.0
+
+        # 2. 旧版命名管道兼容回退路径（指定不存在事件名强制走管道）
+        res_pipe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                    f"from main import _notify_existing_instance; "
+                    f"assert _notify_existing_instance(server_name={pipe_name!r}, event_name='Local\\\\ToudaMissing_{pid}') is True"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+            timeout=5,
+        )
+        assert res_pipe.returncode == 0, res_pipe.stderr
+        assert server.stdout.readline().strip() == "WAKE:4"
+
+        # 3. stop() 必须快速干净退出
+        server.stdin.write("\n")
+        server.stdin.flush()
+        stopped_line = server.stdout.readline().strip()
+        assert stopped_line.startswith("STOPPED:"), stopped_line
+        stop_ms = float(stopped_line.split(":")[1])
+        assert stop_ms < 250.0, f"wake server stop too slow: {stop_ms:.1f}ms"
+        server.wait(timeout=5)
+        assert server.returncode == 0
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=5)
+
+
+

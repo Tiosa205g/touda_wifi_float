@@ -3547,6 +3547,138 @@ def test_webvpn_proxy_dialog_no_horizontal_overflow_and_wraps_content(qapp, monk
         qapp.processEvents()
 
 
+def test_traffic_popover_clash_standby_and_immediate_state_sync(qapp):
+    """验证 Clash 避让胶囊文案、操作完成后不闪回旧状态、打开浮卡即时同步与 reveal_and_raise 唤醒行为。"""
+    from PySide6.QtCore import QPoint, QTimer
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficPopover
+
+    pop = TrafficPopover()
+    try:
+        # 1. Clash 避让态（未开回环接力）状态胶囊应显示「Clash 避让」而非「已关闭」
+        pop.apply_proxy_control_state({
+            "enabled": True,
+            "running": True,
+            "mode": "campus",
+            "mode_label": "校内+学术",
+            "proxy_running": False,
+            "system_proxy_active": False,
+            "tun_enabled": True,
+            "tun_running": False,
+            "clash_bridge_active": False,
+            "tun_standby_for_clash": True,
+            "direct_passthrough": True,
+        })
+        assert pop.is_dual_mode() is True
+        assert pop.lblProxyMode.text() == "Clash 避让"
+        assert pop.btnProxyTun.isChecked() is True
+
+        # 2. begin_proxy_action 支持自定义 timeout_ms
+        pop.begin_proxy_action("提权中…", timeout_ms=45000)
+        assert pop._busy_guard_timer.interval() == 45000
+        assert pop.lblProxyMode.text() == "提权中…"
+
+        # 3. _on_popover_proxy_action_done 必须在 finish_proxy_action 前先同步最新缓存态（避免闪回「未运行」）
+        pop.update_snapshot(
+            TrafficSnapshot(
+                timestamp=1.0,
+                system=TrafficRate(up_bps=0.0, down_bps=0.0),
+                active_adapters=("WLAN",),
+                proxy=ProxyTrafficSnapshot(enabled=True, running=False, mode="", mode_label="未运行"),
+            )
+        )
+        assert pop._proxy_daemon_running is False
+
+        fb = FloatBall.__new__(FloatBall)
+        fb._traffic_popover = pop
+        fb.traffic_monitor = MagicMock()
+        fb.refresh_network_display = MagicMock()
+        fb.pm = MagicMock()
+        fb.pm.get_proxy_panel_state.return_value = {
+            "enabled": True,
+            "running": True,
+            "mode": "all",
+            "mode_label": "全局模式",
+            "proxy_running": True,
+            "system_proxy_active": True,
+            "tun_enabled": False,
+            "tun_running": False,
+            "clash_bridge_active": False,
+            "tun_standby_for_clash": False,
+            "direct_passthrough": True,
+        }
+        fb._on_popover_proxy_action_done(True, "已启动")
+        assert pop._proxy_daemon_running is True
+        assert pop._proxy_mode == "all"
+        assert pop.lblProxyMode.text() == "系统代理"
+        assert pop.btnProxyPower.text() == "停止"
+
+        # 4. _show_traffic_popover 在无 _last_traffic_snapshot 时仍立即同步插件缓存态并触发 refresh_now
+        fb._last_traffic_snapshot = None
+        fb.get_traffic_display_mode = lambda: "always"
+        fb.isVisible = lambda: True
+        fb._is_tucked = False
+        fb._FloatBall__is_dragging = False
+        fb._is_menu_open = lambda: False
+        fb._ensure_traffic_popover = lambda: pop
+        fb.refresh_popover_shortcuts = lambda: None
+        fb._position_traffic_popover = lambda: None
+        fb.traffic_monitor.reset_mock()
+        fb.pm.get_proxy_panel_state.return_value = {
+            "enabled": True,
+            "running": False,
+            "mode": "",
+            "mode_label": "未运行",
+            "proxy_running": False,
+            "system_proxy_active": False,
+            "tun_enabled": False,
+            "tun_running": False,
+            "clash_bridge_active": False,
+            "tun_standby_for_clash": False,
+            "direct_passthrough": False,
+        }
+        fb._show_traffic_popover()
+        assert pop._proxy_daemon_running is False
+        assert pop.lblProxyMode.text() == "未运行"
+        fb.traffic_monitor.refresh_now.assert_called_once()
+    finally:
+        pop.close()
+        qapp.processEvents()
+
+    # 5. reveal_and_raise 在非最小化可见态下不重复调用 showNormal()，贴边态正常展开并延长隐藏倒计时
+    fb2 = FloatBall.__new__(FloatBall)
+    fb2._edge_snap_enabled = True
+    fb2._edge_auto_hide = True
+    fb2._docked_edge = "right"
+    fb2._is_tucked = False
+    fb2._hide_timer = MagicMock()
+    fb2.isHidden = MagicMock(return_value=False)
+    fb2.isMinimized = MagicMock(return_value=False)
+    fb2.setHidden = MagicMock()
+    fb2.showNormal = MagicMock()
+    fb2._reveal_from_edge = MagicMock()
+    fb2._ensure_on_valid_screen = MagicMock()
+    fb2.raise_ = MagicMock()
+    fb2._sync_traffic_capsule_visibility = MagicMock()
+    fb2._is_cursor_inside = MagicMock(return_value=False)
+
+    fb2.reveal_and_raise()
+    fb2.setHidden.assert_not_called()
+    fb2.showNormal.assert_not_called()
+    fb2._reveal_from_edge.assert_called_once_with(animate=True)
+    fb2._ensure_on_valid_screen.assert_called_once()
+    fb2.raise_.assert_called_once()
+    fb2._sync_traffic_capsule_visibility.assert_called_once()
+    fb2._hide_timer.start.assert_called_once_with(1500)
+
+    fb2.isHidden.return_value = True
+    fb2.isMinimized.return_value = True
+    fb2.reveal_and_raise()
+    fb2.setHidden.assert_called_once_with(False)
+    fb2.showNormal.assert_called_once()
+
+
+
 
 
 

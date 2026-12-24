@@ -1323,11 +1323,12 @@ class TrafficPopover(QWidget):
     def is_proxy_controllable(self) -> bool:
         return self._proxy_controllable
 
-    def begin_proxy_action(self, status_text: str = "切换中…"):
+    def begin_proxy_action(self, status_text: str = "切换中…", timeout_ms: int = 20000):
         self._proxy_action_busy = True
         self._proxy_busy_text = str(status_text or "切换中…")
         self._proxy_error_text = ""
         self._error_clear_timer.stop()
+        self._busy_guard_timer.setInterval(max(3000, int(timeout_ms)))
         self._busy_guard_timer.start()
         self._sync_proxy_controls()
 
@@ -1487,6 +1488,9 @@ class TrafficPopover(QWidget):
         elif self._proxy_clash_bridge:
             pill_text = "Clash 接力"
             pill_tone = "active"
+        elif self._proxy_tun_standby:
+            pill_text = "Clash 避让"
+            pill_tone = "info"
         elif self._proxy_sys_on:
             pill_text = "系统代理"
             pill_tone = "active"
@@ -1993,6 +1997,56 @@ class TrafficPopover(QWidget):
         self._sync_proxy_controls()
         self._apply_direct_detail_text(self._direct_detail_raw_text, self._direct_detail_tooltip)
         self.update()
+
+    def apply_proxy_control_state(self, state: dict):
+        """立即将插件缓存的代理控制态同步至浮卡控件，无需等待下一帧流量采样。"""
+        if not isinstance(state, dict):
+            return
+        has_proxy = bool(state.get("enabled", True))
+        vis_changed = (
+            (self.proxyContainer.isVisible() != has_proxy)
+            or (self.lblDirectDetail.isVisible() != has_proxy)
+        )
+        self.proxyContainer.setVisible(has_proxy)
+        self.lblDirectDetail.setVisible(has_proxy)
+        layout_changed = self._set_dual_mode(has_proxy)
+
+        if has_proxy:
+            running = bool(state.get("running", False))
+            self._proxy_daemon_running = running
+            self._proxy_mode = str(state.get("mode") or "") if running else ""
+            self._last_mode_label = str(
+                state.get("mode_label") or ("运行中" if running else "未运行")
+            )
+            self._proxy_local_on = bool(state.get("proxy_running", False)) if running else False
+            self._proxy_sys_on = bool(state.get("system_proxy_active", False)) if running else False
+            self._proxy_sys_occupied = bool(state.get("system_proxy_occupied", False)) if running else False
+            self._proxy_sys_external = str(state.get("system_proxy_external") or "") if running else ""
+            self._proxy_tun_on = bool(state.get("tun_enabled", False)) if running else False
+            self._proxy_tun_running = bool(state.get("tun_running", False)) if running else False
+            self._proxy_clash_bridge = bool(state.get("clash_bridge_active", False)) if running else False
+            self._proxy_tun_standby = (
+                (not self._proxy_tun_running) and bool(state.get("tun_standby_for_clash", False))
+                if running else False
+            )
+            self._proxy_direct_passthrough = bool(state.get("direct_passthrough", True)) if running else False
+
+            if not running:
+                self.lblProxyDownVal.setText("0 B/s")
+                self.lblProxyUpVal.setText("0 B/s")
+                self.lblProxyDownTot.setText("累计 0 B")
+                self.lblProxyUpTot.setText("累计 0 B")
+                self._apply_direct_detail_text("直连透传  代理内核未运行")
+            self._sync_proxy_controls()
+
+        if vis_changed or layout_changed:
+            self.adjustSize()
+            if self.layout() is not None:
+                self.layout().activate()
+            if self._card.layout() is not None:
+                self._card.layout().activate()
+            if self.proxyControlsBox.layout() is not None:
+                self.proxyControlsBox.layout().activate()
 
     def update_snapshot(self, snap: TrafficSnapshot):
         self._last_snapshot = snap

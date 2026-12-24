@@ -2,6 +2,7 @@
 # 本插件来自于 GitHub 用户 easyhard007 (https://github.com/easyhard007) 的贡献
 # 剔除重复的校园网登录/流量查询、浏览器弹窗登录与独立托盘，复用 Touda WiFi 自动登录与设置体系
 
+import errno
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 import weakref
 import webbrowser
+from http.client import RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -19,6 +21,7 @@ from typing import Optional
 import pluggy
 import requests
 import tomlkit
+from urllib3.exceptions import ProtocolError as Urllib3ProtocolError
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -162,6 +165,55 @@ def _run_bg(fn, name: str, callback=None, log_level=logging.INFO):
     run_bg(fn, name, callback, log_level=log_level)
 
 
+def _iter_exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        yield cur
+        cause = getattr(cur, '__cause__', None)
+        if isinstance(cause, BaseException):
+            stack.append(cause)
+        ctx = getattr(cur, '__context__', None)
+        if isinstance(ctx, BaseException):
+            stack.append(ctx)
+        for arg in getattr(cur, 'args', ()) or ():
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+
+
+def _is_conn_refused_error(exc: BaseException) -> bool:
+    for cur in _iter_exception_chain(exc):
+        if isinstance(cur, ConnectionRefusedError):
+            return True
+        if getattr(cur, 'winerror', None) == 10061:
+            return True
+        if getattr(cur, 'errno', None) in (errno.ECONNREFUSED, 10061):
+            return True
+        msg = str(cur).lower()
+        if 'winerror 10061' in msg or 'connection refused' in msg:
+            return True
+    return False
+
+
+def _is_stale_keepalive_error(exc: BaseException) -> bool:
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return False
+    if _is_conn_refused_error(exc):
+        return False
+    for cur in _iter_exception_chain(exc):
+        if isinstance(
+            cur,
+            (RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, Urllib3ProtocolError),
+        ):
+            return True
+    return False
+
+
 class _TwfidReceiver(QObject):
     """主线程 QObject 接收器，用于安全接收 api.webvpn.twfid_update 信号"""
 
@@ -179,16 +231,19 @@ class _HostNotifyRelay(QObject):
 
     _display_sig = Signal()
     _proxy_changed_sig = Signal()
+    _resync_poll_sig = Signal(int)
 
-    def __init__(self, on_display, on_proxy_changed):
+    def __init__(self, on_display, on_proxy_changed, on_resync_poll=None):
         super().__init__()
         app = QApplication.instance()
         if app is not None and self.thread() is not app.thread():
             self.moveToThread(app.thread())
         self._on_display = on_display
         self._on_proxy_changed = on_proxy_changed
+        self._on_resync_poll = on_resync_poll
         self._display_sig.connect(self._handle_display, Qt.QueuedConnection)
         self._proxy_changed_sig.connect(self._handle_proxy_changed, Qt.QueuedConnection)
+        self._resync_poll_sig.connect(self._handle_resync_poll, Qt.QueuedConnection)
 
     def _handle_display(self):
         if callable(self._on_display):
@@ -197,6 +252,16 @@ class _HostNotifyRelay(QObject):
     def _handle_proxy_changed(self):
         if callable(self._on_proxy_changed):
             self._on_proxy_changed()
+
+    def _handle_resync_poll(self, delay_ms: int):
+        cb = self._on_resync_poll
+        if not callable(cb):
+            return
+        delay = max(0, int(delay_ms or 0))
+        if delay <= 0:
+            cb()
+        else:
+            QTimer.singleShot(delay, cb)
 
 
 class _ReloginCallbackServer:
@@ -1388,10 +1453,16 @@ class Plugin:
         self._off_campus_applied_state: Optional[dict] = None
         self._manual_changed_while_off_campus = False
         self._in_auto_switch_mutation = False
+        self._status_fail_count = 0
+        self._traffic_fail_count = 0
+        self._starting_daemon = False
+        self._elevating_tun = False
+        self._last_resync_ts = 0.0
         self._host_notify_relay_lock = threading.Lock()
         self._host_notify_relay = _HostNotifyRelay(
             self._notify_host_network_display_main,
             self._notify_host_proxy_changed_main,
+            self._trigger_background_poll_main,
         )
 
         self._reload_cfg()
@@ -1421,7 +1492,13 @@ class Plugin:
         self._poll_timer.start()
 
         if self.auto_start:
-            _run_bg(lambda: self.start_daemon(_from_auto=True), '启动WebVPN代理内核')
+            _run_bg(
+                lambda: self.start_daemon(_from_auto=True),
+                '启动WebVPN代理内核',
+                callback=lambda _res: self._notify_host_proxy_changed(),
+            )
+        else:
+            QTimer.singleShot(200, self._background_poll)
 
         self.sdk.logger_info('插件已加载')
         return True
@@ -1559,28 +1636,41 @@ class Plugin:
     def on_exit(self):
         self._cleanup(fast=True)
 
-    @hook
-    def get_traffic_stats(self) -> dict:
-        """供主程序后台流量采集线程调用，返回 WebVPN 代理与直连透传累计字节快照。
+    def _stopped_traffic_stats(self) -> dict:
+        return {
+            'id': 'webvpn_proxy',
+            'name': PLUGIN_NAME,
+            'running': False,
+            'active': False,
+            'mode': '',
+            'mode_label': '未运行',
+            'proxy_up_bytes': 0,
+            'proxy_down_bytes': 0,
+            'direct_up_bytes': 0,
+            'direct_down_bytes': 0,
+            'total_up_bytes': 0,
+            'total_down_bytes': 0,
+            'proxy_running': False,
+            'system_proxy_active': False,
+            'system_proxy_occupied': False,
+            'system_proxy_external': '',
+            'tun_enabled': False,
+            'tun_running': False,
+            'clash_bridge_active': False,
+            'tun_standby_for_clash': False,
+            'direct_passthrough': False,
+        }
 
-        为避免 Windows loopback 连接关闭端口触发 1~2s SYN 重试，先以缓存状态
-        判定内核是否在运行；未运行时直接返回零值未运行快照。
-        """
-        cached = self.get_cached_status()
-        if cached is None:
+    def get_cached_proxy_panel_state(self) -> dict:
+        """仅读取缓存状态，向悬浮面板返回非阻塞的完整控制态快照。"""
+        st = self.get_cached_status()
+        if not isinstance(st, dict):
             return {
-                'id': 'webvpn_proxy',
-                'name': PLUGIN_NAME,
+                'enabled': True,
                 'running': False,
                 'active': False,
                 'mode': '',
                 'mode_label': '未运行',
-                'proxy_up_bytes': 0,
-                'proxy_down_bytes': 0,
-                'direct_up_bytes': 0,
-                'direct_down_bytes': 0,
-                'total_up_bytes': 0,
-                'total_down_bytes': 0,
                 'proxy_running': False,
                 'system_proxy_active': False,
                 'system_proxy_occupied': False,
@@ -1591,20 +1681,92 @@ class Plugin:
                 'tun_standby_for_clash': False,
                 'direct_passthrough': False,
             }
+        cfg = st.get('config') or {}
+        tun = st.get('tun_status') or {}
+        mode = str(cfg.get('mode') or 'campus')
+        proxy_running = bool(st.get('proxy_running'))
+        tun_running = bool(tun.get('running'))
+        clash_bridge_active = bool(st.get('clash_bridge_active') or tun.get('standby_for_clash'))
+        tun_standby_for_clash = (not tun_running) and bool(tun.get('standby_for_clash'))
+        tun_enabled = bool(
+            cfg.get('tun_enabled')
+            or tun_running
+            or tun.get('desired_enabled')
+            or tun_standby_for_clash
+        )
+        return {
+            'enabled': True,
+            'running': True,
+            'active': bool(proxy_running or clash_bridge_active or tun_running),
+            'mode': mode,
+            'mode_label': _MODE_LABELS.get(mode, mode),
+            'proxy_running': proxy_running,
+            'system_proxy_active': bool(st.get('system_proxy_active')) and proxy_running,
+            'system_proxy_occupied': bool(st.get('system_proxy_occupied')),
+            'system_proxy_external': str(st.get('system_proxy_external') or ''),
+            'tun_enabled': tun_enabled,
+            'tun_running': tun_running,
+            'clash_bridge_active': clash_bridge_active,
+            'tun_standby_for_clash': tun_standby_for_clash,
+            'direct_passthrough': bool(cfg.get('direct_passthrough', True)),
+        }
+
+    def _is_managed_proc_alive(self) -> tuple[bool, bool]:
+        """返回 (是否有受管进程对象, 该进程是否仍在运行)。"""
+        proc = getattr(self, '_proc', None)
+        if proc is None:
+            return False, False
+        try:
+            return True, proc.poll() is None
+        except Exception:
+            return True, False
+
+    @hook
+    def get_traffic_stats(self) -> dict:
+        """供主程序后台流量采集线程调用，返回 WebVPN 代理与直连透传累计字节快照。
+
+        为避免 Windows loopback 连接关闭端口触发 1~2s SYN 重试，先以缓存状态与受管
+        进程存活性判定内核是否在运行；未运行时直接返回零值未运行快照。
+        """
+        cached = self.get_cached_status()
+        has_proc, proc_alive = self._is_managed_proc_alive()
+        probing_without_cache = False
+        if cached is None:
+            if not proc_alive or getattr(self, '_starting_daemon', False):
+                return self._stopped_traffic_stats()
+            probing_without_cache = True
 
         data = None
+        req_exc = None
+        req_status = None
+        req_timeout = (0.3, 0.8) if probing_without_cache else (0.4, 0.8)
         with self._traffic_lock:
             try:
                 if not self._stop_requested:
-                    try:
-                        r = self._traffic_http.get(self._ctrl_url('/traffic'), timeout=0.4)
-                        if r.status_code == 200:
-                            data = r.json()
-                        elif r.status_code == 404:
-                            # 兼容尚未重新编译的旧版 webvpn_proxy.exe：回退读取缓存的 /status
+                    url = self._ctrl_url('/traffic')
+                    for attempt in range(2):
+                        try:
+                            kwargs = {'timeout': req_timeout}
+                            if attempt > 0:
+                                kwargs['headers'] = {'Connection': 'close'}
+                            r = self._traffic_http.get(url, **kwargs)
+                            req_status = r.status_code
+                            if r.status_code == 200:
+                                data = r.json()
+                                req_exc = None
+                            elif r.status_code == 404:
+                                data = None
+                                req_exc = None
+                            else:
+                                data = None
+                                req_exc = None
+                            break
+                        except Exception as exc:
+                            req_exc = exc
+                            if attempt == 0 and _is_stale_keepalive_error(exc):
+                                continue
                             data = None
-                    except Exception:
-                        data = None
+                            break
             finally:
                 if getattr(self, '_traffic_close_pending', False):
                     self._traffic_close_pending = False
@@ -1612,6 +1774,30 @@ class Plugin:
                         self._traffic_http.close()
                     except Exception:
                         pass
+
+        if probing_without_cache:
+            if isinstance(data, dict) and isinstance(data.get('traffic'), dict):
+                self._traffic_fail_count = 0
+                self._trigger_status_resync(0)
+                cached = {}
+            else:
+                return self._stopped_traffic_stats()
+        elif req_status in (200, 404):
+            self._traffic_fail_count = 0
+        elif req_exc is not None or (req_status is not None and req_status not in (200, 404)):
+            fails = int(getattr(self, '_traffic_fail_count', 0)) + 1
+            self._traffic_fail_count = fails
+            if not getattr(self, '_elevating_tun', False):
+                dead = (
+                    (req_exc is not None and _is_conn_refused_error(req_exc))
+                    or (has_proc and not proc_alive)
+                    or fails >= 2
+                )
+                if dead:
+                    self._traffic_fail_count = 0
+                    self._set_cached_status(None)
+                    self._notify_host_proxy_changed()
+                    return self._stopped_traffic_stats()
 
         cfg = (cached.get('config') or {}) if isinstance(cached, dict) else {}
         tun = (cached.get('tun_status') or {}) if isinstance(cached, dict) else {}
@@ -1651,15 +1837,43 @@ class Plugin:
             tun_running = bool(tun.get('running'))
             active = bool(proxy_running or clash_bridge_active or tun_running)
 
-        tun_standby_for_clash = bool(tun.get('standby_for_clash'))
-        tun_enabled = bool(cfg.get('tun_enabled') or tun_running or tun.get('desired_enabled'))
-        system_proxy_active = bool(cached.get('system_proxy_active')) and proxy_running
+        if isinstance(data, dict) and 'tun_standby_for_clash' in data:
+            tun_standby_for_clash = (not tun_running) and bool(data['tun_standby_for_clash'])
+        else:
+            tun_standby_for_clash = (not tun_running) and bool(tun.get('standby_for_clash'))
+
+        if isinstance(data, dict) and 'tun_enabled' in data:
+            tun_enabled = bool(data['tun_enabled'])
+        else:
+            tun_enabled = bool(
+                cfg.get('tun_enabled')
+                or tun_running
+                or tun.get('desired_enabled')
+                or tun_standby_for_clash
+            )
+
+        if isinstance(data, dict) and 'system_proxy_active' in data:
+            system_proxy_active = bool(data['system_proxy_active']) and proxy_running
+        else:
+            system_proxy_active = bool(cached.get('system_proxy_active')) and proxy_running
+
         system_proxy_occupied = bool(cached.get('system_proxy_occupied'))
         system_proxy_external = str(cached.get('system_proxy_external') or '')
         if isinstance(data, dict) and 'direct_passthrough' in data:
             direct_passthrough = bool(data['direct_passthrough'])
         else:
             direct_passthrough = bool(cfg.get('direct_passthrough', True))
+
+        if isinstance(data, dict) and req_status == 200 and not probing_without_cache:
+            drifted = (
+                (bool(data.get('mode')) and str(data.get('mode')) != str(cfg.get('mode') or ''))
+                or ('proxy_running' in data and bool(data['proxy_running']) != bool(cached.get('proxy_running')))
+                or ('tun_running' in data and bool(data['tun_running']) != bool(tun.get('running')))
+                or ('clash_bridge_active' in data and bool(data['clash_bridge_active']) != bool(cached.get('clash_bridge_active')))
+                or ('direct_passthrough' in data and bool(data['direct_passthrough']) != bool(cfg.get('direct_passthrough', True)))
+            )
+            if drifted:
+                self._trigger_status_resync(0)
 
         total_up = int(tr.get('up_bytes') or 0)
         total_down = int(tr.get('down_bytes') or 0)
@@ -1765,6 +1979,16 @@ class Plugin:
             self._in_auto_switch_mutation = False
         if not hasattr(self, '_auto_state_file'):
             self._auto_state_file = ''
+        if not hasattr(self, '_status_fail_count'):
+            self._status_fail_count = 0
+        if not hasattr(self, '_traffic_fail_count'):
+            self._traffic_fail_count = 0
+        if not hasattr(self, '_starting_daemon'):
+            self._starting_daemon = False
+        if not hasattr(self, '_elevating_tun'):
+            self._elevating_tun = False
+        if not hasattr(self, '_last_resync_ts'):
+            self._last_resync_ts = 0.0
 
     @staticmethod
     def _extract_switch_state(st: Optional[dict]) -> Optional[dict]:
@@ -2073,9 +2297,43 @@ class Plugin:
                 relay = _HostNotifyRelay(
                     self._notify_host_network_display_main,
                     self._notify_host_proxy_changed_main,
+                    self._trigger_background_poll_main,
                 )
                 self._host_notify_relay = relay
             return relay
+
+    def _trigger_background_poll_main(self):
+        if getattr(self, '_stop_requested', False):
+            return
+        fn = getattr(self, '_background_poll', None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _trigger_status_resync(self, delay_ms: int = 0, *, force: bool = False):
+        if getattr(self, '_stop_requested', False):
+            return
+        now = time.monotonic()
+        last = float(getattr(self, '_last_resync_ts', 0.0) or 0.0)
+        if not force and (now - last) < 1.0:
+            return
+        self._last_resync_ts = now
+        app = QApplication.instance()
+        if app is None:
+            return
+        delay = max(0, int(delay_ms or 0))
+        if QThread.currentThread() is not app.thread():
+            try:
+                self._get_host_notify_relay()._resync_poll_sig.emit(delay)
+            except RuntimeError:
+                pass
+            return
+        if delay <= 0:
+            self._trigger_background_poll_main()
+        else:
+            QTimer.singleShot(delay, self._trigger_background_poll_main)
 
     def _notify_host_network_display_main(self):
         parent = getattr(getattr(self, 'api', None), 'parent', None)
@@ -2454,53 +2712,60 @@ class Plugin:
         with self._daemon_lock:
             if self._stop_requested:
                 return False, '插件已停止'
-            if self.fetch_status() is not None:
-                return True, '代理内核已在运行'
-            if not PROXY_EXE.exists():
-                return False, f'缺少内核程序 {PROXY_EXE}'
-
-            cb_url = self._callback_srv.url if self._callback_srv is not None else ''
-            cmd = [
-                str(PROXY_EXE),
-                '--data-dir', self._data_dir,
-                '--port', str(self.proxy_port),
-                '--control-port', str(self.control_port),
-                '--parent-pid', str(os.getpid()),
-                '--control-token', self._control_token,
-                '--auth-callback-url', cb_url,
-            ]
-            twfid = getattr(self.api.webvpn, 'twfid', '') or ''
-            if twfid:
-                cmd.extend(['--twfid', twfid])
-
+            self._starting_daemon = True
             try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(PLUGIN_PATH),
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception as e:
-                self.sdk.logger_error(f'启动 webvpn_proxy.exe 失败: {e}')
-                return False, f'启动失败: {e}'
+                if self.fetch_status(strict=True) is not None:
+                    self._notify_host_proxy_changed()
+                    return True, '代理内核已在运行'
+                if not PROXY_EXE.exists():
+                    return False, f'缺少内核程序 {PROXY_EXE}'
 
-            for _ in range(25):
-                if self._stop_requested:
-                    return False, '启动已取消'
-                time.sleep(0.15)
-                if self._stop_requested:
-                    return False, '启动已取消'
-                st = self.fetch_status()
-                if st is not None:
-                    if not _from_auto:
-                        self._mark_manual_proxy_change('start_daemon')
-                    self.sdk.logger_info(f'代理内核已启动 (控制面板 http://127.0.0.1:{self.control_port}/)')
-                    return True, f'已启动 (控制面板端口 {self.control_port})'
-                if self._proc.poll() is not None:
-                    break
+                cb_url = self._callback_srv.url if self._callback_srv is not None else ''
+                cmd = [
+                    str(PROXY_EXE),
+                    '--data-dir', self._data_dir,
+                    '--port', str(self.proxy_port),
+                    '--control-port', str(self.control_port),
+                    '--parent-pid', str(os.getpid()),
+                    '--control-token', self._control_token,
+                    '--auth-callback-url', cb_url,
+                ]
+                twfid = getattr(self.api.webvpn, 'twfid', '') or ''
+                if twfid:
+                    cmd.extend(['--twfid', twfid])
 
-            return False, '代理内核启动超时或端口被占用，请检查 config/webvpn_proxy/proxy.log'
+                try:
+                    self._proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(PLUGIN_PATH),
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception as e:
+                    self.sdk.logger_error(f'启动 webvpn_proxy.exe 失败: {e}')
+                    return False, f'启动失败: {e}'
+
+                for _ in range(25):
+                    if self._stop_requested:
+                        return False, '启动已取消'
+                    time.sleep(0.15)
+                    if self._stop_requested:
+                        return False, '启动已取消'
+                    st = self.fetch_status(strict=True)
+                    if st is not None:
+                        if not _from_auto:
+                            self._mark_manual_proxy_change('start_daemon')
+                        self._notify_host_proxy_changed()
+                        self._trigger_status_resync(700, force=True)
+                        self.sdk.logger_info(f'代理内核已启动 (控制面板 http://127.0.0.1:{self.control_port}/)')
+                        return True, f'已启动 (控制面板端口 {self.control_port})'
+                    if self._proc.poll() is not None:
+                        break
+
+                return False, '代理内核启动超时或端口被占用，请检查 config/webvpn_proxy/proxy.log'
+            finally:
+                self._starting_daemon = False
 
     def _stop_daemon_fast(self):
         """退出时使用的快速停止：不无限等待后台启动锁或 HTTP 锁"""
@@ -2586,10 +2851,12 @@ class Plugin:
                 self._proc = None
             else:
                 for _ in range(20):
-                    if self.fetch_status() is None:
+                    if self.fetch_status(strict=True) is None:
                         break
                     time.sleep(0.15)
 
+            self._status_fail_count = 0
+            self._traffic_fail_count = 0
             self._set_cached_status(None)
             if not _from_auto:
                 self._mark_manual_proxy_change('stop_daemon')
@@ -2597,20 +2864,48 @@ class Plugin:
 
     # ── HTTP 控制与状态轮询 ──
 
-    def fetch_status(self) -> Optional[dict]:
+    def fetch_status(self, *, strict: bool = False) -> Optional[dict]:
         with self._get_http_lock():
+            cached = self.get_cached_status()
+            timeout = (0.8, 2.5) if cached is not None else (0.6, 1.8)
+            last_exc: Optional[Exception] = None
+            url = self._ctrl_url('/status')
             try:
-                r = self._http.get(self._ctrl_url('/status'), timeout=1.2)
-                if r.status_code == 200:
-                    st = r.json()
-                    self._set_cached_status(st)
-                    return st
-            except Exception:
-                pass
+                for attempt in range(2):
+                    try:
+                        kwargs = {'timeout': timeout}
+                        if attempt > 0:
+                            kwargs['headers'] = {'Connection': 'close'}
+                        r = self._http.get(url, **kwargs)
+                        if r.status_code == 200:
+                            st = r.json()
+                            self._status_fail_count = 0
+                            self._traffic_fail_count = 0
+                            self._set_cached_status(st)
+                            return st
+                        last_exc = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt == 0 and _is_stale_keepalive_error(exc):
+                            continue
+                        break
+
+                if (
+                    not strict
+                    and isinstance(last_exc, requests.exceptions.ReadTimeout)
+                    and cached is not None
+                ):
+                    fails = int(getattr(self, '_status_fail_count', 0)) + 1
+                    self._status_fail_count = fails
+                    if fails < 2:
+                        return cached
+
+                self._status_fail_count = 0
+                self._set_cached_status(None)
+                return None
             finally:
                 self._finish_pending_http_close_locked()
-        self._set_cached_status(None)
-        return None
 
     def _background_poll(self):
         if self._poll_busy:
@@ -2628,24 +2923,32 @@ class Plugin:
 
         def done(st):
             self._poll_busy = False
+            if isinstance(st, Exception):
+                return
             sig = None
             if isinstance(st, dict):
                 cfg = st.get('config') or {}
                 auth = st.get('auth') or {}
                 tun = st.get('tun_status') or {}
+                ca = st.get('ca') or {}
                 sig = (
                     True,
                     bool(auth.get('has_twfid') and not auth.get('session_expired')),
                     cfg.get('mode'),
                     bool(st.get('proxy_running')),
                     bool(st.get('system_proxy_active')),
+                    bool(st.get('system_proxy_occupied')),
+                    bool(cfg.get('tun_enabled')),
+                    bool(tun.get('desired_enabled')),
                     bool(tun.get('running')),
+                    bool(tun.get('standby_for_clash')),
                     bool(st.get('clash_bridge_active') or tun.get('standby_for_clash')),
+                    bool(cfg.get('direct_passthrough', True)),
+                    bool(ca.get('installed')),
                 )
             if sig != self._last_status_sig:
                 self._last_status_sig = sig
-                self._notify_host_network_display()
-                self._notify_host_popover_shortcuts()
+                self._notify_host_proxy_changed()
 
         lvl = logging.DEBUG if self.enable_poll_log else None
         _run_bg(task, 'WebVPN代理轮询', done, log_level=lvl)
@@ -2744,15 +3047,31 @@ class Plugin:
                 self._mark_manual_proxy_change('update_settings')
             if data.get('elevating'):
                 # 等待提权后的新实例重新上线
-                for _ in range(30):
-                    if self._stop_requested:
-                        return False, '已停止'
-                    time.sleep(0.3)
-                    if self._stop_requested:
-                        return False, '已停止'
-                    if self.fetch_status() is not None:
-                        return True, 'TUN 内核已提权并上线'
-                return False, '等待提权内核启动超时（可能取消了 UAC 授权）'
+                self._elevating_tun = True
+                self._proc = None
+                try:
+                    for _ in range(30):
+                        if self._stop_requested:
+                            return False, '已停止'
+                        time.sleep(0.3)
+                        if self._stop_requested:
+                            return False, '已停止'
+                        st = self.fetch_status(strict=True)
+                        if st is not None:
+                            if payload.get('tun_enabled'):
+                                for _wait_tun in range(3):
+                                    tun_st = st.get('tun_status') or {}
+                                    if tun_st.get('running') or tun_st.get('standby_for_clash'):
+                                        break
+                                    if self._stop_requested:
+                                        return False, '已停止'
+                                    time.sleep(0.3)
+                                    st = self.fetch_status(strict=True) or st
+                            self._notify_host_proxy_changed()
+                            return True, 'TUN 内核已提权并上线'
+                    return False, '等待提权内核启动超时（可能取消了 UAC 授权）'
+                finally:
+                    self._elevating_tun = False
             self.fetch_status()
             return True, '设置已更新'
         except Exception as e:

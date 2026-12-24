@@ -551,6 +551,47 @@ class Manager:
                     logger.debug(f"获取插件 {plg.get('name', '?')} 代理状态失败", exc_info=True)
         return None
 
+    def get_proxy_panel_state(self) -> dict | None:
+        """返回供悬浮面板即时同步的非阻塞代理控制态快照（无实现时返回 None）。"""
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is None:
+                continue
+            if self.is_valid_func(obj, 'get_cached_proxy_panel_state'):
+                try:
+                    raw = obj.get_cached_proxy_panel_state()
+                    if isinstance(raw, dict):
+                        return raw
+                except Exception:
+                    logger.debug(f"获取插件 {plg.get('name', '?')} 面板代理状态失败", exc_info=True)
+            if self.is_valid_func(obj, 'get_proxy_status'):
+                try:
+                    raw = obj.get_proxy_status()
+                    if isinstance(raw, dict):
+                        running = bool(raw.get('daemon_running'))
+                        proxy_running = bool(raw.get('proxy_running')) and running
+                        tun_running = bool(raw.get('tun_running')) and running
+                        clash_bridge = bool(raw.get('clash_bridge_active')) and running
+                        return {
+                            'enabled': True,
+                            'running': running,
+                            'active': bool(proxy_running or tun_running or clash_bridge),
+                            'mode': str(raw.get('mode') or '') if running else '',
+                            'mode_label': str(raw.get('mode_label') or ('运行中' if running else '未运行')),
+                            'proxy_running': proxy_running,
+                            'system_proxy_active': bool(raw.get('system_proxy_active')) and proxy_running,
+                            'system_proxy_occupied': bool(raw.get('system_proxy_occupied')),
+                            'system_proxy_external': str(raw.get('system_proxy_external') or ''),
+                            'tun_enabled': bool(raw.get('tun_enabled', tun_running)) and running,
+                            'tun_running': tun_running,
+                            'clash_bridge_active': clash_bridge,
+                            'tun_standby_for_clash': bool(raw.get('tun_standby_for_clash')) and running and (not tun_running),
+                            'direct_passthrough': bool(raw.get('direct_passthrough', True)) if running else False,
+                        }
+                except Exception:
+                    logger.debug(f"获取插件 {plg.get('name', '?')} 代理状态兜底失败", exc_info=True)
+        return None
+
     def has_proxy_controller(self) -> bool:
         """当前是否已启用支持浮卡快捷控制的代理插件。"""
         for plg in list(self.plugins):

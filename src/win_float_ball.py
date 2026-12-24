@@ -866,6 +866,13 @@ class FloatBall(QWidget):
     def refresh_network_display(self):
         """根据当前网络模式与代理状态统一刷新悬浮球、胶囊、浮卡与托盘卡片。"""
         try:
+            pop = getattr(self, "_traffic_popover", None)
+            if pop is not None:
+                try:
+                    if pop.isVisible():
+                        self._sync_popover_proxy_state_from_plugins()
+                except RuntimeError:
+                    pass
             in_proxy = self.is_in_proxy_mode()
             if not in_proxy:
                 if getattr(self, "_last_wifi_state", None) is not None:
@@ -1258,7 +1265,28 @@ class FloatBall(QWidget):
         if mon is not None:
             mon.reset_session()
 
-    def _dispatch_popover_proxy_action(self, action: str, value, busy_text: str):
+    def _sync_popover_proxy_state_from_plugins(self):
+        """从插件非阻塞缓存读取最新代理控制态并立即同步至 TrafficPopover。"""
+        pop = getattr(self, "_traffic_popover", None)
+        if pop is None or not callable(getattr(pop, "apply_proxy_control_state", None)):
+            return
+        pm = getattr(self, "pm", None)
+        getter = getattr(pm, "get_proxy_panel_state", None) if pm is not None else None
+        if not callable(getter):
+            return
+        try:
+            state = getter()
+        except Exception:
+            state = None
+        if isinstance(state, dict):
+            try:
+                pop.apply_proxy_control_state(state)
+            except RuntimeError:
+                pass
+
+    def _dispatch_popover_proxy_action(
+        self, action: str, value, busy_text: str, *, timeout_ms: int = 20000
+    ):
         pm = getattr(self, "pm", None)
         pop = getattr(self, "_traffic_popover", None)
         if pm is None or not callable(getattr(pm, "control_proxy", None)):
@@ -1274,7 +1302,10 @@ class FloatBall(QWidget):
         if pop is not None:
             try:
                 if accepted and not done_called[0]:
-                    pop.begin_proxy_action(busy_text)
+                    try:
+                        pop.begin_proxy_action(busy_text, timeout_ms=timeout_ms)
+                    except TypeError:
+                        pop.begin_proxy_action(busy_text)
                 elif not accepted:
                     pop.finish_proxy_action(True, "")
             except RuntimeError:
@@ -1285,16 +1316,18 @@ class FloatBall(QWidget):
 
     def _on_popover_proxy_switch_requested(self, kind: str, enabled: bool):
         mapping = {
-            "local": ("set_proxy_enabled", "切换中…"),
-            "system_proxy": ("set_system_proxy", "切换中…"),
-            "tun": ("set_tun_enabled", "提权中…" if enabled else "关闭中…"),
-            "direct_passthrough": ("set_direct_passthrough", "切换中…"),
+            "local": ("set_proxy_enabled", "切换中…", 20000),
+            "system_proxy": ("set_system_proxy", "切换中…", 20000),
+            "tun": ("set_tun_enabled", "提权中…" if enabled else "关闭中…", 45000 if enabled else 20000),
+            "direct_passthrough": ("set_direct_passthrough", "切换中…", 20000),
         }
         entry = mapping.get(str(kind or ""))
         if entry is None:
             return
-        action, busy_text = entry
-        self._dispatch_popover_proxy_action(action, bool(enabled), busy_text)
+        action, busy_text, timeout_ms = entry
+        self._dispatch_popover_proxy_action(
+            action, bool(enabled), busy_text, timeout_ms=timeout_ms
+        )
 
     def _on_popover_proxy_daemon_requested(self, start: bool):
         if start:
@@ -1303,6 +1336,7 @@ class FloatBall(QWidget):
             self._dispatch_popover_proxy_action("stop_daemon", False, "停止中…")
 
     def _on_popover_proxy_action_done(self, ok: bool, msg: str):
+        self._sync_popover_proxy_state_from_plugins()
         pop = getattr(self, "_traffic_popover", None)
         if pop is not None:
             try:
@@ -1483,6 +1517,11 @@ class FloatBall(QWidget):
         snap = getattr(self, "_last_traffic_snapshot", None)
         if snap is not None:
             pop.update_snapshot(snap)
+        else:
+            mon = getattr(self, "traffic_monitor", None)
+            if mon is not None and callable(getattr(mon, "refresh_now", None)):
+                mon.refresh_now()
+        self._sync_popover_proxy_state_from_plugins()
         self.refresh_popover_shortcuts()
         self._position_traffic_popover()
         if not pop.isVisible():
@@ -1542,10 +1581,27 @@ class FloatBall(QWidget):
 
     def reveal_and_raise(self):
         """从托盘或重复启动唤醒悬浮球：取消隐藏、展开贴边状态并置顶显示"""
-        self.setHidden(False)
+        if self.isHidden():
+            self.setHidden(False)
+        if self.isMinimized():
+            self.showNormal()
         self._reveal_from_edge(animate=True)
-        self.showNormal()
+        if hasattr(self, "_ensure_on_valid_screen"):
+            self._ensure_on_valid_screen()
         self.raise_()
+        if hasattr(self, "_sync_traffic_capsule_visibility"):
+            self._sync_traffic_capsule_visibility()
+        if (
+            getattr(self, "_edge_snap_enabled", False)
+            and getattr(self, "_edge_auto_hide", False)
+            and getattr(self, "_docked_edge", None)
+            and not getattr(self, "_is_tucked", False)
+            and hasattr(self, "_is_cursor_inside")
+            and not self._is_cursor_inside()
+        ):
+            timer = getattr(self, "_hide_timer", None)
+            if timer is not None:
+                timer.start(1500)
 
     def _schedule_screen_check(self, *_):
         timer = getattr(self, "_screen_fix_timer", None)
