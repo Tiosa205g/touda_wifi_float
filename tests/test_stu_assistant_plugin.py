@@ -274,7 +274,7 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
         # 第二次调用幂等
         assert config_store.migrate_legacy_configs(p_root, target) is False
 
-    # 2. 插件菜单（7 项）与浮卡快捷入口（4 项）
+    # 2. 插件菜单（8 项）与浮卡快捷入口（1 项聚合）
     plg = assistant_mod.Plugin()
     plg.api = MagicMock()
     plg.api.parent = MagicMock()
@@ -283,6 +283,8 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
     plg.oa_client = MagicMock()
     plg.service_client = MagicMock()
     plg.power_client = MagicMock()
+    plg.jw_client = MagicMock()
+    plg.jw_store = None
     plg._oa_new_count = 2
     plg._mail_unread = 3
     plg._service_login_cache = {"name": "24demo", "ok": True, "ts": 9e18}
@@ -296,16 +298,25 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
             "tooltip": "有 1 笔待缴",
         }
     }
+    plg._jw_cache = {
+        "summary": {
+            "current_week": 16,
+            "days_to_exam": 2,
+            "tooltip_lines": ["· 教务系统：第16周 · 今日已无后续课程", "· 近期考试：示例力学（2天后）"],
+            "menu_hint": "第16周·2天后考",
+        }
+    }
     plg._panel_win = None
     plg._compose_dlgs = []
     plg._disabled = False
 
     menu_items = plg.get_menu()
-    assert len(menu_items) == 7
+    assert len(menu_items) == 8
     assert "5 未读" in menu_items[0]["function"]
     assert "2 新" in menu_items[1]["function"]
     assert "3 未读" in menu_items[2]["function"]
     assert "待缴 ¥18.50" in menu_items[5]["function"]
+    assert "第16周·2天后考" in menu_items[6]["function"]
 
     shortcuts = plg.get_popover_shortcuts()
     assert len(shortcuts) == 1
@@ -316,6 +327,7 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
     assert "OA 通知：2 条新通知" in shortcuts[0]["tooltip"]
     assert "校园邮箱：3 封未读" in shortcuts[0]["tooltip"]
     assert "待缴 ¥18.50" in shortcuts[0]["tooltip"]
+    assert "第16周" in shortcuts[0]["tooltip"]
 
     # 仅有未读无待缴时切换为 accent 与纯数字角标；全部清空后无角标
     plg._power_cache = None
@@ -362,7 +374,8 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
     with patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), \
-         patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None):
+         patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
         try:
             setTheme(Theme.LIGHT)
             qapp.processEvents()
@@ -457,12 +470,13 @@ def test_stu_assistant_nav_badges_never_clip_closing_paren(qapp):
     with patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), \
-         patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None):
+         patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
         win = StuAssistantWindow(plg, initial_module="oa")
         win.show()
         qapp.processEvents()
         try:
-            for key in ("oa", "mail", "service", "power", "settings"):
+            for key in ("oa", "mail", "service", "power", "jw", "settings"):
                 win.switch_to_module(key)
                 qapp.processEvents()
                 for bkey, btn in win._nav_buttons.items():
@@ -535,6 +549,8 @@ def test_account_switch_linkage_with_stu_assistant(qapp):
         plg.oa_client = MagicMock()
         plg.service_client = MagicMock()
         plg.power_client = MagicMock()
+        plg.jw_client = MagicMock()
+        plg.jw_store = None
         plg._oa_new_count = 1
         plg._mail_unread = 7
         plg._mail_polling = False
@@ -596,6 +612,7 @@ def test_account_switch_linkage_with_stu_assistant(qapp):
                 assert plg._service_login_cache["ok"] is False
                 plg.service_client.reset_session.assert_called_once()
                 plg.power_client.reset_session.assert_called_once()
+                plg.jw_client.reset_session.assert_called_once()
                 assert "24acc1" in win._btn_account.toolTip()
                 assert "24acc1" in pwr_page.lblAccount.text()
                 assert svc_page.lblBalanceVal.text() == "¥ --.--"
@@ -694,8 +711,11 @@ def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
         plg.oa_client = MagicMock()
         plg.service_client = MagicMock()
         plg.power_client = MagicMock()
+        plg.jw_client = MagicMock()
+        plg.jw_store = None
         plg._oa_timer = MagicMock()
         plg._mail_timer = MagicMock()
+        plg._jw_timer = MagicMock()
         plg._oa_new_count = 0
         plg._mail_unread = 0
         plg._service_login_cache = {"name": "", "ok": False, "ts": 0.0}
@@ -732,22 +752,29 @@ def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
                 assert spage.pillLogCount.text() == "2 条"
                 assert spage.btnClearLog.isEnabled() is True
 
-                # 修改 OA 搜索范围后显示未保存提示
+                # 修改 OA 搜索范围与教务出分检查间隔后显示未保存提示
                 idx_5000 = next(
                     i for i in range(spage.cmbOaScope.count())
                     if spage.cmbOaScope.itemData(i) == 5000
                 )
                 spage.cmbOaScope.setCurrentIndex(idx_5000)
+                idx_jw30 = next(
+                    i for i in range(spage.cmbJwPoll.count())
+                    if spage.cmbJwPoll.itemData(i) == 30
+                )
+                spage.cmbJwPoll.setCurrentIndex(idx_jw30)
                 qapp.processEvents()
                 assert spage.pillDirty.isVisible() is True
 
-                # 保存后隐藏未保存提示并同步到已打开的 OA 页面
+                # 保存后隐藏未保存提示并同步到已打开的 OA 页面与教务配置
                 spage._on_save()
                 qapp.processEvents()
                 assert spage.pillDirty.isVisible() is False
                 assert oa_module._get_search_scope() == 5000
                 assert oa_page._search_scope == 5000
                 assert oa_module.SEARCH_SCOPES[oa_page.combo_scope.currentIndex()][0] == 5000
+                from stu_assistant_core import jw_client
+                assert jw_client._get_poll_minutes(cfg_path=cfg_path) == 30
 
                 # 深色与浅色主题均可正常渲染
                 for th in (Theme.DARK, Theme.LIGHT):

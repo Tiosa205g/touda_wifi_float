@@ -1,0 +1,2486 @@
+"""汕头大学强智教务系统（https://jw.stu.edu.cn/jsxsd/）纯 Python 客户端、解析器、缓存、GPA 与日历导出。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Iterable, Optional
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+import requests
+import urllib3
+
+from src.touda import get_vpn_url
+from . import PLUGIN_CFG as _DEFAULT_PLUGIN_CFG, PLUGIN_PATH, config_store
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# 允许测试通过 patch jw_client.PLUGIN_CFG 隔离配置
+PLUGIN_CFG: Path = _DEFAULT_PLUGIN_CFG
+
+JW_BASE_URL = "https://jw.stu.edu.cn"
+JW_CAS_LOGIN_URL = "https://sso.stu.edu.cn/login?service=http%3A%2F%2Fjw.stu.edu.cn%2F"
+JW_HOME_URL = f"{JW_BASE_URL}/jsxsd/framework/xsMainV.htmlx"
+JW_DASHBOARD_URL = f"{JW_BASE_URL}/jsxsd/framework/xsMainV_new.htmlx?t1=1"
+JW_DASHBOARD_KB_URL = f"{JW_BASE_URL}/jsxsd/framework/mainV_index_loadkb.htmlx"
+JW_TIMETABLE_URL = f"{JW_BASE_URL}/jsxsd/xskb/xskb_list.do"
+JW_LAB_TIMETABLE_URL = f"{JW_BASE_URL}/jsxsd/syjx/toXskb.do"
+JW_CHANGES_PAGE_URL = f"{JW_BASE_URL}/jsxsd/xskb/xskb_ttkmx.do"
+JW_CHANGES_LIST_URL = f"{JW_BASE_URL}/jsxsd/xskb/loadTtkMxList"
+JW_CALENDAR_URL = f"{JW_BASE_URL}/jsxsd/jxzl/jxzl_query"
+JW_GRADES_QUERY_URL = f"{JW_BASE_URL}/jsxsd/kscj/cjcx_query"
+JW_GRADES_LIST_URL = f"{JW_BASE_URL}/jsxsd/kscj/cjcx_list_v2"
+JW_LEVEL_EXAMS_URL = f"{JW_BASE_URL}/jsxsd/kscj/djkscj_list"
+JW_EXAMS_QUERY_URL = f"{JW_BASE_URL}/jsxsd/xsks/xsksap_query"
+JW_EXAMS_LIST_URL = f"{JW_BASE_URL}/jsxsd/xsks/xsksap_list"
+JW_INCLASS_EXAMS_QUERY_URL = f"{JW_BASE_URL}/jsxsd/xsks/xsstk_query"
+JW_INCLASS_EXAMS_LIST_URL = f"{JW_BASE_URL}/jsxsd/xsks/xsstk_list"
+JW_PROGRESS_URL = f"{JW_BASE_URL}/jsxsd/pyfa/topyfajd"
+JW_AUDIT_INDEX_URL = f"{JW_BASE_URL}/jsxsd/xxwcqk/xxwcqk_idxOntx.do"
+JW_AUDIT_LIST_URL = f"{JW_BASE_URL}/jsxsd/xxwcqk/xxwcqkOnkctx.do"
+JW_PLAN_URL = f"{JW_BASE_URL}/jsxsd/pyfa/pyfa_query"
+
+JW_WEB_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("教务系统首页", JW_HOME_URL),
+    ("学生选课中心", f"{JW_BASE_URL}/jsxsd/xsxk/xklc_list"),
+    ("学生教学评价", f"{JW_BASE_URL}/jsxsd/xspj/xspj_find.do"),
+    ("补考报名", f"{JW_BASE_URL}/jsxsd/kscj/bkbm_query"),
+    ("重修报名选课", f"{JW_BASE_URL}/jsxsd/kscj/cxbmxk_query"),
+)
+
+# 汕头大学官方课堂作息时间表（强智系统 01-13 小节）
+STU_PERIOD_TIMES: dict[int, tuple[str, str]] = {
+    1: ("08:00", "08:45"),
+    2: ("08:55", "09:40"),
+    3: ("10:00", "10:45"),
+    4: ("10:55", "11:40"),
+    5: ("11:50", "12:35"),
+    6: ("14:00", "14:45"),
+    7: ("14:55", "15:40"),
+    8: ("16:00", "16:45"),
+    9: ("16:55", "17:40"),
+    10: ("17:50", "18:35"),
+    11: ("19:20", "20:05"),
+    12: ("20:15", "21:00"),
+    13: ("21:10", "21:55"),
+}
+
+BIG_PERIOD_META: tuple[dict[str, Any], ...] = (
+    {"index": 0, "name": "第一大节", "sections": (1, 2), "label": "08:00-09:40"},
+    {"index": 1, "name": "第二大节", "sections": (3, 4, 5), "label": "10:00-12:35"},
+    {"index": 2, "name": "第三大节", "sections": (6, 7), "label": "14:00-15:40"},
+    {"index": 3, "name": "第四大节", "sections": (8, 9, 10), "label": "16:00-18:35"},
+    {"index": 4, "name": "第五大节", "sections": (11, 12, 13), "label": "19:20-21:55"},
+)
+
+WEEKDAY_NAMES: tuple[str, ...] = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+VALID_POLL_MINUTES: tuple[int, ...] = (0, 15, 30, 60)
+DEFAULT_TIME_MODE_ID = "C3481BBB0FE2475787AF8AD9244760C7"
+_LOG_MAX_LEN = 40
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+class JwSystemError(Exception):
+    """教务系统登录、网络或解析异常。"""
+
+
+# =========================================================================
+# 通用工具、配置与隐私安全通知日志
+# =========================================================================
+
+def _clean_text(val: Any) -> str:
+    if val is None:
+        return ""
+    return re.sub(r"\s+", " ", str(val).replace("\xa0", " ")).strip()
+
+
+def _safe_float(val: Any, default: float | None = 0.0) -> float | None:
+    if val is None:
+        return default
+    s = _clean_text(val)
+    if not s or s in ("--", "-", "?", "？"):
+        return default
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return default
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    fv = _safe_float(val, None)
+    if fv is None:
+        return default
+    return int(round(fv))
+
+
+def _norm_user(account: str) -> str:
+    raw = str(account or "").strip().lower()
+    if "@stu.edu.cn" in raw:
+        raw = raw.split("@stu.edu.cn", 1)[0]
+    return raw
+
+
+def _account_hash(account: str) -> str:
+    norm = _norm_user(account) or "anonymous"
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def _resolve_cfg_path(cfg_path: Path | None = None) -> Path:
+    return Path(cfg_path) if cfg_path is not None else PLUGIN_CFG
+
+
+def _get_poll_minutes(cfg_path: Path | None = None) -> int:
+    try:
+        val = int(config_store.get_cfg("jw", "poll_minutes", 0, cfg_path=_resolve_cfg_path(cfg_path)) or 0)
+        return val if val in VALID_POLL_MINUTES else 0
+    except Exception:
+        return 0
+
+
+def _set_poll_minutes(minutes: int, cfg_path: Path | None = None):
+    val = int(minutes) if int(minutes) in VALID_POLL_MINUTES else 0
+    config_store.set_cfg("jw", "poll_minutes", val, cfg_path=_resolve_cfg_path(cfg_path))
+
+
+def _get_privacy_hidden(cfg_path: Path | None = None) -> bool:
+    try:
+        return bool(config_store.get_cfg("jw", "privacy_hidden", False, cfg_path=_resolve_cfg_path(cfg_path)))
+    except Exception:
+        return False
+
+
+def _set_privacy_hidden(hidden: bool, cfg_path: Path | None = None):
+    config_store.set_cfg("jw", "privacy_hidden", bool(hidden), cfg_path=_resolve_cfg_path(cfg_path), fsync=False)
+
+
+def _get_grade_baseline(account: str, cfg_path: Path | None = None) -> tuple[bool, set[str]]:
+    path = _resolve_cfg_path(cfg_path)
+    h = _account_hash(account)
+    inited = bool(config_store.get_cfg("jw", f"grade_init_{h}", False, cfg_path=path))
+    keys = config_store.load_json_list("jw", f"grade_keys_{h}", cfg_path=path)
+    return inited, {str(k) for k in keys if str(k).strip()}
+
+
+def _save_grade_baseline(account: str, keys: Iterable[str], cfg_path: Path | None = None):
+    path = _resolve_cfg_path(cfg_path)
+    h = _account_hash(account)
+    clean_keys = sorted({str(k) for k in keys if str(k).strip()})
+    config_store.set_cfg_many(
+        {
+            "jw": {
+                f"grade_init_{h}": True,
+                f"grade_keys_{h}": json.dumps(clean_keys, ensure_ascii=False),
+            }
+        },
+        cfg_path=path,
+        fsync=False,
+    )
+
+
+def diff_new_grades(
+    account: str,
+    rows: list[dict[str, Any]],
+    cfg_path: Path | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """比对当前成绩表与已持久化基线；首次调用仅静默建基线，不触发提醒。
+
+    Returns:
+        (initialized_before, new_rows)
+    """
+    valid_rows = [r for r in (rows or []) if str(r.get("key") or "").strip()]
+    cur_keys = {str(r["key"]) for r in valid_rows}
+    inited, known_keys = _get_grade_baseline(account, cfg_path=cfg_path)
+    if not inited:
+        _save_grade_baseline(account, cur_keys, cfg_path=cfg_path)
+        return False, []
+    new_rows = [r for r in valid_rows if str(r["key"]) not in known_keys]
+    if new_rows:
+        _save_grade_baseline(account, known_keys | cur_keys, cfg_path=cfg_path)
+    return True, new_rows
+
+
+def _load_notify_log(cfg_path: Path | None = None) -> list[dict]:
+    items = config_store.load_json_list("notify", "jw_log_json", cfg_path=_resolve_cfg_path(cfg_path))
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _append_notify_log(entries: list[dict], cfg_path: Path | None = None):
+    if not entries:
+        return
+    path = _resolve_cfg_path(cfg_path)
+    cur = _load_notify_log(cfg_path=path)
+    # 严禁将具体分数/绩点字段写入通知日志
+    sanitized = []
+    for it in entries:
+        sanitized.append({
+            "time": str(it.get("time") or time.strftime("%Y-%m-%d %H:%M:%S")),
+            "title": str(it.get("title") or "新出课程成绩"),
+            "sub": str(it.get("sub") or ""),
+            "count": int(it.get("count") or 0),
+        })
+    cur.extend(sanitized)
+    config_store.save_json_list("notify", "jw_log_json", cur, max_len=_LOG_MAX_LEN, cfg_path=path, fsync=False)
+
+
+# =========================================================================
+# 按账号哈希隔离的离线 JSON 快照存储
+# =========================================================================
+
+class JwSnapshotStore:
+    """将教务系统只读快照原子持久化到 config/stu_assistant_cache/jw/<hash>/。"""
+
+    def __init__(self, api=None, base_dir: Path | None = None):
+        if base_dir is not None:
+            self.base_dir = Path(base_dir)
+        else:
+            cfg_dir = getattr(api, "CFG_DIR", "") if api is not None else ""
+            if isinstance(cfg_dir, (str, Path)) and str(cfg_dir).strip():
+                self.base_dir = Path(cfg_dir) / "stu_assistant_cache" / "jw"
+            else:
+                self.base_dir = PLUGIN_PATH / ".cache" / "jw"
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _sanitize_key(key: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(key or "").strip()).strip("_")
+        return cleaned or "snapshot"
+
+    def _account_dir(self, account: str) -> Path:
+        return self.base_dir / _account_hash(account)
+
+    def _file_path(self, account: str, key: str) -> Path:
+        return self._account_dir(account) / f"{self._sanitize_key(key)}.json"
+
+    def save(self, account: str, key: str, payload: dict[str, Any]) -> bool:
+        if not account or not isinstance(payload, dict):
+            return False
+        data = dict(payload)
+        data.setdefault("cached_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        target = self._file_path(account, key)
+        tmp = target.with_suffix(".json.tmp")
+        with self._lock:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, target)
+                return True
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+                return False
+
+    def load(self, account: str, key: str) -> Optional[dict[str, Any]]:
+        if not account:
+            return None
+        target = self._file_path(account, key)
+        with self._lock:
+            if not target.is_file():
+                return None
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8"))
+                return raw if isinstance(raw, dict) else None
+            except Exception:
+                return None
+
+    def list_keys(self, account: str) -> list[str]:
+        if not account:
+            return []
+        acc_dir = self._account_dir(account)
+        with self._lock:
+            if not acc_dir.is_dir():
+                return []
+            return sorted(p.stem for p in acc_dir.glob("*.json") if p.is_file())
+
+    def clear_account(self, account: str) -> int:
+        if not account:
+            return 0
+        acc_dir = self._account_dir(account)
+        removed = 0
+        with self._lock:
+            if not acc_dir.is_dir():
+                return 0
+            for p in list(acc_dir.glob("*.json*")):
+                try:
+                    p.unlink()
+                    if p.suffix == ".json":
+                        removed += 1
+                except Exception:
+                    pass
+            try:
+                acc_dir.rmdir()
+            except Exception:
+                pass
+        return removed
+
+
+# =========================================================================
+# 周次 / 节次解析工具
+# =========================================================================
+
+def parse_week_expr(expr: str) -> list[int]:
+    """解析强智周次字符串（如 '3-18(周)'、'3-15,17-18(周)'、'1-16(单周)'、'2-16(双周)'、'16(周)'）。"""
+    s = _clean_text(expr)
+    if not s:
+        return []
+    # 去掉后面的 [03-04节] 等节次部分
+    s = re.sub(r"\[[^\]]*节[^\]]*\]", "", s)
+    s = s.replace("，", ",").replace("～", "-").replace("~", "-").replace("—", "-")
+    global_odd = "单周" in s or "(单)" in s or "（单）" in s
+    global_even = "双周" in s or "(双)" in s or "（双）" in s
+
+    weeks: set[int] = set()
+    for seg in s.split(","):
+        seg_clean = seg.strip()
+        if not seg_clean:
+            continue
+        odd = global_odd or ("单" in seg_clean)
+        even = global_even or ("双" in seg_clean)
+        m_range = re.search(r"(\d{1,2})\s*-\s*(\d{1,2})", seg_clean)
+        if m_range:
+            start_w, end_w = int(m_range.group(1)), int(m_range.group(2))
+            if start_w > end_w:
+                start_w, end_w = end_w, start_w
+            for w in range(max(1, start_w), min(30, end_w) + 1):
+                if odd and w % 2 == 0:
+                    continue
+                if even and w % 2 == 1:
+                    continue
+                weeks.add(w)
+            continue
+        for m_num in re.finditer(r"\d{1,2}", seg_clean):
+            w = int(m_num.group(0))
+            if 1 <= w <= 30:
+                if odd and w % 2 == 0:
+                    continue
+                if even and w % 2 == 1:
+                    continue
+                weeks.add(w)
+    return sorted(weeks)
+
+
+def parse_section_expr(expr: str) -> list[int]:
+    """解析节次字符串（如 '[03-04节]'、'[08-09-10节]'、'[01-02]节'、'3-4节'）。
+
+    若仅含周次不含方括号或 '节'（如 '3-18(周)'），返回 [] 交由外层按所在大节回退。
+    """
+    s = _clean_text(expr)
+    if not s:
+        return []
+    m_brk = re.search(r"\[([^\]]+)\]", s)
+    if m_brk:
+        part = m_brk.group(1)
+    else:
+        has_week = "周" in s
+        # 剔除周次片段（如 '3-18(周)'、'3-15,17-18(单周)'、'3-10周'）
+        stripped = re.sub(
+            r"[\d,\s\-~～—]+(?:[（(][^）)]*周[）)]|单周|双周|周)",
+            "",
+            s,
+        )
+        if has_week and "节" not in stripped:
+            return []
+        part = stripped if stripped.strip() else s
+
+    part = part.replace("节", "").replace("小", "").replace("～", "-").replace("~", "-")
+
+    # 显式列表形式：08-09-10
+    nums = [int(n) for n in re.findall(r"\d{1,2}", part) if 1 <= int(n) <= 15]
+    if not nums:
+        return []
+    if len(nums) == 2 and "-" in part and nums[1] - nums[0] > 1:
+        return list(range(nums[0], nums[1] + 1))
+    if len(nums) >= 2 and "-" in part and len(re.findall(r"-", part)) == 1 and nums[0] < nums[1]:
+        return list(range(nums[0], nums[1] + 1))
+    return sorted(set(nums))
+
+
+def sections_to_time_range(sections: Iterable[int]) -> tuple[str, str]:
+    """将小节编号序列映射为 (start_hhmm, end_hhmm)。"""
+    secs = sorted({int(x) for x in sections if int(x) in STU_PERIOD_TIMES})
+    if not secs:
+        return ("", "")
+    return (STU_PERIOD_TIMES[secs[0]][0], STU_PERIOD_TIMES[secs[-1]][1])
+
+
+def sections_to_big_period(sections: Iterable[int], fallback: int = 0) -> int:
+    """将小节编号映射到五大节索引 0..4。"""
+    secs = sorted({int(x) for x in sections if int(x) >= 1})
+    if not secs:
+        return max(0, min(4, int(fallback)))
+    first = secs[0]
+    for meta in BIG_PERIOD_META:
+        if first in meta["sections"]:
+            return int(meta["index"])
+    return max(0, min(4, int(fallback)))
+
+
+def _parse_select_options(soup: BeautifulSoup, select_id_or_name: str) -> tuple[list[tuple[str, str]], str]:
+    sel = soup.find("select", id=select_id_or_name) or soup.find("select", attrs={"name": select_id_or_name})
+    if sel is None:
+        return [], ""
+    opts: list[tuple[str, str]] = []
+    selected_val = ""
+    for opt in sel.find_all("option"):
+        val = str(opt.get("value") if opt.get("value") is not None else "").strip()
+        txt = _clean_text(opt.get_text(" ", strip=True))
+        opts.append((val, txt))
+        if opt.has_attr("selected"):
+            selected_val = val
+    if not selected_val and opts:
+        for val, _txt in opts:
+            if val:
+                selected_val = val
+                break
+    return opts, selected_val
+
+
+# =========================================================================
+# HTML 解析器（严格对齐汕大强智 /jsxsd DOM）
+# =========================================================================
+
+def _split_course_fragments(div_tag) -> list[list[Any]]:
+    """按强智 5 个以上连字符（常规 21 个 '-'）切分同一单元格内的多门课节点。"""
+    chunks: list[list[Any]] = [[]]
+    for child in div_tag.children:
+        if isinstance(child, str):
+            parts = re.split(r"-{5,}", child)
+            for idx, part in enumerate(parts):
+                if idx > 0:
+                    chunks.append([])
+                if part.strip():
+                    chunks[-1].append(part)
+        else:
+            # 某些强智版本将分隔符放在 br/text 中
+            chunks[-1].append(child)
+    return [c for c in chunks if any(
+        (not isinstance(n, str)) or n.strip() for n in c
+    )]
+
+
+def _parse_course_chunk(nodes: list[Any], *, weekday: int, big_period: int, kind: str = "theory") -> Optional[dict[str, Any]]:
+    course_name = ""
+    teacher = ""
+    week_sec_raw = ""
+    room = ""
+    online_info = ""
+    qr_url = ""
+    class_group = ""
+    extra_lines: list[str] = []
+
+    for node in nodes:
+        if isinstance(node, str):
+            t = _clean_text(node)
+            if t and t != "-" * len(t):
+                extra_lines.append(t)
+            continue
+        name_tag = getattr(node, "name", "")
+        if name_tag == "a":
+            href = str(node.get("href") or "")
+            if "ewmck" in href:
+                qr_url = href
+            continue
+        if name_tag == "img":
+            src = str(node.get("src") or "")
+            if "ewmck" in src:
+                qr_url = src
+            continue
+        if name_tag == "font":
+            f_name = str(node.get("name") or "").strip().lower()
+            title = _clean_text(node.get("title") or "")
+            txt = _clean_text(node.get_text(" ", strip=True))
+            if f_name == "wkxx":
+                if txt:
+                    online_info = (online_info + " " + txt).strip() if online_info else txt
+                continue
+            if f_name in ("jxlmc", "tzdbh"):
+                continue
+            if f_name == "ktmcstr":
+                grp = re.sub(r"^班级\s*[:：]\s*", "", txt).strip()
+                if grp:
+                    class_group = grp
+                continue
+            if f_name == "bzstr":
+                bz = re.sub(r"^备注\s*[:：]\s*", "", txt).strip()
+                if bz:
+                    extra_lines.append(bz)
+                continue
+            if f_name == "xsks":
+                if txt:
+                    extra_lines.append(txt)
+                continue
+            if not txt:
+                continue
+            if not title:
+                if not course_name:
+                    course_name = txt
+                else:
+                    extra_lines.append(txt)
+            elif "教师" in title or "老师" in title:
+                teacher = txt if not teacher else f"{teacher} / {txt}"
+            elif "周次" in title or "节次" in title:
+                week_sec_raw = txt
+            elif "教室" in title or "地点" in title:
+                room = txt
+            elif "班级" in title:
+                class_group = txt
+            elif "网课" in title or "群" in title:
+                online_info = (online_info + " " + txt).strip() if online_info else txt
+            else:
+                extra_lines.append(f"{title}: {txt}")
+        elif hasattr(node, "find_all"):
+            for sub in node.find_all(["a", "img"]):
+                ref = str(sub.get("href") or sub.get("src") or "")
+                if "ewmck" in ref and not qr_url:
+                    qr_url = ref
+
+    if not course_name:
+        return None
+
+    weeks = parse_week_expr(week_sec_raw)
+    sections = parse_section_expr(week_sec_raw)
+    start_t, end_t = sections_to_time_range(sections)
+    if not sections and 0 <= big_period < len(BIG_PERIOD_META):
+        sections = list(BIG_PERIOD_META[big_period]["sections"])
+        start_t, end_t = sections_to_time_range(sections)
+    bp = sections_to_big_period(sections, fallback=big_period)
+
+    sec_label = ""
+    if sections:
+        sec_label = f"{'-'.join(f'{s:02d}' for s in sections)}节"
+
+    return {
+        "kind": kind,
+        "course_name": course_name,
+        "teacher": teacher,
+        "week_sec_raw": week_sec_raw,
+        "weeks": weeks,
+        "sections": sections,
+        "section_label": sec_label,
+        "start_time": start_t,
+        "end_time": end_t,
+        "time_range": f"{start_t}-{end_t}" if (start_t and end_t) else "",
+        "room": room,
+        "online_info": online_info,
+        "qr_url": qr_url,
+        "class_group": class_group,
+        "extra": " ".join(extra_lines).strip(),
+        "weekday": int(weekday),
+        "big_period": bp,
+    }
+
+
+def parse_timetable_page(html: str) -> dict[str, Any]:
+    """解析 /jsxsd/xskb/xskb_list.do 学期理论课表页面。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    terms, selected_term = _parse_select_options(soup, "xnxq01id")
+    time_modes, selected_mode = _parse_select_options(soup, "kbjcmsid")
+    week_opts, selected_week = _parse_select_options(soup, "zc")
+
+    courses: list[dict[str, Any]] = []
+    remarks: list[str] = []
+
+    table = soup.find("table", id="timetable")
+    if table is not None:
+        rows = table.find_all("tr")
+        data_row_idx = 0
+        for tr in rows:
+            th = tr.find("th")
+            th_text = _clean_text(th.get_text(" ", strip=True)) if th else ""
+            if "星期一" in _clean_text(tr.get_text(" ", strip=True)) and not tr.find("td"):
+                continue
+            if "备注" in th_text:
+                td = tr.find("td")
+                if td is not None:
+                    raw_rem = _clean_text(td.get_text(" ", strip=True))
+                    if raw_rem:
+                        remarks.extend([seg.strip() for seg in re.split(r"[;；\n]+", raw_rem) if seg.strip()])
+                continue
+
+            tds = tr.find_all("td", recursive=False)
+            if not tds:
+                continue
+            big_period = min(data_row_idx, 4)
+            data_row_idx += 1
+
+            for col_idx, td in enumerate(tds[:7]):
+                weekday = col_idx + 1
+                div = None
+                kb_divs = td.find_all("div", class_="kbcontent", recursive=False) or td.find_all("div", class_="kbcontent")
+                for cand in kb_divs:
+                    if _clean_text(cand.get_text(" ", strip=True)):
+                        div = cand
+                        break
+                if div is None:
+                    fb = td.find("div", class_="kbcontent1")
+                    if fb is not None and _clean_text(fb.get_text(" ", strip=True)):
+                        div = fb
+                if div is None:
+                    continue
+                for chunk in _split_course_fragments(div):
+                    item = _parse_course_chunk(chunk, weekday=weekday, big_period=big_period, kind="theory")
+                    if item is not None:
+                        courses.append(item)
+
+    no_schedule_courses: list[dict[str, str]] = []
+    dt = soup.find("table", id="dataTables")
+    if dt is not None:
+        for tr in dt.find_all("tr"):
+            cells = [_clean_text(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
+            if len(cells) < 5:
+                continue
+            if "序号" in cells[0] or "无课表课程" in cells[0]:
+                continue
+            if "未查询到" in "".join(cells):
+                continue
+            no_schedule_courses.append({
+                "index": cells[0],
+                "class_name": cells[1] if len(cells) > 1 else "",
+                "course_code": cells[2] if len(cells) > 2 else "",
+                "course_name": cells[3] if len(cells) > 3 else "",
+                "teacher": cells[4] if len(cells) > 4 else "",
+                "scheduled_count": cells[5] if len(cells) > 5 else "",
+                "selected_count": cells[6] if len(cells) > 6 else "",
+                "course_nature": cells[7] if len(cells) > 7 else "",
+                "course_attr": cells[8] if len(cells) > 8 else "",
+            })
+
+    return {
+        "term": selected_term,
+        "terms": terms,
+        "time_mode": selected_mode or DEFAULT_TIME_MODE_ID,
+        "time_modes": time_modes,
+        "week_selected": selected_week,
+        "week_options": week_opts,
+        "courses": courses,
+        "remarks": remarks,
+        "no_schedule_courses": no_schedule_courses,
+    }
+
+
+def parse_dashboard_meta(html: str) -> dict[str, Any]:
+    """从 xsMainV_new.htmlx 提取当前教学周、本周一日期与当前学期。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    text = _clean_text(soup.get_text(" ", strip=True))
+    current_week = 0
+    m_wk = re.search(r"教学第\s*(\d{1,2})\s*周", text)
+    if m_wk:
+        current_week = int(m_wk.group(1))
+    week_inp = soup.find("input", id="week") or soup.find("input", attrs={"name": "week"})
+    week_monday = str(week_inp.get("value") or "").strip() if week_inp else ""
+    current_term = ""
+    for sel in soup.find_all("select"):
+        for opt in sel.find_all("option"):
+            val = str(opt.get("value") or "").strip()
+            if opt.has_attr("selected") and re.match(r"^\d{4}-\d{4}-\d$", val):
+                current_term = val
+                break
+        if current_term:
+            break
+    return {
+        "current_week": current_week,
+        "week_monday": week_monday,
+        "current_term": current_term,
+    }
+
+
+def parse_dashboard_kb_extras(html: str) -> dict[str, dict[str, str]]:
+    """从 mainV_index_loadkb.htmlx 提取按课程名映射的二维码与教室详情链接。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    extras: dict[str, dict[str, str]] = {}
+    for el in soup.find_all(["div", "td"]):
+        qr_el = el.find(["img", "a"], attrs={"src": re.compile(r"ewmck")}) or el.find(
+            "a", attrs={"href": re.compile(r"ewmck")}
+        )
+        if qr_el is None:
+            continue
+        ref = str(qr_el.get("src") or qr_el.get("href") or "").strip()
+        if not ref:
+            continue
+        # 优先在自身 font/b/a 中查找课程名
+        cname = ""
+        for f in el.find_all("font"):
+            if not f.get("title") and str(f.get("name") or "") != "wkxx":
+                cand = _clean_text(f.get_text(" ", strip=True))
+                if cand:
+                    cname = cand
+                    break
+        if cname and cname not in extras:
+            extras[cname] = {"qr_url": ref}
+    return extras
+
+
+def parse_lab_timetable_page(html: str) -> list[dict[str, Any]]:
+    """解析 /jsxsd/syjx/toXskb.do 实验课表页面（兼容空态、网格表与列表表）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", id="mainTable")
+    if table is None:
+        return []
+    full_text = _clean_text(table.get_text(" ", strip=True))
+    if not full_text or "未查询到数据" in full_text:
+        return []
+
+    rows = table.find_all("tr")
+    if not rows:
+        return []
+
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    # 情况 A：7 天网格课表（表头含星期一..星期日）
+    if any("星期一" in h for h in headers):
+        courses: list[dict[str, Any]] = []
+        data_row_idx = 0
+        for tr in rows[1:]:
+            tds = tr.find_all("td", recursive=False)
+            if not tds:
+                continue
+            # 若首列为大节标题则跳过
+            start_col = 1 if (len(tds) >= 8 and not tr.find("th")) else 0
+            big_period = min(data_row_idx, 4)
+            data_row_idx += 1
+            for day_i, td in enumerate(tds[start_col:start_col + 7]):
+                weekday = day_i + 1
+                div = td.find("div", class_=re.compile(r"\bkbcontent1?\b")) or td
+                txt = _clean_text(div.get_text(" ", strip=True))
+                if not txt or txt == "未查询到数据":
+                    continue
+                if div.find("font"):
+                    for chunk in _split_course_fragments(div):
+                        it = _parse_course_chunk(chunk, weekday=weekday, big_period=big_period, kind="lab")
+                        if it is not None:
+                            courses.append(it)
+                else:
+                    lines = [_clean_text(line) for line in div.get_text("\n").splitlines() if _clean_text(line)]
+                    if lines:
+                        cname = lines[0]
+                        room = lines[1] if len(lines) > 1 else ""
+                        teacher = lines[2] if len(lines) > 2 else ""
+                        secs = list(BIG_PERIOD_META[big_period]["sections"])
+                        st, et = sections_to_time_range(secs)
+                        courses.append({
+                            "kind": "lab",
+                            "course_name": cname,
+                            "teacher": teacher,
+                            "week_sec_raw": "",
+                            "weeks": list(range(1, 21)),
+                            "sections": secs,
+                            "section_label": f"{'-'.join(f'{s:02d}' for s in secs)}节",
+                            "start_time": st,
+                            "end_time": et,
+                            "time_range": f"{st}-{et}",
+                            "room": room,
+                            "online_info": "",
+                            "qr_url": "",
+                            "class_group": "",
+                            "extra": " ".join(lines[3:]),
+                            "weekday": weekday,
+                            "big_period": big_period,
+                        })
+        return courses
+
+    # 情况 B：列表式实验课表
+    col_map = {h: idx for idx, h in enumerate(headers)}
+    results: list[dict[str, Any]] = []
+    for tr in rows[1:]:
+        cells = [_clean_text(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
+        if len(cells) < 3 or "未查询到" in "".join(cells):
+            continue
+
+        def _get(*keys: str) -> str:
+            for k in keys:
+                for h_txt, idx in col_map.items():
+                    if k in h_txt and idx < len(cells):
+                        return cells[idx]
+            return ""
+
+        cname = _get("课程名称", "实验项目", "项目名称", "实验课程") or cells[1]
+        if not cname:
+            continue
+        wk_raw = _get("周次", "上课时间")
+        sec_raw = _get("节次", "上课节次", "上课时间")
+        wd_raw = _get("星期")
+        weekday = 1
+        for i, wname in enumerate(WEEKDAY_NAMES):
+            if wname in wd_raw or wname[-1] in wd_raw:
+                weekday = i + 1
+                break
+        else:
+            m_wd = re.search(r"[1-7]", wd_raw)
+            if m_wd:
+                weekday = int(m_wd.group(0))
+        weeks = parse_week_expr(wk_raw)
+        sections = parse_section_expr(sec_raw) or [6, 7]
+        st, et = sections_to_time_range(sections)
+        bp = sections_to_big_period(sections, fallback=2)
+        results.append({
+            "kind": "lab",
+            "course_name": cname,
+            "teacher": _get("教师", "指导教师"),
+            "week_sec_raw": f"{wk_raw} {sec_raw}".strip(),
+            "weeks": weeks,
+            "sections": sections,
+            "section_label": f"{'-'.join(f'{s:02d}' for s in sections)}节",
+            "start_time": st,
+            "end_time": et,
+            "time_range": f"{st}-{et}" if st and et else "",
+            "room": _get("实验室", "教室", "地点"),
+            "online_info": "",
+            "qr_url": "",
+            "class_group": _get("批次", "分组"),
+            "extra": _get("备注"),
+            "weekday": weekday,
+            "big_period": bp,
+        })
+    return results
+
+
+def parse_schedule_changes_page(html: str) -> list[dict[str, str]]:
+    """解析 POST /jsxsd/xskb/loadTtkMxList 调停课明细（16 列 layui-table）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", class_=re.compile(r"layui-table")) or soup.find("table")
+    if table is None:
+        return []
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return []
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    items: list[dict[str, str]] = []
+    for tr in rows[1:]:
+        tds = tr.find_all("td", recursive=False)
+        if not tds:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if not any(cells) or "未查询到" in "".join(cells):
+            continue
+        if len(cells) < 5:
+            continue
+
+        def _val(idx: int, name: str) -> str:
+            for hi, h in enumerate(headers):
+                if name in h and hi < len(cells):
+                    return cells[hi]
+            return cells[idx] if idx < len(cells) else ""
+
+        items.append({
+            "index": _val(0, "序号"),
+            "course_code": _val(1, "课程编号"),
+            "course_name": _val(2, "课程名称"),
+            "teacher": _val(3, "上课教师"),
+            "class_name": _val(4, "上课班级"),
+            "dept": _val(5, "开课院系"),
+            "change_type": _val(6, "调课类型"),
+            "orig_weeks": _val(7, "上课周次"),
+            "orig_time": _val(8, "调前时间"),
+            "orig_room": _val(9, "调前地点"),
+            "adj_weeks": _val(10, "调整周次"),
+            "new_weeks": _val(11, "调后周次"),
+            "new_time": _val(12, "调后时间"),
+            "new_room": _val(13, "调后地点"),
+            "method": _val(14, "调课方式"),
+            "status": _val(15, "状态"),
+        })
+    return items
+
+
+def parse_calendar_page(html: str) -> dict[str, Any]:
+    """解析 /jsxsd/jxzl/jxzl_query 教学周历（兼容 td title='2026年09月07' 无 '日' 字）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    terms, selected_term = _parse_select_options(soup, "xnxq01id")
+    weeks: list[dict[str, Any]] = []
+    date_to_week: dict[str, dict[str, Any]] = {}
+
+    table = soup.find("table", id="kbtable")
+    if table is not None:
+        for tr in table.find_all("tr"):
+            tds = tr.find_all("td", recursive=False)
+            if len(tds) < 8:
+                continue
+            w_txt = _clean_text(tds[0].get_text(" ", strip=True))
+            if not re.fullmatch(r"\d{1,2}", w_txt):
+                continue
+            week_no = int(w_txt)
+            dates: list[str] = []
+            for day_idx, td in enumerate(tds[1:8]):
+                title = str(td.get("title") or "").strip()
+                m_dt = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})", title)
+                iso = ""
+                if m_dt:
+                    y, mo, d = int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3))
+                    iso = f"{y:04d}-{mo:02d}-{d:02d}"
+                    date_to_week[iso] = {"week": week_no, "weekday": day_idx + 1}
+                dates.append(iso)
+            note = ""
+            if len(tds) > 8:
+                ta = tds[8].find("textarea")
+                note = _clean_text(ta.get_text() if ta else tds[8].get_text(" ", strip=True))
+            weeks.append({"week": week_no, "dates": dates, "note": note})
+
+    return {
+        "term": selected_term,
+        "terms": terms,
+        "weeks": weeks,
+        "date_to_week": date_to_week,
+    }
+
+
+def parse_grades_query_options(html: str) -> dict[str, Any]:
+    soup = BeautifulSoup(html or "", "lxml")
+    terms, sel_term = _parse_select_options(soup, "kksj")
+    natures, _ = _parse_select_options(soup, "kcxz")
+    attrs, _ = _parse_select_options(soup, "kcsx")
+    return {"terms": terms, "selected_term": sel_term, "natures": natures, "attrs": attrs}
+
+
+def _parse_numeric_score(score_text: str) -> Optional[float]:
+    s = _clean_text(score_text)
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    return None
+
+
+def parse_grades_list(html: str) -> list[dict[str, Any]]:
+    """解析 /jsxsd/kscj/cjcx_list_v2 课程成绩表 #dataList（16 列）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", id="dataList")
+    if table is None:
+        return []
+    rows = table.find_all("tr")
+    if not rows:
+        return []
+
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    items: list[dict[str, Any]] = []
+    for tr in rows[1:]:
+        if tr.find("th") and not tr.find("td"):
+            continue
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) < 8:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if "未查询到" in "".join(cells):
+            continue
+
+        def _val(idx: int, name: str) -> str:
+            for hi, h in enumerate(headers):
+                if h == name and hi < len(cells):
+                    return cells[hi]
+            for hi, h in enumerate(headers):
+                if name in h and hi < len(cells):
+                    return cells[hi]
+            return cells[idx] if idx < len(cells) else ""
+
+        term = _val(1, "开课学期")
+        course_code = _val(2, "课程编号")
+        course_name = _val(3, "课程名称")
+        score = _val(4, "成绩")
+        score_flag = _val(5, "成绩标识")
+        credit_str = _val(6, "学分")
+        hours_str = _val(7, "总学时")
+        gpa_str = _val(8, "绩点")
+        retake_term = _val(9, "补重学期")
+        assess_method = _val(10, "考核方式")
+        exam_nature = _val(11, "考试性质")
+        course_attr = _val(12, "课程属性")
+        course_nature = _val(13, "课程性质")
+        general_cat = _val(14, "通选课类别")
+        group_name = _val(15, "分组名称")
+
+        credit_val = _safe_float(credit_str, 0.0) or 0.0
+        gpa_val = _safe_float(gpa_str, None)
+        score_num = _parse_numeric_score(score)
+        key = f"{term}|{course_code}|{course_name}|{exam_nature}|{retake_term}"
+
+        items.append({
+            "key": key,
+            "term": term,
+            "course_code": course_code,
+            "course_name": course_name,
+            "score": score,
+            "score_num": score_num,
+            "score_flag": score_flag,
+            "credit": credit_str,
+            "credit_val": credit_val,
+            "hours": hours_str,
+            "gpa": gpa_str,
+            "gpa_val": gpa_val,
+            "retake_term": retake_term,
+            "assess_method": assess_method,
+            "exam_nature": exam_nature,
+            "course_attr": course_attr,
+            "course_nature": course_nature,
+            "general_cat": general_cat,
+            "group_name": group_name,
+        })
+    return items
+
+
+def parse_level_exams_list(html: str) -> list[dict[str, str]]:
+    """解析 /jsxsd/kscj/djkscj_list 等级考试成绩（跳过含 <th> 的双行表头）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", id="dataList")
+    if table is None:
+        return []
+    items: list[dict[str, str]] = []
+    for tr in table.find_all("tr"):
+        if tr.find("th"):
+            continue
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) < 6:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if "未查询到" in "".join(cells):
+            continue
+        items.append({
+            "index": cells[0],
+            "name": cells[1] if len(cells) > 1 else "",
+            "score_written": cells[2] if len(cells) > 2 else "",
+            "score_lab": cells[3] if len(cells) > 3 else "",
+            "score_total": cells[4] if len(cells) > 4 else "",
+            "score_non_pct": cells[5] if len(cells) > 5 else "",
+            "grade_written": cells[6] if len(cells) > 6 else "",
+            "grade_lab": cells[7] if len(cells) > 7 else "",
+            "grade_total": cells[8] if len(cells) > 8 else "",
+            "start_date": cells[9] if len(cells) > 9 else "",
+            "end_date": cells[10] if len(cells) > 10 else "",
+        })
+    return items
+
+
+def _is_passed_grade(row: dict[str, Any]) -> bool:
+    score_num = row.get("score_num")
+    if isinstance(score_num, (int, float)):
+        return score_num >= 60.0
+    score_txt = _clean_text(row.get("score"))
+    if any(k in score_txt for k in ("不及格", "不通过", "未通过", "缺考", "作弊", "取消")):
+        return False
+    if any(k in score_txt for k in ("优", "良", "中", "及格", "合格", "通过", "免修")):
+        return True
+    gpa_val = row.get("gpa_val")
+    if isinstance(gpa_val, (int, float)):
+        return gpa_val > 0.0
+    return False
+
+
+def calculate_gpa_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """根据当前筛选后的成绩记录实时计算加权 GPA、已获学分与加权均分。"""
+    gpa_num_sum = 0.0
+    gpa_credit_sum = 0.0
+    score_num_sum = 0.0
+    score_credit_sum = 0.0
+    earned_credits = 0.0
+    total_credits = 0.0
+    skipped_gpa = 0
+
+    for row in rows or []:
+        cr = float(row.get("credit_val") if row.get("credit_val") is not None else (_safe_float(row.get("credit"), 0.0) or 0.0))
+        if cr > 0:
+            total_credits += cr
+            if _is_passed_grade(row):
+                earned_credits += cr
+        gpa_v = row.get("gpa_val")
+        if gpa_v is None and row.get("gpa") is not None:
+            gpa_v = _safe_float(row.get("gpa"), None)
+        if cr > 0 and isinstance(gpa_v, (int, float)):
+            gpa_num_sum += cr * float(gpa_v)
+            gpa_credit_sum += cr
+        else:
+            skipped_gpa += 1
+
+        sc_v = row.get("score_num")
+        if sc_v is None and row.get("score") is not None:
+            sc_v = _parse_numeric_score(str(row.get("score")))
+        if cr > 0 and isinstance(sc_v, (int, float)):
+            score_num_sum += cr * float(sc_v)
+            score_credit_sum += cr
+
+    return {
+        "course_count": len(rows or []),
+        "weighted_gpa": (gpa_num_sum / gpa_credit_sum) if gpa_credit_sum > 0 else 0.0,
+        "gpa_credits": gpa_credit_sum,
+        "earned_credits": earned_credits,
+        "total_credits": total_credits,
+        "weighted_score": (score_num_sum / score_credit_sum) if score_credit_sum > 0 else None,
+        "score_credits": score_credit_sum,
+        "skipped_gpa_count": skipped_gpa,
+    }
+
+
+def _parse_exam_time_span(raw: str) -> tuple[str, str]:
+    """解析 '2027-01-13 19:00~21:30' 或 '2027-01-13 19:00-21:30' 为 ISO 起止时间。"""
+    s = _clean_text(raw)
+    m = re.search(
+        r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s*[~\-—至]\s*(\d{1,2}:\d{2})",
+        s,
+    )
+    if m:
+        dt_part, t1, t2 = m.group(1), m.group(2), m.group(3)
+        h1, m1 = t1.split(":")
+        h2, m2 = t2.split(":")
+        return (
+            f"{dt_part}T{int(h1):02d}:{m1}:00",
+            f"{dt_part}T{int(h2):02d}:{m2}:00",
+        )
+    m_full = re.search(
+        r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s*[~\-—至]\s*(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})",
+        s,
+    )
+    if m_full:
+        d1, t1, d2, t2 = m_full.groups()
+        h1, m1 = t1.split(":")
+        h2, m2 = t2.split(":")
+        return (
+            f"{d1}T{int(h1):02d}:{m1}:00",
+            f"{d2}T{int(h2):02d}:{m2}:00",
+        )
+    return ("", "")
+
+
+def parse_exams_list(html: str, *, in_class: bool = False) -> list[dict[str, Any]]:
+    """解析统一考试 /jsxsd/xsks/xsksap_list（13 列）或随堂考试 xsstk_list（11 列）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", id="dataList") or soup.find("table", class_=re.compile(r"layui-table"))
+    if table is None:
+        return []
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return []
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    items: list[dict[str, Any]] = []
+    for tr in rows[1:]:
+        if tr.find("th") and not tr.find("td"):
+            continue
+        tds = tr.find_all("td", recursive=False)
+        if not tds:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if not any(cells) or "未查询到" in "".join(cells):
+            continue
+
+        def _val(idx: int, name: str) -> str:
+            for hi, h in enumerate(headers):
+                if h == name and hi < len(cells):
+                    return cells[hi]
+            for hi, h in enumerate(headers):
+                if name in h and hi < len(cells):
+                    return cells[hi]
+            return cells[idx] if idx < len(cells) else ""
+
+        if in_class:
+            exam_time = _val(8, "考试时间")
+            start_iso, end_iso = _parse_exam_time_span(exam_time)
+            items.append({
+                "in_class": True,
+                "term": _val(0, "学年学期"),
+                "course_code": _val(1, "课程编号"),
+                "course_name": _val(2, "课程名称"),
+                "week": _val(3, "考试周次"),
+                "weekday": _val(4, "考试星期"),
+                "section": _val(5, "考试节次"),
+                "teacher": _val(6, "监考教师"),
+                "room": _val(7, "考试教室"),
+                "exam_time": exam_time,
+                "start_iso": start_iso,
+                "end_iso": end_iso,
+                "exam_type": _val(9, "考试类型"),
+                "note": _val(10, "备注"),
+                "campus": "",
+                "exam_campus": "",
+                "session": "",
+                "seat": "",
+                "ticket": "",
+            })
+        else:
+            if len(cells) < 8:
+                continue
+            exam_time = _val(7, "考试时间")
+            start_iso, end_iso = _parse_exam_time_span(exam_time)
+            items.append({
+                "in_class": False,
+                "index": _val(0, "序号"),
+                "campus": _val(1, "校区"),
+                "exam_campus": _val(2, "考试校区"),
+                "session": _val(3, "考试场次"),
+                "course_code": _val(4, "课程编号"),
+                "course_name": _val(5, "课程名称"),
+                "teacher": _val(6, "授课教师"),
+                "exam_time": exam_time,
+                "start_iso": start_iso,
+                "end_iso": end_iso,
+                "room": _val(8, "考场"),
+                "seat": _val(9, "座位号"),
+                "ticket": _val(10, "准考证号"),
+                "note": _val(11, "备注"),
+                "exam_type": "统一考试",
+            })
+    return items
+
+
+def _parse_leaf_courses_table(table) -> list[dict[str, Any]]:
+    courses: list[dict[str, Any]] = []
+    if table is None:
+        return courses
+    rows = table.find_all("tr")
+    if not rows:
+        return courses
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    for tr in rows[1:]:
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) < 4:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if "未查询到" in "".join(cells) or "合计" in cells[0]:
+            continue
+
+        def _val(idx: int, *names: str) -> str:
+            for nm in names:
+                for hi, h in enumerate(headers):
+                    if nm in h and hi < len(cells):
+                        return cells[hi]
+            return cells[idx] if idx < len(cells) else ""
+
+        courses.append({
+            "code": _val(0, "课程号", "课程编号"),
+            "name": _val(1, "课程名称"),
+            "nature": _val(2, "课程性质"),
+            "attr": _val(3, "课程属性"),
+            "credit": _safe_float(_val(4, "学分"), 0.0) or 0.0,
+            "term": _val(5, "开课学期", "修读学期"),
+            "status": _val(6, "完成情况", "修读情况"),
+            "score": _val(99, "课程成绩"),
+            "note": _val(99, "备注"),
+            "degree": _val(99, "是否学位课"),
+        })
+    return courses
+
+
+def parse_progress_topyfajd(html: str) -> dict[str, Any]:
+    """解析 /jsxsd/pyfa/topyfajd 培养方案学业进度嵌套表格。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    full_text = _clean_text(soup.get_text(" ", strip=True))
+    req_total = 0.0
+    earned_total = 0.0
+    m_req = re.search(r"方案要求总学分\s*[:：]\s*([0-9.]+)", full_text)
+    if m_req:
+        req_total = float(m_req.group(1))
+    m_earn = re.search(r"已获得成绩总学分\s*[:：]\s*([0-9.]+)", full_text)
+    if m_earn:
+        earned_total = float(m_earn.group(1))
+
+    categories: list[dict[str, Any]] = []
+    in_prog_total = 0.0
+    rem_total = 0.0
+
+    main_tbl = soup.find("table", id="mxh")
+    if main_tbl is not None:
+        for tr in main_tbl.find_all("tr", recursive=False) or main_tbl.find_all("tr"):
+            # 跳过嵌套子表里的 tr
+            if tr.find_parent("table") is not main_tbl:
+                continue
+            tds = tr.find_all("td", recursive=False)
+            if not tds:
+                continue
+            first_txt = _clean_text(tds[0].get_text(" ", strip=True))
+            if "合计" in first_txt:
+                td_req = tr.find("td", id="hjyqxf") or (tds[1] if len(tds) > 1 else None)
+                td_earn = tr.find("td", id="hjyxxf") or (tds[2] if len(tds) > 2 else None)
+                td_ip = tr.find("td", id="hjzxxf") or (tds[3] if len(tds) > 3 else None)
+                td_rem = tr.find("td", id="hjwxxf") or (tds[4] if len(tds) > 4 else None)
+                if req_total <= 0 and td_req:
+                    req_total = _safe_float(td_req.get_text(), 0.0) or 0.0
+                if earned_total <= 0 and td_earn:
+                    earned_total = _safe_float(td_earn.get_text(), 0.0) or 0.0
+                if td_ip:
+                    in_prog_total = _safe_float(td_ip.get_text(), 0.0) or 0.0
+                if td_rem:
+                    rem_total = _safe_float(td_rem.get_text(), 0.0) or 0.0
+                continue
+            if len(tds) < 5:
+                continue
+            img = tds[0].find("img", onclick=re.compile(r"changeDisplay"))
+            target_id = ""
+            if img is not None:
+                m_tid = re.search(r"changeDisplay\([^,]+,\s*'([^']+)'\)", str(img.get("onclick") or ""))
+                if m_tid:
+                    target_id = m_tid.group(1)
+
+            status = ""
+            cat_name = first_txt
+            for st_tok in ("该类型已完成", "该类型未完成", "已完成", "未完成", "正修读"):
+                if st_tok in cat_name:
+                    status = st_tok.replace("该类型", "")
+                    cat_name = cat_name.replace(st_tok, "").strip()
+                    break
+
+            groups: list[dict[str, Any]] = []
+            flat_courses: list[dict[str, Any]] = []
+            if target_id:
+                container = soup.find(id=target_id)
+                if container is not None:
+                    grp_tbl = container.find("table", id="mxh1") or container.find("table")
+                    if grp_tbl is not None:
+                        grp_rows = [
+                            r for r in grp_tbl.find_all("tr")
+                            if r.find_parent("table") is grp_tbl
+                        ]
+                        # 检测是否含课程组层级（含“课程组名”表头）或直接为叶子课程
+                        hdr_txt = _clean_text(grp_rows[0].get_text(" ", strip=True)) if grp_rows else ""
+                        if "课程组" in hdr_txt:
+                            for gtr in grp_rows[1:]:
+                                gtds = gtr.find_all("td", recursive=False)
+                                if len(gtds) < 5:
+                                    continue
+                                g_img = gtds[0].find("img", onclick=re.compile(r"changeDisplay"))
+                                g_tid = ""
+                                if g_img is not None:
+                                    m_g = re.search(r"changeDisplay\([^,]+,\s*'([^']+)'\)", str(g_img.get("onclick") or ""))
+                                    if m_g:
+                                        g_tid = m_g.group(1)
+                                leaf_courses: list[dict[str, Any]] = []
+                                if g_tid:
+                                    g_box = soup.find(id=g_tid)
+                                    if g_box is not None:
+                                        leaf_courses = _parse_leaf_courses_table(g_box.find("table"))
+                                g_name = _clean_text(gtds[0].get_text(" ", strip=True))
+                                groups.append({
+                                    "name": g_name,
+                                    "required": _safe_float(gtds[1].get_text(), 0.0) or 0.0,
+                                    "earned": _safe_float(gtds[2].get_text(), 0.0) or 0.0,
+                                    "required_count": _safe_int(gtds[3].get_text(), 0),
+                                    "earned_count": _safe_int(gtds[4].get_text(), 0),
+                                    "courses": leaf_courses,
+                                })
+                                flat_courses.extend(leaf_courses)
+                        else:
+                            flat_courses = _parse_leaf_courses_table(grp_tbl)
+                            groups.append({
+                                "name": cat_name,
+                                "required": _safe_float(tds[1].get_text(), 0.0) or 0.0,
+                                "earned": _safe_float(tds[2].get_text(), 0.0) or 0.0,
+                                "required_count": 0,
+                                "earned_count": 0,
+                                "courses": flat_courses,
+                            })
+
+            categories.append({
+                "name": cat_name,
+                "status": status,
+                "required": _safe_float(tds[1].get_text(), 0.0) or 0.0,
+                "earned": _safe_float(tds[2].get_text(), 0.0) or 0.0,
+                "in_progress": _safe_float(tds[3].get_text(), 0.0) or 0.0,
+                "remaining": _safe_float(tds[4].get_text(), 0.0) or 0.0,
+                "groups": groups,
+                "courses": flat_courses,
+            })
+
+    # 解析两个 #mxh2 表：通识课 & 院外课程
+    general_edu: list[dict[str, Any]] = []
+    general_totals = {"required": 0.0, "earned": 0.0, "in_progress": 0.0, "remaining": 0.0}
+    outside_college = {"required": 0.0, "earned": 0.0, "in_progress": 0.0, "remaining": 0.0, "courses": []}
+
+    mxh2_tables = soup.find_all("table", id="mxh2")
+    for idx, tbl in enumerate(mxh2_tables):
+        hdr = _clean_text((tbl.find("tr") or tbl).get_text(" ", strip=True))
+        is_outside = ("院外" in hdr) or (idx == 1 and "通识" not in hdr)
+        if is_outside:
+            for tr in tbl.find_all("tr"):
+                if tr.find_parent("table") is not tbl:
+                    continue
+                tds = tr.find_all("td", recursive=False)
+                if len(tds) >= 5 and "合计" not in _clean_text(tds[0].get_text()):
+                    outside_college["required"] = _safe_float(tds[1].get_text(), 0.0) or 0.0
+                    outside_college["earned"] = _safe_float(tds[2].get_text(), 0.0) or 0.0
+                    outside_college["in_progress"] = _safe_float(tds[3].get_text(), 0.0) or 0.0
+                    outside_college["remaining"] = _safe_float(tds[4].get_text(), 0.0) or 0.0
+            yw_box = soup.find(id="ywkc")
+            if yw_box is not None:
+                outside_college["courses"] = _parse_leaf_courses_table(yw_box.find("table"))
+        else:
+            for tr in tbl.find_all("tr"):
+                if tr.find_parent("table") is not tbl:
+                    continue
+                tds = tr.find_all("td", recursive=False)
+                if not tds:
+                    continue
+                first_txt = _clean_text(tds[0].get_text(" ", strip=True))
+                if "合计" in first_txt:
+                    td_r = tr.find("td", id="hjyyxfts") or (tds[1] if len(tds) > 1 else None)
+                    td_e = tr.find("td", id="hjyyxf1ts") or (tds[2] if len(tds) > 2 else None)
+                    td_i = tr.find("td", id="hjzxdxfts") or (tds[3] if len(tds) > 3 else None)
+                    td_w = tr.find("td", id="hjwxxfts") or (tds[4] if len(tds) > 4 else None)
+                    general_totals = {
+                        "required": _safe_float(td_r.get_text(), 0.0) if td_r else 0.0,
+                        "earned": _safe_float(td_e.get_text(), 0.0) if td_e else 0.0,
+                        "in_progress": _safe_float(td_i.get_text(), 0.0) if td_i else 0.0,
+                        "remaining": _safe_float(td_w.get_text(), 0.0) if td_w else 0.0,
+                    }
+                    continue
+                if len(tds) < 5:
+                    continue
+                img = tds[0].find("img", onclick=re.compile(r"changeDisplay"))
+                c_tid = ""
+                if img is not None:
+                    m_c = re.search(r"changeDisplay\([^,]+,\s*'([^']+)'\)", str(img.get("onclick") or ""))
+                    if m_c:
+                        c_tid = m_c.group(1)
+                c_list: list[dict[str, Any]] = []
+                if c_tid:
+                    c_box = soup.find(id=c_tid)
+                    if c_box is not None:
+                        c_list = _parse_leaf_courses_table(c_box.find("table", id="mxh3") or c_box.find("table"))
+                gen_name = first_txt
+                gen_status = ""
+                for st_tok in ("该类型已完成", "该类型未完成", "已完成", "未完成", "正修读"):
+                    if st_tok in gen_name:
+                        gen_status = st_tok.replace("该类型", "")
+                        gen_name = gen_name.replace(st_tok, "").strip()
+                        break
+                general_edu.append({
+                    "name": gen_name,
+                    "status": gen_status,
+                    "required": _safe_float(tds[1].get_text(), 0.0) or 0.0,
+                    "earned": _safe_float(tds[2].get_text(), 0.0) or 0.0,
+                    "in_progress": _safe_float(tds[3].get_text(), 0.0) or 0.0,
+                    "remaining": _safe_float(tds[4].get_text(), 0.0) or 0.0,
+                    "courses": c_list,
+                })
+
+    if in_prog_total <= 0:
+        in_prog_total = sum(c["in_progress"] for c in categories)
+    if rem_total <= 0:
+        rem_total = max(0.0, req_total - earned_total) if req_total > 0 else sum(c["remaining"] for c in categories)
+
+    return {
+        "source": "topyfajd",
+        "title": "培养方案学业进度",
+        "required_total": req_total,
+        "earned_total": earned_total,
+        "in_progress_total": in_prog_total,
+        "remaining_total": rem_total,
+        "categories": categories,
+        "general_edu": general_edu,
+        "general_totals": general_totals,
+        "outside_college": outside_college,
+        "plan": [],
+    }
+
+
+def parse_progress_audit(html: str) -> dict[str, Any]:
+    """解析 /jsxsd/xxwcqk/xxwcqkOnkctx.do 修读情况审核报告作为快速兜底结构。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    tables = soup.find_all("table")
+    title = _clean_text(tables[0].get_text(" ", strip=True)) if tables else "修读情况审核报告"
+
+    categories: list[dict[str, Any]] = []
+    req_total = 0.0
+    earned_total = 0.0
+    in_prog_total = 0.0
+    rem_total = 0.0
+
+    # table[1]: 汇总表（课程体系(属性) | 要求学分 | 已修学分 | 正修读学分 | 还需学分）
+    if len(tables) >= 2:
+        for tr in tables[1].find_all("tr")[1:]:
+            cells = [_clean_text(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
+            if len(cells) < 5:
+                continue
+            name = cells[0]
+            rq = _safe_float(cells[1], 0.0) or 0.0
+            ea = _safe_float(cells[2], 0.0) or 0.0
+            ip = _safe_float(cells[3], 0.0) or 0.0
+            rm = _safe_float(cells[4], 0.0) or 0.0
+            if "合计" in name or "总计" in name:
+                req_total, earned_total, in_prog_total, rem_total = rq, ea, ip, rm
+                continue
+            categories.append({
+                "name": name,
+                "status": "已完成" if (rq > 0 and rm <= 0) else "未完成",
+                "required": rq,
+                "earned": ea,
+                "in_progress": ip,
+                "remaining": rm,
+                "groups": [],
+                "courses": [],
+            })
+
+    # table[2]: 分组课程清单
+    if len(tables) >= 3:
+        cur_cat: Optional[dict[str, Any]] = None
+        for tr in tables[2].find_all("tr"):
+            tds = tr.find_all("td", recursive=False)
+            if not tds:
+                continue
+            if len(tds) == 1 and int(tds[0].get("colspan") or 0) >= 6:
+                banner = _clean_text(tds[0].get_text(" ", strip=True))
+                matched = next((c for c in categories if c["name"] and c["name"] in banner), None)
+                if matched is None:
+                    matched = {
+                        "name": banner,
+                        "status": "",
+                        "required": 0.0,
+                        "earned": 0.0,
+                        "in_progress": 0.0,
+                        "remaining": 0.0,
+                        "groups": [],
+                        "courses": [],
+                    }
+                    categories.append(matched)
+                cur_cat = matched
+                continue
+            cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+            if len(cells) < 7 or "课程名称" in cells[2]:
+                continue
+            course = {
+                "term": cells[0],
+                "code": cells[1],
+                "name": cells[2],
+                "credit": _safe_float(cells[3], 0.0) or 0.0,
+                "attr": cells[4],
+                "nature": cells[5],
+                "status": cells[6],
+                "score": cells[7] if len(cells) > 7 else "",
+                "note": cells[8] if len(cells) > 8 else "",
+                "degree": cells[9] if len(cells) > 9 else "",
+            }
+            if cur_cat is not None:
+                cur_cat["courses"].append(course)
+            elif categories:
+                categories[0]["courses"].append(course)
+
+    if req_total <= 0 and categories:
+        req_total = sum(c["required"] for c in categories)
+        earned_total = sum(c["earned"] for c in categories)
+        in_prog_total = sum(c["in_progress"] for c in categories)
+        rem_total = sum(c["remaining"] for c in categories)
+
+    return {
+        "source": "audit",
+        "title": title,
+        "required_total": req_total,
+        "earned_total": earned_total,
+        "in_progress_total": in_prog_total,
+        "remaining_total": rem_total,
+        "categories": categories,
+        "general_edu": [],
+        "general_totals": {"required": 0.0, "earned": 0.0, "in_progress": 0.0, "remaining": 0.0},
+        "outside_college": {"required": 0.0, "earned": 0.0, "in_progress": 0.0, "remaining": 0.0, "courses": []},
+        "plan": [],
+    }
+
+
+def parse_training_plan(html: str) -> list[dict[str, str]]:
+    """解析 /jsxsd/pyfa/pyfa_query 执行计划（#dataList 11 列）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", id="dataList") or soup.find("table", class_=re.compile(r"layui-table"))
+    if table is None:
+        return []
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return []
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    items: list[dict[str, str]] = []
+    for tr in rows[1:]:
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) < 6:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if "未查询到" in "".join(cells):
+            continue
+
+        def _val(idx: int, name: str) -> str:
+            for hi, h in enumerate(headers):
+                if name in h and hi < len(cells):
+                    return cells[hi]
+            return cells[idx] if idx < len(cells) else ""
+
+        items.append({
+            "index": _val(0, "序号"),
+            "term": _val(1, "开课学期"),
+            "code": _val(2, "课程编号"),
+            "name": _val(3, "课程名称"),
+            "dept": _val(4, "开课单位"),
+            "credit": _val(5, "学分"),
+            "hours": _val(6, "总学时"),
+            "assess": _val(7, "考核方式"),
+            "nature": _val(8, "课程性质"),
+            "attr": _val(9, "课程属性"),
+            "is_exam": _val(10, "是否考试"),
+        })
+    return items
+
+
+# =========================================================================
+# .ics 日历导出（RFC 5545 / Asia/Shanghai / CRLF）
+# =========================================================================
+
+def _ics_escape(val: str) -> str:
+    return (
+        str(val or "")
+        .replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace("\r", "\\n")
+    )
+
+
+def _ics_header(cal_name: str) -> list[str]:
+    return [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//ToudaWifiFloat//STU Assistant JW//CN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        f"X-WR-CALNAME:{_ics_escape(cal_name)}",
+        "X-WR-TIMEZONE:Asia/Shanghai",
+        "BEGIN:VTIMEZONE",
+        "TZID:Asia/Shanghai",
+        "BEGIN:STANDARD",
+        "DTSTART:19700101T000000",
+        "TZOFFSETFROM:+0800",
+        "TZOFFSETTO:+0800",
+        "TZNAME:CST",
+        "END:STANDARD",
+        "END:VTIMEZONE",
+    ]
+
+
+def _resolve_week_day_iso(calendar: dict[str, Any], week_no: int, weekday: int) -> str:
+    if not isinstance(calendar, dict):
+        return ""
+    for w in calendar.get("weeks") or []:
+        if int(w.get("week") or 0) == int(week_no):
+            dates = w.get("dates") or []
+            idx = int(weekday) - 1
+            if 0 <= idx < len(dates):
+                return str(dates[idx] or "")
+    return ""
+
+
+def _fmt_ics_dt(iso_date: str, hhmm: str) -> str:
+    return iso_date.replace("-", "") + "T" + hhmm.replace(":", "") + "00"
+
+
+def export_timetable_ics(
+    timetable_bundle: dict[str, Any],
+    calendar: dict[str, Any],
+    *,
+    term_label: str = "",
+) -> str:
+    """结合教学周历真实日期导出课表（理论+实验）标准 .ics。"""
+    label = term_label or str((timetable_bundle or {}).get("term") or "汕大课表")
+    lines = _ics_header(f"汕大课表 · {label}")
+    dtstamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    courses = list((timetable_bundle or {}).get("courses") or []) + list((timetable_bundle or {}).get("lab_courses") or [])
+
+    for c in courses:
+        cname = str(c.get("course_name") or "").strip()
+        if not cname:
+            continue
+        start_t = str(c.get("start_time") or "")
+        end_t = str(c.get("end_time") or "")
+        if not start_t or not end_t:
+            start_t, end_t = sections_to_time_range(c.get("sections") or [])
+        if not start_t or not end_t:
+            continue
+        weekday = int(c.get("weekday") or 0)
+        if not (1 <= weekday <= 7):
+            continue
+        kind_prefix = "[实验] " if c.get("kind") == "lab" else ""
+        room = str(c.get("room") or "")
+        teacher = str(c.get("teacher") or "")
+        desc_parts = []
+        if teacher:
+            desc_parts.append(f"教师：{teacher}")
+        if c.get("section_label"):
+            desc_parts.append(f"节次：{c['section_label']}")
+        if c.get("week_sec_raw"):
+            desc_parts.append(f"原始排课：{c['week_sec_raw']}")
+        if c.get("online_info"):
+            desc_parts.append(f"网课信息：{c['online_info']}")
+        desc = "\n".join(desc_parts)
+
+        for wno in c.get("weeks") or []:
+            iso_date = _resolve_week_day_iso(calendar, int(wno), weekday)
+            if not iso_date:
+                continue
+            uid_seed = f"{label}|{c.get('kind')}|{cname}|{wno}|{weekday}|{start_t}|{room}"
+            uid = hashlib.sha1(uid_seed.encode("utf-8")).hexdigest()[:20] + "@jw.stu.edu.cn"
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:{uid}",
+                f"DTSTAMP:{dtstamp}",
+                f"DTSTART;TZID=Asia/Shanghai:{_fmt_ics_dt(iso_date, start_t)}",
+                f"DTEND;TZID=Asia/Shanghai:{_fmt_ics_dt(iso_date, end_t)}",
+                f"SUMMARY:{_ics_escape(kind_prefix + cname)}",
+                f"LOCATION:{_ics_escape(room)}",
+                f"DESCRIPTION:{_ics_escape(desc)}",
+                "END:VEVENT",
+            ])
+
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def export_exams_ics(exams: list[dict[str, Any]], *, term_label: str = "") -> str:
+    """导出考试日程标准 .ics（附 60 分钟提前提醒 VALARM）。"""
+    label = term_label or "汕大考试"
+    lines = _ics_header(f"汕大考试 · {label}")
+    dtstamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+
+    for ex in exams or []:
+        s_iso = str(ex.get("start_iso") or "")
+        e_iso = str(ex.get("end_iso") or "")
+        if not s_iso or not e_iso:
+            s_iso, e_iso = _parse_exam_time_span(str(ex.get("exam_time") or ""))
+        if not s_iso or not e_iso:
+            continue
+        cname = str(ex.get("course_name") or "考试").strip()
+        room = str(ex.get("room") or "")
+        seat = str(ex.get("seat") or "")
+        desc_parts = []
+        if ex.get("session"):
+            desc_parts.append(f"场次：{ex['session']}")
+        if seat:
+            desc_parts.append(f"座位号：{seat}")
+        if ex.get("ticket"):
+            desc_parts.append(f"准考证号：{ex['ticket']}")
+        if ex.get("teacher"):
+            desc_parts.append(f"授课教师：{ex['teacher']}")
+        if ex.get("campus"):
+            desc_parts.append(f"校区：{ex['campus']}")
+        if ex.get("note"):
+            desc_parts.append(f"备注：{ex['note']}")
+        loc = f"{room}（座位 {seat}）" if (room and seat) else room
+        uid_seed = f"exam|{label}|{ex.get('course_code')}|{cname}|{s_iso}|{room}"
+        uid = hashlib.sha1(uid_seed.encode("utf-8")).hexdigest()[:20] + "@jw.stu.edu.cn"
+        s_ics = s_iso.replace("-", "").replace(":", "")
+        e_ics = e_iso.replace("-", "").replace(":", "")
+        lines.extend([
+            "BEGIN:VEVENT",
+            f"UID:{uid}",
+            f"DTSTAMP:{dtstamp}",
+            f"DTSTART;TZID=Asia/Shanghai:{s_ics}",
+            f"DTEND;TZID=Asia/Shanghai:{e_ics}",
+            f"SUMMARY:{_ics_escape('[考试] ' + cname)}",
+            f"LOCATION:{_ics_escape(loc)}",
+            f"DESCRIPTION:{_ics_escape(chr(10).join(desc_parts))}",
+            "BEGIN:VALARM",
+            "TRIGGER:-PT60M",
+            "ACTION:DISPLAY",
+            f"DESCRIPTION:{_ics_escape(f'60分钟后考试：{cname} {loc}')}",
+            "END:VALARM",
+            "END:VEVENT",
+        ])
+
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+# =========================================================================
+# 浮卡与托盘摘要计算（绝不包含分数/GPA）
+# =========================================================================
+
+def build_jw_summary(
+    timetable_bundle: Optional[dict[str, Any]],
+    calendar: Optional[dict[str, Any]],
+    exams_bundle: Optional[dict[str, Any]],
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """计算当前教学周、今日下一节课与近期考试倒计时，供悬浮卡片与托盘菜单展示。"""
+    cur_dt = now or datetime.now()
+    today_iso = cur_dt.strftime("%Y-%m-%d")
+    now_hhmm = cur_dt.strftime("%H:%M")
+
+    current_week = 0
+    weekday = cur_dt.isoweekday()
+    if isinstance(calendar, dict):
+        hit = (calendar.get("date_to_week") or {}).get(today_iso)
+        if isinstance(hit, dict):
+            current_week = int(hit.get("week") or 0)
+            weekday = int(hit.get("weekday") or weekday)
+    if current_week <= 0 and isinstance(timetable_bundle, dict):
+        current_week = int(timetable_bundle.get("current_week") or 0)
+
+    next_class: Optional[dict[str, Any]] = None
+    if current_week > 0 and isinstance(timetable_bundle, dict):
+        all_courses = list(timetable_bundle.get("courses") or []) + list(timetable_bundle.get("lab_courses") or [])
+        todays = [
+            c for c in all_courses
+            if int(c.get("weekday") or 0) == weekday and current_week in (c.get("weeks") or [])
+        ]
+        todays.sort(key=lambda c: str(c.get("start_time") or "99:99"))
+        for c in todays:
+            end_t = str(c.get("end_time") or "")
+            if end_t and end_t >= now_hhmm:
+                next_class = c
+                break
+
+    next_exam: Optional[dict[str, Any]] = None
+    days_to_exam: Optional[int] = None
+    if isinstance(exams_bundle, dict):
+        all_exams = list(exams_bundle.get("exams") or []) + list(exams_bundle.get("in_class_exams") or [])
+        upcoming: list[tuple[datetime, dict[str, Any]]] = []
+        for ex in all_exams:
+            s_iso = str(ex.get("start_iso") or "")
+            if not s_iso:
+                s_iso, _ = _parse_exam_time_span(str(ex.get("exam_time") or ""))
+            if not s_iso:
+                continue
+            try:
+                ex_dt = datetime.fromisoformat(s_iso)
+            except ValueError:
+                continue
+            if ex_dt >= cur_dt - timedelta(hours=2):
+                upcoming.append((ex_dt, ex))
+        if upcoming:
+            upcoming.sort(key=lambda p: p[0])
+            ex_dt, next_exam = upcoming[0]
+            days_to_exam = (ex_dt.date() - cur_dt.date()).days
+
+    tooltip_lines: list[str] = []
+    if current_week > 0:
+        if next_class:
+            cname = str(next_class.get("course_name") or "")[:18]
+            st = str(next_class.get("start_time") or "")
+            rm = str(next_class.get("room") or "")
+            suffix = f" @ {rm}" if rm else ""
+            tooltip_lines.append(f"· 教务系统：第{current_week}周 · 下节 {st} {cname}{suffix}")
+        else:
+            tooltip_lines.append(f"· 教务系统：第{current_week}周 · 今日已无后续课程")
+    elif next_class:
+        tooltip_lines.append(
+            f"· 教务系统：下节 {next_class.get('start_time', '')} {str(next_class.get('course_name') or '')[:18]}"
+        )
+
+    if next_exam is not None and days_to_exam is not None:
+        ename = str(next_exam.get("course_name") or "")[:18]
+        if days_to_exam <= 0:
+            day_txt = "今天"
+        elif days_to_exam == 1:
+            day_txt = "明天"
+        else:
+            day_txt = f"{days_to_exam}天后"
+        tooltip_lines.append(f"· 近期考试：{ename}（{day_txt}）")
+
+    menu_hint = ""
+    if current_week > 0 and next_exam is not None and days_to_exam is not None and 0 <= days_to_exam <= 7:
+        menu_hint = f"第{current_week}周·{days_to_exam}天后考" if days_to_exam > 0 else f"第{current_week}周·今日考试"
+    elif current_week > 0:
+        menu_hint = f"第{current_week}周"
+    elif next_exam is not None and days_to_exam is not None and 0 <= days_to_exam <= 7:
+        menu_hint = f"{days_to_exam}天后考" if days_to_exam > 0 else "今日考试"
+
+    return {
+        "current_week": current_week,
+        "next_class": next_class,
+        "next_exam": next_exam,
+        "days_to_exam": days_to_exam,
+        "tooltip_lines": tooltip_lines,
+        "menu_hint": menu_hint,
+    }
+
+
+# =========================================================================
+# HTTP 客户端（CAS SSO 自动认证 + 校外代理/WebVPN 适配）
+# =========================================================================
+
+class JwClient:
+    """汕头大学强智教务系统只读 HTTP 客户端。"""
+
+    def __init__(self, api=None):
+        self.api = api
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._session_epoch = 0
+        self._reset_pending = False
+        self._close_pending = False
+        self.session = requests.Session()
+        self.session.trust_env = True
+        self.session.verify = False
+        self.session.headers.update({"User-Agent": _BROWSER_UA})
+        self._logged_user = ""
+        self._use_webvpn = False
+
+    def _flush_pending_reset_locked(self) -> int:
+        with self._state_lock:
+            pending = self._reset_pending
+            epoch = self._session_epoch
+            self._reset_pending = False
+        if pending:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._logged_user = ""
+        return epoch
+
+    def _finish_pending_state_locked(self, start_epoch: int):
+        with self._state_lock:
+            stale = self._session_epoch != start_epoch
+            reset_pending = self._reset_pending
+            close_pending = self._close_pending
+            self._reset_pending = False
+            self._close_pending = False
+        if stale or reset_pending:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._logged_user = ""
+        if close_pending:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+
+    def close(self):
+        with self._state_lock:
+            self._session_epoch += 1
+            self._close_pending = True
+        self._logged_user = ""
+        if self._lock.acquire(blocking=False):
+            try:
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                with self._state_lock:
+                    self._close_pending = False
+            finally:
+                self._lock.release()
+
+    def reset_session(self):
+        with self._state_lock:
+            self._session_epoch += 1
+            self._reset_pending = True
+        self._logged_user = ""
+        if self._lock.acquire(blocking=False):
+            try:
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+                self._logged_user = ""
+                with self._state_lock:
+                    self._reset_pending = False
+            finally:
+                self._lock.release()
+
+    def _request_proxies(self) -> Optional[dict]:
+        api = self.api
+        if api is None:
+            return None
+        try:
+            env = api.get_network_env() if callable(getattr(api, "get_network_env", None)) else {}
+            if not env.get("in_proxy_mode"):
+                return None
+            pst = api.get_proxy_status() if callable(getattr(api, "get_proxy_status", None)) else None
+            if pst is None or pst.tun_running:
+                return None
+            if (
+                pst.twfid_valid
+                and pst.mode in ("campus", "all")
+                and (pst.proxy_running or pst.is_effective)
+                and pst.proxy_addr
+            ):
+                addr = pst.proxy_addr
+                if not addr.startswith(("http://", "https://")):
+                    addr = f"http://{addr}"
+                return {"http": addr, "https": addr}
+        except Exception:
+            pass
+        return None
+
+    def _to_webvpn_url(self, url: str) -> Optional[str]:
+        webvpn = getattr(self.api, "webvpn", None) if self.api is not None else None
+        if webvpn is None:
+            return None
+        try:
+            if not getattr(webvpn, "twfid", ""):
+                if getattr(webvpn, "name", "") and getattr(webvpn, "password", "") and getattr(webvpn, "key", ""):
+                    webvpn.login()
+            twfid = getattr(webvpn, "twfid", "")
+            if not twfid:
+                return None
+            self.session.cookies.set("TWFID", twfid, domain=".webvpn.stu.edu.cn")
+            return get_vpn_url(url)
+        except Exception:
+            return None
+
+    def _req(self, method: str, url: str, *, timeout: float = 15.0, **kwargs) -> requests.Response:
+        if "proxies" not in kwargs:
+            px = self._request_proxies()
+            if px is not None:
+                kwargs["proxies"] = px
+        target = url
+        if self._use_webvpn:
+            vpn_u = self._to_webvpn_url(url)
+            if vpn_u:
+                target = vpn_u
+        try:
+            return self.session.request(method, target, timeout=timeout, **kwargs)
+        except requests.RequestException:
+            if not self._use_webvpn:
+                vpn_u = self._to_webvpn_url(url)
+                if vpn_u:
+                    self._use_webvpn = True
+                    return self.session.request(method, vpn_u, timeout=timeout, **kwargs)
+            raise
+
+    @staticmethod
+    def _decode_resp(resp: requests.Response) -> str:
+        raw = getattr(resp, "content", None)
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            ct = ""
+            try:
+                ct = str((resp.headers or {}).get("Content-Type") or "").lower()
+            except Exception:
+                ct = ""
+            if "gbk" in ct or "gb2312" in ct or "gb18030" in ct:
+                try:
+                    return raw.decode("gb18030", errors="replace")
+                except Exception:
+                    pass
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return raw.decode("gb18030", errors="replace")
+        return str(getattr(resp, "text", "") or "")
+
+    @staticmethod
+    def _extract_js_sso_redirect(html_text: str) -> str:
+        text = str(html_text or "")
+        if not text:
+            return ""
+        patterns = (
+            r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+(?:sso\.stu\.edu\.cn|sso-stu-edu-cn)[^'"]*)['"]""",
+            r"""proxyLoc(?:ation)?\([^)]*\)\.href\s*=\s*['"]([^'"]+(?:sso\.stu\.edu\.cn|sso-stu-edu-cn)[^'"]*)['"]""",
+        )
+        for pat in patterns:
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                return m.group(1).strip()
+        lower = text.lower()
+        if "<script" in lower and "<table" not in lower:
+            m = re.search(
+                r"""href\s*=\s*['"]([^'"]+(?:sso\.stu\.edu\.cn|sso-stu-edu-cn)[^'"]*)['"]""",
+                text,
+                re.IGNORECASE,
+            )
+            if m:
+                return m.group(1).strip()
+        return ""
+
+    @classmethod
+    def _is_sso_page(cls, resp: requests.Response, html_text: str) -> bool:
+        url = str(getattr(resp, "url", "") or "").lower()
+        if "sso.stu.edu.cn" in url or "sso-stu-edu-cn" in url:
+            return True
+        if "logintoxk" in url or "login.jsp" in url:
+            return True
+        if 'id="fm1"' in html_text or "id='fm1'" in html_text:
+            return True
+        if cls._extract_js_sso_redirect(html_text):
+            return True
+        lower_html = str(html_text or "").lower()
+        if len(lower_html) < 4096 and "<table" not in lower_html and ".href" in lower_html and any(
+            tok in lower_html for tok in ("sso.stu.edu.cn", "sso-stu-edu-cn", "logintoxk")
+        ):
+            return True
+        if "请先登录" in html_text and "jsxsd" in url:
+            return True
+        if "登录已超时" in html_text or ("用户登录" in html_text and "LoginToXk" in html_text):
+            return True
+        return False
+
+    def _login_locked(self, username: str, password: str):
+        sso_user = _norm_user(username)
+        if not sso_user or not password:
+            raise JwSystemError("请先在主程序设置中配置校园网或 WebVPN 账号密码。")
+        if self._logged_user and self._logged_user != sso_user:
+            self.session.cookies.clear()
+            self._logged_user = ""
+
+        r = self._req("GET", f"{JW_BASE_URL}/", timeout=15.0, allow_redirects=True)
+        text = self._decode_resp(r)
+        if not self._is_sso_page(r, text):
+            self._logged_user = sso_user
+            return
+
+        js_sso_url = self._extract_js_sso_redirect(text)
+        if js_sso_url:
+            r = self._req("GET", js_sso_url, timeout=15.0, allow_redirects=True)
+            text = self._decode_resp(r)
+
+        soup = BeautifulSoup(text, "lxml")
+        form = soup.find("form", id="fm1")
+        if form is None:
+            r = self._req("GET", JW_CAS_LOGIN_URL, timeout=15.0, allow_redirects=True)
+            text = self._decode_resp(r)
+            if not self._is_sso_page(r, text):
+                self._logged_user = sso_user
+                return
+            soup = BeautifulSoup(text, "lxml")
+            form = soup.find("form", id="fm1")
+        if form is None:
+            raise JwSystemError("未找到 STU 统一认证登录表单，可能网络不可达或认证页变更。")
+
+        action = form.get("action") or r.url
+        login_url = urljoin(r.url or "https://sso.stu.edu.cn/login", action)
+        payload = {
+            inp["name"]: inp.get("value", "")
+            for inp in form.find_all("input")
+            if inp.get("name")
+        }
+        payload["username"] = sso_user
+        payload["password"] = password
+
+        r2 = self._req("POST", login_url, data=payload, timeout=15.0, allow_redirects=True)
+        text2 = self._decode_resp(r2)
+        if self._is_sso_page(r2, text2):
+            raise JwSystemError("教务系统 SSO 登录未通过，请检查账号密码是否正确。")
+        if r2.status_code != 200:
+            raise JwSystemError(f"教务系统返回异常状态码 HTTP {r2.status_code}")
+        self._logged_user = sso_user
+
+    def _request_authed_html_locked(
+        self,
+        method: str,
+        url: str,
+        username: str,
+        password: str,
+        *,
+        timeout: float = 15.0,
+        params: Optional[dict] = None,
+        data: Optional[dict] = None,
+    ) -> str:
+        sso_user = _norm_user(username)
+        if self._logged_user != sso_user:
+            self._login_locked(username, password)
+
+        r = self._req(method, url, timeout=timeout, allow_redirects=True, params=params, data=data)
+        html = self._decode_resp(r)
+        if self._is_sso_page(r, html):
+            self._logged_user = ""
+            self._login_locked(username, password)
+            r = self._req(method, url, timeout=timeout, allow_redirects=True, params=params, data=data)
+            html = self._decode_resp(r)
+            if self._is_sso_page(r, html):
+                raise JwSystemError("教务系统会话已失效，重新登录后仍无法访问页面。")
+        if r.status_code != 200:
+            raise JwSystemError(f"请求教务系统失败（HTTP {r.status_code}）")
+        return html
+
+    def fetch_timetable_bundle(
+        self,
+        username: str,
+        password: str,
+        term: str = "",
+        *,
+        include_lab: bool = True,
+        include_changes: bool = True,
+        include_dashboard_extras: bool = True,
+    ) -> dict[str, Any]:
+        """拉取学期理论课表、教学周历，并按需附加实验课表、调停课与二维码信息。"""
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                if term:
+                    kb_html = self._request_authed_html_locked(
+                        "POST",
+                        JW_TIMETABLE_URL,
+                        username,
+                        password,
+                        data={"xnxq01id": term, "zc": "", "kbjcmsid": DEFAULT_TIME_MODE_ID},
+                    )
+                else:
+                    kb_html = self._request_authed_html_locked("GET", JW_TIMETABLE_URL, username, password)
+                tt = parse_timetable_page(kb_html)
+                active_term = term or tt.get("term") or ""
+
+                if active_term:
+                    cal_html = self._request_authed_html_locked(
+                        "GET", JW_CALENDAR_URL, username, password, params={"xnxq01id": active_term}
+                    )
+                else:
+                    cal_html = self._request_authed_html_locked("GET", JW_CALENDAR_URL, username, password)
+                calendar = parse_calendar_page(cal_html)
+                if not active_term:
+                    active_term = calendar.get("term") or ""
+
+                current_week = 0
+                week_monday = ""
+                if include_dashboard_extras:
+                    try:
+                        dash_html = self._request_authed_html_locked(
+                            "GET", JW_DASHBOARD_URL, username, password, timeout=10.0
+                        )
+                        dmeta = parse_dashboard_meta(dash_html)
+                        current_week = int(dmeta.get("current_week") or 0)
+                        week_monday = str(dmeta.get("week_monday") or "")
+                        if current_week > 0 and week_monday:
+                            load_html = self._request_authed_html_locked(
+                                "GET",
+                                JW_DASHBOARD_KB_URL,
+                                username,
+                                password,
+                                timeout=10.0,
+                                params={
+                                    "rq": week_monday,
+                                    "sjmsValue": tt.get("time_mode") or DEFAULT_TIME_MODE_ID,
+                                    "xnxqid": active_term,
+                                    "xswk": "false",
+                                },
+                            )
+                            extras = parse_dashboard_kb_extras(load_html)
+                            for c in tt.get("courses") or []:
+                                ex = extras.get(str(c.get("course_name") or ""))
+                                if ex and not c.get("qr_url"):
+                                    c["qr_url"] = ex.get("qr_url") or ""
+                    except Exception:
+                        pass
+
+                # 若教学周历匹配今天日期则优先采用精确周次
+                today_iso = date.today().isoformat()
+                cal_hit = (calendar.get("date_to_week") or {}).get(today_iso)
+                if isinstance(cal_hit, dict) and cal_hit.get("week"):
+                    current_week = int(cal_hit["week"])
+
+                lab_courses: list[dict[str, Any]] = []
+                if include_lab and active_term:
+                    try:
+                        lab_html = self._request_authed_html_locked(
+                            "GET",
+                            JW_LAB_TIMETABLE_URL,
+                            username,
+                            password,
+                            params={"a": "1", "qsskz": "1", "zzskz": "20", "xnxq01id": active_term, "zc": ""},
+                        )
+                        lab_courses = parse_lab_timetable_page(lab_html)
+                    except Exception:
+                        lab_courses = []
+
+                changes: list[dict[str, str]] = []
+                if include_changes and active_term:
+                    try:
+                        chg_html = self._request_authed_html_locked(
+                            "POST",
+                            JW_CHANGES_LIST_URL,
+                            username,
+                            password,
+                            data={"xnxqid": active_term},
+                        )
+                        changes = parse_schedule_changes_page(chg_html)
+                    except Exception:
+                        changes = []
+
+                return {
+                    "term": active_term,
+                    "terms": tt.get("terms") or calendar.get("terms") or [],
+                    "time_mode": tt.get("time_mode") or DEFAULT_TIME_MODE_ID,
+                    "week_options": tt.get("week_options") or [],
+                    "current_week": current_week,
+                    "courses": tt.get("courses") or [],
+                    "lab_courses": lab_courses,
+                    "remarks": tt.get("remarks") or [],
+                    "no_schedule_courses": tt.get("no_schedule_courses") or [],
+                    "changes": changes,
+                    "calendar": calendar,
+                    "cached_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_qr_image_bytes(self, username: str, password: str, qr_path: str) -> bytes:
+        """拉取课程二维码图片字节（仅限 jw.stu.edu.cn 同源相对路径或完整 URL）。"""
+        raw = str(qr_path or "").strip()
+        if not raw:
+            raise JwSystemError("无效的二维码地址。")
+        target = urljoin(JW_BASE_URL, raw)
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                sso_user = _norm_user(username)
+                if self._logged_user != sso_user:
+                    self._login_locked(username, password)
+                r = self._req("GET", target, timeout=12.0, allow_redirects=True)
+                if r.status_code != 200 or not r.content:
+                    raise JwSystemError(f"拉取课程二维码失败（HTTP {r.status_code}）")
+                return bytes(r.content)
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_grades_bundle(self, username: str, password: str) -> dict[str, Any]:
+        """拉取全部课程成绩、筛选下拉选项与等级考试成绩。"""
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                q_html = self._request_authed_html_locked("GET", JW_GRADES_QUERY_URL, username, password)
+                options = parse_grades_query_options(q_html)
+                list_html = self._request_authed_html_locked(
+                    "GET",
+                    JW_GRADES_LIST_URL,
+                    username,
+                    password,
+                    params={
+                        "kksj": "",
+                        "kcxz": "",
+                        "kcsx": "",
+                        "kcmc": "",
+                        "xsfs": "all",
+                        "zylx": "0",
+                    },
+                )
+                grades = parse_grades_list(list_html)
+                level_html = self._request_authed_html_locked("GET", JW_LEVEL_EXAMS_URL, username, password)
+                level_exams = parse_level_exams_list(level_html)
+                return {
+                    "options": options,
+                    "grades": grades,
+                    "level_exams": level_exams,
+                    "cached_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_exams_bundle(self, username: str, password: str, term: str = "") -> dict[str, Any]:
+        """拉取指定或默认学期的统一考试与随堂考试安排。"""
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                q_html = self._request_authed_html_locked("GET", JW_EXAMS_QUERY_URL, username, password)
+                soup = BeautifulSoup(q_html, "lxml")
+                terms, sel_term = _parse_select_options(soup, "xnxqid")
+                active_term = term or sel_term
+                list_html = self._request_authed_html_locked(
+                    "POST",
+                    JW_EXAMS_LIST_URL,
+                    username,
+                    password,
+                    data={"xqlbmc": "", "xnxqid": active_term, "xqlb": ""},
+                )
+                exams = parse_exams_list(list_html, in_class=False)
+
+                in_class_exams: list[dict[str, Any]] = []
+                try:
+                    stk_html = self._request_authed_html_locked(
+                        "POST",
+                        JW_INCLASS_EXAMS_LIST_URL,
+                        username,
+                        password,
+                        data={"xqlbmc": "", "xnxqid": active_term, "xqlb": ""},
+                    )
+                    in_class_exams = parse_exams_list(stk_html, in_class=True)
+                except Exception:
+                    in_class_exams = []
+
+                return {
+                    "term": active_term,
+                    "terms": terms,
+                    "exams": exams,
+                    "in_class_exams": in_class_exams,
+                    "cached_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_progress_bundle(self, username: str, password: str) -> dict[str, Any]:
+        """按需拉取培养方案学业进度（topyfajd 超时或空则自动回退审核报告），并附加执行计划。"""
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                progress: Optional[dict[str, Any]] = None
+                try:
+                    pg_html = self._request_authed_html_locked(
+                        "GET", JW_PROGRESS_URL, username, password, timeout=25.0
+                    )
+                    parsed = parse_progress_topyfajd(pg_html)
+                    if parsed.get("categories") or parsed.get("required_total", 0) > 0:
+                        progress = parsed
+                except Exception:
+                    progress = None
+
+                if progress is None:
+                    idx_html = self._request_authed_html_locked(
+                        "GET", JW_AUDIT_INDEX_URL, username, password, timeout=15.0
+                    )
+                    soup = BeautifulSoup(idx_html, "lxml")
+                    form = soup.find("form", id="Form1") or soup.find("form")
+                    payload: dict[str, str] = {}
+                    if form is not None:
+                        for inp in form.find_all("input"):
+                            nm = inp.get("name")
+                            if nm:
+                                payload[nm] = str(inp.get("value") or "")
+                    aud_html = self._request_authed_html_locked(
+                        "POST", JW_AUDIT_LIST_URL, username, password, data=payload, timeout=20.0
+                    )
+                    progress = parse_progress_audit(aud_html)
+
+                plan: list[dict[str, str]] = []
+                try:
+                    plan_html = self._request_authed_html_locked(
+                        "GET", JW_PLAN_URL, username, password, timeout=20.0
+                    )
+                    plan = parse_training_plan(plan_html)
+                except Exception:
+                    plan = []
+
+                progress["plan"] = plan
+                progress["cached_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                return progress
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_warmup_summary(self, username: str, password: str) -> dict[str, Any]:
+        """启动轻量预热：仅拉取当前课表 + 教学周历 + 考试安排（绝不请求耗时 10s 的培养方案）。"""
+        tt = self.fetch_timetable_bundle(
+            username,
+            password,
+            term="",
+            include_lab=False,
+            include_changes=False,
+            include_dashboard_extras=False,
+        )
+        exams = self.fetch_exams_bundle(username, password, term=tt.get("term") or "")
+        summary = build_jw_summary(tt, tt.get("calendar") or {}, exams)
+        return {
+            "term": tt.get("term") or "",
+            "timetable": tt,
+            "exams": exams,
+            "summary": summary,
+        }
+
+    def resolve_web_url(self, target_url: str = JW_HOME_URL) -> str:
+        """根据当前网络环境决定直接打开原网址还是走 WebVPN 跳转链接。"""
+        api = self.api
+        if api is not None:
+            try:
+                env = api.get_network_env() if callable(getattr(api, "get_network_env", None)) else {}
+                if env.get("in_proxy_mode"):
+                    pst = api.get_proxy_status() if callable(getattr(api, "get_proxy_status", None)) else None
+                    if pst is not None and pst.is_effective:
+                        return target_url
+                if not env.get("on_campus", True):
+                    return get_vpn_url(target_url)
+            except Exception:
+                pass
+        return target_url

@@ -26,6 +26,7 @@ from src.memory_utils import schedule_memory_reclaim
 from ui.components.frameless_dialog import FramelessDialog
 from ui.theme import get_palette
 from . import config_store
+from .jw_module import JwPageWidget
 from .mail_module import MailPageWidget
 from .oa_module import OAPageWidget
 from .power_module import PowerPageWidget
@@ -78,20 +79,21 @@ class _NavButton(QPushButton):
 
 
 class StuAssistantWindow(FramelessDialog):
-    """汕大助手统一非模态单实例窗口（左侧导航栏 + OA/邮箱/服务号/水电/设置）。"""
+    """汕大助手统一非模态单实例窗口（左侧导航栏 + OA/邮箱/服务号/水电/教务/设置）。"""
 
     _NAV_ITEMS = (
         ("oa", FIF.MEGAPHONE, "OA 通知"),
         ("mail", FIF.MAIL, "校园邮箱"),
         ("service", FIF.APPLICATION, "服务号"),
         ("power", FIF.CALORIES, "水电系统"),
+        ("jw", FIF.EDUCATION, "教务系统"),
     )
 
     def __init__(self, plugin, initial_module: str = "oa", parent=None):
         super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._closed = False
-        self._current_key = initial_module if initial_module in ("oa", "mail", "service", "power", "settings") else "oa"
+        self._current_key = initial_module if initial_module in ("oa", "mail", "service", "power", "jw", "settings") else "oa"
         self._pages: dict[str, QWidget] = {}
         self._nav_buttons: dict[str, _NavButton] = {}
 
@@ -231,6 +233,8 @@ class StuAssistantWindow(FramelessDialog):
             page = ServicePageWidget(self.plugin, parent=self.stack)
         elif key == "power":
             page = PowerPageWidget(self.plugin, parent=self.stack)
+        elif key == "jw":
+            page = JwPageWidget(self.plugin, parent=self.stack)
         else:
             page = AssistantSettingsPage(self.plugin, parent=self.stack)
         self._pages[key] = page
@@ -243,6 +247,7 @@ class StuAssistantWindow(FramelessDialog):
         *,
         open_uid: Optional[str] = None,
         service_tab: Optional[str] = None,
+        jw_tab: Optional[str] = None,
     ):
         if key not in self._nav_buttons:
             key = "oa"
@@ -258,6 +263,10 @@ class StuAssistantWindow(FramelessDialog):
             page.focus_and_open(open_uid=open_uid)
         elif key == "service" and service_tab and hasattr(page, "switch_to_tab"):
             page.switch_to_tab(service_tab)
+            if hasattr(page, "on_activated"):
+                page.on_activated()
+        elif key == "jw" and jw_tab and hasattr(page, "switch_to_tab"):
+            page.switch_to_tab(jw_tab)
             if hasattr(page, "on_activated"):
                 page.on_activated()
         elif hasattr(page, "on_activated"):
@@ -387,7 +396,7 @@ class StuAssistantWindow(FramelessDialog):
         """主程序账号切换时同步侧栏账号展示、角标与各已加载模块页。"""
         self.refresh_account_display()
         self.refresh_badges()
-        for key in ("mail", "service", "power"):
+        for key in ("mail", "service", "power", "jw"):
             page = self._pages.get(key)
             if page is None:
                 continue
@@ -413,6 +422,9 @@ class StuAssistantWindow(FramelessDialog):
             elif self._current_key == "power":
                 if hasattr(page, "refresh_data"):
                     page.refresh_data(force=True)
+            elif self._current_key == "jw":
+                if hasattr(page, "refresh_current"):
+                    page.refresh_current(force=False)
         except RuntimeError:
             pass
 
@@ -432,6 +444,14 @@ class StuAssistantWindow(FramelessDialog):
             self._nav_buttons["power"].set_badge(f"{checks}待核对")
         else:
             self._nav_buttons["power"].set_badge("")
+
+        if "jw" in self._nav_buttons:
+            jw_sum = (getattr(self.plugin, "_jw_cache", None) or {}).get("summary") or {}
+            d_exam = jw_sum.get("days_to_exam")
+            if isinstance(d_exam, int) and 0 <= d_exam <= 3:
+                self._nav_buttons["jw"].set_badge("今考" if d_exam == 0 else f"{d_exam}天考")
+            else:
+                self._nav_buttons["jw"].set_badge("")
 
         self._sync_nav_width()
 

@@ -1,4 +1,4 @@
-"""汕大助手插件 — 统一整合 OA 通知、校园邮箱、汕大服务号与水电费管理系统。"""
+"""汕大助手插件 — 统一整合 OA 通知、校园邮箱、汕大服务号、水电费管理与教务系统。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from plugin_sdk import PluginMenu, PluginSDK, get_notifier
 from src.touda import run_bg
 
 from stu_assistant_core import PLUGIN_AUTHOR, PLUGIN_CFG, PLUGIN_NAME, PLUGIN_VERSION
-from stu_assistant_core import config_store, mail_module, oa_module, power_module, service_module
+from stu_assistant_core import config_store, jw_module, mail_module, oa_module, power_module, service_module
 from stu_assistant_core.panel import StuAssistantWindow
 
 hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
@@ -41,6 +41,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._account_reload_timer: QTimer | None = None
         self._pending_account_reload = False
         self._power_cache_gen = 0
+        self._jw_cache_gen = 0
 
     @hook
     def start(self, api) -> bool:
@@ -49,6 +50,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._disabled = False
         self._account_gen = 0
         self._power_cache_gen = 0
+        self._jw_cache_gen = 0
         self._pending_account_reload = False
 
         # 自动兼容迁移旧版 OA查看 / 邮箱 config.toml
@@ -57,10 +59,12 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         except Exception as e:
             self.sdk.logger_error(f"迁移旧插件配置失败: {e}")
 
-        # 四个核心后端客户端
+        # 五个核心后端客户端
         self.oa_client = oa_module.OAClient(api.webvpn, api=api)
         self.service_client = service_module.WechatServiceClient(api)
         self.power_client = power_module.PowerClient(api)
+        self.jw_client = jw_module.JwClient(api)
+        self.jw_store = jw_module.JwSnapshotStore(api)
 
         # 共享状态与缓存
         self._oa_polling = False
@@ -79,18 +83,25 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._power_cache: dict | None = None
         self._power_warming = False
 
+        self._jw_polling = False
+        self._jw_warming = False
+        self._jw_cache: dict | None = None
+
         self._panel_win: StuAssistantWindow | None = None
 
         # Windows 置顶通知中枢
         self.notifier = get_notifier()
         self.notifier.bind(api)
 
-        # OA & 邮箱后台轮询定时器（水电不做周期轮询与桌面提醒）
+        # OA / 邮箱 / 教务出分（默认关闭）后台轮询定时器（水电不做周期轮询与桌面提醒）
         self._oa_timer = QTimer()
         self._oa_timer.timeout.connect(self._oa_poll_tick)
 
         self._mail_timer = QTimer()
         self._mail_timer.timeout.connect(self._mail_poll_tick)
+
+        self._jw_timer = QTimer()
+        self._jw_timer.timeout.connect(self._jw_grade_poll_tick)
 
         self._account_sig = self._compute_account_sig()
         self._account_reload_timer = QTimer()
@@ -98,6 +109,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._account_reload_timer.timeout.connect(self._run_account_reload)
 
         self.apply_settings()
+        self._hydrate_jw_cache_from_store()
 
         if oa_module._get_poll_minutes() > 0:
             QTimer.singleShot(3000, self._oa_poll_tick)
@@ -105,6 +117,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             QTimer.singleShot(3200, self._mail_poll_tick)
         QTimer.singleShot(2500, self._warmup_service_login)
         QTimer.singleShot(3600, self._warmup_power_summary)
+        QTimer.singleShot(4200, self._warmup_jw_summary)
+        if jw_module._get_poll_minutes() > 0:
+            QTimer.singleShot(4800, self._jw_grade_poll_tick)
 
         self.sdk.logger_info("汕大助手插件已加载")
         return True
@@ -134,7 +149,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def _shutdown_resources(self):
         self._disabled = True
-        for attr in ("_oa_timer", "_mail_timer", "_account_reload_timer"):
+        for attr in ("_oa_timer", "_mail_timer", "_jw_timer", "_account_reload_timer"):
             t = getattr(self, attr, None)
             if t is not None:
                 try:
@@ -142,7 +157,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 except Exception:
                     pass
         self._close_open_windows()
-        for attr in ("oa_client", "service_client", "power_client"):
+        for attr in ("oa_client", "service_client", "power_client", "jw_client"):
             cli = getattr(self, attr, None)
             if cli is not None:
                 try:
@@ -157,6 +172,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._search_cache.clear()
             self._detail_cache.clear()
             self._power_cache = None
+            self._jw_cache = None
         except Exception:
             pass
 
@@ -199,6 +215,11 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         elif p_sum.get("check_count", 0) > 0:
             power_title = f"水电系统（{p_sum.get('badge_text', '待核对')}）"
 
+        jw_title = "教务系统"
+        jw_hint = str(((getattr(self, "_jw_cache", None) or {}).get("summary") or {}).get("menu_hint") or "").strip()
+        if jw_hint:
+            jw_title = f"教务系统（{jw_hint}）"
+
         menu = PluginMenu()
         menu.add_funcs([
             {"function": main_title, "object": lambda *_: self.show_panel()},
@@ -207,6 +228,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             {"function": "写邮件", "object": lambda *_: self.show_compose()},
             {"function": "服务号", "object": lambda *_: self.show_panel("service")},
             {"function": power_title, "object": lambda *_: self.show_panel("power")},
+            {"function": jw_title, "object": lambda *_: self.show_panel("jw")},
             {"function": "设置", "object": lambda *_: self.show_panel("settings")},
         ])
         return menu.get_all()
@@ -245,8 +267,12 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         elif checks > 0:
             p_text = str(p_sum.get("badge_text") or f"{checks} 条待核对")
             tip_lines.append(f"· 水电系统：{p_text}")
+        jw_lines = ((getattr(self, "_jw_cache", None) or {}).get("summary") or {}).get("tooltip_lines") or []
+        for ln in jw_lines:
+            if ln:
+                tip_lines.append(str(ln))
         if len(tip_lines) == 1:
-            tip_lines.append("· OA 通知 / 校园邮箱 / 服务号 / 水电系统")
+            tip_lines.append("· OA 通知 / 校园邮箱 / 服务号 / 水电 / 教务")
 
         return [
             {
@@ -307,14 +333,26 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     # ── 统一窗口入口（非模态单实例） ──
 
-    def show_panel(self, module_key: str | None = None, *, open_uid: str | None = None, service_tab: str | None = None):
+    def show_panel(
+        self,
+        module_key: str | None = None,
+        *,
+        open_uid: str | None = None,
+        service_tab: str | None = None,
+        jw_tab: str | None = None,
+    ):
         try:
             existing = self._panel_win
             if existing is not None:
                 try:
                     if not existing._closed and existing.isVisible():
                         if module_key:
-                            existing.switch_to_module(module_key, open_uid=open_uid, service_tab=service_tab)
+                            existing.switch_to_module(
+                                module_key,
+                                open_uid=open_uid,
+                                service_tab=service_tab,
+                                jw_tab=jw_tab,
+                            )
                         existing.raise_()
                         existing.activateWindow()
                         return
@@ -333,8 +371,13 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
             win.finished.connect(_clear_ref)
             win.destroyed.connect(_clear_ref)
-            if open_uid or service_tab:
-                win.switch_to_module(target, open_uid=open_uid, service_tab=service_tab)
+            if open_uid or service_tab or jw_tab:
+                win.switch_to_module(
+                    target,
+                    open_uid=open_uid,
+                    service_tab=service_tab,
+                    jw_tab=jw_tab,
+                )
             win.show()
             win.raise_()
             win.activateWindow()
@@ -457,7 +500,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._account_sig = new_sig
         self._account_gen = int(getattr(self, "_account_gen", 0)) + 1
 
-        for attr in ("service_client", "power_client"):
+        for attr in ("service_client", "power_client", "jw_client"):
             cli = getattr(self, attr, None)
             reset_fn = getattr(cli, "reset_session", None)
             if callable(reset_fn):
@@ -480,10 +523,14 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._mail_polling = False
         self._service_checking = False
         self._power_warming = False
+        self._jw_polling = False
+        self._jw_warming = False
 
         self._mail_unread = 0
         self._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
         self._power_cache = None
+        self._jw_cache = None
+        self._hydrate_jw_cache_from_store()
 
         self._notify_host_changed()
         win = getattr(self, "_panel_win", None)
@@ -524,6 +571,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._warmup_service_login()
         if active_key != "power":
             self._warmup_power_summary()
+        if active_key != "jw":
+            self._warmup_jw_summary()
+        if jw_module._get_poll_minutes() > 0:
+            self._jw_grade_poll_tick()
 
     def switch_host_account(self, idx: int) -> bool:
         """从汕大助手侧栏发起主程序账号切换（双向联动校园网与汕大助手）。"""
@@ -899,6 +950,143 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
         run_bg(job, "stu_assistant_power_warmup", done, log_level=None)
 
+    # ── 教务系统离线缓存水合、轻量预热与隐私安全出分轮询 ──
+
+    def update_jw_cache(self, data: dict):
+        self._jw_cache = data
+        self._jw_cache_gen = getattr(self, "_account_gen", 0)
+        self._notify_host_changed()
+
+    def _hydrate_jw_cache_from_store(self):
+        store = getattr(self, "jw_store", None)
+        if store is None:
+            return
+        try:
+            acc = self.get_current_account()
+            name = str((acc or {}).get("name") or "").strip()
+            if not name:
+                return
+            tt = store.load(name, "timetable_current")
+            exams = store.load(name, "exams_current")
+            if isinstance(tt, dict) or isinstance(exams, dict):
+                summary = jw_module.build_jw_summary(
+                    tt,
+                    (tt or {}).get("calendar") if isinstance(tt, dict) else {},
+                    exams,
+                )
+                self._jw_cache = {
+                    "term": (tt or {}).get("term") or (exams or {}).get("term") or "",
+                    "timetable": tt,
+                    "exams": exams,
+                    "summary": summary,
+                }
+                self._jw_cache_gen = getattr(self, "_account_gen", 0)
+        except Exception:
+            pass
+
+    def _warmup_jw_summary(self):
+        if getattr(self, "_disabled", False) or getattr(self, "_jw_warming", False):
+            return
+        cli = getattr(self, "jw_client", None)
+        if cli is None:
+            return
+        acc = self.get_current_account()
+        name = str((acc or {}).get("name") or "").strip()
+        pwd = str((acc or {}).get("pwd") or "")
+        if not name or not pwd:
+            return
+        gen = getattr(self, "_account_gen", 0)
+        self._jw_warming = True
+
+        def job():
+            return cli.fetch_warmup_summary(name, pwd)
+
+        def done(res):
+            if gen != getattr(self, "_account_gen", 0):
+                return
+            self._jw_warming = False
+            if getattr(self, "_disabled", False) or isinstance(res, Exception) or not isinstance(res, dict):
+                return
+            store = getattr(self, "jw_store", None)
+            if store is not None:
+                tt = res.get("timetable")
+                ex = res.get("exams")
+                if isinstance(tt, dict) and (tt.get("term") or tt.get("courses")):
+                    store.save(name, "timetable_current", tt)
+                    if tt.get("term"):
+                        store.save(name, f"timetable_{tt['term']}", tt)
+                if isinstance(ex, dict) and (ex.get("term") or ex.get("exams") or ex.get("in_class_exams")):
+                    store.save(name, "exams_current", ex)
+                    if ex.get("term"):
+                        store.save(name, f"exams_{ex['term']}", ex)
+            self.update_jw_cache(res)
+
+        run_bg(job, "stu_assistant_jw_warmup", done, log_level=None)
+
+    def _jw_grade_poll_tick(self):
+        if getattr(self, "_jw_polling", False) or getattr(self, "_disabled", False):
+            return
+        cli = getattr(self, "jw_client", None)
+        if cli is None:
+            return
+        acc = self.get_current_account()
+        name = str((acc or {}).get("name") or "").strip()
+        pwd = str((acc or {}).get("pwd") or "")
+        if not name or not pwd:
+            return
+        gen = getattr(self, "_account_gen", 0)
+        self._jw_polling = True
+
+        def job():
+            return cli.fetch_grades_bundle(name, pwd)
+
+        def done(res):
+            if gen != getattr(self, "_account_gen", 0):
+                return
+            self._jw_polling = False
+            if getattr(self, "_disabled", False):
+                return
+            if isinstance(res, Exception):
+                self.sdk.logger_error(f"自动检查新出成绩失败: {res}")
+                return
+            store = getattr(self, "jw_store", None)
+            if store is not None and isinstance(res, dict) and (res.get("grades") or res.get("level_exams")):
+                store.save(name, "grades", res)
+            rows = list((res or {}).get("grades") or [])
+            if not rows:
+                return
+            _inited, new_rows = jw_module.diff_new_grades(name, rows)
+            if new_rows:
+                self._show_jw_grade_notify(new_rows)
+
+        run_bg(job, "stu_assistant_jw_grade_poll", done, log_level=None)
+
+    def _show_jw_grade_notify(self, new_rows: list):
+        # 严格隐私保护：桌面通知与通知历史严禁包含具体分数或绩点
+        names = [str(r.get("course_name") or r.get("course_code") or "课程").strip() for r in new_rows]
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        if len(names) == 1:
+            title = "新出课程成绩"
+            body = f"「{names[0][:36]}」已出成绩，点击查看详情"
+            log_title = f"{names[0][:36]} 已出成绩"
+        else:
+            title = f"{len(names)} 门课程已出成绩"
+            preview = "、".join(n[:16] for n in names[:3])
+            if len(names) > 3:
+                preview += f" 等 {len(names)} 门"
+            body = f"{preview} 已出成绩，点击查看详情"
+            log_title = f"{len(names)} 门课程已出成绩：{preview}"
+        jw_module._append_notify_log([{
+            "time": ts,
+            "title": log_title,
+            "sub": "已隐藏具体分数",
+            "count": len(names),
+        }])
+        try:
+            self.notifier.notify(title, body, on_click=lambda: self.show_panel("jw", jw_tab="grades"))
+        except Exception as e:
+            self.sdk.logger_error(f"新出成绩通知失败: {e}")
+
     # ── 应用设置 ──
 
     def apply_settings(self):
@@ -911,6 +1099,13 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._mail_timer.stop()
         if mail_mins > 0:
             self._mail_timer.start(mail_mins * 60 * 1000)
+
+        jw_timer = getattr(self, "_jw_timer", None)
+        if jw_timer is not None:
+            jw_mins = jw_module._get_poll_minutes()
+            jw_timer.stop()
+            if jw_mins > 0:
+                jw_timer.start(jw_mins * 60 * 1000)
 
         win = getattr(self, "_panel_win", None)
         if win is not None:

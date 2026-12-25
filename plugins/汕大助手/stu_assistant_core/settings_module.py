@@ -1,4 +1,4 @@
-"""汕大助手统一设置页面（OA 通知 / 校园邮箱 / 水电系统 / 最近桌面通知记录）。"""
+"""汕大助手统一设置页面（OA 通知 / 校园邮箱 / 水电系统 / 教务系统 / 最近桌面通知记录）。"""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from ui.components.settings_cards import (
     ThemedCardWidget,
     theme_palette,
 )
-from . import mail_module, oa_module, power_module
+from . import config_store, jw_module, mail_module, oa_module, power_module
 
 
 OA_POLL_OPTIONS = [
@@ -46,6 +46,13 @@ MAIL_POLL_OPTIONS = [
     (3, "每 3 分钟（默认）"),
     (5, "每 5 分钟"),
     (10, "每 10 分钟"),
+]
+
+JW_POLL_OPTIONS = [
+    (0, "关闭（默认）"),
+    (15, "每 15 分钟"),
+    (30, "每 30 分钟"),
+    (60, "每 60 分钟"),
 ]
 
 PAGESIZE_OPTIONS = [
@@ -65,7 +72,7 @@ class AssistantSettingsPage(QWidget):
     def __init__(self, plugin, parent=None):
         super().__init__(parent)
         self.plugin = plugin
-        self._saved_state: tuple[int, int, int, int, int] | None = None
+        self._saved_state: tuple[int, int, int, int, int, int] | None = None
         self._cards: list[ThemedCardWidget] = []
         self._dividers: list[QFrame] = []
         self._primary_labels: list = []
@@ -77,12 +84,12 @@ class AssistantSettingsPage(QWidget):
         self.setStyleSheet("background: transparent;")
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 2, 0)
-        root.setSpacing(10)
+        root.setSpacing(7)
 
         # ── 顶部标题栏 + 未保存状态 + 保存按钮 ──
         self._header = PageHeader(
             "汕大助手设置",
-            "统一配置 OA 通知与校园邮箱的轮询频率、分页及检索偏好",
+            "统一配置 OA 通知、校园邮箱与教务系统的轮询频率、分页及缓存偏好",
             self,
         )
         self.pillDirty = StatusPill("有未保存更改", "warning", self._header)
@@ -103,15 +110,15 @@ class AssistantSettingsPage(QWidget):
         oa_card = ThemedCardWidget(self)
         self._cards.append(oa_card)
         ol = QVBoxLayout(oa_card)
-        ol.setContentsMargins(14, 10, 14, 10)
-        ol.setSpacing(8)
+        ol.setContentsMargins(14, 8, 14, 8)
+        ol.setSpacing(5)
 
         oa_hdr = QHBoxLayout()
         oa_hdr.setContentsMargins(0, 0, 0, 0)
         oa_hdr.setSpacing(8)
         oa_hdr_w = QWidget(oa_card)
         oa_hdr_w.setStyleSheet("background: transparent;")
-        oa_hdr_w.setFixedHeight(32)
+        oa_hdr_w.setFixedHeight(28)
         oa_hdr_w.setLayout(oa_hdr)
         oa_ic = IconWidget(FIF.MEGAPHONE, oa_hdr_w)
         oa_ic.setFixedSize(16, 16)
@@ -140,15 +147,15 @@ class AssistantSettingsPage(QWidget):
         mail_card = ThemedCardWidget(self)
         self._cards.append(mail_card)
         ml = QVBoxLayout(mail_card)
-        ml.setContentsMargins(14, 10, 14, 10)
-        ml.setSpacing(8)
+        ml.setContentsMargins(14, 8, 14, 8)
+        ml.setSpacing(5)
 
         mail_hdr = QHBoxLayout()
         mail_hdr.setContentsMargins(0, 0, 0, 0)
         mail_hdr.setSpacing(8)
         mail_hdr_w = QWidget(mail_card)
         mail_hdr_w.setStyleSheet("background: transparent;")
-        mail_hdr_w.setFixedHeight(32)
+        mail_hdr_w.setFixedHeight(28)
         mail_hdr_w.setLayout(mail_hdr)
         mail_ic = IconWidget(FIF.MAIL, mail_hdr_w)
         mail_ic.setFixedSize(16, 16)
@@ -189,46 +196,95 @@ class AssistantSettingsPage(QWidget):
 
         root.addLayout(top_grid, 0)
 
-        # ── 第三行：水电系统紧凑横向信息条 ──
+        # ── 第三行：水电系统 & 教务系统 双栏等宽紧凑卡片 ──
+        mid_grid = QHBoxLayout()
+        mid_grid.setContentsMargins(0, 0, 0, 0)
+        mid_grid.setSpacing(10)
+
         power_card = ThemedCardWidget(self)
         self._cards.append(power_card)
-        pl = QHBoxLayout(power_card)
-        pl.setContentsMargins(14, 10, 14, 10)
-        pl.setSpacing(10)
+        pl = QVBoxLayout(power_card)
+        pl.setContentsMargins(14, 7, 14, 7)
+        pl.setSpacing(5)
 
+        power_hdr = QHBoxLayout()
+        power_hdr.setSpacing(8)
         power_ic = IconWidget(FIF.CALORIES, power_card)
-        power_ic.setFixedSize(18, 18)
-        pl.addWidget(power_ic, 0, Qt.AlignVCenter)
-
-        power_text_col = QVBoxLayout()
-        power_text_col.setContentsMargins(0, 0, 0, 0)
-        power_text_col.setSpacing(2)
+        power_ic.setFixedSize(16, 16)
+        power_hdr.addWidget(power_ic, 0, Qt.AlignVCenter)
         power_title = StrongBodyLabel("水电系统", power_card)
         self._primary_labels.append(power_title)
-        power_text_col.addWidget(power_title)
-        self._power_tip = CaptionLabel(
-            "仅在软件启动预热或打开水电面板时按需刷新，不做后台周期轮询与桌面弹窗提醒。",
-            power_card,
-        )
-        self._power_tip.setWordWrap(True)
-        self._secondary_labels.append(self._power_tip)
-        power_text_col.addWidget(self._power_tip)
-        pl.addLayout(power_text_col, 1)
-
+        power_hdr.addWidget(power_title)
+        power_hdr.addStretch(1)
         self.btnPowerWeb = PushButton(FIF.GLOBE, "打开水电网页", power_card)
         self.btnPowerWeb.clicked.connect(
             lambda *_: webbrowser.open(self.plugin.power_client.resolve_web_url(power_module.POWER_HOME_URL))
         )
         self._ensure_btn_min_width(self.btnPowerWeb)
-        pl.addWidget(self.btnPowerWeb, 0, Qt.AlignVCenter)
-        root.addWidget(power_card, 0)
+        power_hdr.addWidget(self.btnPowerWeb)
+        pl.addLayout(power_hdr)
+        pl.addWidget(self._make_h_divider(power_card))
 
-        # ── 第四行：弹性底部卡片（最近桌面通知记录，双栏展示） ──
+        self._power_tip = CaptionLabel(
+            "按需刷新，不做周期轮询与弹窗提醒。",
+            power_card,
+        )
+        self._power_tip.setWordWrap(True)
+        self._secondary_labels.append(self._power_tip)
+        pl.addWidget(self._power_tip)
+        mid_grid.addWidget(power_card, 1)
+
+        # 右卡：教务系统
+        jw_card = ThemedCardWidget(self)
+        self._cards.append(jw_card)
+        jl = QVBoxLayout(jw_card)
+        jl.setContentsMargins(14, 7, 14, 7)
+        jl.setSpacing(5)
+
+        jw_hdr = QHBoxLayout()
+        jw_hdr.setSpacing(6)
+        jw_ic = IconWidget(FIF.EDUCATION, jw_card)
+        jw_ic.setFixedSize(16, 16)
+        jw_hdr.addWidget(jw_ic, 0, Qt.AlignVCenter)
+        jw_title = StrongBodyLabel("教务系统", jw_card)
+        self._primary_labels.append(jw_title)
+        jw_hdr.addWidget(jw_title)
+        jw_hdr.addStretch(1)
+        self.btnJwClearCache = PushButton(FIF.DELETE, "清空缓存", jw_card)
+        self.btnJwClearCache.clicked.connect(self._clear_jw_cache)
+        self._ensure_btn_min_width(self.btnJwClearCache)
+        jw_hdr.addWidget(self.btnJwClearCache)
+        self.btnJwWeb = PushButton(FIF.GLOBE, "教务网页", jw_card)
+        self.btnJwWeb.clicked.connect(self._open_jw_web)
+        self._ensure_btn_min_width(self.btnJwWeb)
+        jw_hdr.addWidget(self.btnJwWeb)
+        jl.addLayout(jw_hdr)
+        jl.addWidget(self._make_h_divider(jw_card))
+
+        jw_row = QHBoxLayout()
+        jw_row.setContentsMargins(0, 0, 0, 0)
+        jw_row.setSpacing(8)
+        jw_poll_lbl = BodyLabel("出分检查", jw_card)
+        self._primary_labels.append(jw_poll_lbl)
+        jw_row.addWidget(jw_poll_lbl)
+        self._jw_tip = CaptionLabel("不含分数", jw_card)
+        self._secondary_labels.append(self._jw_tip)
+        jw_row.addWidget(self._jw_tip)
+        jw_row.addStretch(1)
+        self.cmbJwPoll = self._make_combo(jw_card, JW_POLL_OPTIONS)
+        self.cmbJwPoll.setMinimumWidth(128)
+        jw_row.addWidget(self.cmbJwPoll)
+        jl.addLayout(jw_row)
+        mid_grid.addWidget(jw_card, 1)
+
+        root.addLayout(mid_grid, 0)
+
+        # ── 第四行：弹性底部卡片（最近桌面通知记录，三栏展示） ──
         log_card = ThemedCardWidget(self)
         self._cards.append(log_card)
         ll = QVBoxLayout(log_card)
-        ll.setContentsMargins(14, 10, 14, 10)
-        ll.setSpacing(8)
+        ll.setContentsMargins(14, 7, 14, 7)
+        ll.setSpacing(5)
 
         log_hdr = QHBoxLayout()
         log_hdr.setSpacing(8)
@@ -299,6 +355,23 @@ class AssistantSettingsPage(QWidget):
         mail_col.addStretch(1)
         log_cols.addWidget(mail_col_w, 1)
 
+        log_cols.addWidget(self._make_v_divider(log_body))
+
+        jw_col_w = QWidget(log_body)
+        jw_col_w.setStyleSheet("background: transparent;")
+        jw_col = QVBoxLayout(jw_col_w)
+        jw_col.setContentsMargins(0, 0, 0, 0)
+        jw_col.setSpacing(6)
+        jw_log_hdr = BodyLabel("教务出分", jw_col_w)
+        self._primary_labels.append(jw_log_hdr)
+        jw_col.addWidget(jw_log_hdr)
+        self._jw_log_container = QVBoxLayout()
+        self._jw_log_container.setContentsMargins(0, 0, 0, 0)
+        self._jw_log_container.setSpacing(4)
+        jw_col.addLayout(self._jw_log_container)
+        jw_col.addStretch(1)
+        log_cols.addWidget(jw_col_w, 1)
+
         self._log_scroll.setWidget(log_body)
         ll.addWidget(self._log_scroll, 1)
         root.addWidget(log_card, 1)
@@ -363,7 +436,36 @@ class AssistantSettingsPage(QWidget):
                 combo.setCurrentIndex(i)
                 return
 
-    def _current_state(self) -> tuple[int, int, int, int, int]:
+    def _resolve_jw_cfg_path(self):
+        """测试仅 patch oa_module/mail_module.PLUGIN_CFG 时自动跟随临时配置，避免污染仓库 config.toml。"""
+        base = config_store.PLUGIN_CFG
+        if jw_module.jw_client.PLUGIN_CFG != base:
+            return jw_module.jw_client.PLUGIN_CFG
+        if oa_module.PLUGIN_CFG != base:
+            return oa_module.PLUGIN_CFG
+        if mail_module.PLUGIN_CFG != base:
+            return mail_module.PLUGIN_CFG
+        return jw_module.jw_client.PLUGIN_CFG
+
+    def _open_jw_web(self):
+        cli = getattr(self.plugin, "jw_client", None)
+        url = cli.resolve_web_url(jw_module.JW_HOME_URL) if cli is not None else jw_module.JW_HOME_URL
+        webbrowser.open(url)
+
+    def _clear_jw_cache(self):
+        store = getattr(self.plugin, "jw_store", None)
+        logger = getattr(getattr(self.plugin, "api", None), "logger", None)
+        if store is None:
+            show_toast("warning", "无缓存", "教务离线缓存未启用", parent=self.window(), logger=logger)
+            return
+        acc = self.plugin.get_current_account() if callable(getattr(self.plugin, "get_current_account", None)) else {}
+        name = str((acc or {}).get("name") or "").strip()
+        removed = store.clear_account(name) if name else 0
+        if hasattr(self.plugin, "_jw_cache"):
+            self.plugin._jw_cache = None
+        show_toast("success", "已清空缓存", f"已清理当前账号 {removed} 份教务离线快照", parent=self.window(), logger=logger)
+
+    def _current_state(self) -> tuple[int, int, int, int, int, int]:
         oa_poll = int(self.cmbOaPoll.currentData() or 0)
         oa_ps = int(self.cmbOaPagesize.currentData() or 0)
         oa_scope = int(
@@ -373,7 +475,8 @@ class AssistantSettingsPage(QWidget):
         )
         mail_poll = int(self.cmbMailPoll.currentData() or 0)
         mail_ps = int(self.cmbMailPagesize.currentData() or 0)
-        return (oa_poll, oa_ps, oa_scope, mail_poll, mail_ps)
+        jw_poll = int(self.cmbJwPoll.currentData() or 0)
+        return (oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll)
 
     def _update_dirty_state(self):
         if self._saved_state is None:
@@ -393,6 +496,9 @@ class AssistantSettingsPage(QWidget):
             self._select_combo_data(self.cmbMailPoll, mail_module._get_poll_minutes())
             mail_ps_val = 0 if mail_module._is_auto_pagesize() else mail_module._get_pagesize()
             self._select_combo_data(self.cmbMailPagesize, mail_ps_val)
+
+            jw_cfg = self._resolve_jw_cfg_path()
+            self._select_combo_data(self.cmbJwPoll, jw_module._get_poll_minutes(cfg_path=jw_cfg))
         finally:
             for cmb in self._combos:
                 cmb.blockSignals(False)
@@ -451,23 +557,28 @@ class AssistantSettingsPage(QWidget):
     def _refresh_logs(self):
         oa_logs = oa_module._load_notify_log()[-_LOG_DISPLAY_LIMIT:]
         mail_logs = mail_module._load_notify_log()[-_LOG_DISPLAY_LIMIT:]
+        jw_cfg = self._resolve_jw_cfg_path()
+        jw_logs = jw_module._load_notify_log(cfg_path=jw_cfg)[-_LOG_DISPLAY_LIMIT:]
 
         self._log_time_labels.clear()
         self._log_title_labels.clear()
         self._clear_layout(self._oa_log_container)
         self._clear_layout(self._mail_log_container)
+        self._clear_layout(self._jw_log_container)
 
         self._populate_log_column(self._oa_log_container, oa_logs, "暂无 OA 通知记录")
         self._populate_log_column(self._mail_log_container, mail_logs, "暂无邮件通知记录")
+        self._populate_log_column(self._jw_log_container, jw_logs, "暂无教务出分记录")
 
-        total = len(oa_logs) + len(mail_logs)
+        total = len(oa_logs) + len(mail_logs) + len(jw_logs)
         self.pillLogCount.set_state(f"{total} 条", "info" if total > 0 else "muted")
         self.btnClearLog.setEnabled(total > 0)
 
     def _clear_logs(self):
-        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG:
+        jw_cfg = self._resolve_jw_cfg_path()
+        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG == jw_cfg:
             oa_module._cfg_obj().write_many(
-                {"notify": {"oa_log_json": "[]", "mail_log_json": "[]"}},
+                {"notify": {"oa_log_json": "[]", "mail_log_json": "[]", "jw_log_json": "[]"}},
                 reload_first=False,
                 fsync=False,
             )
@@ -482,12 +593,17 @@ class AssistantSettingsPage(QWidget):
                 reload_first=False,
                 fsync=False,
             )
+            config_store.set_cfg_many(
+                {"notify": {"jw_log_json": "[]"}},
+                cfg_path=jw_cfg,
+                fsync=False,
+            )
         self._refresh_logs()
         logger = getattr(getattr(self.plugin, "api", None), "logger", None)
         show_toast("success", "已清空", "桌面通知记录已清空", parent=self.window(), logger=logger)
 
     def _on_save(self):
-        oa_poll, oa_ps, oa_scope, mail_poll, mail_ps = self._current_state()
+        oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll = self._current_state()
         oa_updates = {
             "poll_minutes": oa_poll,
             "auto_pagesize": oa_ps == 0,
@@ -504,16 +620,20 @@ class AssistantSettingsPage(QWidget):
         if mail_ps > 0:
             mail_updates["pagesize"] = mail_ps
 
-        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG:
+        jw_cfg = self._resolve_jw_cfg_path()
+        jw_updates = {"poll_minutes": jw_poll}
+
+        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG == jw_cfg:
             oa_module._cfg_obj().write_many(
-                {"oa": oa_updates, "mail": mail_updates},
+                {"oa": oa_updates, "mail": mail_updates, "jw": jw_updates},
                 reload_first=False,
             )
         else:
             oa_module._cfg_obj().write_many({"oa": oa_updates}, reload_first=False)
             mail_module._cfg_obj().write_many({"mail": mail_updates}, reload_first=False)
+            config_store.set_cfg_many({"jw": jw_updates}, cfg_path=jw_cfg)
 
-        self._saved_state = (oa_poll, oa_ps, oa_scope, mail_poll, mail_ps)
+        self._saved_state = (oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll)
         self.pillDirty.setVisible(False)
         self.plugin.apply_settings()
         logger = getattr(getattr(self.plugin, "api", None), "logger", None)
