@@ -441,10 +441,12 @@ def test_frameless_dialog_resizable_maximize_and_edge_hit(qapp):
     # 切换最大化与还原
     dlg.toggle_maximize()
     assert dlg._is_maximized is True
-    assert dlg._max_btn.text() == "❐"
+    assert dlg._max_btn.is_maximized is True
+    assert dlg._max_btn.toolTip() == "还原"
     dlg.toggle_maximize()
     assert dlg._is_maximized is False
-    assert dlg._max_btn.text() == "□"
+    assert dlg._max_btn.is_maximized is False
+    assert dlg._max_btn.toolTip() == "最大化"
     dlg.close()
 
 

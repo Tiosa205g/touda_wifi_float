@@ -13,6 +13,7 @@ from qfluentwidgets import (
 )
 from typing import Optional
 
+from ui.components.window_controls import WindowControlButton
 from ui.theme import (
     adapt_accent_for_mode,
     connect_theme_watcher,
@@ -148,10 +149,21 @@ class FramelessDialog(QDialog):
     _OUTER_RESIZE_MARGIN = 6
     _NORMAL_MARGINS = (16, 10, 16, 16)
 
-    def __init__(self, parent=None, resizable: bool = False, stay_on_top: bool = True):
+    def __init__(
+        self,
+        parent=None,
+        resizable: bool = False,
+        stay_on_top: bool = True,
+        minimizable: Optional[bool] = None,
+    ):
         super().__init__(parent)
         self._resizable = bool(resizable)
         self._stay_on_top = bool(stay_on_top)
+        self._minimizable = (
+            (self._resizable and not self._stay_on_top)
+            if minimizable is None
+            else bool(minimizable)
+        )
         self._is_dragging = False
         self._drag_pos = QPoint()
         self._resize_edges = ""
@@ -159,8 +171,9 @@ class FramelessDialog(QDialog):
         self._resize_start_geo = QRect()
         self._is_maximized = False
         self._normal_geo: Optional[QRect] = None
-        self._max_btn: Optional[QLabel] = None
-        self._close_btn: Optional[QLabel] = None
+        self._min_btn: Optional[WindowControlButton] = None
+        self._max_btn: Optional[WindowControlButton] = None
+        self._close_btn: Optional[WindowControlButton] = None
         self._title_accent: Optional[QLabel] = None
         self._result_value = False
         self._title_bar: Optional[QWidget] = None
@@ -235,18 +248,11 @@ class FramelessDialog(QDialog):
                 f"background: {p['accent']}; border-radius: 2px;"
             )
 
-    def _title_btn_style(self) -> str:
-        p = get_palette()
-        return f"""
-            QLabel {{
-                color: {p['subtext']}; background: transparent;
-                border-radius: 14px; font-size: 14px;
-            }}
-            QLabel:hover {{
-                background: {p['close_hover']};
-                color: {p['text']};
-            }}
-        """
+    def _refresh_title_buttons(self, palette: Optional[dict] = None):
+        p = palette if palette is not None else get_palette()
+        for btn in (self._min_btn, self._max_btn, self._close_btn):
+            if btn is not None:
+                btn.apply_theme(p, variant="dialog")
 
     def refresh_theme(self):
         """响应全局明暗主题与配色方案切换，实时刷新弹窗外框、标题栏与子类内容"""
@@ -257,11 +263,7 @@ class FramelessDialog(QDialog):
             self._title_label.setStyleSheet(
                 f"color: {text}; font-size: 14px; font-weight: bold; background: transparent;"
             )
-        btn_style = self._title_btn_style()
-        if self._max_btn is not None:
-            self._max_btn.setStyleSheet(btn_style)
-        if self._close_btn is not None:
-            self._close_btn.setStyleSheet(btn_style)
+        self._refresh_title_buttons(get_palette())
         self._on_theme_changed()
 
     def _on_theme_changed(self):
@@ -284,46 +286,66 @@ class FramelessDialog(QDialog):
             }}
         """)
         tb = QHBoxLayout(bar)
-        tb.setContentsMargins(16, 2, 12, 0)
+        tb.setContentsMargins(16, 0, 8, 0)
         tb.setSpacing(8)
 
         accent_bar = QLabel(bar)
         accent_bar.setFixedSize(3, 14)
         accent_bar.setStyleSheet(f"background: {p['accent']}; border-radius: 2px;")
-        tb.addWidget(accent_bar)
+        tb.addWidget(accent_bar, 0, Qt.AlignVCenter)
         self._title_accent = accent_bar
 
         self._title_label = QLabel("提示", bar)
         self._title_label.setStyleSheet(
             f"color: {text}; font-size: 14px; font-weight: bold; background: transparent;"
         )
-        tb.addWidget(self._title_label)
+        tb.addWidget(self._title_label, 0, Qt.AlignVCenter)
         tb.addStretch(1)
 
-        btn_style = self._title_btn_style()
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(4)
+
+        if self._minimizable:
+            min_btn = WindowControlButton(
+                "min",
+                parent=bar,
+                radius=6.0,
+                icon_size=10.0,
+                cursor=Qt.PointingHandCursor,
+            )
+            min_btn.setFixedSize(34, 28)
+            min_btn.clicked.connect(self.showMinimized)
+            btn_row.addWidget(min_btn, 0, Qt.AlignVCenter)
+            self._min_btn = min_btn
 
         if self._resizable:
-            max_btn = QLabel("□", bar)
-            max_btn.setFixedSize(28, 28)
-            max_btn.setAlignment(Qt.AlignCenter)
-            max_btn.setCursor(Qt.PointingHandCursor)
-            max_btn.setToolTip("最大化 / 还原")
-            max_btn.setStyleSheet(btn_style)
-            max_btn.mousePressEvent = self._on_max_btn_press
-            max_btn.mouseDoubleClickEvent = lambda e: e.accept()
-            tb.addWidget(max_btn)
+            max_btn = WindowControlButton(
+                "max",
+                parent=bar,
+                radius=6.0,
+                icon_size=10.0,
+                cursor=Qt.PointingHandCursor,
+            )
+            max_btn.setFixedSize(34, 28)
+            max_btn.clicked.connect(self.toggle_maximize)
+            btn_row.addWidget(max_btn, 0, Qt.AlignVCenter)
             self._max_btn = max_btn
 
-        close_btn = QLabel("✕", bar)
-        close_btn.setFixedSize(28, 28)
-        close_btn.setAlignment(Qt.AlignCenter)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setToolTip("关闭")
-        close_btn.setStyleSheet(btn_style)
-        close_btn.mousePressEvent = self._on_close_btn_press
-        close_btn.mouseDoubleClickEvent = lambda e: e.accept()
-        tb.addWidget(close_btn)
+        close_btn = WindowControlButton(
+            "close",
+            parent=bar,
+            radius=6.0,
+            icon_size=10.0,
+            cursor=Qt.PointingHandCursor,
+        )
+        close_btn.setFixedSize(34, 28)
+        close_btn.clicked.connect(self.reject)
+        btn_row.addWidget(close_btn, 0, Qt.AlignVCenter)
         self._close_btn = close_btn
+
+        tb.addLayout(btn_row)
+        self._refresh_title_buttons(p)
         self._outerLayout.addWidget(bar)
         self._title_bar = bar
 
@@ -386,8 +408,7 @@ class FramelessDialog(QDialog):
             if self._normal_geo is not None:
                 self.setGeometry(self._normal_geo)
             if self._max_btn is not None:
-                self._max_btn.setText("□")
-                self._max_btn.setToolTip("最大化")
+                self._max_btn.setMaxState(False)
         else:
             self._normal_geo = self.geometry()
             self._is_maximized = True
@@ -400,25 +421,12 @@ class FramelessDialog(QDialog):
             if screen is not None:
                 self.setGeometry(screen.availableGeometry())
             if self._max_btn is not None:
-                self._max_btn.setText("❐")
-                self._max_btn.setToolTip("还原")
+                self._max_btn.setMaxState(True)
         self._resize_edges = ""
         if self._is_maximized:
             self.unsetCursor()
         else:
             self._update_resize_cursor(self.mapFromGlobal(QCursor.pos()))
-
-    def _on_max_btn_press(self, event):
-        if event is None or event.button() == Qt.LeftButton:
-            if event is not None:
-                event.accept()
-            self.toggle_maximize()
-
-    def _on_close_btn_press(self, event):
-        if event is None or event.button() == Qt.LeftButton:
-            if event is not None:
-                event.accept()
-            self.reject()
 
     def add_content(self, widget: QWidget, stretch: int = 1):
         """向内容区添加控件"""
@@ -453,7 +461,10 @@ class FramelessDialog(QDialog):
         if not self._resizable or self._is_maximized:
             return ""
         child = self.childAt(pos_in_self)
-        if child is not None and child in (self._max_btn, self._close_btn):
+        ctrl_btns = tuple(
+            b for b in (self._min_btn, self._max_btn, self._close_btn) if b is not None
+        )
+        if child is not None and child in ctrl_btns:
             return ""
         r = self._outer.geometry()
         m_in = self._RESIZE_MARGIN
@@ -546,7 +557,15 @@ class FramelessDialog(QDialog):
             and event.button() == Qt.LeftButton
             and self._title_bar is not None
         ):
-            pos_in_outer = self._outer.mapFrom(self, event.position().toPoint())
+            pos = event.position().toPoint()
+            child = self.childAt(pos)
+            ctrl_btns = tuple(
+                b for b in (self._min_btn, self._max_btn, self._close_btn) if b is not None
+            )
+            if child is not None and child in ctrl_btns:
+                event.accept()
+                return
+            pos_in_outer = self._outer.mapFrom(self, pos)
             if self._title_bar.geometry().contains(pos_in_outer):
                 self._is_dragging = False
                 self._resize_edges = ""

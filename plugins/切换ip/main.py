@@ -533,10 +533,11 @@ class _FramelessDialog(QDialog):
         connect_theme_watcher(self, "_refresh_theme")
 
     def _build_title_bar(self, title):
+        from ui.components.window_controls import WindowControlButton
         from ui.theme import get_palette
 
         p = get_palette()
-        text, sec = str(p["text"]), str(p["subtext"])
+        text = str(p["text"])
 
         bar = QWidget(self._outer)
         bar.setObjectName("plgFdBar")
@@ -554,32 +555,27 @@ class _FramelessDialog(QDialog):
         accent_bar = QLabel(bar)
         accent_bar.setFixedSize(3, 14)
         accent_bar.setStyleSheet(f"background: {p['accent']}; border-radius: 2px;")
-        tb.addWidget(accent_bar)
+        tb.addWidget(accent_bar, 0, Qt.AlignVCenter)
         self._title_accent = accent_bar
 
         self._title_label = QLabel(title, bar)
         self._title_label.setStyleSheet(
             f"color: {text}; font-size: 14px; font-weight: bold; background: transparent;"
         )
-        tb.addWidget(self._title_label)
+        tb.addWidget(self._title_label, 0, Qt.AlignVCenter)
         tb.addStretch()
 
-        close_btn = QLabel("✕", bar)
-        close_btn.setFixedSize(28, 28)
-        close_btn.setAlignment(Qt.AlignCenter)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setStyleSheet(f"""
-            QLabel {{
-                color: {sec}; background: transparent;
-                border-radius: 14px; font-size: 14px;
-            }}
-            QLabel:hover {{
-                background: {p["close_hover"]};
-                color: {text};
-            }}
-        """)
-        close_btn.mousePressEvent = lambda e: self.reject()
-        tb.addWidget(close_btn)
+        close_btn = WindowControlButton(
+            "close",
+            parent=bar,
+            radius=6.0,
+            icon_size=10.0,
+            cursor=Qt.PointingHandCursor,
+        )
+        close_btn.setFixedSize(34, 28)
+        close_btn.apply_theme(p, variant="dialog")
+        close_btn.clicked.connect(self.reject)
+        tb.addWidget(close_btn, 0, Qt.AlignVCenter)
         self._close_btn = close_btn
 
         self._outerLayout.addWidget(bar)
@@ -589,10 +585,9 @@ class _FramelessDialog(QDialog):
         from ui.theme import get_palette
 
         p = get_palette()
-        bg, text, sec, border = (
+        bg, text, border = (
             str(p["dialog_bg"]),
             str(p["text"]),
-            str(p["subtext"]),
             str(p["dialog_border"]),
         )
         self._outer.setStyleSheet(f"""
@@ -617,16 +612,7 @@ class _FramelessDialog(QDialog):
                 f"color: {text}; font-size: 14px; font-weight: bold; background: transparent;"
             )
             if getattr(self, "_close_btn", None) is not None:
-                self._close_btn.setStyleSheet(f"""
-                    QLabel {{
-                        color: {sec}; background: transparent;
-                        border-radius: 14px; font-size: 14px;
-                    }}
-                    QLabel:hover {{
-                        background: {p["close_hover"]};
-                        color: {text};
-                    }}
-                """)
+                self._close_btn.apply_theme(p, variant="dialog")
         except Exception:
             pass
 

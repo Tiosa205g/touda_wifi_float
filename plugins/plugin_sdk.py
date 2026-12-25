@@ -359,10 +359,8 @@ class _NotifyPopup(QWidget):
         p = get_palette()
         bg = str(p["dialog_bg"])
         text = str(p["text"])
-        sec = str(p["subtext"])
         border = str(p["dialog_border"])
         hint_color = str(p["accent"])
-        close_hover = str(p["close_hover"])
 
         # ── 圆角背景卡片 ──
         card = QWidget(self)
@@ -398,15 +396,19 @@ class _NotifyPopup(QWidget):
             f' background: transparent;')
         tl.addWidget(title_lbl, 1)
 
-        self._btn_close = QPushButton('\u2715', trow)
-        self._btn_close.setFixedSize(22, 22)
-        self._btn_close.setStyleSheet(
-            f'QPushButton {{ color: {sec}; background: transparent;'
-            f' border: none; font-size: 13px; border-radius: 11px; }}'
-            f'QPushButton:hover {{ background: {close_hover};'
-            f' color: {text}; }}')
+        from ui.components.window_controls import WindowControlButton
+
+        self._btn_close = WindowControlButton(
+            "close",
+            parent=trow,
+            radius=6.0,
+            icon_size=8.5,
+            cursor=Qt.PointingHandCursor,
+        )
+        self._btn_close.setFixedSize(24, 24)
+        self._btn_close.apply_theme(p, variant="popup")
         self._btn_close.clicked.connect(self._dismiss)
-        tl.addWidget(self._btn_close)
+        tl.addWidget(self._btn_close, 0, Qt.AlignVCenter)
         lay.addWidget(trow)
 
         # 正文

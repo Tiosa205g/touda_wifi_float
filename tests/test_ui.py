@@ -3678,6 +3678,187 @@ def test_traffic_popover_clash_standby_and_immediate_state_sync(qapp):
     fb2.showNormal.assert_called_once()
 
 
+def _icon_alpha_bbox(widget, size):
+    """在透明画布上渲染按钮并计算可见图标像素外接框 (min_x, min_y, max_x, max_y)。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+
+    img = QImage(size[0], size[1], QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.transparent)
+    widget.setAttribute(Qt.WA_TranslucentBackground, True)
+    widget.setFixedSize(size[0], size[1])
+    widget.render(img)
+
+    xs, ys = [], []
+    for y in range(img.height()):
+        for x in range(img.width()):
+            if img.pixelColor(x, y).alpha() > 64:
+                xs.append(x)
+                ys.append(y)
+    assert xs and ys, f"按钮 {widget} 在尺寸 {size} 下未绘制任何可见像素"
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def test_window_control_buttons_geometry_and_alignment(qapp):
+    """设置主窗标题栏三键：零缝隙右对齐、统一矢量比例居中、亮暗主题红底悬浮关闭态。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor
+    from qframelesswindow.titlebar.title_bar_buttons import (
+        TitleBarButton,
+        TitleBarButtonState,
+    )
+    from ui.components.window_controls import WindowControlButton
+    from ui.theme import apply_app_theme, get_current_accent_mode, get_current_color_scheme_id, get_current_custom_accent
+    from ui.windows.settings_window import SettingsWindow
+    from qfluentwidgets import Theme
+    from qfluentwidgets.common.config import qconfig
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            with patch("ui.windows.settings_window._get_config_dir", return_value=td):
+                apply_app_theme(theme_mode="light", color_scheme="ocean", accent_mode="scheme")
+                qapp.processEvents()
+                win = SettingsWindow(version="v1.4.9.3")
+                win.resize(900, 560)
+                win.show()
+                qapp.processEvents()
+                try:
+                    tb = win.titleBar
+                    btns = (tb.minBtn, tb.maxBtn, tb.closeBtn)
+                    for b in btns:
+                        assert isinstance(b, WindowControlButton)
+                        assert isinstance(b, TitleBarButton)
+                        assert b.size().width() == 46
+                        assert b.size().height() == 44
+                        assert b.parentWidget() is tb
+
+                    # 无缝紧贴且右对齐
+                    assert len(tb.findChildren(TitleBarButton)) == 3
+                    assert tb.minBtn.geometry().right() + 1 == tb.maxBtn.geometry().left()
+                    assert tb.maxBtn.geometry().right() + 1 == tb.closeBtn.geometry().left()
+                    assert tb.closeBtn.geometry().right() + 1 == tb.width()
+
+                    # _isDragRegion 精确排除 3 * 46 = 138px
+                    assert tb._isDragRegion(QPoint(tb.width() - 139, 22)) is True
+                    assert tb._isDragRegion(QPoint(tb.width() - 138, 22)) is False
+
+                    # 亮/暗主题关闭按钮悬浮红底白叉
+                    for mode in ("light", "dark"):
+                        apply_app_theme(theme_mode=mode, color_scheme="ocean", accent_mode="scheme")
+                        qapp.processEvents()
+                        assert tb.closeBtn.getHoverBackgroundColor().name().lower() == "#c42b1c"
+                        assert tb.closeBtn.getHoverColor() == QColor("#ffffff")
+                finally:
+                    win.close()
+                    qapp.processEvents()
+
+        # 矢量图标在 46×44 / 34×28 / 24×24 三种尺寸下均严格居中且关闭 X 接近 1:1
+        for size, bottom_inset, icon_size in (
+            ((46, 44), 1, 10.0),
+            ((34, 28), 0, 10.0),
+            ((24, 24), 0, 8.5),
+        ):
+            eff_cy = (size[1] - bottom_inset) / 2.0
+            eff_cx = size[0] / 2.0
+            for kind in ("min", "max", "close"):
+                btn = WindowControlButton(kind, bottom_inset=bottom_inset, icon_size=icon_size)
+                btn.setState(TitleBarButtonState.NORMAL)
+                x0, y0, x1, y1 = _icon_alpha_bbox(btn, size)
+                cx = (x0 + x1 + 1) / 2.0
+                cy = (y0 + y1 + 1) / 2.0
+                assert abs(cx - eff_cx) <= 1.2, f"{kind}@{size} cx={cx} vs {eff_cx}"
+                assert abs(cy - eff_cy) <= 1.2, f"{kind}@{size} cy={cy} vs {eff_cy}"
+                if kind == "close":
+                    bw = x1 - x0 + 1
+                    bh = y1 - y0 + 1
+                    assert 0.85 <= (bw / bh) <= 1.18, f"close@{size} ratio={bw}/{bh}"
+    finally:
+        apply_app_theme(
+            theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+            color_scheme=prev_scheme,
+            accent_mode=prev_accent_mode,
+            custom_accent=prev_custom_accent,
+        )
+        qapp.processEvents()
+
+
+def test_frameless_dialog_window_control_buttons_and_minimize(qapp):
+    """FramelessDialog 按钮组合、34×28 垂直居中留白、拖出释放不误关闭。"""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from qframelesswindow.titlebar.title_bar_buttons import TitleBarButtonState
+    from ui.components.frameless_dialog import FramelessDialog
+    from ui.components.window_controls import WindowControlButton
+
+    # 1. 非置顶可缩放独立窗口：最小化 / 最大化 / 关闭三键齐备
+    dlg_full = FramelessDialog(resizable=True, stay_on_top=False)
+    dlg_full.resize(620, 400)
+    dlg_full.show()
+    qapp.processEvents()
+    try:
+        assert isinstance(dlg_full._min_btn, WindowControlButton)
+        assert isinstance(dlg_full._max_btn, WindowControlButton)
+        assert isinstance(dlg_full._close_btn, WindowControlButton)
+        bar = dlg_full._title_bar
+        for b in (dlg_full._min_btn, dlg_full._max_btn, dlg_full._close_btn):
+            assert b.size().width() == 34
+            assert b.size().height() == 28
+            assert abs(b.geometry().center().y() - bar.rect().center().y()) <= 1
+        # 右上角留白 >= 6px，不遮挡 _RESIZE_MARGIN 缩放热区
+        assert bar.width() - (dlg_full._close_btn.geometry().right() + 1) >= 6
+        assert dlg_full._close_btn.geometry().top() >= 6
+
+        # 按下关闭按钮后拖出按钮区域再释放：不应关闭且状态复位为 NORMAL
+        closed_flag = {"called": False}
+        dlg_full._close_btn.clicked.connect(lambda: closed_flag.__setitem__("called", True))
+        inside = QPointF(dlg_full._close_btn.rect().center())
+        inside_g = QPointF(dlg_full._close_btn.mapToGlobal(inside.toPoint()))
+        outside = QPointF(-20.0, -20.0)
+        outside_g = QPointF(dlg_full._close_btn.mapToGlobal(outside.toPoint()))
+        QApplication.sendEvent(
+            dlg_full._close_btn,
+            QMouseEvent(QEvent.MouseButtonPress, inside, inside_g, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+        )
+        assert dlg_full._close_btn._state == TitleBarButtonState.PRESSED
+        QApplication.sendEvent(
+            dlg_full._close_btn,
+            QMouseEvent(QEvent.MouseButtonRelease, outside, outside_g, Qt.LeftButton, Qt.NoButton, Qt.NoModifier),
+        )
+        qapp.processEvents()
+        assert closed_flag["called"] is False
+        assert dlg_full._close_btn._state == TitleBarButtonState.NORMAL
+        assert dlg_full.isVisible() is True
+    finally:
+        dlg_full.close()
+        qapp.processEvents()
+
+    # 2. 固定小弹窗：仅保留关闭按钮
+    dlg_small = FramelessDialog(resizable=False)
+    try:
+        assert dlg_small._min_btn is None
+        assert dlg_small._max_btn is None
+        assert isinstance(dlg_small._close_btn, WindowControlButton)
+    finally:
+        dlg_small.close()
+        qapp.processEvents()
+
+    # 3. 置顶可缩放弹窗：仅保留最大化与关闭按钮
+    dlg_top = FramelessDialog(resizable=True, stay_on_top=True)
+    try:
+        assert dlg_top._min_btn is None
+        assert isinstance(dlg_top._max_btn, WindowControlButton)
+        assert isinstance(dlg_top._close_btn, WindowControlButton)
+    finally:
+        dlg_top.close()
+        qapp.processEvents()
+
+
+
 
 
 

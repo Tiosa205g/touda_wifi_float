@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qframelesswindow.titlebar import TitleBarBase
+from qframelesswindow.utils import toggleMaxState
 from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
@@ -55,6 +56,7 @@ from src.config import CfgParse
 from src.logging_config import is_source, logger
 from src.memory_utils import schedule_memory_reclaim
 from ui.components.frameless_dialog import FramelessDialog
+from ui.components.window_controls import WindowControlButton
 from ui.components.settings_cards import (
     AccentColorCard,
     AccentSwatchDot,
@@ -2234,9 +2236,48 @@ class _SettingsTitleBar(TitleBarBase):
 
         self.hBoxLayout.addStretch(1)
 
+        for old_btn in (self.minBtn, self.maxBtn, self.closeBtn):
+            old_btn.hide()
+            old_btn.setParent(None)
+            old_btn.deleteLater()
+
+        self.minBtn = WindowControlButton(
+            "min",
+            parent=self,
+            radius=0.0,
+            bottom_inset=1,
+            icon_size=10.0,
+            cursor=Qt.ArrowCursor,
+        )
+        self.maxBtn = WindowControlButton(
+            "max",
+            parent=self,
+            radius=0.0,
+            bottom_inset=1,
+            icon_size=10.0,
+            cursor=Qt.ArrowCursor,
+        )
+        self.closeBtn = WindowControlButton(
+            "close",
+            parent=self,
+            radius=0.0,
+            bottom_inset=1,
+            icon_size=10.0,
+            cursor=Qt.ArrowCursor,
+        )
+
+        self.minBtn.clicked.connect(self.window().showMinimized)
+        self.maxBtn.clicked.connect(self._toggle_max_state)
+        self.closeBtn.clicked.connect(self.window().close)
+        self.maxBtn.setMaxState(self.window().isMaximized())
+
+        btnLayout = QHBoxLayout()
+        btnLayout.setContentsMargins(0, 0, 0, 0)
+        btnLayout.setSpacing(0)
         for btn in (self.minBtn, self.maxBtn, self.closeBtn):
             btn.setFixedSize(46, self.TITLE_BAR_HEIGHT)
-            self.hBoxLayout.addWidget(btn, 0, Qt.AlignRight | Qt.AlignTop)
+            btnLayout.addWidget(btn)
+        self.hBoxLayout.addLayout(btnLayout)
 
         win = self.window()
         win.windowTitleChanged.connect(self.setTitle)
@@ -2271,12 +2312,11 @@ class _SettingsTitleBar(TitleBarBase):
         self.sectionLabel.setText(text)
         self.sectionLabel.setVisible(bool(text))
 
+    def _toggle_max_state(self):
+        toggleMaxState(self.window())
+
     def refresh_theme(self):
         p = theme_palette()
-        fg = QColor(str(p["text"]))
-        hover_bg = parse_css_color(p["close_hover"], fallback="#d4e1f0")
-        pressed_bg = QColor(hover_bg)
-        pressed_bg.setAlpha(min(255, int(hover_bg.alpha() * 1.45) + 12))
 
         self.accentBar.setStyleSheet(
             f"background: {p['accent']}; border-radius: 1px;"
@@ -2289,20 +2329,8 @@ class _SettingsTitleBar(TitleBarBase):
         )
         self._refresh_title_icon()
 
-        for btn in (self.minBtn, self.maxBtn):
-            btn.setNormalColor(fg)
-            btn.setHoverColor(fg)
-            btn.setPressedColor(fg)
-            btn.setNormalBackgroundColor(QColor(0, 0, 0, 0))
-            btn.setHoverBackgroundColor(hover_bg)
-            btn.setPressedBackgroundColor(pressed_bg)
-
-        self.closeBtn.setNormalColor(fg)
-        self.closeBtn.setHoverColor(QColor("#ffffff"))
-        self.closeBtn.setPressedColor(QColor("#ffffff"))
-        self.closeBtn.setNormalBackgroundColor(QColor(0, 0, 0, 0))
-        self.closeBtn.setHoverBackgroundColor(QColor(232, 17, 35))
-        self.closeBtn.setPressedBackgroundColor(QColor(241, 112, 122))
+        for btn in (self.minBtn, self.maxBtn, self.closeBtn):
+            btn.apply_theme(p, variant="titlebar")
         self.update()
 
     def paintEvent(self, event):
