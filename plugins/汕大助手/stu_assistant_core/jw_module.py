@@ -293,6 +293,10 @@ class CourseDetailDialog(FramelessDialog):
             self._load_qr(qr_url)
 
         foot = QHBoxLayout()
+        btn_mystu = PushButton(FIF.BOOK_SHELF, "MYSTU 课件/作业", root)
+        btn_mystu.clicked.connect(self._open_in_mystu)
+        _ensure_btn_min_width(btn_mystu)
+        foot.addWidget(btn_mystu)
         foot.addStretch(1)
         btn_close = PushButton("关闭", root)
         btn_close.clicked.connect(self.accept)
@@ -303,6 +307,12 @@ class CourseDetailDialog(FramelessDialog):
         self.add_content(root, 1)
         self.fit_initial_size(460, 420 if qr_url else 320, min_w=380, min_h=240, parent=parent)
         self.disable_auto_default()
+
+    def _open_in_mystu(self):
+        cname = str(self.course.get("course_name") or "").strip()
+        if cname and callable(getattr(self.plugin, "show_panel", None)):
+            self.plugin.show_panel("mystu", mystu_course=cname)
+        self.accept()
 
     def _copy_text(self, text: str):
         cb = QApplication.clipboard()

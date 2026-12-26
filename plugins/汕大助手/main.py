@@ -26,7 +26,7 @@ from plugin_sdk import PluginMenu, PluginSDK, get_notifier
 from src.touda import run_bg
 
 from stu_assistant_core import PLUGIN_AUTHOR, PLUGIN_CFG, PLUGIN_NAME, PLUGIN_VERSION
-from stu_assistant_core import config_store, jw_module, mail_module, oa_module, power_module, service_module
+from stu_assistant_core import config_store, jw_module, mail_module, mystu_module, oa_module, power_module, service_module
 from stu_assistant_core.panel import StuAssistantWindow
 
 hook = pluggy.HookimplMarker("toudawifi")  # 不能变动
@@ -42,6 +42,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._pending_account_reload = False
         self._power_cache_gen = 0
         self._jw_cache_gen = 0
+        self._mystu_cache_gen = 0
 
     @hook
     def start(self, api) -> bool:
@@ -51,6 +52,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._account_gen = 0
         self._power_cache_gen = 0
         self._jw_cache_gen = 0
+        self._mystu_cache_gen = 0
         self._pending_account_reload = False
 
         # 自动兼容迁移旧版 OA查看 / 邮箱 config.toml
@@ -59,12 +61,14 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         except Exception as e:
             self.sdk.logger_error(f"迁移旧插件配置失败: {e}")
 
-        # 五个核心后端客户端
+        # 六个核心后端客户端
         self.oa_client = oa_module.OAClient(api.webvpn, api=api)
         self.service_client = service_module.WechatServiceClient(api)
         self.power_client = power_module.PowerClient(api)
         self.jw_client = jw_module.JwClient(api)
         self.jw_store = jw_module.JwSnapshotStore(api)
+        self.mystu_client = mystu_module.MystuClient(api)
+        self.mystu_store = mystu_module.MystuSnapshotStore(api)
 
         # 共享状态与缓存
         self._oa_polling = False
@@ -87,13 +91,17 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._jw_warming = False
         self._jw_cache: dict | None = None
 
+        self._mystu_polling = False
+        self._mystu_warming = False
+        self._mystu_cache: dict | None = None
+
         self._panel_win: StuAssistantWindow | None = None
 
         # Windows 置顶通知中枢
         self.notifier = get_notifier()
         self.notifier.bind(api)
 
-        # OA / 邮箱 / 教务出分（默认关闭）后台轮询定时器（水电不做周期轮询与桌面提醒）
+        # OA / 邮箱 / 教务出分（默认关闭） / MYSTU（默认 30m）后台轮询定时器
         self._oa_timer = QTimer()
         self._oa_timer.timeout.connect(self._oa_poll_tick)
 
@@ -103,6 +111,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._jw_timer = QTimer()
         self._jw_timer.timeout.connect(self._jw_grade_poll_tick)
 
+        self._mystu_timer = QTimer()
+        self._mystu_timer.timeout.connect(self._mystu_poll_tick)
+
         self._account_sig = self._compute_account_sig()
         self._account_reload_timer = QTimer()
         self._account_reload_timer.setSingleShot(True)
@@ -110,6 +121,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
         self.apply_settings()
         self._hydrate_jw_cache_from_store()
+        self._hydrate_mystu_cache_from_store()
 
         if oa_module._get_poll_minutes() > 0:
             QTimer.singleShot(3000, self._oa_poll_tick)
@@ -118,6 +130,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         QTimer.singleShot(2500, self._warmup_service_login)
         QTimer.singleShot(3600, self._warmup_power_summary)
         QTimer.singleShot(4200, self._warmup_jw_summary)
+        QTimer.singleShot(4600, self._warmup_mystu_summary)
         if jw_module._get_poll_minutes() > 0:
             QTimer.singleShot(4800, self._jw_grade_poll_tick)
 
@@ -149,7 +162,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
     def _shutdown_resources(self):
         self._disabled = True
-        for attr in ("_oa_timer", "_mail_timer", "_jw_timer", "_account_reload_timer"):
+        for attr in ("_oa_timer", "_mail_timer", "_jw_timer", "_mystu_timer", "_account_reload_timer"):
             t = getattr(self, attr, None)
             if t is not None:
                 try:
@@ -157,7 +170,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 except Exception:
                     pass
         self._close_open_windows()
-        for attr in ("oa_client", "service_client", "power_client", "jw_client"):
+        for attr in ("oa_client", "service_client", "power_client", "jw_client", "mystu_client"):
             cli = getattr(self, attr, None)
             if cli is not None:
                 try:
@@ -173,6 +186,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._detail_cache.clear()
             self._power_cache = None
             self._jw_cache = None
+            self._mystu_cache = None
         except Exception:
             pass
 
@@ -220,6 +234,11 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         if jw_hint:
             jw_title = f"教务系统（{jw_hint}）"
 
+        mystu_title = "MYSTU"
+        ms_hint = str(((getattr(self, "_mystu_cache", None) or {}).get("summary") or {}).get("menu_hint") or "").strip()
+        if ms_hint:
+            mystu_title = f"MYSTU（{ms_hint}）"
+
         menu = PluginMenu()
         menu.add_funcs([
             {"function": main_title, "object": lambda *_: self.show_panel()},
@@ -229,6 +248,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             {"function": "服务号", "object": lambda *_: self.show_panel("service")},
             {"function": power_title, "object": lambda *_: self.show_panel("power")},
             {"function": jw_title, "object": lambda *_: self.show_panel("jw")},
+            {"function": mystu_title, "object": lambda *_: self.show_panel("mystu")},
             {"function": "设置", "object": lambda *_: self.show_panel("settings")},
         ])
         return menu.get_all()
@@ -243,6 +263,10 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         unpaid = int(p_sum.get("unpaid_count") or 0)
         checks = int(p_sum.get("check_count") or 0)
 
+        ms_sum = (getattr(self, "_mystu_cache", None) or {}).get("summary") or {}
+        ms_due_soon = int(ms_sum.get("due_soon_count") or 0)
+        ms_active = int(ms_sum.get("active_unsubmitted_count") or 0)
+
         if unpaid > 0:
             tone = "warning"
             badge = f"{total_unread}·待缴" if total_unread > 0 else "待缴"
@@ -252,6 +276,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         elif checks > 0:
             tone = "warning"
             badge = f"{checks}待核对"
+        elif ms_due_soon > 0:
+            tone = "warning"
+            badge = str(ms_sum.get("badge_text") or f"{ms_active}待交")
         else:
             tone = "default"
             badge = ""
@@ -271,8 +298,12 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         for ln in jw_lines:
             if ln:
                 tip_lines.append(str(ln))
+        ms_lines = ms_sum.get("tooltip_lines") or []
+        for ln in ms_lines:
+            if ln:
+                tip_lines.append(str(ln))
         if len(tip_lines) == 1:
-            tip_lines.append("· OA 通知 / 校园邮箱 / 服务号 / 水电 / 教务")
+            tip_lines.append("· OA 通知 / 校园邮箱 / 服务号 / 水电 / 教务 / MYSTU")
 
         return [
             {
@@ -340,6 +371,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         open_uid: str | None = None,
         service_tab: str | None = None,
         jw_tab: str | None = None,
+        mystu_tab: str | None = None,
+        mystu_course: str | None = None,
     ):
         try:
             existing = self._panel_win
@@ -352,6 +385,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                                 open_uid=open_uid,
                                 service_tab=service_tab,
                                 jw_tab=jw_tab,
+                                mystu_tab=mystu_tab,
+                                mystu_course=mystu_course,
                             )
                         existing.raise_()
                         existing.activateWindow()
@@ -371,12 +406,14 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
             win.finished.connect(_clear_ref)
             win.destroyed.connect(_clear_ref)
-            if open_uid or service_tab or jw_tab:
+            if open_uid or service_tab or jw_tab or mystu_tab or mystu_course:
                 win.switch_to_module(
                     target,
                     open_uid=open_uid,
                     service_tab=service_tab,
                     jw_tab=jw_tab,
+                    mystu_tab=mystu_tab,
+                    mystu_course=mystu_course,
                 )
             win.show()
             win.raise_()
@@ -500,7 +537,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._account_sig = new_sig
         self._account_gen = int(getattr(self, "_account_gen", 0)) + 1
 
-        for attr in ("service_client", "power_client", "jw_client"):
+        for attr in ("service_client", "power_client", "jw_client", "mystu_client"):
             cli = getattr(self, attr, None)
             reset_fn = getattr(cli, "reset_session", None)
             if callable(reset_fn):
@@ -525,12 +562,16 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._power_warming = False
         self._jw_polling = False
         self._jw_warming = False
+        self._mystu_polling = False
+        self._mystu_warming = False
 
         self._mail_unread = 0
         self._service_login_cache = {"name": None, "ok": False, "ts": 0.0}
         self._power_cache = None
         self._jw_cache = None
+        self._mystu_cache = None
         self._hydrate_jw_cache_from_store()
+        self._hydrate_mystu_cache_from_store()
 
         self._notify_host_changed()
         win = getattr(self, "_panel_win", None)
@@ -573,6 +614,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             self._warmup_power_summary()
         if active_key != "jw":
             self._warmup_jw_summary()
+        if active_key != "mystu":
+            self._warmup_mystu_summary()
         if jw_module._get_poll_minutes() > 0:
             self._jw_grade_poll_tick()
 
@@ -1087,6 +1130,198 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         except Exception as e:
             self.sdk.logger_error(f"新出成绩通知失败: {e}")
 
+    # ── MYSTU 离线缓存水合、后台预热、定时轮询与隐私安全提醒 ──
+
+    def update_mystu_cache(self, data: dict):
+        self._mystu_cache = data
+        self._mystu_cache_gen = getattr(self, "_account_gen", 0)
+        self._notify_host_changed()
+
+    def _hydrate_mystu_cache_from_store(self):
+        store = getattr(self, "mystu_store", None)
+        if store is None:
+            return
+        try:
+            acc = self.get_current_account()
+            name = str((acc or {}).get("name") or "").strip()
+            if not name:
+                return
+            assign_data = store.load(name, "assignments_current")
+            posts_data = store.load(name, "posts_latest")
+            if isinstance(assign_data, dict) or isinstance(posts_data, dict):
+                assignments = list((assign_data or {}).get("assignments") or [])
+                posts = list((posts_data or {}).get("posts") or [])
+                self._mystu_cache = {
+                    "term_key": (assign_data or {}).get("term_key") or "",
+                    "assignments": assignments,
+                    "grades": list((assign_data or {}).get("grades") or []),
+                    "courses": list((assign_data or {}).get("courses") or []),
+                    "posts": posts,
+                    "summary": mystu_module.build_mystu_summary(assignments, posts),
+                }
+                self._mystu_cache_gen = getattr(self, "_account_gen", 0)
+        except Exception:
+            pass
+
+    def _process_mystu_bundle(self, name: str, res: dict, *, notify_enabled: bool):
+        store = getattr(self, "mystu_store", None)
+        if store is not None:
+            tk = str(res.get("term_key") or "")
+            assign_payload = {
+                "term_key": tk,
+                "term_label": res.get("term_label") or "",
+                "terms": res.get("terms") or [],
+                "courses": res.get("courses") or [],
+                "all_courses": res.get("all_courses") or [],
+                "assignments": res.get("assignments") or [],
+                "grades": res.get("grades") or [],
+                "warnings": res.get("warnings") or [],
+                "summary": res.get("summary") or {},
+                "fetched_at": res.get("fetched_at") or "",
+            }
+            if tk:
+                store.save(name, f"assignments_{tk}", assign_payload)
+            store.save(name, "assignments_current", assign_payload)
+            if isinstance(res.get("posts"), list):
+                store.save(name, "posts_latest", {
+                    "posts": res["posts"],
+                    "page_no": 1,
+                    "total_page": 1,
+                    "total_num": len(res["posts"]),
+                    "fetched_at": res.get("fetched_at") or "",
+                })
+
+        self.update_mystu_cache(res)
+
+        if not notify_enabled:
+            return
+        assignments = list(res.get("assignments") or [])
+        posts = list(res.get("posts") or [])
+        if assignments:
+            _inited_a, new_assigns = mystu_module.diff_new_assignments(name, assignments)
+            if new_assigns:
+                self._show_mystu_notify("new_assign", new_assigns)
+            due_triggers = mystu_module.diff_due_soon_assignments(name, assignments)
+            if due_triggers:
+                self._show_mystu_notify("due_soon", due_triggers)
+        if posts:
+            _inited_p, new_posts = mystu_module.diff_new_posts(name, posts)
+            if new_posts:
+                self._show_mystu_notify("new_post", new_posts)
+
+    def _warmup_mystu_summary(self):
+        if getattr(self, "_disabled", False) or getattr(self, "_mystu_warming", False):
+            return
+        cli = getattr(self, "mystu_client", None)
+        if cli is None:
+            return
+        acc = self.get_current_account()
+        name = str((acc or {}).get("name") or "").strip()
+        pwd = str((acc or {}).get("pwd") or "")
+        if not name or not pwd:
+            return
+        gen = getattr(self, "_account_gen", 0)
+        self._mystu_warming = True
+
+        def job():
+            return cli.fetch_warmup_and_poll_bundle(name, pwd)
+
+        def done(res):
+            if gen != getattr(self, "_account_gen", 0):
+                return
+            self._mystu_warming = False
+            if getattr(self, "_disabled", False) or isinstance(res, Exception) or not isinstance(res, dict):
+                return
+            self._process_mystu_bundle(name, res, notify_enabled=(mystu_module._get_poll_minutes() > 0))
+
+        run_bg(job, "stu_assistant_mystu_warmup", done, log_level=None)
+
+    def _mystu_poll_tick(self):
+        if (
+            getattr(self, "_mystu_polling", False)
+            or getattr(self, "_mystu_warming", False)
+            or getattr(self, "_disabled", False)
+        ):
+            return
+        cli = getattr(self, "mystu_client", None)
+        if cli is None:
+            return
+        acc = self.get_current_account()
+        name = str((acc or {}).get("name") or "").strip()
+        pwd = str((acc or {}).get("pwd") or "")
+        if not name or not pwd:
+            return
+        gen = getattr(self, "_account_gen", 0)
+        self._mystu_polling = True
+
+        def job():
+            return cli.fetch_warmup_and_poll_bundle(name, pwd)
+
+        def done(res):
+            if gen != getattr(self, "_account_gen", 0):
+                return
+            self._mystu_polling = False
+            if getattr(self, "_disabled", False):
+                return
+            if isinstance(res, Exception) or not isinstance(res, dict):
+                if isinstance(res, Exception):
+                    self.sdk.logger_error(f"自动检查 MYSTU 更新失败: {res}")
+                return
+            self._process_mystu_bundle(name, res, notify_enabled=True)
+
+        run_bg(job, "stu_assistant_mystu_poll", done, log_level=None)
+
+    def _show_mystu_notify(self, kind: str, items: list):
+        # 严格隐私保护：提醒与日志绝不包含任何分数/百分比
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        tab = "posts" if kind == "new_post" else "assignments"
+        if kind == "new_assign":
+            if len(items) == 1:
+                a = items[0]
+                title = "MYSTU 新作业"
+                body = f"「{str(a.get('course_name') or '')[:16]}」{str(a.get('title') or '')[:32]}"
+                log_title = f"新作业：{str(a.get('title') or '')[:32]}"
+            else:
+                title = f"MYSTU 新增 {len(items)} 项作业"
+                body = "、".join(str(x.get("title") or "")[:16] for x in items[:3])
+                log_title = f"新增 {len(items)} 项作业"
+        elif kind == "due_soon":
+            if len(items) == 1:
+                stage, a = items[0]
+                tag = "24h内" if stage == "24h" else "48h内"
+                title = f"作业临近截止（{tag}）"
+                body = f"「{str(a.get('course_name') or '')[:16]}」{str(a.get('title') or '')[:28]} · {a.get('countdown_text') or ''}"
+                log_title = f"临近截止({tag})：{str(a.get('title') or '')[:28]}"
+            else:
+                title = f"{len(items)} 项作业临近截止"
+                body = "、".join(str(a.get("title") or "")[:16] for _st, a in items[:3])
+                log_title = f"{len(items)} 项作业临近截止"
+        else:
+            if len(items) == 1:
+                p = items[0]
+                title = "MYSTU 新课程动态"
+                snippet = str(p.get("content_text") or "").replace("\n", " ").strip()
+                if not snippet and p.get("files"):
+                    snippet = f"[附件] {p['files'][0].get('filename', '')}"
+                body = f"「{str(p.get('course_name') or '')[:16]}」{snippet[:40]}"
+                log_title = f"新动态：{str(p.get('course_name') or '')[:20]}"
+            else:
+                title = f"MYSTU 新增 {len(items)} 条课程动态"
+                body = "、".join(str(p.get("course_name") or "")[:14] for p in items[:3])
+                log_title = f"新增 {len(items)} 条课程动态"
+
+        mystu_module._append_notify_log([{
+            "time": ts,
+            "title": log_title,
+            "sub": kind,
+            "kind": kind,
+            "count": len(items),
+        }])
+        try:
+            self.notifier.notify(title, body, on_click=lambda t=tab: self.show_panel("mystu", mystu_tab=t))
+        except Exception as e:
+            self.sdk.logger_error(f"MYSTU 提醒发送失败: {e}")
+
     # ── 应用设置 ──
 
     def apply_settings(self):
@@ -1106,6 +1341,13 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             jw_timer.stop()
             if jw_mins > 0:
                 jw_timer.start(jw_mins * 60 * 1000)
+
+        mystu_timer = getattr(self, "_mystu_timer", None)
+        if mystu_timer is not None:
+            ms_mins = mystu_module._get_poll_minutes()
+            mystu_timer.stop()
+            if ms_mins > 0:
+                mystu_timer.start(ms_mins * 60 * 1000)
 
         win = getattr(self, "_panel_win", None)
         if win is not None:

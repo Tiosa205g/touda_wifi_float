@@ -28,6 +28,7 @@ from ui.theme import get_palette
 from . import config_store
 from .jw_module import JwPageWidget
 from .mail_module import MailPageWidget
+from .mystu_module import MystuPageWidget
 from .oa_module import OAPageWidget
 from .power_module import PowerPageWidget
 from .service_module import ServicePageWidget
@@ -87,13 +88,14 @@ class StuAssistantWindow(FramelessDialog):
         ("service", FIF.APPLICATION, "服务号"),
         ("power", FIF.CALORIES, "水电系统"),
         ("jw", FIF.EDUCATION, "教务系统"),
+        ("mystu", FIF.BOOK_SHELF, "MYSTU"),
     )
 
     def __init__(self, plugin, initial_module: str = "oa", parent=None):
         super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._closed = False
-        self._current_key = initial_module if initial_module in ("oa", "mail", "service", "power", "jw", "settings") else "oa"
+        self._current_key = initial_module if initial_module in ("oa", "mail", "service", "power", "jw", "mystu", "settings") else "oa"
         self._pages: dict[str, QWidget] = {}
         self._nav_buttons: dict[str, _NavButton] = {}
 
@@ -235,6 +237,8 @@ class StuAssistantWindow(FramelessDialog):
             page = PowerPageWidget(self.plugin, parent=self.stack)
         elif key == "jw":
             page = JwPageWidget(self.plugin, parent=self.stack)
+        elif key == "mystu":
+            page = MystuPageWidget(self.plugin, parent=self.stack)
         else:
             page = AssistantSettingsPage(self.plugin, parent=self.stack)
         self._pages[key] = page
@@ -248,6 +252,8 @@ class StuAssistantWindow(FramelessDialog):
         open_uid: Optional[str] = None,
         service_tab: Optional[str] = None,
         jw_tab: Optional[str] = None,
+        mystu_tab: Optional[str] = None,
+        mystu_course: Optional[str] = None,
     ):
         if key not in self._nav_buttons:
             key = "oa"
@@ -268,6 +274,15 @@ class StuAssistantWindow(FramelessDialog):
         elif key == "jw" and jw_tab and hasattr(page, "switch_to_tab"):
             page.switch_to_tab(jw_tab)
             if hasattr(page, "on_activated"):
+                page.on_activated()
+        elif key == "mystu":
+            if mystu_course and hasattr(page, "focus_course"):
+                page.focus_course(mystu_course, preferred_tab=mystu_tab)
+            elif mystu_tab and hasattr(page, "switch_to_tab"):
+                page.switch_to_tab(mystu_tab)
+                if hasattr(page, "on_activated"):
+                    page.on_activated()
+            elif hasattr(page, "on_activated"):
                 page.on_activated()
         elif hasattr(page, "on_activated"):
             page.on_activated()
@@ -396,7 +411,7 @@ class StuAssistantWindow(FramelessDialog):
         """主程序账号切换时同步侧栏账号展示、角标与各已加载模块页。"""
         self.refresh_account_display()
         self.refresh_badges()
-        for key in ("mail", "service", "power", "jw"):
+        for key in ("mail", "service", "power", "jw", "mystu"):
             page = self._pages.get(key)
             if page is None:
                 continue
@@ -423,6 +438,9 @@ class StuAssistantWindow(FramelessDialog):
                 if hasattr(page, "refresh_data"):
                     page.refresh_data(force=True)
             elif self._current_key == "jw":
+                if hasattr(page, "refresh_current"):
+                    page.refresh_current(force=False)
+            elif self._current_key == "mystu":
                 if hasattr(page, "refresh_current"):
                     page.refresh_current(force=False)
         except RuntimeError:
@@ -452,6 +470,10 @@ class StuAssistantWindow(FramelessDialog):
                 self._nav_buttons["jw"].set_badge("今考" if d_exam == 0 else f"{d_exam}天考")
             else:
                 self._nav_buttons["jw"].set_badge("")
+
+        if "mystu" in self._nav_buttons:
+            ms_sum = (getattr(self.plugin, "_mystu_cache", None) or {}).get("summary") or {}
+            self._nav_buttons["mystu"].set_badge(str(ms_sum.get("badge_text") or ""))
 
         self._sync_nav_width()
 
