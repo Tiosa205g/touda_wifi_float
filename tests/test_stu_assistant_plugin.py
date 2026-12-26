@@ -394,7 +394,8 @@ def test_stu_assistant_panel_menu_shortcuts_and_migration(qapp):
          patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), \
          patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None), \
-         patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
+         patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.mystu_module.run_bg", lambda *a, **kw: None):
         try:
             setTheme(Theme.LIGHT)
             qapp.processEvents()
@@ -605,7 +606,9 @@ def test_account_switch_linkage_with_stu_assistant(qapp):
              patch("stu_assistant_core.oa_module.run_bg", _capture_bg), \
              patch("stu_assistant_core.mail_module.run_bg", _capture_bg), \
              patch("stu_assistant_core.service_module.run_bg", _capture_bg), \
-             patch("stu_assistant_core.power_module.run_bg", _capture_bg):
+             patch("stu_assistant_core.power_module.run_bg", _capture_bg), \
+             patch("stu_assistant_core.jw_module.run_bg", _capture_bg), \
+             patch("stu_assistant_core.mystu_module.run_bg", _capture_bg):
             # 启动一个旧账号的邮箱轮询（挂起中）
             plg._mail_poll_tick()
             assert len(captured_bg) == 1

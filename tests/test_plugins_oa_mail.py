@@ -522,6 +522,10 @@ def test_oa_and_mail_dialogs_never_clip_or_squish_at_init_or_min_size(qapp):
             mail_mod, "run_bg", lambda *a, **kw: None
         ), patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), patch(
             "stu_assistant_core.power_module.run_bg", lambda *a, **kw: None
+        ), patch(
+            "stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None
+        ), patch(
+            "stu_assistant_core.mystu_module.run_bg", lambda *a, **kw: None
         ):
             from stu_assistant_core.panel import StuAssistantWindow
 

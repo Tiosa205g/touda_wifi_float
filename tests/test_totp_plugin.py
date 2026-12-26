@@ -316,10 +316,12 @@ def test_screen_capture_overlay_modal_and_hidpi_crop(qapp):
 
 
 def test_run_totp_import_dialog_screen_capture_from_modal_and_mainwindow(qapp):
+    import time
     from ui.components.frameless_dialog import FramelessDialog
 
     uri = "otpauth://totp/STU:24sanzhang?secret=JBSWY3DPEHPK3PXP&issuer=STU"
     qr_img = render_qr_qpixmap(uri, scale=6, border=4).toImage()
+    cancel_overlay_called = [False]
 
     class _FakeAcceptOverlay(QDialog):
         def __init__(self, parent=None):
@@ -337,12 +339,8 @@ def test_run_totp_import_dialog_screen_capture_from_modal_and_mainwindow(qapp):
             self.captured_image = None
 
         def exec(self):
+            cancel_overlay_called[0] = True
             return QDialog.Rejected
-
-    # 1. 从模态 FramelessDialog（模拟 TotpManagerDialog.exec()）启动扫码导入：不崩溃、不误删 dlg、成功识别二维码
-    outer = FramelessDialog()
-    captured_entries = []
-    cb_errors: list[BaseException] = []
 
     def _find_screen_btn(dlg_widget):
         for btn in dlg_widget.findChildren(QAbstractButton):
@@ -350,21 +348,75 @@ def test_run_totp_import_dialog_screen_capture_from_modal_and_mainwindow(qapp):
                 return btn
         return None
 
+    def _reject_open_dialogs(outer_dlg=None):
+        children = []
+        for w in QApplication.topLevelWidgets():
+            if not isinstance(w, QDialog):
+                continue
+            try:
+                if not shiboken6.isValid(w):
+                    continue
+                if w is outer_dlg:
+                    continue
+                if w.isVisible() or w.isModal():
+                    children.append(w)
+            except RuntimeError:
+                continue
+        for w in children:
+            try:
+                if shiboken6.isValid(w):
+                    w.reject()
+            except RuntimeError:
+                pass
+        if outer_dlg is not None:
+            try:
+                if shiboken6.isValid(outer_dlg):
+                    outer_dlg.reject()
+            except RuntimeError:
+                pass
+
+    def _stop_timers(timers: list[QTimer]):
+        for t in timers:
+            try:
+                if shiboken6.isValid(t):
+                    t.stop()
+            except RuntimeError:
+                pass
+        timers.clear()
+
+    # 1. 从模态 FramelessDialog（模拟 TotpManagerDialog.exec()）启动扫码导入：不崩溃、不误删 dlg、成功识别二维码
+    outer = FramelessDialog()
+    captured_entries = []
+    cb_errors: list[BaseException] = []
+    p1_timers: list[QTimer] = []
+
     def _trigger_import():
-        def _click_screen():
+        poll_timer = QTimer(outer)
+        poll_timer.setInterval(25)
+        deadline = time.monotonic() + 5.0
+        p1_timers.append(poll_timer)
+
+        def _poll_click_screen():
             try:
                 active = QApplication.activeModalWidget()
-                assert isinstance(active, FramelessDialog) and active is not outer
-                btn = _find_screen_btn(active)
-                assert btn is not None
-                btn.click()
+                if isinstance(active, FramelessDialog) and active is not outer:
+                    btn = _find_screen_btn(active)
+                    if btn is not None:
+                        poll_timer.stop()
+                        btn.click()
+                        return
+                if time.monotonic() >= deadline:
+                    poll_timer.stop()
+                    cb_errors.append(TimeoutError("inner import dialog did not become active in time"))
+                    _reject_open_dialogs(outer)
             except BaseException as exc:
+                poll_timer.stop()
                 cb_errors.append(exc)
-                active = QApplication.activeModalWidget()
-                if isinstance(active, QDialog):
-                    active.reject()
+                _reject_open_dialogs(outer)
 
-        QTimer.singleShot(40, _click_screen)
+        poll_timer.timeout.connect(_poll_click_screen)
+        poll_timer.start()
+
         try:
             with patch("src.totp_utils.ScreenCaptureOverlay", _FakeAcceptOverlay):
                 res = run_totp_import_dialog(parent=outer, webvpn_mode=False)
@@ -374,11 +426,31 @@ def test_run_totp_import_dialog_screen_capture_from_modal_and_mainwindow(qapp):
         except BaseException as exc:
             cb_errors.append(exc)
         finally:
+            _stop_timers(p1_timers)
             if shiboken6.isValid(outer):
                 outer.accept()
 
-    QTimer.singleShot(30, _trigger_import)
-    outer.exec()
+    p1_watchdog = QTimer(outer)
+    p1_watchdog.setSingleShot(True)
+    p1_watchdog.setInterval(8000)
+
+    def _p1_timeout():
+        cb_errors.append(TimeoutError("modal import dialog timed out"))
+        _stop_timers(p1_timers)
+        _reject_open_dialogs(outer)
+
+    p1_watchdog.timeout.connect(_p1_timeout)
+    p1_timers.append(p1_watchdog)
+    p1_watchdog.start()
+
+    try:
+        QTimer.singleShot(30, _trigger_import)
+        outer.exec()
+    finally:
+        _stop_timers(p1_timers)
+        if shiboken6.isValid(outer):
+            outer.close()
+
     assert not cb_errors, f"modal capture callback error: {cb_errors[0]!r}"
     assert len(captured_entries) == 1
     assert captured_entries[0].secret == "JBSWY3DPEHPK3PXP"
@@ -392,44 +464,102 @@ def test_run_totp_import_dialog_screen_capture_from_modal_and_mainwindow(qapp):
 
     import_dlg_ref = []
     cancel_errors: list[BaseException] = []
+    p2_timers: list[QTimer] = []
 
-    def _click_screen_then_close():
+    click_poll = QTimer(mw)
+    click_poll.setInterval(25)
+    click_deadline = time.monotonic() + 5.0
+    p2_timers.append(click_poll)
+
+    restore_poll = QTimer(mw)
+    restore_poll.setInterval(25)
+    restore_deadline = [0.0]
+    p2_timers.append(restore_poll)
+
+    def _poll_verify_restored_and_reject():
         try:
-            active = QApplication.activeModalWidget()
-            assert isinstance(active, FramelessDialog)
-            import_dlg_ref.append(active)
-            btn = _find_screen_btn(active)
-            assert btn is not None
-            btn.click()
-        except BaseException as exc:
-            cancel_errors.append(exc)
-            active = QApplication.activeModalWidget()
-            if isinstance(active, QDialog):
-                active.reject()
-            return
-
-        def _verify_restored_and_reject():
-            try:
-                dlg_obj = import_dlg_ref[0]
-                assert shiboken6.isValid(dlg_obj)
-                assert dlg_obj.windowOpacity() == pytest.approx(1.0)
-                assert mw.isVisible()
-            except BaseException as exc:
-                cancel_errors.append(exc)
-            finally:
-                dlg_obj = import_dlg_ref[0]
+            dlg_obj = import_dlg_ref[0] if import_dlg_ref else None
+            if dlg_obj is None or not shiboken6.isValid(dlg_obj):
+                restore_poll.stop()
+                cancel_errors.append(AssertionError("import dialog destroyed unexpectedly"))
+                _reject_open_dialogs()
+                return
+            if (
+                cancel_overlay_called[0]
+                and mw.isVisible()
+                and dlg_obj.windowOpacity() >= 0.99
+            ):
+                restore_poll.stop()
+                try:
+                    assert dlg_obj.windowOpacity() == pytest.approx(1.0)
+                    assert mw.isVisible()
+                except BaseException as exc:
+                    cancel_errors.append(exc)
+                finally:
+                    if shiboken6.isValid(dlg_obj):
+                        dlg_obj.reject()
+                return
+            if time.monotonic() >= restore_deadline[0]:
+                restore_poll.stop()
+                cancel_errors.append(TimeoutError("window/opacity restore after cancel timed out"))
                 if shiboken6.isValid(dlg_obj):
                     dlg_obj.reject()
+        except BaseException as exc:
+            restore_poll.stop()
+            cancel_errors.append(exc)
+            _reject_open_dialogs()
 
-        QTimer.singleShot(320, _verify_restored_and_reject)
+    restore_poll.timeout.connect(_poll_verify_restored_and_reject)
 
-    QTimer.singleShot(40, _click_screen_then_close)
-    with patch("src.totp_utils.ScreenCaptureOverlay", _FakeCancelOverlay):
-        res_cancel = run_totp_import_dialog(parent=child, webvpn_mode=True)
+    def _poll_click_screen_then_close():
+        try:
+            active = QApplication.activeModalWidget()
+            if isinstance(active, FramelessDialog):
+                btn = _find_screen_btn(active)
+                if btn is not None:
+                    click_poll.stop()
+                    import_dlg_ref.append(active)
+                    restore_deadline[0] = time.monotonic() + 5.0
+                    restore_poll.start()
+                    btn.click()
+                    return
+            if time.monotonic() >= click_deadline:
+                click_poll.stop()
+                cancel_errors.append(TimeoutError("mainwindow import dialog did not become active in time"))
+                _reject_open_dialogs()
+        except BaseException as exc:
+            click_poll.stop()
+            cancel_errors.append(exc)
+            _reject_open_dialogs()
+
+    click_poll.timeout.connect(_poll_click_screen_then_close)
+    click_poll.start()
+
+    p2_watchdog = QTimer(mw)
+    p2_watchdog.setSingleShot(True)
+    p2_watchdog.setInterval(8000)
+
+    def _p2_timeout():
+        cancel_errors.append(TimeoutError("cancel capture dialog timed out"))
+        _stop_timers(p2_timers)
+        _reject_open_dialogs()
+
+    p2_watchdog.timeout.connect(_p2_timeout)
+    p2_timers.append(p2_watchdog)
+    p2_watchdog.start()
+
+    try:
+        with patch("src.totp_utils.ScreenCaptureOverlay", _FakeCancelOverlay):
+            res_cancel = run_totp_import_dialog(parent=child, webvpn_mode=True)
+    finally:
+        _stop_timers(p2_timers)
+        mw_visible = mw.isVisible()
+        if shiboken6.isValid(mw):
+            mw.close()
+
     assert not cancel_errors, f"cancel capture callback error: {cancel_errors[0]!r}"
     assert res_cancel == []
-    assert mw.isVisible()
-    mw.close()
+    assert mw_visible
 
 
 def test_generate_totp_rfc6238_and_clock_offset():
