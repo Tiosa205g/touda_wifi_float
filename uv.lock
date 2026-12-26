@@ -3166,7 +3166,7 @@ wheels = [
 
 [[package]]
 name = "touda-wifi-float"
-version = "1.4.9.3"
+version = "1.4.9.4"
 source = { virtual = "." }
 dependencies = [
     { name = "beautifulsoup4" },
