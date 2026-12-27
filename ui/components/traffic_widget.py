@@ -953,6 +953,10 @@ class TrafficPopover(QWidget):
     _CARD_WIDTH_SINGLE = 308
     _CARD_WIDTH_DUAL = 600
     _LEFT_COL_DUAL_WIDTH = 266
+    _SHORTCUT_SPACING = 6
+    _SHORTCUT_ROW_SPACING = 5
+    _FOOTER_GAP = 8
+    _FOOTER_MIN_INLINE_WIDTH = 110
     _MODE_ITEMS: tuple[tuple[str, str, str, int], ...] = (
         ("campus", "校内+学术", "仅校内系统与学术资源走 WebVPN（推荐）", 4),
         ("all", "全局", "除绕过名单外全部 Web 流量走 WebVPN", 3),
@@ -1004,6 +1008,8 @@ class TrafficPopover(QWidget):
         self._shortcut_fg_colors: dict[str, str] = {}
         self._shortcut_items: list[dict] = []
         self._shortcut_buttons: list[tuple[QPushButton, dict]] = []
+        self._shortcut_rows: list[QHBoxLayout] = []
+        self._shortcut_stacked = False
         self._power_start_ss = ""
         self._power_stop_ss = ""
 
@@ -1241,9 +1247,13 @@ class TrafficPopover(QWidget):
         self.footerDivider.setFixedHeight(1)
         card_lay.addWidget(self.footerDivider)
 
+        self._footerBox = QVBoxLayout()
+        self._footerBox.setContentsMargins(0, 0, 0, 0)
+        self._footerBox.setSpacing(0)
+
         self._footerRow = QHBoxLayout()
         self._footerRow.setContentsMargins(0, 0, 0, 0)
-        self._footerRow.setSpacing(8)
+        self._footerRow.setSpacing(self._FOOTER_GAP)
 
         self.lblFooter = QLabel(self._wifi_summary, self._card)
         self.lblFooter.setWordWrap(True)
@@ -1253,12 +1263,13 @@ class TrafficPopover(QWidget):
         self.shortcutContainer = QWidget(self._card)
         self.shortcutContainer.setStyleSheet("background: transparent;")
         self.shortcutContainer.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        self._shortcut_layout = QHBoxLayout(self.shortcutContainer)
+        self._shortcut_layout = QVBoxLayout(self.shortcutContainer)
         self._shortcut_layout.setContentsMargins(0, 0, 0, 0)
-        self._shortcut_layout.setSpacing(6)
+        self._shortcut_layout.setSpacing(self._SHORTCUT_ROW_SPACING)
         self.shortcutContainer.setVisible(False)
         self._footerRow.addWidget(self.shortcutContainer, 0, Qt.AlignRight | Qt.AlignVCenter)
-        card_lay.addLayout(self._footerRow)
+        self._footerBox.addLayout(self._footerRow)
+        card_lay.addLayout(self._footerBox)
 
         outer.addWidget(self._card)
         self.refresh_theme()
@@ -1360,6 +1371,87 @@ class TrafficPopover(QWidget):
             )
         return max(120, self._CARD_WIDTH_SINGLE - 12 - 30)
 
+    def _content_width(self) -> int:
+        card_w = self._CARD_WIDTH_DUAL if self._dual_mode else self._CARD_WIDTH_SINGLE
+        return max(120, card_w - 12 - 30)
+
+    def _clear_shortcut_rows(self):
+        for row in self._shortcut_rows:
+            while row.count():
+                item = row.takeAt(0)
+                if item.widget() is None and item.layout() is not None:
+                    item.layout().deleteLater()
+            self._shortcut_layout.removeItem(row)
+            row.deleteLater()
+        self._shortcut_rows.clear()
+
+    def _relayout_shortcuts(self):
+        self._clear_shortcut_rows()
+        if not self._shortcut_buttons:
+            if self._shortcut_stacked:
+                self._footerBox.removeWidget(self.shortcutContainer)
+                self._footerRow.addWidget(self.shortcutContainer, 0, Qt.AlignRight | Qt.AlignVCenter)
+                self._shortcut_stacked = False
+            self.shortcutContainer.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            self._footerBox.setSpacing(0)
+            return
+
+        avail_w = self._content_width()
+        widths: list[int] = []
+        for btn, _meta in self._shortcut_buttons:
+            btn.ensurePolished()
+            widths.append(max(btn.sizeHint().width(), btn.minimumSizeHint().width(), 1))
+        total_w = sum(widths) + self._SHORTCUT_SPACING * max(0, len(widths) - 1)
+        can_inline = (total_w + self._FOOTER_GAP + self._FOOTER_MIN_INLINE_WIDTH) <= avail_w
+
+        if can_inline:
+            if self._shortcut_stacked:
+                self._footerBox.removeWidget(self.shortcutContainer)
+                self._footerRow.addWidget(self.shortcutContainer, 0, Qt.AlignRight | Qt.AlignVCenter)
+                self._shortcut_stacked = False
+            self.shortcutContainer.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            self._footerBox.setSpacing(0)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(self._SHORTCUT_SPACING)
+            for btn, _meta in self._shortcut_buttons:
+                row.addWidget(btn)
+            self._shortcut_layout.addLayout(row)
+            self._shortcut_rows.append(row)
+            return
+
+        if not self._shortcut_stacked:
+            self._footerRow.removeWidget(self.shortcutContainer)
+            self._footerBox.addWidget(self.shortcutContainer)
+            self._shortcut_stacked = True
+        self.shortcutContainer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._footerBox.setSpacing(6)
+
+        lines: list[list[QPushButton]] = []
+        cur_line: list[QPushButton] = []
+        cur_w = 0
+        for (btn, _meta), bw in zip(self._shortcut_buttons, widths):
+            need = bw if not cur_line else (self._SHORTCUT_SPACING + bw)
+            if cur_line and cur_w + need > avail_w:
+                lines.append(cur_line)
+                cur_line = [btn]
+                cur_w = bw
+            else:
+                cur_line.append(btn)
+                cur_w += need
+        if cur_line:
+            lines.append(cur_line)
+
+        for line in lines:
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(self._SHORTCUT_SPACING)
+            row.addStretch(1)
+            for btn in line:
+                row.addWidget(btn)
+            self._shortcut_layout.addLayout(row)
+            self._shortcut_rows.append(row)
+
     def _set_dual_mode(self, dual: bool) -> bool:
         flag = bool(dual)
         show_switches = bool(flag and self._proxy_controllable)
@@ -1378,6 +1470,8 @@ class TrafficPopover(QWidget):
             self.sysContainer.setMinimumWidth(0)
             self.sysContainer.setMaximumWidth(16777215)
             self.setFixedWidth(self._CARD_WIDTH_SINGLE)
+        if changed and self._shortcut_buttons:
+            self._relayout_shortcuts()
         return changed
 
     def is_dual_mode(self) -> bool:
@@ -1407,8 +1501,9 @@ class TrafficPopover(QWidget):
             })
 
         self._shortcut_items = normalized
+        self._clear_shortcut_rows()
         for btn, _meta in self._shortcut_buttons:
-            self._shortcut_layout.removeWidget(btn)
+            btn.setParent(None)
             btn.deleteLater()
         self._shortcut_buttons.clear()
 
@@ -1428,12 +1523,14 @@ class TrafficPopover(QWidget):
             btn.setToolTip(meta["tooltip"])
             cb = meta["callback"]
             btn.clicked.connect(lambda _checked=False, f=cb: self.shortcutTriggered.emit(f))
-            self._shortcut_layout.addWidget(btn)
             self._shortcut_buttons.append((btn, meta))
 
         if has_items:
             self._apply_shortcut_styles()
+        self._relayout_shortcuts()
         if vis_changed or has_items:
+            self._shortcut_layout.activate()
+            self._footerBox.activate()
             self.adjustSize()
 
     def _apply_shortcut_styles(self):
@@ -1950,6 +2047,8 @@ class TrafficPopover(QWidget):
             ),
         }
         self._apply_shortcut_styles()
+        if self._shortcut_buttons:
+            self._relayout_shortcuts()
 
         sub_ss = f"color: {text_sec}; font-size: 10px; background: transparent;"
         self.lblSysDownTitle.setStyleSheet(f"color: {down_fg}; font-size: 10px; font-weight: 600; background: transparent;")

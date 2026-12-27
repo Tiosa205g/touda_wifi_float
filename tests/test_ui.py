@@ -3858,6 +3858,192 @@ def test_frameless_dialog_window_control_buttons_and_minimize(qapp):
         qapp.processEvents()
 
 
+def test_traffic_popover_with_totp_webvpn_and_stu_shortcuts(qapp):
+    """悬浮卡片同时展示 TOTP 验证器、WebVPN 控制面板与汕大助手入口：双栏同行、单栏换行、无重叠且点击正常联动。"""
+    import threading
+    from qfluentwidgets import FluentIcon as FIF, Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.plugin_manager import Manager, discover_plugins
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficPopover
+
+    repo_root = Path(__file__).resolve().parent.parent
+    recs = discover_plugins(str(repo_root / "plugins"))
+
+    rec_totp = next(r for r in recs if r["id"] == "TOTP验证器")
+    plg_totp = rec_totp["cls"]()
+    plg_totp.vault = None
+    plg_totp.on_setting = MagicMock()
+
+    rec_proxy = next(r for r in recs if r["id"] == "WebVPN代理")
+    plg_proxy = rec_proxy["cls"]()
+    plg_proxy._status_lock = threading.Lock()
+    plg_proxy._cached_status = {
+        "proxy_running": True,
+        "system_proxy_active": True,
+        "config": {"mode": "campus"},
+        "ca": {"installed": True},
+        "tun_status": {"running": False},
+    }
+    plg_proxy.on_setting = MagicMock()
+
+    fake_stu = MagicMock()
+    fake_stu.get_popover_shortcuts.return_value = [
+        {
+            "id": "stu_assistant",
+            "label": "汕大助手",
+            "icon": FIF.APPLICATION,
+            "badge": "5·待缴",
+            "tone": "warning",
+            "tooltip": "打开汕大助手工作台",
+            "callback": lambda: None,
+        }
+    ]
+
+    mgr = Manager.__new__(Manager)
+    mgr.plugins = [
+        {"id": "TOTP验证器", "name": "TOTP验证器", "object": plg_totp},
+        {"id": "WebVPN代理", "name": "WebVPN全局代理", "object": plg_proxy},
+        {"id": "汕大助手", "name": "汕大助手", "object": fake_stu},
+    ]
+
+    shortcuts = mgr.get_popover_shortcuts()
+    assert [s["id"] for s in shortcuts] == ["totp_authenticator", "webvpn_proxy_panel", "stu_assistant"]
+
+    snap_single = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=1024.0, down_bps=4096.0, session_up_bytes=1024, session_down_bytes=2048),
+        active_adapters=("WLAN",),
+        proxy=None,
+        history_down=(0.0, 2048.0, 4096.0),
+        history_up=(0.0, 512.0, 1024.0),
+    )
+    snap_dual = TrafficSnapshot(
+        timestamp=1.0,
+        system=TrafficRate(up_bps=32_000.0, down_bps=256_000.0, session_up_bytes=1024, session_down_bytes=2048),
+        active_adapters=("WLAN",),
+        proxy=ProxyTrafficSnapshot(
+            enabled=True,
+            running=True,
+            active=True,
+            mode="campus",
+            mode_label="校内+学术",
+            proxy_up_bps=4096.0,
+            proxy_down_bps=65_536.0,
+            proxy_running=True,
+            system_proxy_active=True,
+            direct_passthrough=True,
+        ),
+        history_down=(0.0, 128_000.0, 256_000.0),
+        history_up=(0.0, 16_000.0, 32_000.0),
+        proxy_history_down=(0.0, 32_768.0, 65_536.0),
+        proxy_history_up=(0.0, 2048.0, 4096.0),
+    )
+
+    def _assert_buttons_clean(pop_obj):
+        rects = []
+        right_limit = pop_obj._card.width() - 14
+        for btn, _meta in pop_obj._shortcut_buttons:
+            assert btn.width() >= btn.sizeHint().width()
+            r = btn.geometry().translated(pop_obj.shortcutContainer.pos())
+            assert r.right() <= right_limit
+            for prev_r in rects:
+                assert not r.intersects(prev_r)
+            rects.append(r)
+
+    def _luma(qicon) -> float:
+        img = qicon.pixmap(16, 16).toImage()
+        tot = cnt = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() > 20:
+                    tot += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                    cnt += 1
+        return tot / cnt if cnt else -1.0
+
+    prev_mode = qconfig.themeMode.value
+    pop = TrafficPopover()
+    try:
+        # 1. 双栏模式（600px）：3 入口同行右对齐、无重叠、页脚留足宽度
+        pop.update_snapshot(snap_dual)
+        pop.set_wifi_summary("校园网已登录 · 剩余 1.50 GiB (75%)")
+        pop.set_shortcuts(shortcuts)
+        pop.show()
+        pop.adjustSize()
+        qapp.processEvents()
+
+        assert pop.is_dual_mode() is True
+        assert pop._shortcut_stacked is False
+        assert len(pop._shortcut_buttons) == 3
+        btn_totp, btn_vpn, btn_stu = (b for b, _ in pop._shortcut_buttons)
+        assert btn_totp.y() == btn_vpn.y() == btn_stu.y()
+        assert pop.shortcutContainer.x() > pop.lblFooter.x()
+        assert pop.lblFooter.width() >= 110
+        _assert_buttons_clean(pop)
+
+        # 明暗主题切换时 TOTP 按钮图标非空且亮度变化明显
+        setTheme(Theme.LIGHT)
+        qapp.processEvents()
+        assert not btn_totp.icon().isNull()
+        light_luma = _luma(btn_totp.icon())
+        setTheme(Theme.DARK)
+        qapp.processEvents()
+        assert not btn_totp.icon().isNull()
+        dark_luma = _luma(btn_totp.icon())
+        assert dark_luma > light_luma + 60.0
+
+        # 2. 单栏模式（308px）：2 入口与 3 入口均自动换到 lblFooter 下方，页脚不挤压、按钮不截断不重叠
+        pop.update_snapshot(snap_single)
+        pop.set_shortcuts([shortcuts[0], shortcuts[2]])
+        pop.adjustSize()
+        qapp.processEvents()
+        assert pop.is_dual_mode() is False
+        assert pop._shortcut_stacked is True
+        assert pop.shortcutContainer.y() > pop.lblFooter.y()
+        assert pop.lblFooter.width() >= 240
+        _assert_buttons_clean(pop)
+
+        pop.set_shortcuts(shortcuts)
+        pop.adjustSize()
+        qapp.processEvents()
+        assert pop._shortcut_stacked is True
+        assert pop.shortcutContainer.y() > pop.lblFooter.y()
+        assert pop.lblFooter.width() >= 240
+        _assert_buttons_clean(pop)
+
+        # 3. 切回双栏模式平滑恢复同行布局
+        pop.update_snapshot(snap_dual)
+        pop.adjustSize()
+        qapp.processEvents()
+        assert pop.is_dual_mode() is True
+        assert pop._shortcut_stacked is False
+        assert pop.shortcutContainer.x() > pop.lblFooter.x()
+        _assert_buttons_clean(pop)
+
+        # 4. 点击「TOTP 验证器」按钮经 FloatBall 隐藏浮卡并打开验证器窗口
+        btn_totp = pop._shortcut_buttons[0][0]
+        fb = FloatBall.__new__(FloatBall)
+        fb._traffic_popover = pop
+        fb._hide_traffic_popover = MagicMock()
+        pop.shortcutTriggered.connect(fb._on_popover_shortcut_triggered)
+        btn_totp.click()
+        qapp.processEvents()
+        fb._hide_traffic_popover.assert_called_once()
+        plg_totp.on_setting.assert_called_once()
+
+        # 5. 清空快捷入口后容器隐藏且恢复非堆叠状态
+        pop.set_shortcuts([])
+        qapp.processEvents()
+        assert pop.shortcutContainer.isHidden() is True
+        assert pop._shortcut_stacked is False
+    finally:
+        pop.close()
+        setTheme(prev_mode)
+        qapp.processEvents()
+
+
+
 
 
 

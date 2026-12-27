@@ -719,3 +719,91 @@ def test_totp_dialog_clock_banner_precise_timer_and_custom_period(qapp):
                 plg.on_disable()
     finally:
         TotpClockSync.reset(clear_listeners=True)
+
+
+def test_totp_plugin_popover_shortcut_and_host_notify(qapp):
+    """验证 TOTP 验证器插件浮卡快捷入口元数据安全性、时钟状态、宿主联动通知与回调打开窗口。"""
+    from qfluentwidgets import FluentIcon as FIF
+    from src.plugin_manager import Manager
+
+    CfgParse.clear_cache()
+    plg = None
+    try:
+        TotpClockSync.reset(clear_listeners=True)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            main_toml = tmp / "main.toml"
+            main_toml.write_text("[webvpn]\n", encoding="utf-8")
+
+            fake_parent = MagicMock()
+            fake_pm = Manager.__new__(Manager)
+            fake_pm.notify_popover_shortcuts_changed = MagicMock()
+
+            class FakeAPI:
+                wifi = None
+                webvpn = None
+                cfg = CfgParse
+                VERSION = "test"
+                CFG_DIR = str(tmp)
+                MAIN_CFG = str(main_toml)
+                LINKS_CFG = str(tmp / "links.toml")
+                logger = MagicMock()
+                app = qapp
+                parent = fake_parent
+                pm = fake_pm
+
+            with patch.object(TotpClockSync, "sync_async"):
+                plg = totp_mod.Plugin()
+                assert plg.start(FakeAPI()) is True
+                fake_pm.plugins = [
+                    {"id": "TOTP验证器", "name": "TOTP验证器", "object": plg},
+                ]
+
+                # 1. 空保险库时返回默认快捷入口
+                shortcuts = fake_pm.get_popover_shortcuts()
+                assert len(shortcuts) == 1
+                sc = shortcuts[0]
+                assert sc["id"] == "totp_authenticator"
+                assert sc["label"] == "TOTP 验证器"
+                assert sc["icon"] is FIF.FINGERPRINT
+                assert sc["badge"] == ""
+                assert sc["tone"] == "default"
+                assert "暂无令牌" in sc["tooltip"]
+
+                # 2. 添加置顶与 WebVPN 绑定条目，并应用时钟偏移；严禁泄露密钥与实时口令
+                pinned_secret = "JBSWY3DPEHPK3PXP"
+                wv_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+                plg.vault.add_entry(name="GitHub", secret=pinned_secret, pinned=True)
+                plg.vault.add_entry(name="STU WebVPN", secret=wv_secret, is_webvpn_link=True)
+                TotpClockSync.apply_offset(5.2, source="NTP (mock)")
+
+                sc_loaded = fake_pm.get_popover_shortcuts()[0]
+                tip = sc_loaded["tooltip"]
+                assert "已管理 2 个动态口令账号" in tip
+                assert "含 WebVPN 绑定" in tip
+                assert "置顶令牌：GitHub" in tip
+                assert "已自动修正（本机慢 5.2s）" in tip
+
+                code_pinned, _, _ = generate_totp(pinned_secret)
+                code_wv, _, _ = generate_totp(wv_secret)
+                exposed = "\n".join([sc_loaded["label"], sc_loaded["badge"], tip])
+                assert pinned_secret not in exposed
+                assert wv_secret not in exposed
+                assert code_pinned not in exposed
+                assert code_wv not in exposed
+
+                # 3. notify_menu_changed 同时通知菜单与浮卡快捷入口刷新
+                plg.notify_menu_changed()
+                fake_parent._refresh_dynamic_menus.assert_called_once_with(force=True)
+                fake_pm.notify_popover_shortcuts_changed.assert_called_once()
+
+                # 4. 点击快捷入口回调打开非模态 TotpManagerDialog
+                sc_loaded["callback"]()
+                qapp.processEvents()
+                assert isinstance(plg._dialog, totp_mod.TotpManagerDialog)
+                assert plg._dialog.isVisible() is True
+    finally:
+        if plg is not None:
+            plg.on_disable()
+        TotpClockSync.reset(clear_listeners=True)
+

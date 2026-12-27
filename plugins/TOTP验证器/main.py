@@ -1497,11 +1497,18 @@ class Plugin:
         self.notify_menu_changed()
 
     def notify_menu_changed(self):
-        parent = getattr(self.api, "parent", None)
+        api = getattr(self, "api", None)
+        parent = getattr(api, "parent", None)
         fn = getattr(parent, "_refresh_dynamic_menus", None)
         if callable(fn):
             try:
                 fn(force=True)
+            except Exception:
+                pass
+        pm = getattr(api, "pm", None)
+        if pm is not None and callable(getattr(pm, "notify_popover_shortcuts_changed", None)):
+            try:
+                pm.notify_popover_shortcuts_changed()
             except Exception:
                 pass
 
@@ -1602,6 +1609,60 @@ class Plugin:
                     lambda *_, _id=eid: self.copy_entry_code(_id),
                 )
         return menu.get_all()
+
+    @hook
+    def get_popover_shortcuts(self) -> list[dict]:
+        """向主程序悬浮卡片底部注册 TOTP 验证器入口（仅展示安全元数据，绝不含密钥或口令）。"""
+        tip_lines = ["打开 TOTP 验证器"]
+        vault = getattr(self, "vault", None)
+        entries = vault.list_all() if vault is not None else []
+        readable = [e for e in entries if not e.get("_unreadable")]
+        unreadable_cnt = len(entries) - len(readable)
+
+        if readable:
+            wv_tag = "（含 WebVPN 绑定）" if any(e.get("is_webvpn_link") for e in readable) else ""
+            tip_lines.append(f"· 已管理 {len(readable)} 个动态口令账号{wv_tag}")
+            pinned_names = [
+                str(e.get("name") or "").strip()
+                for e in readable
+                if e.get("pinned") and str(e.get("name") or "").strip()
+            ]
+            if pinned_names:
+                shown = "、".join(pinned_names[:3])
+                if len(pinned_names) > 3:
+                    shown += f" 等 {len(pinned_names)} 项"
+                tip_lines.append(f"· 置顶令牌：{shown}")
+            if unreadable_cnt > 0:
+                tip_lines.append(f"· 注意：{unreadable_cnt} 条旧环境条目无法解密")
+        elif unreadable_cnt > 0:
+            tip_lines.append(f"· 检测到 {unreadable_cnt} 条无法解密的条目，点击查看详情")
+        else:
+            tip_lines.append("· 暂无令牌，点击可扫码导入或手动添加")
+
+        clock_st = TotpClockSync.get_status()
+        if not clock_st.get("enabled", True):
+            tip_lines.append("· 时钟校准：使用本机时钟")
+        elif clock_st.get("synced"):
+            offset = float(clock_st.get("offset_sec", 0.0) or 0.0)
+            if abs(offset) < 1.0:
+                tip_lines.append("· 时钟校准：已校准（偏差 < 1s）")
+            else:
+                direction = "慢" if offset > 0 else "快"
+                tip_lines.append(f"· 时钟校准：已自动修正（本机{direction} {abs(offset):.1f}s）")
+        elif clock_st.get("error"):
+            tip_lines.append("· 时钟校准：网络校时失败，暂用本机时钟")
+
+        return [
+            {
+                "id": "totp_authenticator",
+                "label": "TOTP 验证器",
+                "icon": FIF.FINGERPRINT,
+                "badge": "",
+                "tone": "default",
+                "tooltip": "\n".join(tip_lines),
+                "callback": lambda: self.on_setting(),
+            }
+        ]
 
     def _menu_quick_import(self, *_):
         items = run_totp_import_dialog(parent=None, webvpn_mode=False)
