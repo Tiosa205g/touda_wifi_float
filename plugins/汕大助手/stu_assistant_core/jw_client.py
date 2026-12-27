@@ -54,9 +54,16 @@ JW_PROGRESS_URL = f"{JW_BASE_URL}/jsxsd/pyfa/topyfajd"
 JW_AUDIT_INDEX_URL = f"{JW_BASE_URL}/jsxsd/xxwcqk/xxwcqk_idxOntx.do"
 JW_AUDIT_LIST_URL = f"{JW_BASE_URL}/jsxsd/xxwcqk/xxwcqkOnkctx.do"
 JW_PLAN_URL = f"{JW_BASE_URL}/jsxsd/pyfa/pyfa_query"
+JW_SELECTED_COURSES_QUERY_URL = f"{JW_BASE_URL}/jsxsd/xkgl/xsxkjgcx"
+JW_SELECTED_COURSES_LIST_URL = f"{JW_BASE_URL}/jsxsd/xkgl/loadXsxkjgList"
+JW_COURSE_CATALOG_URL = f"{JW_BASE_URL}/jsxsd/view/project/stdx/kcml/kcxx_list.jsp"
+JW_COURSE_DETAIL_URL = f"{JW_BASE_URL}/jsxsd/jsxx/stdxkcxx_view"
+JW_COURSE_SYLLABUS_LIST_URL = f"{JW_BASE_URL}/jsxsd/view/project/stdx/kcml/kcxx_jxdgList.htmlx"
+JW_COURSE_SYLLABUS_DOWNLOAD_URL = f"{JW_BASE_URL}/jsxsd/jsxx/jxdgFjxz"
 
 JW_WEB_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("教务系统首页", JW_HOME_URL),
+    ("课程信息查询", JW_COURSE_CATALOG_URL),
     ("学生选课中心", f"{JW_BASE_URL}/jsxsd/xsxk/xklc_list"),
     ("学生教学评价", f"{JW_BASE_URL}/jsxsd/xspj/xspj_find.do"),
     ("补考报名", f"{JW_BASE_URL}/jsxsd/kscj/bkbm_query"),
@@ -337,6 +344,175 @@ class JwSnapshotStore:
             except Exception:
                 pass
         return removed
+
+    @staticmethod
+    def _empty_course_catalog() -> dict[str, Any]:
+        return {
+            "courses": {},
+            "sync_state": {
+                "next_page": 1,
+                "total_pages": 0,
+                "total_count": 0,
+                "complete": False,
+                "updated_at": "",
+            },
+            "updated_at": "",
+        }
+
+    def _catalog_path(self) -> Path:
+        return self.base_dir / "course_catalog.json"
+
+    def _load_course_catalog_unlocked(self) -> dict[str, Any]:
+        default = self._empty_course_catalog()
+        target = self._catalog_path()
+        if not target.is_file():
+            return default
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return default
+        if not isinstance(raw, dict):
+            return default
+        courses_raw = raw.get("courses")
+        courses: dict[str, dict[str, Any]] = {}
+        if isinstance(courses_raw, dict):
+            for k, v in courses_raw.items():
+                ck = str(k or "").strip().upper()
+                if ck and isinstance(v, dict):
+                    courses[ck] = dict(v)
+        ss_raw = raw.get("sync_state") if isinstance(raw.get("sync_state"), dict) else {}
+        sync_state = {
+            "next_page": max(1, _safe_int(ss_raw.get("next_page"), 1)),
+            "total_pages": max(0, _safe_int(ss_raw.get("total_pages"), 0)),
+            "total_count": max(0, _safe_int(ss_raw.get("total_count"), 0)),
+            "complete": bool(ss_raw.get("complete", False)),
+            "updated_at": str(ss_raw.get("updated_at") or ""),
+        }
+        return {
+            "courses": courses,
+            "sync_state": sync_state,
+            "updated_at": str(raw.get("updated_at") or ""),
+        }
+
+    def _save_course_catalog_unlocked(self, payload: dict[str, Any]) -> bool:
+        target = self._catalog_path()
+        tmp = target.with_suffix(".json.tmp")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+            return True
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
+            return False
+
+    def load_course_catalog(self) -> dict[str, Any]:
+        """读取跨账号共享的全校课程信息库（不受 clear_account 影响）。"""
+        with self._lock:
+            return self._load_course_catalog_unlocked()
+
+    def save_course_catalog(self, payload: dict[str, Any]) -> bool:
+        """原子保存跨账号共享的全校课程信息库。"""
+        if not isinstance(payload, dict):
+            return False
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        normalized = self._empty_course_catalog()
+        courses_raw = payload.get("courses")
+        if isinstance(courses_raw, dict):
+            for k, v in courses_raw.items():
+                ck = str(k or "").strip().upper()
+                if ck and isinstance(v, dict):
+                    normalized["courses"][ck] = dict(v)
+        ss_raw = payload.get("sync_state") if isinstance(payload.get("sync_state"), dict) else {}
+        normalized["sync_state"] = {
+            "next_page": max(1, _safe_int(ss_raw.get("next_page"), 1)),
+            "total_pages": max(0, _safe_int(ss_raw.get("total_pages"), 0)),
+            "total_count": max(0, _safe_int(ss_raw.get("total_count"), 0)),
+            "complete": bool(ss_raw.get("complete", False)),
+            "updated_at": str(ss_raw.get("updated_at") or ""),
+        }
+        normalized["updated_at"] = str(payload.get("updated_at") or now_ts)
+        with self._lock:
+            return self._save_course_catalog_unlocked(normalized)
+
+    def merge_course_catalog_items(
+        self,
+        items: Iterable[dict[str, Any]],
+        *,
+        sync_state: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """按课程编号（大写）增量合并课程目录记录，并保留已有 detail/syllabi。"""
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            data = self._load_course_catalog_unlocked()
+            courses = data["courses"]
+            for raw in items or ():
+                if not isinstance(raw, dict):
+                    continue
+                code = str(raw.get("code") or "").strip().upper()
+                if not code:
+                    continue
+                existing = dict(courses.get(code) or {})
+                merged = dict(existing)
+                for fk, fv in raw.items():
+                    if fk in ("detail", "syllabi"):
+                        continue
+                    if fk == "code":
+                        merged["code"] = code
+                    elif fv is not None and (fv != "" or fk not in merged):
+                        merged[fk] = fv
+                # 保留已缓存的二级详情与教学大纲
+                if existing.get("detail") and not raw.get("detail"):
+                    merged["detail"] = existing["detail"]
+                elif isinstance(raw.get("detail"), dict) and raw["detail"]:
+                    merged["detail"] = dict(raw["detail"])
+                if "syllabi" in existing and existing["syllabi"] is not None and raw.get("syllabi") is None:
+                    merged["syllabi"] = existing["syllabi"]
+                elif isinstance(raw.get("syllabi"), list):
+                    merged["syllabi"] = list(raw["syllabi"])
+                courses[code] = merged
+            if isinstance(sync_state, dict):
+                ss = dict(data["sync_state"])
+                if "next_page" in sync_state:
+                    ss["next_page"] = max(1, _safe_int(sync_state.get("next_page"), 1))
+                if "total_pages" in sync_state:
+                    ss["total_pages"] = max(0, _safe_int(sync_state.get("total_pages"), 0))
+                if "total_count" in sync_state:
+                    ss["total_count"] = max(0, _safe_int(sync_state.get("total_count"), 0))
+                if "complete" in sync_state:
+                    ss["complete"] = bool(sync_state.get("complete"))
+                ss["updated_at"] = str(sync_state.get("updated_at") or now_ts)
+                data["sync_state"] = ss
+            data["updated_at"] = now_ts
+            self._save_course_catalog_unlocked(data)
+            return data
+
+    def update_course_catalog_extra(
+        self,
+        code: str,
+        *,
+        detail: Optional[dict[str, Any]] = None,
+        syllabi: Optional[list[dict[str, str]]] = None,
+    ) -> dict[str, Any]:
+        """将单门课的查看详情（detail）或教学大纲（syllabi）合并写入共享课程库。"""
+        ck = str(code or "").strip().upper()
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            data = self._load_course_catalog_unlocked()
+            if ck:
+                rec = dict(data["courses"].get(ck) or {"code": ck})
+                if isinstance(detail, dict):
+                    rec["detail"] = dict(detail)
+                if syllabi is not None:
+                    rec["syllabi"] = [dict(s) for s in syllabi if isinstance(s, dict)]
+                data["courses"][ck] = rec
+                data["updated_at"] = now_ts
+                self._save_course_catalog_unlocked(data)
+            return data
 
 
 # =========================================================================
@@ -1633,6 +1809,629 @@ def parse_training_plan(html: str) -> list[dict[str, str]]:
     return items
 
 
+def parse_selected_courses_list(html: str) -> list[dict[str, Any]]:
+    """解析 POST /jsxsd/xkgl/loadXsxkjgList 本学期选课结果列表（9 列）。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    table = soup.find("table", class_=re.compile(r"layui-table")) or soup.find("table", id="dataList")
+    if table is None:
+        for cand in soup.find_all("table"):
+            first_tr = cand.find("tr")
+            if first_tr is not None and len(first_tr.find_all(["th", "td"], recursive=False)) >= 6:
+                table = cand
+                break
+    if table is None:
+        return []
+    rows = table.find_all("tr")
+    if len(rows) < 2:
+        return []
+    headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+    items: list[dict[str, Any]] = []
+    for tr in rows[1:]:
+        if tr.find("th") and not tr.find("td"):
+            continue
+        tds = tr.find_all("td", recursive=False)
+        if len(tds) < 6:
+            continue
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+        if not any(cells) or "未查询到" in "".join(cells):
+            continue
+
+        def _val(idx: int, name: str) -> str:
+            for hi, h in enumerate(headers):
+                if h == name and hi < len(cells):
+                    return cells[hi]
+            for hi, h in enumerate(headers):
+                if name in h and hi < len(cells):
+                    return cells[hi]
+            return cells[idx] if idx < len(cells) else ""
+
+        credit = _val(5, "学分")
+        items.append({
+            "index": _val(0, "序号"),
+            "course_name": _val(1, "课程名称"),
+            "course_code": _val(2, "课程编号"),
+            "teacher": _val(3, "上课教师"),
+            "hours": _val(4, "总学时"),
+            "credit": credit,
+            "credit_val": _safe_float(credit, 0.0) or 0.0,
+            "course_attr": _val(6, "课程属性"),
+            "course_nature": _val(7, "课程性质"),
+            "group_name": _val(8, "分组名称"),
+        })
+    return items
+
+
+def parse_course_catalog_page(html: str) -> dict[str, Any]:
+    """解析 /jsxsd/view/project/stdx/kcml/kcxx_list.jsp 全校课程信息查询页面（25 列）。"""
+    text_html = str(html or "")
+    soup = BeautifulSoup(text_html, "lxml")
+
+    page_index = 1
+    total_pages = 0
+    total_count = 0
+    page_size = 0
+
+    inp_pg = soup.find("input", id="pageIndex") or soup.find("input", attrs={"name": "pageIndex"})
+    if inp_pg is not None:
+        page_index = max(1, _safe_int(inp_pg.get("value"), 1))
+
+    m_pnum = re.search(r"pageNum\s*:\s*(\d+)", text_html)
+    if m_pnum:
+        total_pages = int(m_pnum.group(1))
+    m_cur = re.search(r"current\s*:\s*(\d+)", text_html)
+    if m_cur:
+        page_index = max(1, int(m_cur.group(1)))
+    m_tot = re.search(r"total\s*:\s*(\d+)", text_html)
+    if m_tot:
+        total_count = int(m_tot.group(1))
+    m_each = re.search(r"each\s*:\s*(\d+)", text_html)
+    if m_each:
+        page_size = int(m_each.group(1))
+
+    table = soup.find("table", class_=re.compile(r"layui-table"))
+    if table is None:
+        for cand in soup.find_all("table"):
+            first_tr = cand.find("tr")
+            if first_tr is not None and len(first_tr.find_all(["th", "td"], recursive=False)) >= 15:
+                table = cand
+                break
+
+    items: list[dict[str, Any]] = []
+    if table is not None:
+        rows = table.find_all("tr")
+        if len(rows) >= 2:
+            headers = [_clean_text(c.get_text(" ", strip=True)) for c in rows[0].find_all(["th", "td"], recursive=False)]
+            for tr in rows[1:]:
+                if tr.find("th") and not tr.find("td"):
+                    continue
+                tds = tr.find_all("td", recursive=False)
+                if len(tds) < 10:
+                    continue
+                cells = [_clean_text(td.get_text(" ", strip=True)) for td in tds]
+                if not any(cells) or "未查询到" in "".join(cells):
+                    continue
+
+                def _val(idx: int, name: str) -> str:
+                    for hi, h in enumerate(headers):
+                        if h == name and hi < len(cells):
+                            return cells[hi]
+                    for hi, h in enumerate(headers):
+                        if name in h and hi < len(cells):
+                            return cells[hi]
+                    return cells[idx] if idx < len(cells) else ""
+
+                code = _val(1, "课程编号")
+                if not code:
+                    continue
+
+                jx02id = ""
+                op_html = str(tds[-1]) if tds else str(tr)
+                m_id = re.search(r"(?:kcview|ckjxdg)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", op_html)
+                if not m_id:
+                    m_id = re.search(r"(?:kcview|ckjxdg)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", str(tr))
+                if m_id:
+                    jx02id = m_id.group(1).strip()
+
+                items.append({
+                    "code": code,
+                    "short_name": _val(2, "课程简称"),
+                    "en_name": _val(3, "课程英文名称"),
+                    "leader": _val(4, "课程负责人"),
+                    "attr": _val(5, "课程属性"),
+                    "level": _val(6, "课程层次"),
+                    "classification": _val(7, "课程分类"),
+                    "name": _val(8, "课程名称"),
+                    "dept": _val(9, "开课单位"),
+                    "category": _val(10, "课程类别"),
+                    "general_cat": _val(11, "通选课类别"),
+                    "nature": _val(12, "课程性质"),
+                    "assess": _val(13, "考核方式"),
+                    "is_online": _val(14, "是否为网络课"),
+                    "credit": _val(15, "学分"),
+                    "hours_unit": _val(16, "学时单位"),
+                    "total_hours": _val(17, "总学时"),
+                    "lecture_hours": _val(18, "讲课学时"),
+                    "practice_hours": _val(19, "实践学时"),
+                    "seminar_hours": _val(20, "讲座学时"),
+                    "lab_hours": _val(21, "实验学时"),
+                    "version": _val(22, "版本号"),
+                    "status": _val(23, "状态"),
+                    "jx02id": jx02id,
+                })
+
+    return {
+        "items": items,
+        "page_index": page_index,
+        "total_pages": total_pages,
+        "total_count": total_count,
+        "page_size": page_size,
+    }
+
+
+def _extract_form_control_value(container) -> str:
+    if container is None:
+        return ""
+    sel = container.find("select")
+    if sel is not None:
+        opt = sel.find("option", selected=True)
+        if opt is not None:
+            txt = _clean_text(opt.get_text(" ", strip=True))
+            if txt and not re.fullmatch(r"-*\s*请选择\s*-*", txt):
+                return txt
+        return ""
+    ta = container.find("textarea")
+    if ta is not None:
+        return _clean_text(ta.get_text(" ", strip=True))
+    inputs = [
+        inp for inp in container.find_all("input")
+        if str(inp.get("type") or "text").lower() not in ("button", "submit", "hidden", "reset", "image")
+    ]
+    for inp in inputs:
+        itype = str(inp.get("type") or "text").lower()
+        if itype in ("radio", "checkbox"):
+            if inp.has_attr("checked"):
+                # 尝试读取相邻标签文本
+                val = _clean_text(inp.get("value") or "")
+                nxt = inp.find_next_sibling(string=True)
+                if nxt and _clean_text(nxt):
+                    return _clean_text(nxt)
+                return val
+            continue
+        val = _clean_text(inp.get("value") or "")
+        if val:
+            return val
+    raw = _clean_text(container.get_text(" ", strip=True))
+    return raw
+
+
+def _control_value_by_name(soup: BeautifulSoup, name_or_id: str) -> str:
+    ctrl = (
+        soup.find(["input", "select", "textarea"], attrs={"name": name_or_id})
+        or soup.find(["input", "select", "textarea"], id=name_or_id)
+    )
+    if ctrl is None:
+        return ""
+    if ctrl.name == "select":
+        opt = ctrl.find("option", selected=True)
+        if opt is not None:
+            txt = _clean_text(opt.get_text(" ", strip=True))
+            if txt and not re.fullmatch(r"-*\s*请选择\s*-*", txt):
+                return txt
+        return ""
+    if ctrl.name == "textarea":
+        return _clean_text(ctrl.get_text(" ", strip=True))
+    return _clean_text(ctrl.get("value") or "")
+
+
+def parse_course_detail_page(html: str) -> dict[str, Any]:
+    """解析 /jsxsd/jsxx/stdxkcxx_view?id=<jx02id> 课程查看详情页。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    label_values: dict[str, str] = {}
+
+    def _clean_label(raw: str) -> str:
+        t = _clean_text(raw)
+        t = re.sub(r"\[\s*最多\s*\d+\s*字\s*\]", "", t)
+        t = re.sub(r"[\*＊:：]+", "", t)
+        return t.strip()
+
+    for tr in soup.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+        if len(cells) < 2:
+            continue
+        # 情况 A：单单元格同时含字段标签与控件（如强智 '课程名称 * [input]'）
+        for td in cells:
+            if td.find(["input", "select", "textarea"]):
+                # 提取标签（去除控件内部文本）
+                clone_parts: list[str] = []
+                for child in td.children:
+                    if getattr(child, "name", None) in ("input", "select", "textarea"):
+                        break
+                    if isinstance(child, str):
+                        clone_parts.append(child)
+                    elif hasattr(child, "get_text") and not child.find(["input", "select", "textarea"]):
+                        clone_parts.append(child.get_text(" ", strip=True))
+                lbl = _clean_label(" ".join(clone_parts))
+                if lbl and lbl not in label_values:
+                    val = _extract_form_control_value(td)
+                    if val:
+                        label_values[lbl] = val
+        # 情况 B：偶数列 [label, value, label, value]
+        if len(cells) % 2 == 0:
+            for i in range(0, len(cells), 2):
+                lbl_td, val_td = cells[i], cells[i + 1]
+                if lbl_td.find(["input", "select", "textarea"]):
+                    continue
+                lbl = _clean_label(lbl_td.get_text(" ", strip=True))
+                if lbl and len(lbl) <= 20:
+                    val = _extract_form_control_value(val_td)
+                    if val and lbl not in label_values:
+                        label_values[lbl] = val
+
+    def _pick(field_name: str, *labels: str) -> str:
+        val = _control_value_by_name(soup, field_name) if field_name else ""
+        if val:
+            return val
+        for lb in labels:
+            if lb in label_values and label_values[lb]:
+                return label_values[lb]
+        for lb in labels:
+            for k, v in label_values.items():
+                if lb in k and v:
+                    return v
+        return ""
+
+    return {
+        "code": _pick("jx02.kch", "课程编号"),
+        "name": _pick("jx02.kcmc", "课程名称"),
+        "en_name": _pick("jx02.kcywmc", "课程英文名称"),
+        "short_name": _pick("jx02.kcjc", "课程简称"),
+        "credit": _pick("jx02.xf", "课程学分", "学分"),
+        "total_hours": _pick("jx02.zxs", "总学时"),
+        "weekly_hours": _pick("jx02.zhouxs", "周学时"),
+        "category": _pick("jx02.kclb", "课程类别"),
+        "nature": _pick("jx02.kcxz", "课程性质"),
+        "attr": _pick("jx02.kcsx", "课程属性"),
+        "course_group": _pick("jx02.kcdldm", "课程大类"),
+        "is_english": _pick("jx02.isqykc", "全英课程"),
+        "difficulty": _pick("jx02.kcnycd", "课程难易程度", "难易程度"),
+        "assess": _pick("jx02.khfs", "考核方式"),
+        "applicant": _pick("jx02.sqrid", "申请人姓名"),
+        "applicant_dept": _pick("jx02.sqrdw", "申请人单位"),
+        "is_guideline": _pick("jx02.iszdxyjkc", "指导性意见课程"),
+        "is_degree": _pick("jx02.isxwkc", "学位课程"),
+        "enabled": _pick("jx02.qyzt", "是否启用"),
+        "version": _pick("jx02.kcbb", "课程版本", "版本号"),
+        "is_online": _pick("jx02.isnetworkcourse", "是否为网络课", "网络课"),
+        "leader": _pick("jx02.kcfzr", "课程负责人"),
+        "general_cat": _pick("jx02.txklb", "通选课类别"),
+        "level": _pick("jx02.kccc", "课程层次"),
+        "classification": _pick("jx02.kcfl", "课程分类"),
+        "dept": _pick("kkdwmc", "开课单位"),
+        "prerequisites": _pick("jx02.xxkc", "先修课程"),
+        "intro": _pick("jx02.kcjj", "课程简介"),
+        "create_reason": _pick("jx02.xzkcyy", "新增课程原因"),
+    }
+
+
+def parse_course_syllabus_list(html: str) -> list[dict[str, str]]:
+    """解析 /jsxsd/view/project/stdx/kcml/kcxx_jxdgList.htmlx?jx02id=<id> 教学大纲列表。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    results: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for tr in soup.find_all("tr"):
+        dl_link = None
+        fjid = ""
+        jx02id = ""
+        for a in tr.find_all("a"):
+            href = str(a.get("href") or "")
+            onclick = str(a.get("onclick") or "")
+            m_dl = re.search(
+                r"jxdgXz\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
+                href + " " + onclick,
+            )
+            if m_dl:
+                fjid, jx02id = m_dl.group(1).strip(), m_dl.group(2).strip()
+                dl_link = a
+                break
+        if not fjid or not jx02id or (jx02id, fjid) in seen:
+            continue
+        seen.add((jx02id, fjid))
+
+        preview_rel = ""
+        for a in tr.find_all("a"):
+            href = str(a.get("href") or "")
+            onclick = str(a.get("onclick") or "")
+            m_pv = re.search(r"openWindow\s*\(\s*['\"](/jsxsd/[^'\"]+)['\"]", href + " " + onclick)
+            if m_pv:
+                preview_rel = m_pv.group(1).strip()
+                break
+
+        fname = _clean_text(dl_link.get_text(" ", strip=True)) if dl_link is not None else ""
+        if not fname:
+            fname = f"syllabus_{fjid}.pdf"
+        results.append({
+            "name": fname,
+            "fjid": fjid,
+            "jx02id": jx02id,
+            "download_url": f"{JW_COURSE_SYLLABUS_DOWNLOAD_URL}?id={jx02id}&fjid={fjid}",
+            "preview_url": urljoin(JW_BASE_URL, preview_rel) if preview_rel else "",
+        })
+    return results
+
+
+# =========================================================================
+# 课程信息匹配与多源合并引擎（成绩记录 > 执行计划 > 课程信息库）
+# =========================================================================
+
+def normalize_course_name(name: str) -> str:
+    """规范化课程名称（去多余空白、统一全角/半角括号）。"""
+    s = _clean_text(name)
+    if not s:
+        return ""
+    return s.replace("（", "(").replace("）", ")").strip()
+
+
+def _base_course_name(name: str) -> str:
+    """剥离课程名尾部专题副标题，如 '思想政治理论课综合实践(下)(新时代...)' -> '思想政治理论课综合实践(下)'。"""
+    norm = normalize_course_name(name)
+    if not norm:
+        return ""
+    m = re.match(r"^(.*?)\([^()]*\)$", norm)
+    if m and len(m.group(1).strip()) >= 4:
+        return m.group(1).strip()
+    return norm
+
+
+def _teacher_tokens(teacher: str) -> set[str]:
+    return {tok.strip() for tok in re.split(r"[,，/、;\s]+", _clean_text(teacher)) if tok.strip()}
+
+
+def build_course_lookup_indices(
+    *,
+    grades_rows: Optional[Iterable[dict[str, Any]]] = None,
+    plan_rows: Optional[Iterable[dict[str, Any]]] = None,
+    catalog_courses: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """构建 O(1) 多源课程查询索引（成绩 / 执行计划 / 全校课程库）。"""
+    grades_by_code: dict[str, dict[str, Any]] = {}
+    grades_by_name: dict[str, dict[str, Any]] = {}
+    for row in grades_rows or ():
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("course_code") or "").strip().upper()
+        nname = normalize_course_name(str(row.get("course_name") or ""))
+        assess = _clean_text(row.get("assess_method"))
+        if code:
+            prev = grades_by_code.get(code)
+            if prev is None or (assess and not _clean_text(prev.get("assess_method"))):
+                grades_by_code[code] = row
+        if nname:
+            prev = grades_by_name.get(nname)
+            if prev is None or (assess and not _clean_text(prev.get("assess_method"))):
+                grades_by_name[nname] = row
+
+    plan_by_code: dict[str, dict[str, Any]] = {}
+    plan_by_name: dict[str, dict[str, Any]] = {}
+    for row in plan_rows or ():
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code") or "").strip().upper()
+        nname = normalize_course_name(str(row.get("name") or ""))
+        assess = _clean_text(row.get("assess"))
+        if code:
+            prev = plan_by_code.get(code)
+            if prev is None or (assess and not _clean_text(prev.get("assess"))):
+                plan_by_code[code] = row
+        if nname:
+            prev = plan_by_name.get(nname)
+            if prev is None or (assess and not _clean_text(prev.get("assess"))):
+                plan_by_name[nname] = row
+
+    cat_by_code: dict[str, dict[str, Any]] = {}
+    cat_by_name: dict[str, dict[str, Any]] = {}
+    if isinstance(catalog_courses, dict):
+        for k, row in catalog_courses.items():
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("code") or k or "").strip().upper()
+            if code:
+                cat_by_code[code] = row
+            nname = normalize_course_name(str(row.get("name") or ""))
+            if nname and nname not in cat_by_name:
+                cat_by_name[nname] = row
+
+    return {
+        "grades_by_code": grades_by_code,
+        "grades_by_name": grades_by_name,
+        "plan_by_code": plan_by_code,
+        "plan_by_name": plan_by_name,
+        "cat_by_code": cat_by_code,
+        "cat_by_name": cat_by_name,
+    }
+
+
+def match_timetable_course_code(
+    course: dict[str, Any],
+    selected_courses: Optional[list[dict[str, Any]]],
+    *,
+    indices: Optional[dict[str, Any]] = None,
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """将课表条目（通常无课程编号）匹配到已选课程或本地索引中的课程编号。"""
+    c_dict = course if isinstance(course, dict) else {}
+    existing_code = str(c_dict.get("course_code") or "").strip().upper()
+    sel_list = [s for s in (selected_courses or []) if isinstance(s, dict)]
+
+    if existing_code:
+        matched_sel = next(
+            (s for s in sel_list if str(s.get("course_code") or "").strip().upper() == existing_code),
+            None,
+        )
+        return existing_code, matched_sel
+
+    target_norm = normalize_course_name(str(c_dict.get("course_name") or ""))
+    target_base = _base_course_name(target_norm)
+    target_teachers = _teacher_tokens(str(c_dict.get("teacher") or ""))
+
+    def _pick_best(candidates: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if not candidates:
+            return None
+        if len(candidates) == 1 or not target_teachers:
+            return candidates[0]
+        scored = [
+            (len(target_teachers & _teacher_tokens(str(s.get("teacher") or ""))), idx, s)
+            for idx, s in enumerate(candidates)
+        ]
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        return scored[0][2]
+
+    if target_norm and sel_list:
+        exact = [
+            s for s in sel_list
+            if normalize_course_name(str(s.get("course_name") or "")) == target_norm
+        ]
+        hit = _pick_best(exact)
+        if hit is not None:
+            return str(hit.get("course_code") or "").strip().upper(), hit
+
+        base_hits = [
+            s for s in sel_list
+            if (
+                _base_course_name(str(s.get("course_name") or "")) == target_norm
+                or _base_course_name(str(s.get("course_name") or "")) == target_base
+                or (
+                    len(target_norm) >= 4
+                    and normalize_course_name(str(s.get("course_name") or "")).startswith(target_norm)
+                )
+                or (
+                    len(normalize_course_name(str(s.get("course_name") or ""))) >= 4
+                    and target_norm.startswith(normalize_course_name(str(s.get("course_name") or "")))
+                )
+            )
+        ]
+        hit = _pick_best(base_hits)
+        if hit is not None:
+            return str(hit.get("course_code") or "").strip().upper(), hit
+
+    if target_norm and isinstance(indices, dict):
+        for bucket, key_field in (
+            ("plan_by_name", "code"),
+            ("grades_by_name", "course_code"),
+            ("cat_by_name", "code"),
+        ):
+            rec = (indices.get(bucket) or {}).get(target_norm)
+            if isinstance(rec, dict) and str(rec.get(key_field) or "").strip():
+                return str(rec.get(key_field)).strip().upper(), None
+
+    return "", None
+
+
+def resolve_course_info(
+    code: str = "",
+    name: str = "",
+    *,
+    indices: Optional[dict[str, Any]] = None,
+    grades_rows: Optional[Iterable[dict[str, Any]]] = None,
+    plan_rows: Optional[Iterable[dict[str, Any]]] = None,
+    catalog_courses: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """合并多源课程信息。考核方式优先级严格为：成绩记录 > 执行计划 > 课程信息库。"""
+    idx = indices if isinstance(indices, dict) else build_course_lookup_indices(
+        grades_rows=grades_rows,
+        plan_rows=plan_rows,
+        catalog_courses=catalog_courses,
+    )
+    ck = str(code or "").strip().upper()
+    nk = normalize_course_name(name)
+
+    def _lookup(by_code: dict[str, Any], by_name: dict[str, Any]) -> dict[str, Any]:
+        if ck and ck in by_code:
+            return by_code[ck]
+        if nk and nk in by_name:
+            return by_name[nk]
+        return {}
+
+    grade_rec = _lookup(idx.get("grades_by_code") or {}, idx.get("grades_by_name") or {})
+    plan_rec = _lookup(idx.get("plan_by_code") or {}, idx.get("plan_by_name") or {})
+    cat_rec = _lookup(idx.get("cat_by_code") or {}, idx.get("cat_by_name") or {})
+
+    grade_assess = _clean_text(grade_rec.get("assess_method"))
+    plan_assess = _clean_text(plan_rec.get("assess"))
+    catalog_assess = _clean_text(cat_rec.get("assess"))
+
+    if grade_assess:
+        assess, assess_source = grade_assess, "成绩记录"
+    elif plan_assess:
+        assess, assess_source = plan_assess, "执行计划"
+    elif catalog_assess:
+        assess, assess_source = catalog_assess, "课程信息库"
+    else:
+        assess, assess_source = "", ""
+
+    is_exam_assess: Optional[bool]
+    if assess == "考试":
+        is_exam_assess = True
+    elif assess:
+        is_exam_assess = False
+    else:
+        is_exam_assess = None
+
+    def _first(*vals: Any) -> str:
+        for v in vals:
+            s = _clean_text(v)
+            if s:
+                return s
+        return ""
+
+    return {
+        "code": _first(ck, cat_rec.get("code"), plan_rec.get("code"), grade_rec.get("course_code")).upper(),
+        "name": _first(name, cat_rec.get("name"), plan_rec.get("name"), grade_rec.get("course_name")),
+        "short_name": _clean_text(cat_rec.get("short_name")),
+        "en_name": _clean_text(cat_rec.get("en_name")),
+        "leader": _clean_text(cat_rec.get("leader")),
+        "dept": _first(cat_rec.get("dept"), plan_rec.get("dept")),
+        "category": _clean_text(cat_rec.get("category")),
+        "general_cat": _first(cat_rec.get("general_cat"), grade_rec.get("general_cat")),
+        "nature": _first(cat_rec.get("nature"), plan_rec.get("nature"), grade_rec.get("course_nature")),
+        "attr": _first(cat_rec.get("attr"), plan_rec.get("attr"), grade_rec.get("course_attr")),
+        "is_online": _clean_text(cat_rec.get("is_online")),
+        "assess": assess,
+        "assess_source": assess_source,
+        "catalog_assess": catalog_assess,
+        "is_exam_assess": is_exam_assess,
+        "credit": _first(cat_rec.get("credit"), plan_rec.get("credit"), grade_rec.get("credit")),
+        "hours_unit": _clean_text(cat_rec.get("hours_unit")),
+        "total_hours": _first(cat_rec.get("total_hours"), plan_rec.get("hours"), grade_rec.get("hours")),
+        "lecture_hours": _clean_text(cat_rec.get("lecture_hours")),
+        "practice_hours": _clean_text(cat_rec.get("practice_hours")),
+        "seminar_hours": _clean_text(cat_rec.get("seminar_hours")),
+        "lab_hours": _clean_text(cat_rec.get("lab_hours")),
+        "level": _clean_text(cat_rec.get("level")),
+        "classification": _clean_text(cat_rec.get("classification")),
+        "version": _clean_text(cat_rec.get("version")),
+        "status": _clean_text(cat_rec.get("status")),
+        "jx02id": _clean_text(cat_rec.get("jx02id")),
+        "detail": dict(cat_rec["detail"]) if isinstance(cat_rec.get("detail"), dict) else None,
+        "syllabi": [dict(s) for s in cat_rec["syllabi"] if isinstance(s, dict)] if isinstance(cat_rec.get("syllabi"), list) else None,
+        "catalog_hit": bool(cat_rec),
+    }
+
+
+def matches_assess_filter(assess: str, filter_key: str) -> bool:
+    """考核方式筛选匹配：all/''、exam（仅考试）、non_exam（考查/其他）、unknown（未知）。"""
+    key = str(filter_key or "all").strip().lower()
+    val = _clean_text(assess)
+    if key in ("", "all"):
+        return True
+    if key == "exam":
+        return val == "考试"
+    if key == "non_exam":
+        return bool(val) and val != "考试"
+    if key == "unknown":
+        return not val
+    return True
+
+
 # =========================================================================
 # .ics 日历导出（RFC 5545 / Asia/Shanghai / CRLF）
 # =========================================================================
@@ -2207,8 +3006,9 @@ class JwClient:
         include_lab: bool = True,
         include_changes: bool = True,
         include_dashboard_extras: bool = True,
+        include_selected: bool = True,
     ) -> dict[str, Any]:
-        """拉取学期理论课表、教学周历，并按需附加实验课表、调停课与二维码信息。"""
+        """拉取学期理论课表、教学周历，并按需附加实验课表、调停课、已选课程与二维码信息。"""
         with self._lock:
             start_epoch = self._flush_pending_reset_locked()
             try:
@@ -2301,6 +3101,20 @@ class JwClient:
                     except Exception:
                         changes = []
 
+                selected_courses: list[dict[str, Any]] = []
+                if include_selected and active_term:
+                    try:
+                        sel_html = self._request_authed_html_locked(
+                            "POST",
+                            JW_SELECTED_COURSES_LIST_URL,
+                            username,
+                            password,
+                            data={"xnxqid": active_term},
+                        )
+                        selected_courses = parse_selected_courses_list(sel_html)
+                    except Exception:
+                        selected_courses = []
+
                 return {
                     "term": active_term,
                     "terms": tt.get("terms") or calendar.get("terms") or [],
@@ -2312,9 +3126,216 @@ class JwClient:
                     "remarks": tt.get("remarks") or [],
                     "no_schedule_courses": tt.get("no_schedule_courses") or [],
                     "changes": changes,
+                    "selected_courses": selected_courses,
                     "calendar": calendar,
                     "cached_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_selected_courses(self, username: str, password: str, term: str) -> list[dict[str, Any]]:
+        """拉取指定学期的选课结果清单（POST /jsxsd/xkgl/loadXsxkjgList）。"""
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                html = self._request_authed_html_locked(
+                    "POST",
+                    JW_SELECTED_COURSES_LIST_URL,
+                    username,
+                    password,
+                    data={"xnxqid": term},
+                    timeout=20.0,
+                )
+                return parse_selected_courses_list(html)
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def query_course_catalog(
+        self,
+        username: str,
+        password: str,
+        query: str = "",
+        *,
+        kkdw: str = "",
+        page_index: int = 1,
+    ) -> dict[str, Any]:
+        """串行查询单页全校课程信息（kcxx_list.jsp 不支持同会话并发查询，必须逐请求加锁）。"""
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                html = self._request_authed_html_locked(
+                    "POST",
+                    JW_COURSE_CATALOG_URL,
+                    username,
+                    password,
+                    data={
+                        "kkdw": str(kkdw or ""),
+                        "kcxx": str(query or ""),
+                        "kcfzrmc": "",
+                        "pageIndex": str(max(1, int(page_index))),
+                    },
+                    timeout=25.0,
+                )
+                return parse_course_catalog_page(html)
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_course_catalog_for_codes(
+        self,
+        username: str,
+        password: str,
+        codes: Iterable[str],
+        *,
+        on_item=None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, dict[str, Any]]:
+        """按课程编号串行逐门补齐课程信息（每门单独获取锁，便于交互请求穿插）。"""
+        seen: set[str] = set()
+        unique_codes: list[str] = []
+        for raw in codes or ():
+            ck = str(raw or "").strip().upper()
+            if ck and ck not in seen:
+                seen.add(ck)
+                unique_codes.append(ck)
+
+        found: dict[str, dict[str, Any]] = {}
+        for ck in unique_codes:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            parsed = self.query_course_catalog(username, password, ck, page_index=1)
+            page_items = list(parsed.get("items") or [])
+            matched = next(
+                (it for it in page_items if str(it.get("code") or "").strip().upper() == ck),
+                None,
+            )
+            if matched is not None:
+                found[ck] = matched
+            if callable(on_item):
+                on_item(ck, matched, page_items)
+        return found
+
+    def sync_course_catalog_pages(
+        self,
+        username: str,
+        password: str,
+        *,
+        start_page: int = 1,
+        max_pages: Optional[int] = None,
+        on_page=None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        """串行分页同步全校课程目录（每页单独获取锁，支持断点续传与取消）。"""
+        page = max(1, int(start_page))
+        total_pages = 0
+        total_count = 0
+        fetched_items = 0
+        pages_done = 0
+        cancelled = False
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if max_pages is not None and pages_done >= int(max_pages):
+                break
+            if total_pages > 0 and page > total_pages:
+                break
+
+            parsed = self.query_course_catalog(username, password, "", kkdw="", page_index=page)
+            items = list(parsed.get("items") or [])
+            if parsed.get("total_pages", 0) > 0:
+                total_pages = int(parsed["total_pages"])
+            if parsed.get("total_count", 0) > 0:
+                total_count = int(parsed["total_count"])
+            if not items:
+                break
+
+            fetched_items += len(items)
+            pages_done += 1
+            if callable(on_page):
+                on_page(page, total_pages, total_count, items)
+
+            page += 1
+            if total_pages > 0 and page > total_pages:
+                break
+
+        complete = (not cancelled) and (total_pages > 0) and (page > total_pages)
+        return {
+            "cancelled": cancelled,
+            "complete": complete,
+            "last_page": page - 1,
+            "next_page": 1 if complete else max(1, page),
+            "total_pages": total_pages,
+            "total_count": total_count,
+            "pages_done": pages_done,
+            "fetched_items": fetched_items,
+        }
+
+    def fetch_course_detail(self, username: str, password: str, jx02id: str) -> dict[str, Any]:
+        """按 jx02id 拉取课程「查看」详情页（含全英、难易度、先修课与简介）。"""
+        cid = str(jx02id or "").strip()
+        if not cid:
+            raise JwSystemError("缺少课程内部编号（jx02id）。")
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                html = self._request_authed_html_locked(
+                    "GET",
+                    JW_COURSE_DETAIL_URL,
+                    username,
+                    password,
+                    params={"id": cid},
+                    timeout=20.0,
+                )
+                return parse_course_detail_page(html)
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def fetch_course_syllabi(self, username: str, password: str, jx02id: str) -> list[dict[str, str]]:
+        """按 jx02id 拉取课程教学大纲列表。"""
+        cid = str(jx02id or "").strip()
+        if not cid:
+            raise JwSystemError("缺少课程内部编号（jx02id）。")
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                html = self._request_authed_html_locked(
+                    "GET",
+                    JW_COURSE_SYLLABUS_LIST_URL,
+                    username,
+                    password,
+                    params={"jx02id": cid},
+                    timeout=20.0,
+                )
+                return parse_course_syllabus_list(html)
+            finally:
+                self._finish_pending_state_locked(start_epoch)
+
+    def download_course_syllabus(self, username: str, password: str, jx02id: str, fjid: str) -> bytes:
+        """下载官方教学大纲 PDF 字节（如会话过期返回登录 HTML 则自动重登一次）。"""
+        cid = str(jx02id or "").strip()
+        fid = str(fjid or "").strip()
+        if not cid or not fid:
+            raise JwSystemError("缺少教学大纲下载参数。")
+        with self._lock:
+            start_epoch = self._flush_pending_reset_locked()
+            try:
+                sso_user = _norm_user(username)
+                if self._logged_user != sso_user:
+                    self._login_locked(username, password)
+                params = {"id": cid, "fjid": fid}
+                r = self._req("GET", JW_COURSE_SYLLABUS_DOWNLOAD_URL, params=params, timeout=30.0, allow_redirects=True)
+                ct = str((r.headers or {}).get("Content-Type") or "").lower()
+                if "text/html" in ct and self._is_sso_page(r, self._decode_resp(r)):
+                    self._logged_user = ""
+                    self._login_locked(username, password)
+                    r = self._req("GET", JW_COURSE_SYLLABUS_DOWNLOAD_URL, params=params, timeout=30.0, allow_redirects=True)
+                    ct = str((r.headers or {}).get("Content-Type") or "").lower()
+                if r.status_code != 200 or not r.content:
+                    raise JwSystemError(f"下载教学大纲失败（HTTP {r.status_code}）")
+                if "text/html" in ct and self._is_sso_page(r, self._decode_resp(r)):
+                    raise JwSystemError("教务系统会话已失效，无法下载教学大纲。")
+                return bytes(r.content)
             finally:
                 self._finish_pending_state_locked(start_epoch)
 
@@ -2468,6 +3489,7 @@ class JwClient:
             include_lab=False,
             include_changes=False,
             include_dashboard_extras=False,
+            include_selected=False,
         )
         exams = self.fetch_exams_bundle(username, password, term=tt.get("term") or "")
         summary = build_jw_summary(tt, tt.get("calendar") or {}, exams)

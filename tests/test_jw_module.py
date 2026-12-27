@@ -920,3 +920,595 @@ def test_group_day_section_clusters_merges_overlaps_and_fallbacks():
     assert clusters[0][0] == 3 and clusters[0][1] == 5 and [c["course_name"] for c in clusters[0][2]] == ["A", "B"]
     assert clusters[1][0] == 6 and clusters[1][1] == 7 and [c["course_name"] for c in clusters[1][2]] == ["C"]
     assert clusters[2][0] == 11 and clusters[2][1] == 13 and [c["course_name"] for c in clusters[2][2]] == ["D"]
+
+
+# ── 课程信息库（kcxx_list.jsp）、已选课程、多源合并与详情/大纲 ──
+
+def test_parse_selected_courses_and_catalog_and_detail_and_syllabi():
+    sel_html = """
+    <table class="layui-table">
+      <tr><th>序号</th><th>课程名称</th><th>课程编号</th><th>上课教师</th><th>总学时</th><th>学分</th><th>课程属性</th><th>课程性质</th><th>分组名称</th></tr>
+      <tr><td>1</td><td>思想政治理论课综合实践（下）(新时代专题)</td><td>SOC1163B</td><td>孟示例</td><td>40</td><td>1</td><td>必修</td><td>公共必修课</td><td></td></tr>
+      <tr><td>2</td><td>结构力学I</td><td>CIV2014A</td><td>刘示例</td><td>64</td><td>4</td><td>必修</td><td>专业必修课</td><td></td></tr>
+    </table>
+    """
+    selected = jw_client.parse_selected_courses_list(sel_html)
+    assert len(selected) == 2
+    assert selected[0]["course_code"] == "SOC1163B"
+    assert selected[1]["credit_val"] == pytest.approx(4.0)
+
+    cat_html = """
+    <html><body>
+      <form id="Form1">
+        <table class="layui-table" width="100%">
+          <tr>
+            <th>序号</th><th>课程编号</th><th>课程简称</th><th>课程英文名称</th><th>课程负责人</th>
+            <th>课程属性</th><th>课程层次</th><th>课程分类</th><th>课程名称</th><th>开课单位</th>
+            <th>课程类别</th><th>通选课类别</th><th>课程性质</th><th>考核方式</th><th>是否为网络课</th>
+            <th>学分</th><th>学时单位</th><th>总学时</th><th>讲课学时</th><th>实践学时</th>
+            <th>讲座学时</th><th>实验学时</th><th>版本号</th><th>状态</th><th>操作</th>
+          </tr>
+          <tr>
+            <td>1</td><td>CIV2014A</td><td>结力I</td><td>Structural Mechanics I</td><td>刘示例</td>
+            <td>必修</td><td>本科</td><td>理论课</td><td>结构力学I</td><td>土木系</td>
+            <td>理论课（含实践）</td><td></td><td>专业必修课</td><td>考试</td><td>否</td>
+            <td>4</td><td>学时</td><td>64</td><td>60(0)</td><td>4(0)</td>
+            <td></td><td></td><td>V1</td><td>启用</td>
+            <td><a onclick="kcview('ID-3291')">查看</a> <a onclick="ckjxdg('ID-3291')">教学大纲</a></td>
+          </tr>
+          <tr>
+            <td>2</td><td>OLC0001A</td><td></td><td>Online Course</td><td></td>
+            <td>选修</td><td></td><td></td><td>通识网络示例</td><td>教务处</td>
+            <td>理论课（不含实践）</td><td>文化与价值选修课</td><td>公共选修课</td><td></td><td>是</td>
+            <td>2</td><td>学时</td><td>32</td><td>32(0)</td><td></td>
+            <td></td><td></td><td></td><td>启用</td>
+            <td><a onclick="kcview('ID-9001')">查看</a></td>
+          </tr>
+        </table>
+        <input type="hidden" name="pageIndex" id="pageIndex" value="2"/>
+        <script type="text/javascript">
+          $(".paginationDom").createPage({ pageNum: 538, current: 2, total:5912, each:11 });
+        </script>
+      </form>
+    </body></html>
+    """
+    parsed = jw_client.parse_course_catalog_page(cat_html)
+    assert parsed["page_index"] == 2
+    assert parsed["total_pages"] == 538
+    assert parsed["total_count"] == 5912
+    assert parsed["page_size"] == 11
+    assert len(parsed["items"]) == 2
+    it0 = parsed["items"][0]
+    assert it0["code"] == "CIV2014A"
+    assert it0["jx02id"] == "ID-3291"
+    assert it0["assess"] == "考试"
+    assert it0["is_online"] == "否"
+    assert it0["lecture_hours"] == "60(0)"
+    assert parsed["items"][1]["is_online"] == "是"
+    assert parsed["items"][1]["general_cat"] == "文化与价值选修课"
+
+    detail_html = """
+    <table>
+      <tr>
+        <td>课程编号 * <input type="text" name="jx02.kch" value="CIV2014A"/></td>
+        <td>课程名称 * <input type="text" name="jx02.kcmc" value="结构力学I"/></td>
+        <td>课程英文名称 <input type="text" name="jx02.kcywmc" value="Structural Mechanics I"/></td>
+      </tr>
+      <tr>
+        <td>全英课程 <select name="jx02.isqykc"><option value="0" selected>否</option><option value="1">是</option></select></td>
+        <td>课程难易程度 <select name="jx02.kcnycd"><option value="">---请选择---</option><option value="3" selected>困难</option></select></td>
+        <td>考核方式 <select name="jx02.khfs"><option value="1" selected>考试</option></select></td>
+      </tr>
+      <tr>
+        <td>开课单位 * <textarea name="kkdwmc">土木系</textarea></td>
+        <td>先修课程 <textarea name="jx02.xxkc">材料力学</textarea></td>
+        <td>课程简介[最多200字] <textarea name="jx02.kcjj">静定与超静定结构内力分析。</textarea></td>
+      </tr>
+    </table>
+    """
+    det = jw_client.parse_course_detail_page(detail_html)
+    assert det["code"] == "CIV2014A"
+    assert det["is_english"] == "否"
+    assert det["difficulty"] == "困难"
+    assert det["prerequisites"] == "材料力学"
+    assert "内力分析" in det["intro"]
+
+    syl_html = """
+    <table>
+      <tr>
+        <td>大纲名称</td>
+        <td><a href="javascript:jxdgXz('FJID-ABC','ID-3291')">CIV2014A结构力学I.pdf</a></td>
+        <td><a href="javascript:openWindow('/jsxsd/view/project/stdx/kcml/kcxx_dgyl.htmlx?jx02id=ID-3291&fjid=FJID-ABC',1000,800)">预览</a></td>
+      </tr>
+    </table>
+    """
+    syls = jw_client.parse_course_syllabus_list(syl_html)
+    assert len(syls) == 1
+    assert syls[0]["fjid"] == "FJID-ABC"
+    assert syls[0]["name"] == "CIV2014A结构力学I.pdf"
+    assert "jxdgFjxz?id=ID-3291&fjid=FJID-ABC" in syls[0]["download_url"]
+    assert syls[0]["preview_url"].startswith("https://jw.stu.edu.cn/jsxsd/")
+
+
+def test_resolve_course_info_priority_and_matching():
+    grades = [
+        {"course_code": "C1", "course_name": "课一", "assess_method": "考查", "credit": "2", "hours": "32"},
+        {"course_code": "C4", "course_name": "课四", "assess_method": "", "credit": "2", "hours": "32"},
+    ]
+    plan = [
+        {"code": "C1", "name": "课一", "assess": "考试", "is_exam": "是", "dept": "工学院", "credit": "2", "hours": "32"},
+        {"code": "C2", "name": "课二", "assess": "考查", "is_exam": "是", "dept": "理学院", "credit": "3", "hours": "48"},
+    ]
+    catalog = {
+        "C1": {"code": "C1", "name": "课一", "assess": "考试", "category": "理论课（不含实践）", "is_online": "否", "jx02id": "1"},
+        "C2": {"code": "C2", "name": "课二", "assess": "考试", "category": "理论课（含实践）", "is_online": "是", "jx02id": "2"},
+        "C3": {"code": "C3", "name": "课三", "assess": "考试", "category": "实验课", "is_online": "否", "jx02id": "3"},
+        "C4": {"code": "C4", "name": "课四", "assess": "口试", "category": "理论课（不含实践）", "is_online": "否", "jx02id": "4"},
+    }
+    idx = jw_client.build_course_lookup_indices(grades_rows=grades, plan_rows=plan, catalog_courses=catalog)
+
+    # 成绩记录 > 执行计划 > 课程信息库
+    r1 = jw_client.resolve_course_info("C1", "课一", indices=idx)
+    assert r1["assess"] == "考查"
+    assert r1["assess_source"] == "成绩记录"
+    assert r1["catalog_assess"] == "考试"
+    assert r1["is_exam_assess"] is False
+    assert r1["category"] == "理论课（不含实践）"
+
+    # 执行计划 > 课程信息库（且忽略 plan["is_exam"] == "是" 的误导值）
+    r2 = jw_client.resolve_course_info("C2", "课二", indices=idx)
+    assert r2["assess"] == "考查"
+    assert r2["assess_source"] == "执行计划"
+    assert r2["is_exam_assess"] is False
+    assert r2["is_online"] == "是"
+
+    # 仅课程信息库有值
+    r3 = jw_client.resolve_course_info("C3", "课三", indices=idx)
+    assert r3["assess"] == "考试"
+    assert r3["assess_source"] == "课程信息库"
+    assert r3["is_exam_assess"] is True
+
+    # 成绩记录 assess_method 为空时自动回退到课程信息库
+    r4 = jw_client.resolve_course_info("C4", "课四", indices=idx)
+    assert r4["assess"] == "口试"
+    assert r4["assess_source"] == "课程信息库"
+
+    # 课表名称匹配（含尾部专题副标题 + 教师消歧）
+    selected = [
+        {"course_code": "SOC1163B", "course_name": "思想政治理论课综合实践（下）(新时代推进共同富裕)", "teacher": "孟示例"},
+        {"course_code": "CIV2014A", "course_name": "结构力学I", "teacher": "刘示例"},
+        {"course_code": "CIV2014B", "course_name": "结构力学I", "teacher": "王示例"},
+    ]
+    c_code, _ = jw_client.match_timetable_course_code(
+        {"course_name": "思想政治理论课综合实践（下）", "teacher": "孟示例"}, selected
+    )
+    assert c_code == "SOC1163B"
+    c_code2, _ = jw_client.match_timetable_course_code(
+        {"course_name": "结构力学I", "teacher": "王示例"}, selected
+    )
+    assert c_code2 == "CIV2014B"
+
+
+def test_snapshot_store_shared_course_catalog_persists_across_clear_account():
+    with tempfile.TemporaryDirectory() as td:
+        store = jw_client.JwSnapshotStore(base_dir=Path(td))
+        store.save("acc1", "timetable_current", {"term": "2026-2027-1", "courses": []})
+        store.merge_course_catalog_items(
+            [{"code": "civ2014a", "name": "结构力学I", "assess": "考试", "jx02id": "3291"}],
+            sync_state={"next_page": 2, "total_pages": 538, "total_count": 5912, "complete": False},
+        )
+        store.update_course_catalog_extra(
+            "CIV2014A",
+            detail={"difficulty": "困难", "intro": "示例简介"},
+            syllabi=[{"name": "demo.pdf", "fjid": "F1", "jx02id": "3291", "download_url": "", "preview_url": ""}],
+        )
+        # 刷新列表字段时不应覆盖已缓存的 detail 与 syllabi
+        store.merge_course_catalog_items([{"code": "CIV2014A", "name": "结构力学I", "category": "理论课（含实践）", "assess": ""}])
+        # 清空账号快照不应删除共享课程库
+        store.clear_account("acc1")
+
+        cat = store.load_course_catalog()
+        assert cat["sync_state"]["next_page"] == 2
+        rec = cat["courses"]["CIV2014A"]
+        assert rec["assess"] == "考试"
+        assert rec["category"] == "理论课（含实践）"
+        assert rec["detail"]["difficulty"] == "困难"
+        assert rec["syllabi"][0]["fjid"] == "F1"
+
+        # 损坏 JSON 容错
+        store._catalog_path().write_text("{invalid", encoding="utf-8")
+        empty_cat = store.load_course_catalog()
+        assert empty_cat["courses"] == {}
+        assert empty_cat["sync_state"]["next_page"] == 1
+
+
+def test_jw_client_catalog_sync_cancel_and_syllabus_download():
+    import threading
+
+    page1_html = """
+    <table class="layui-table">
+      <tr><th>序号</th><th>课程编号</th><th>课程简称</th><th>课程英文名称</th><th>课程负责人</th>
+      <th>课程属性</th><th>课程层次</th><th>课程分类</th><th>课程名称</th><th>开课单位</th>
+      <th>课程类别</th><th>通选课类别</th><th>课程性质</th><th>考核方式</th><th>是否为网络课</th>
+      <th>学分</th><th>学时单位</th><th>总学时</th><th>讲课学时</th><th>实践学时</th>
+      <th>讲座学时</th><th>实验学时</th><th>版本号</th><th>状态</th><th>操作</th></tr>
+      <tr><td>1</td><td>D001</td><td></td><td>Demo 1</td><td></td><td>必修</td><td></td><td></td><td>示例一</td><td>工学院</td>
+      <td>理论课</td><td></td><td>专业必修课</td><td>考试</td><td>否</td><td>3</td><td>学时</td><td>48</td><td>48(0)</td><td></td><td></td><td></td><td></td><td>启用</td>
+      <td><a onclick="kcview('J1')">查看</a></td></tr>
+    </table>
+    <script>$(".p").createPage({ pageNum: 3, current: 1, total: 3, each: 1 });</script>
+    """
+    page2_html = page1_html.replace("D001", "D002").replace("current: 1", "current: 2").replace("J1", "J2")
+
+    cli = jw_client.JwClient(api=None)
+    cli._logged_user = "24demo"
+    cancel_ev = threading.Event()
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url, kwargs.get("data"), kwargs.get("params")))
+        if url == jw_client.JW_COURSE_CATALOG_URL:
+            pg = (kwargs.get("data") or {}).get("pageIndex")
+            return _make_resp(200, page1_html if pg == "1" else page2_html, url=url)
+        if url == jw_client.JW_COURSE_SYLLABUS_DOWNLOAD_URL:
+            r = MagicMock()
+            r.status_code = 200
+            r.content = b"%PDF-1.7 demo"
+            r.headers = {"Content-Type": "application/octet-stream"}
+            r.url = url
+            return r
+        raise AssertionError(f"unexpected {method} {url}")
+
+    cli.session.request = fake_request
+    try:
+        seen_pages = []
+
+        def on_page(pg, total_pg, _total_cnt, items):
+            seen_pages.append((pg, total_pg, items[0]["code"]))
+            if pg == 1:
+                cancel_ev.set()
+
+        summary = cli.sync_course_catalog_pages("24demo", "pwd", start_page=1, on_page=on_page, cancel_event=cancel_ev)
+        assert summary["cancelled"] is True
+        assert summary["complete"] is False
+        assert summary["next_page"] == 2
+        assert seen_pages == [(1, 3, "D001")]
+
+        pdf_bytes = cli.download_course_syllabus("24demo", "pwd", "J1", "F1")
+        assert pdf_bytes.startswith(b"%PDF-1.7")
+    finally:
+        cli.close()
+
+
+def test_jw_page_widget_selected_courses_progress_enrichment_and_dialog(qapp):
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+
+        store.merge_course_catalog_items([
+            {
+                "code": "CIV2014A",
+                "name": "结构力学I",
+                "en_name": "Structural Mechanics I",
+                "dept": "土木系",
+                "category": "理论课（含实践）",
+                "nature": "专业必修课",
+                "attr": "必修",
+                "assess": "考试",
+                "is_online": "否",
+                "credit": "4",
+                "hours_unit": "学时",
+                "total_hours": "64",
+                "lecture_hours": "60(0)",
+                "practice_hours": "4(0)",
+                "jx02id": "ID-3291",
+            },
+            {
+                "code": "GEN001",
+                "name": "通识网络课",
+                "dept": "教务处",
+                "category": "理论课（不含实践）",
+                "nature": "公共选修课",
+                "attr": "选修",
+                "assess": "考查",
+                "is_online": "是",
+                "credit": "2",
+                "total_hours": "32",
+                "jx02id": "ID-9001",
+            },
+        ])
+        store.update_course_catalog_extra(
+            "CIV2014A",
+            detail={"difficulty": "困难", "prerequisites": "材料力学", "intro": "力学简介"},
+            syllabi=[{"name": "CIV2014A.pdf", "fjid": "F1", "jx02id": "ID-3291", "download_url": "", "preview_url": "https://jw.stu.edu.cn/pv"}],
+        )
+
+        store.save("24demo", "timetable_current", {
+            "term": "2026-2027-1",
+            "terms": [("2026-2027-1", "2026年秋季学期")],
+            "current_week": 1,
+            "courses": [{
+                "kind": "theory",
+                "course_name": "结构力学I",
+                "teacher": "刘示例",
+                "room": "G303",
+                "weekday": 1,
+                "big_period": 1,
+                "weeks": [1],
+                "sections": [3, 4],
+                "section_label": "03-04节",
+                "start_time": "10:00",
+                "end_time": "11:40",
+                "time_range": "10:00-11:40",
+                "week_sec_raw": "1(周)[03-04节]",
+            }],
+            "lab_courses": [],
+            "selected_courses": [
+                {"course_code": "CIV2014A", "course_name": "结构力学I", "teacher": "刘示例", "hours": "64", "credit": "4", "course_attr": "必修", "course_nature": "专业必修课"},
+                {"course_code": "GEN001", "course_name": "通识网络课", "teacher": "李示例", "hours": "32", "credit": "2", "course_attr": "选修", "course_nature": "公共选修课"},
+            ],
+            "remarks": [],
+            "no_schedule_courses": [],
+            "changes": [],
+            "calendar": {
+                "term": "2026-2027-1",
+                "weeks": [{"week": 1, "dates": ["2026-09-07"] * 7, "note": ""}],
+                "date_to_week": {"2026-09-07": {"week": 1, "weekday": 1}},
+            },
+        })
+        store.save("24demo", "progress", {
+            "source": "topyfajd",
+            "title": "培养方案学业进度",
+            "required_total": 160.0,
+            "earned_total": 80.0,
+            "in_progress_total": 16.0,
+            "remaining_total": 64.0,
+            "categories": [{
+                "name": "专业必修课程",
+                "status": "未完成",
+                "required": 40.0,
+                "earned": 20.0,
+                "in_progress": 4.0,
+                "remaining": 16.0,
+                "groups": [],
+                "courses": [
+                    {"code": "CIV2014A", "name": "结构力学I", "credit": 4.0, "nature": "专业必修课", "attr": "必修", "term": "3", "status": "正修读"},
+                    {"code": "GEN001", "name": "通识网络课", "credit": 2.0, "nature": "公共选修课", "attr": "选修", "term": "4", "status": "未修读"},
+                ],
+            }],
+            "general_edu": [{
+                "name": "文化与价值选修课",
+                "required": 2.0,
+                "earned": 0.0,
+                "in_progress": 0.0,
+                "remaining": 2.0,
+                "courses": [{"code": "GEN001", "name": "通识网络课", "nature": "公共选修课", "credit": 2.0, "status": "未修读"}],
+            }],
+            "general_totals": {},
+            "outside_college": {"required": 0, "earned": 0, "in_progress": 0, "remaining": 0, "courses": []},
+            "plan": [
+                {"term": "2026年秋季学期", "code": "CIV2014A", "name": "结构力学I", "dept": "土木系", "credit": "4", "hours": "64", "assess": "考试", "nature": "专业必修课", "attr": "必修", "is_exam": "是"},
+                {"term": "2026年秋季学期", "code": "GEN001", "name": "通识网络课", "dept": "教务处", "credit": "2", "hours": "32", "assess": "考查", "nature": "公共选修课", "attr": "选修", "is_exam": "是"},
+            ],
+        })
+
+        fake_plugin = MagicMock()
+        fake_plugin.api = MagicMock()
+        fake_plugin.api.logger = MagicMock()
+        fake_plugin.sdk = MagicMock()
+        fake_plugin.jw_store = store
+        fake_plugin.jw_client = MagicMock()
+        fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+
+        prev_theme = qconfig.themeMode.value
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
+            page = jw_module.JwPageWidget(fake_plugin)
+            page.resize(1120, 720)
+            try:
+                page.on_activated()
+                # 顶部课程库按钮显示共享缓存门数
+                assert "2" in page.btnCatalogSync.text()
+                # 课表卡片直接显示考核方式紧凑标签
+                assert len(page._course_cards) == 1
+                assert page._course_cards[0]._lbl_assess is not None
+                assert page._course_cards[0]._lbl_assess.text() == "考试"
+
+                # 切换到「已选课程」视图并验证 10 列及考核筛选
+                page._set_tt_view_mode("selected")
+                assert page.tableSelected.columnCount() == 10
+                assert page.tableSelected.rowCount() == 2
+                assert page.tableSelected.item(0, 5).text() == "考试"
+                assert page.tableSelected.item(1, 7).text() == "是"
+
+                idx_exam = next(i for i in range(page.cmbSelectedAssess.count()) if page.cmbSelectedAssess.itemData(i) == "exam")
+                page.cmbSelectedAssess.setCurrentIndex(idx_exam)
+                qapp.processEvents()
+                assert page.tableSelected.rowCount() == 1
+                assert page.tableSelected.item(0, 0).text() == "CIV2014A"
+
+                # 学业进度 3 个子视图全部同步显示并支持考核筛选
+                page.switch_to_tab("progress")
+                assert page.tableProgCourses.columnCount() == 8
+                assert page.tableProgCourses.rowCount() == 2
+                assert page.tableProgCourses.item(0, 3).text() == "考试"
+                assert page.tableProgCourses.item(0, 4).text() == "理论课（含实践）"
+
+                page._set_progress_mode("general")
+                assert page.tableProgGenCourses.columnCount() == 8
+                assert page.tableProgGenCourses.rowCount() == 1
+                assert page.tableProgGenCourses.item(0, 2).text() == "考查"
+                assert page.tableProgGenCourses.item(0, 4).text() == "是"
+
+                page._set_progress_mode("plan")
+                assert page.tablePlan.columnCount() == 10
+                assert page.tablePlan.rowCount() == 2
+                assert page.tablePlan.item(1, 6).text() == "考查"
+                assert page.tablePlan.item(1, 8).text() == "是"
+
+                idx_non_exam = next(i for i in range(page.cmbProgAssess.count()) if page.cmbProgAssess.itemData(i) == "non_exam")
+                page.cmbProgAssess.setCurrentIndex(idx_non_exam)
+                qapp.processEvents()
+                assert page.tablePlan.rowCount() == 1
+                assert page.tablePlan.item(0, 1).text() == "GEN001"
+
+                # 详情弹窗（含扩展详情 + 教学大纲）在明暗主题下正常渲染
+                info = jw_client.resolve_course_info("CIV2014A", "结构力学I", indices=page._course_indices)
+                dlg = jw_module.CourseCatalogDetailDialog(fake_plugin, {"course_code": "CIV2014A"}, info, parent=page)
+                for th in (Theme.DARK, Theme.LIGHT):
+                    setTheme(th)
+                    qapp.processEvents()
+                    dlg._render_all()
+                    img = QImage(dlg.size(), QImage.Format_ARGB32)
+                    dlg.render(img)
+                    assert not img.isNull()
+                dlg.close()
+
+                # 课表详情弹窗携带考核标签
+                cdlg = jw_module.CourseDetailDialog(
+                    fake_plugin,
+                    page._tt_data["courses"][0],
+                    parent=page,
+                    resolved_info=info,
+                )
+                assert cdlg.windowTitle() == "结构力学I"
+                cdlg.close()
+            finally:
+                page.dispose()
+                page.close()
+                setTheme(prev_theme)
+                qapp.processEvents()
+
+
+def test_jw_progress_large_tables_switch_without_freeze(qapp):
+    """回归测试：560 行执行计划与 280 行通识课切换及筛选不得触发 ResizeToContents O(R²×C) 卡死。"""
+    import time
+    from PySide6.QtWidgets import QHeaderView
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+
+        gen_courses_a = [
+            {
+                "code": f"GEN{i:04d}",
+                "name": f"通识示例课程 {i}",
+                "nature": "公共选修课",
+                "credit": 2.0,
+                "status": "已完成" if i < 5 else "未修读",
+            }
+            for i in range(144)
+        ]
+        gen_courses_b = [
+            {
+                "code": f"LAB{i:04d}",
+                "name": f"书院实践课程 {i}",
+                "nature": "公共选修课",
+                "credit": 1.0,
+                "status": "未修读",
+            }
+            for i in range(280)
+        ]
+        plan_rows = [
+            {
+                "term": f"202{(i % 4) + 3}年秋季学期",
+                "code": f"PLN{i:04d}",
+                "name": f"执行计划课程 {i}",
+                "dept": "工学院",
+                "credit": "3",
+                "hours": "48",
+                "assess": "考试" if i % 2 == 0 else "考查",
+                "nature": "专业必修课",
+                "attr": "必修",
+                "is_exam": "是",
+            }
+            for i in range(560)
+        ]
+        store.save("24demo", "progress", {
+            "source": "topyfajd",
+            "title": "培养方案学业进度",
+            "required_total": 160.0,
+            "earned_total": 80.0,
+            "in_progress_total": 20.0,
+            "remaining_total": 60.0,
+            "categories": [{
+                "name": "专业必修课程",
+                "status": "未完成",
+                "required": 40.0,
+                "earned": 20.0,
+                "in_progress": 4.0,
+                "remaining": 16.0,
+                "groups": [],
+                "courses": plan_rows[:24],
+            }],
+            "general_edu": [
+                {"name": "体育课", "required": 4.0, "earned": 2.0, "in_progress": 0.0, "remaining": 2.0, "courses": gen_courses_a},
+                {"name": "书院实践课程", "required": 2.0, "earned": 0.0, "in_progress": 0.0, "remaining": 2.0, "courses": gen_courses_b},
+            ],
+            "general_totals": {},
+            "outside_college": {"required": 0, "earned": 0, "in_progress": 0, "remaining": 0, "courses": []},
+            "plan": plan_rows,
+        })
+
+        fake_plugin = MagicMock()
+        fake_plugin.api = MagicMock()
+        fake_plugin.api.logger = MagicMock()
+        fake_plugin.sdk = MagicMock()
+        fake_plugin.jw_store = store
+        fake_plugin.jw_client = MagicMock()
+        fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
+            page = jw_module.JwPageWidget(fake_plugin)
+            page.resize(1120, 720)
+            page.show()
+            try:
+                for tbl in (
+                    page.tableSelected, page.tableNoSched, page.tableChanges,
+                    page.tableGrades, page.tableLevelExams, page.tableExams,
+                    page.tableProgCats, page.tableProgCourses, page.tableProgGen,
+                    page.tableProgGenCourses, page.tablePlan,
+                ):
+                    hh = tbl.horizontalHeader()
+                    for col in range(tbl.columnCount()):
+                        assert hh.sectionResizeMode(col) != QHeaderView.ResizeToContents
+
+                page.switch_to_tab("progress")
+                qapp.processEvents()
+
+                t0 = time.perf_counter()
+                page._set_progress_mode("general")
+                qapp.processEvents()
+                assert page.tableProgGenCourses.rowCount() == 144
+
+                page.tableProgGen.selectRow(1)
+                qapp.processEvents()
+                assert page.tableProgGenCourses.rowCount() == 280
+
+                page._set_progress_mode("plan")
+                qapp.processEvents()
+                assert page.tablePlan.rowCount() == 560
+
+                page._set_progress_mode("general")
+                qapp.processEvents()
+                elapsed = time.perf_counter() - t0
+                assert elapsed < 1.5, f"学业进度大表切换耗时过长: {elapsed:.3f}s"
+
+                # 可见状态下切换考核筛选仍快速且结果准确
+                page._set_progress_mode("plan")
+                qapp.processEvents()
+                t1 = time.perf_counter()
+                idx_exam = next(i for i in range(page.cmbProgAssess.count()) if page.cmbProgAssess.itemData(i) == "exam")
+                page.cmbProgAssess.setCurrentIndex(idx_exam)
+                qapp.processEvents()
+                assert page.tablePlan.rowCount() == 280
+                page.editPlanKw.setText("课程 10")
+                qapp.processEvents()
+                assert page.tablePlan.rowCount() > 0
+                assert time.perf_counter() - t1 < 1.5
+            finally:
+                page.dispose()
+                page.close()

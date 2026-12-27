@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import hashlib
+import os
+from pathlib import Path
 import re
+import threading
 from typing import Any, Optional
 import webbrowser
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPixmap
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -57,6 +60,7 @@ from . import jw_client
 from .jw_client import (
     BIG_PERIOD_META,
     JW_BASE_URL,
+    JW_COURSE_CATALOG_URL,
     JW_HOME_URL,
     JW_WEB_SHORTCUTS,
     STU_PERIOD_TIMES,
@@ -71,11 +75,15 @@ from .jw_client import (
     _load_notify_log,
     _set_poll_minutes,
     _set_privacy_hidden,
+    build_course_lookup_indices,
     build_jw_summary,
     calculate_gpa_stats,
     diff_new_grades,
     export_exams_ics,
     export_timetable_ics,
+    match_timetable_course_code,
+    matches_assess_filter,
+    resolve_course_info,
 )
 
 __all__ = [
@@ -84,12 +92,17 @@ __all__ = [
     "JwSystemError",
     "JW_BASE_URL",
     "JW_HOME_URL",
+    "JW_COURSE_CATALOG_URL",
     "JW_WEB_SHORTCUTS",
     "STU_PERIOD_TIMES",
     "BIG_PERIOD_META",
     "WEEKDAY_NAMES",
     "VALID_POLL_MINUTES",
     "build_jw_summary",
+    "build_course_lookup_indices",
+    "resolve_course_info",
+    "match_timetable_course_code",
+    "matches_assess_filter",
     "calculate_gpa_stats",
     "diff_new_grades",
     "export_exams_ics",
@@ -101,9 +114,17 @@ __all__ = [
     "_load_notify_log",
     "_append_notify_log",
     "CourseDetailDialog",
+    "CourseCatalogDetailDialog",
     "JwPageWidget",
     "_group_day_section_clusters",
 ]
+
+_ASSESS_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("all", "全部考核"),
+    ("exam", "仅看考试"),
+    ("non_exam", "考查 / 其他"),
+    ("unknown", "未知 / 未同步"),
+)
 
 _MASK_TEXT = "••••"
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -155,6 +176,15 @@ def _ensure_btn_min_width(btn):
     btn.setMinimumWidth(max(btn.sizeHint().width(), btn.minimumSizeHint().width()))
 
 
+def _configure_table_columns(table: TableWidget, stretch_col: int, col_widths: dict[int, int]):
+    """配置列宽模式为 Stretch + Interactive，避免 qfluentwidgets TableItemDelegate 配合 ResizeToContents 触发 O(R²×C) 卡死。"""
+    hh = table.horizontalHeader()
+    hh.setSectionResizeMode(stretch_col, QHeaderView.Stretch)
+    for col, width in col_widths.items():
+        hh.setSectionResizeMode(col, QHeaderView.Interactive)
+        table.setColumnWidth(col, int(width))
+
+
 def _is_valid_timetable_data(data: Any) -> bool:
     return isinstance(data, dict) and bool(data.get("term") or data.get("courses"))
 
@@ -176,17 +206,720 @@ def _extract_first_url(text: str) -> str:
     return m.group(0).rstrip("。，；;.,)") if m else ""
 
 
+def _assess_display_and_tone(assess: str) -> tuple[str, str]:
+    val = str(assess or "").strip()
+    if val == "考试":
+        return ("考试", "warning")
+    if val:
+        return (val, "info")
+    return ("—", "muted")
+
+
+def _assess_foreground_brush(assess: str, palette: dict[str, Any]) -> Optional[QBrush]:
+    val = str(assess or "").strip()
+    if val == "考试":
+        return QBrush(QColor(str(palette["warning_fg"])))
+    if val:
+        return QBrush(QColor(str(palette["accent"])))
+    return QBrush(QColor(str(palette["subtext"])))
+
+
+def _assess_tooltip(info: dict[str, Any]) -> str:
+    assess = str(info.get("assess") or "").strip()
+    src = str(info.get("assess_source") or "").strip()
+    cat_assess = str(info.get("catalog_assess") or "").strip()
+    if not assess:
+        return "考核方式未知（可双击查询或同步课程库）"
+    tip = f"考核方式：{assess}（来源：{src}）" if src else f"考核方式：{assess}"
+    if cat_assess and cat_assess != assess:
+        tip += f"\n课程信息库标注：{cat_assess}"
+    return tip
+
+
+def _format_hours_summary(info: dict[str, Any]) -> str:
+    total = str(info.get("total_hours") or "").strip()
+    unit = str(info.get("hours_unit") or "学时").strip()
+    parts = []
+    for label, key in (("讲课", "lecture_hours"), ("实践", "practice_hours"), ("讲座", "seminar_hours"), ("实验", "lab_hours")):
+        val = str(info.get(key) or "").strip()
+        if val:
+            parts.append(f"{label}:{val}")
+    if total and parts:
+        return f"{total} {unit}（{' / '.join(parts)}）"
+    if total:
+        return f"{total} {unit}" if unit else total
+    return " / ".join(parts)
+
+
+def _sanitize_pdf_filename(name: str) -> str:
+    raw = str(name or "syllabus.pdf").strip() or "syllabus.pdf"
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" ._")
+    if not cleaned:
+        cleaned = "syllabus.pdf"
+    if not cleaned.lower().endswith(".pdf"):
+        cleaned += ".pdf"
+    return cleaned
+
+
+def _open_local_path(path: Path | str) -> bool:
+    p = Path(path)
+    if not p.exists():
+        return False
+    try:
+        if os.name == "nt":
+            os.startfile(str(p))  # type: ignore[attr-defined]
+            return True
+    except Exception:
+        pass
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+
+def _online_badge_text(val: str) -> str:
+    s = str(val or "").strip()
+    if s == "是":
+        return "是"
+    if s == "否":
+        return "否"
+    return "—"
+
+
+# =========================================================================
+# 课程信息完整详情弹窗（kcxx_list 25 列 + 查看详情 + 教学大纲 PDF）
+# =========================================================================
+
+class CourseCatalogDetailDialog(FramelessDialog):
+    """完整课程信息详情弹窗（支持按需补齐目录、查看详情及教学大纲预览/下载）。"""
+
+    def __init__(
+        self,
+        plugin,
+        course_seed: dict[str, Any],
+        resolved_info: dict[str, Any],
+        *,
+        on_catalog_updated=None,
+        parent=None,
+    ):
+        super().__init__(parent, resizable=True, stay_on_top=False)
+        self.plugin = plugin
+        self._seed = dict(course_seed or {})
+        self._info = dict(resolved_info or {})
+        self._on_catalog_updated = on_catalog_updated
+        self._closed = False
+        self._loading_catalog = False
+        self._loading_detail = False
+        self._loading_syllabi = False
+        self._syllabus_downloading: set[str] = set()
+
+        cname = str(self._info.get("name") or self._seed.get("course_name") or self._seed.get("name") or "课程信息详情")
+        self.setWindowTitle(cname)
+        self._title_label.setText("课程信息详情")
+
+        root = QWidget(self._outer)
+        root.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(10)
+
+        # 头部
+        hdr = QVBoxLayout()
+        hdr.setSpacing(4)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self._lbl_title = SubtitleLabel(cname, root)
+        self._lbl_title.setWordWrap(True)
+        title_row.addWidget(self._lbl_title, 1)
+
+        self._pill_code = StatusPill("", "muted", root)
+        self._pill_assess = StatusPill("", "muted", root)
+        self._pill_online = StatusPill("网络课", "info", root)
+        title_row.addWidget(self._pill_code, 0, Qt.AlignTop)
+        title_row.addWidget(self._pill_assess, 0, Qt.AlignTop)
+        title_row.addWidget(self._pill_online, 0, Qt.AlignTop)
+        hdr.addLayout(title_row)
+
+        self._lbl_subtitle = CaptionLabel("", root)
+        self._lbl_subtitle.setWordWrap(True)
+        hdr.addWidget(self._lbl_subtitle)
+        lay.addLayout(hdr)
+
+        # 可滚动主体
+        self._scroll = QScrollArea(root)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._scroll.viewport().setStyleSheet("background: transparent;")
+        self._body = QWidget(self._scroll)
+        self._body.setStyleSheet("background: transparent;")
+        self._body_lay = QVBoxLayout(self._body)
+        self._body_lay.setContentsMargins(0, 0, 6, 0)
+        self._body_lay.setSpacing(10)
+
+        # 1. 目录状态提示条
+        self._sync_banner = CardWidget(self._body)
+        sbl = QHBoxLayout(self._sync_banner)
+        sbl.setContentsMargins(12, 8, 12, 8)
+        sbl.setSpacing(8)
+        self._lbl_sync_tip = CaptionLabel("", self._sync_banner)
+        self._lbl_sync_tip.setWordWrap(True)
+        sbl.addWidget(self._lbl_sync_tip, 1)
+        self._btn_fetch_catalog = PrimaryPushButton(FIF.SYNC, "从课程信息库查询", self._sync_banner)
+        self._btn_fetch_catalog.clicked.connect(lambda *_: self._fetch_catalog_entry())
+        _ensure_btn_min_width(self._btn_fetch_catalog)
+        sbl.addWidget(self._btn_fetch_catalog)
+        self._body_lay.addWidget(self._sync_banner)
+
+        # 2. 完整 25 列字段卡片
+        self._cat_card = CardWidget(self._body)
+        cat_outer = QVBoxLayout(self._cat_card)
+        cat_outer.setContentsMargins(14, 10, 14, 10)
+        cat_outer.setSpacing(8)
+        cat_hdr = QHBoxLayout()
+        cat_hdr.addWidget(StrongBodyLabel("课程目录信息", self._cat_card))
+        cat_hdr.addStretch(1)
+        self._btn_refresh_cat = PushButton(FIF.SYNC, "重新拉取", self._cat_card)
+        self._btn_refresh_cat.clicked.connect(lambda *_: self._fetch_catalog_entry())
+        _ensure_btn_min_width(self._btn_refresh_cat)
+        cat_hdr.addWidget(self._btn_refresh_cat)
+        cat_outer.addLayout(cat_hdr)
+        self._cat_grid = QGridLayout()
+        self._cat_grid.setHorizontalSpacing(14)
+        self._cat_grid.setVerticalSpacing(6)
+        cat_outer.addLayout(self._cat_grid)
+        self._body_lay.addWidget(self._cat_card)
+
+        # 3. 二级「查看详情」卡片
+        self._detail_card = CardWidget(self._body)
+        det_outer = QVBoxLayout(self._detail_card)
+        det_outer.setContentsMargins(14, 10, 14, 10)
+        det_outer.setSpacing(8)
+        det_hdr = QHBoxLayout()
+        det_hdr.addWidget(StrongBodyLabel("扩展详情（先修 / 简介 / 全英 / 难易度）", self._detail_card))
+        det_hdr.addStretch(1)
+        self._btn_load_detail = PushButton(FIF.INFO, "加载查看详情", self._detail_card)
+        self._btn_load_detail.clicked.connect(lambda *_: self._fetch_secondary_detail())
+        _ensure_btn_min_width(self._btn_load_detail)
+        det_hdr.addWidget(self._btn_load_detail)
+        det_outer.addLayout(det_hdr)
+        self._det_content = QVBoxLayout()
+        self._det_content.setSpacing(6)
+        det_outer.addLayout(self._det_content)
+        self._body_lay.addWidget(self._detail_card)
+
+        # 4. 教学大纲卡片
+        self._syl_card = CardWidget(self._body)
+        syl_outer = QVBoxLayout(self._syl_card)
+        syl_outer.setContentsMargins(14, 10, 14, 10)
+        syl_outer.setSpacing(8)
+        syl_hdr = QHBoxLayout()
+        syl_hdr.addWidget(StrongBodyLabel("教学大纲", self._syl_card))
+        syl_hdr.addStretch(1)
+        self._btn_load_syl = PushButton(FIF.DOCUMENT, "加载教学大纲", self._syl_card)
+        self._btn_load_syl.clicked.connect(lambda *_: self._fetch_syllabi())
+        _ensure_btn_min_width(self._btn_load_syl)
+        syl_hdr.addWidget(self._btn_load_syl)
+        syl_outer.addLayout(syl_hdr)
+        self._syl_content = QVBoxLayout()
+        self._syl_content.setSpacing(6)
+        syl_outer.addLayout(self._syl_content)
+        self._body_lay.addWidget(self._syl_card)
+
+        self._body_lay.addStretch(1)
+        self._scroll.setWidget(self._body)
+        lay.addWidget(self._scroll, 1)
+
+        # 底部操作
+        foot = QHBoxLayout()
+        btn_mystu = PushButton(FIF.BOOK_SHELF, "MYSTU 课件/作业", root)
+        btn_mystu.clicked.connect(self._open_in_mystu)
+        _ensure_btn_min_width(btn_mystu)
+        foot.addWidget(btn_mystu)
+        btn_web = PushButton(FIF.GLOBE, "教务课程查询页", root)
+        btn_web.clicked.connect(self._open_catalog_web)
+        _ensure_btn_min_width(btn_web)
+        foot.addWidget(btn_web)
+        foot.addStretch(1)
+        btn_close = PushButton("关闭", root)
+        btn_close.clicked.connect(self.accept)
+        _ensure_btn_min_width(btn_close)
+        foot.addWidget(btn_close)
+        lay.addLayout(foot)
+
+        self.add_content(root, 1)
+        self.fit_initial_size(640, 620, min_w=480, min_h=400, parent=parent)
+        self.disable_auto_default()
+
+        self._render_all()
+
+        # 未命中共享课程库且具备账号密码时自动触发一次单课查询（约 3 秒）
+        if not self._info.get("catalog_hit"):
+            user, pwd = self._creds()
+            q = self._lookup_query()
+            if user and pwd and q and getattr(self.plugin, "jw_client", None) is not None:
+                self._fetch_catalog_entry(auto=True)
+
+    def _creds(self) -> tuple[str, str]:
+        getter = getattr(self.plugin, "get_current_account", None)
+        if callable(getter):
+            try:
+                acc = getter() or {}
+                return str(acc.get("name") or "").strip(), str(acc.get("pwd") or "")
+            except Exception:
+                pass
+        return "", ""
+
+    def _lookup_query(self) -> str:
+        code = str(self._info.get("code") or self._seed.get("course_code") or self._seed.get("code") or "").strip()
+        if code:
+            return code
+        return str(self._info.get("name") or self._seed.get("course_name") or self._seed.get("name") or "").strip()
+
+    @staticmethod
+    def _clear_layout(layout):
+        while layout.count():
+            it = layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            elif it.layout() is not None:
+                CourseCatalogDetailDialog._clear_layout(it.layout())
+
+    def _render_all(self):
+        p = theme_palette()
+        sec_c = str(p["subtext"])
+        text_c = str(p["text"])
+
+        code = str(self._info.get("code") or "").strip()
+        self._pill_code.setVisible(bool(code))
+        if code:
+            self._pill_code.set_state(code, "muted")
+
+        assess_txt, assess_tone = _assess_display_and_tone(str(self._info.get("assess") or ""))
+        self._pill_assess.set_state(f"考核：{assess_txt}" if assess_txt != "—" else "考核未知", assess_tone)
+        self._pill_online.setVisible(str(self._info.get("is_online") or "") == "是")
+
+        sub_parts = []
+        if self._info.get("en_name"):
+            sub_parts.append(str(self._info["en_name"]))
+        if self._info.get("assess_source"):
+            sub_parts.append(f"考核方式来源：{self._info['assess_source']}")
+        if self._info.get("catalog_assess") and self._info.get("catalog_assess") != self._info.get("assess"):
+            sub_parts.append(f"课程信息库标注：{self._info['catalog_assess']}")
+        self._lbl_subtitle.setText(" · ".join(sub_parts) if sub_parts else "尚未同步课程信息库扩展字段")
+        self._lbl_subtitle.setStyleSheet(f"color: {sec_c}; background: transparent;")
+
+        cat_hit = bool(self._info.get("catalog_hit"))
+        self._btn_refresh_cat.setVisible(cat_hit)
+        self._btn_refresh_cat.setEnabled(not self._loading_catalog)
+        if not cat_hit:
+            self._sync_banner.setVisible(True)
+            if self._loading_catalog:
+                self._lbl_sync_tip.setText("正在从教务系统课程信息库查询该课程（约 3 秒）…")
+                self._btn_fetch_catalog.setEnabled(False)
+            else:
+                self._lbl_sync_tip.setText("该课程尚未录入本地课程信息库（可在顶部点击「课程库」同步全校或在此单课查询）。")
+                self._btn_fetch_catalog.setEnabled(True)
+        else:
+            self._sync_banner.setVisible(False)
+        self._lbl_sync_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
+
+        # 填充 25 列字段网格
+        self._clear_layout(self._cat_grid)
+        assess_val = str(self._info.get("assess") or "").strip() or "—"
+        if self._info.get("assess_source"):
+            assess_val = f"{assess_val}（{self._info['assess_source']}）"
+        fields = [
+            ("课程编号", self._info.get("code") or "—"),
+            ("课程简称", self._info.get("short_name") or ""),
+            ("英文名称", self._info.get("en_name") or ""),
+            ("开课单位", self._info.get("dept") or "—"),
+            ("课程类别", self._info.get("category") or "—"),
+            ("通选课类别", self._info.get("general_cat") or ""),
+            ("课程性质", self._info.get("nature") or "—"),
+            ("课程属性", self._info.get("attr") or "—"),
+            ("考核方式", assess_val),
+            ("是否网络课", _online_badge_text(str(self._info.get("is_online") or ""))),
+            ("学分", _fmt_credit(self._info.get("credit")) if self._info.get("credit") else "—"),
+            ("学时明细", _format_hours_summary(self._info) or "—"),
+            ("课程负责人", self._info.get("leader") or ""),
+            ("课程层次", self._info.get("level") or ""),
+            ("课程分类", self._info.get("classification") or ""),
+            ("版本号", self._info.get("version") or ""),
+            ("状态", self._info.get("status") or ""),
+        ]
+        if self._info.get("catalog_assess") and self._info.get("catalog_assess") != self._info.get("assess"):
+            fields.append(("库内考核方式", str(self._info["catalog_assess"])))
+        row_i = 0
+        for k, v in fields:
+            val_s = str(v or "").strip()
+            if not val_s:
+                continue
+            lk = CaptionLabel(k, self._cat_card)
+            lk.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            lv = BodyLabel(val_s, self._cat_card)
+            lv.setWordWrap(True)
+            lv.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lv.setStyleSheet(f"color: {text_c}; background: transparent;")
+            self._cat_grid.addWidget(lk, row_i, 0, Qt.AlignTop)
+            self._cat_grid.addWidget(lv, row_i, 1)
+            row_i += 1
+        self._cat_grid.setColumnStretch(1, 1)
+
+        # 二级详情区
+        jx02id = str(self._info.get("jx02id") or "").strip()
+        self._btn_load_detail.setEnabled(bool(jx02id) and not self._loading_detail)
+        self._btn_load_detail.setText("重新加载详情" if self._info.get("detail") else "加载查看详情")
+        _ensure_btn_min_width(self._btn_load_detail)
+        self._clear_layout(self._det_content)
+        det = self._info.get("detail")
+        if self._loading_detail:
+            lbl = CaptionLabel("正在加载课程查看详情…", self._detail_card)
+            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self._det_content.addWidget(lbl)
+        elif isinstance(det, dict) and det:
+            dgrid = QGridLayout()
+            dgrid.setHorizontalSpacing(14)
+            dgrid.setVerticalSpacing(6)
+            det_fields = [
+                ("全英课程", det.get("is_english")),
+                ("课程难易程度", det.get("difficulty")),
+                ("课程大类", det.get("course_group")),
+                ("学位课程", det.get("is_degree")),
+                ("指导性意见课程", det.get("is_guideline")),
+                ("周学时", det.get("weekly_hours")),
+                ("申请人", " / ".join(x for x in (det.get("applicant"), det.get("applicant_dept")) if x)),
+                ("先修课程", det.get("prerequisites")),
+                ("课程简介", det.get("intro")),
+                ("新增课程原因", det.get("create_reason")),
+            ]
+            dr = 0
+            for k, v in det_fields:
+                vs = str(v or "").strip()
+                if not vs:
+                    continue
+                lk = CaptionLabel(k, self._detail_card)
+                lk.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                lv = BodyLabel(vs, self._detail_card)
+                lv.setWordWrap(True)
+                lv.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                lv.setStyleSheet(f"color: {text_c}; background: transparent;")
+                dgrid.addWidget(lk, dr, 0, Qt.AlignTop)
+                dgrid.addWidget(lv, dr, 1)
+                dr += 1
+            if dr == 0:
+                lbl = CaptionLabel("教务详情页未填写更多扩展信息。", self._detail_card)
+                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                self._det_content.addWidget(lbl)
+            else:
+                dgrid.setColumnStretch(1, 1)
+                self._det_content.addLayout(dgrid)
+        else:
+            msg = "点击右上角「加载查看详情」按需获取先修课程、课程简介、全英标识与难易程度。" if jx02id else "需先从课程信息库获取到课程 ID 后才可加载查看详情。"
+            lbl = CaptionLabel(msg, self._detail_card)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self._det_content.addWidget(lbl)
+
+        # 教学大纲区
+        self._btn_load_syl.setEnabled(bool(jx02id) and not self._loading_syllabi)
+        self._btn_load_syl.setText("刷新教学大纲" if self._info.get("syllabi") is not None else "加载教学大纲")
+        _ensure_btn_min_width(self._btn_load_syl)
+        self._clear_layout(self._syl_content)
+        syls = self._info.get("syllabi")
+        if self._loading_syllabi:
+            lbl = CaptionLabel("正在加载教学大纲列表…", self._syl_card)
+            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self._syl_content.addWidget(lbl)
+        elif isinstance(syls, list):
+            if not syls:
+                lbl = CaptionLabel("教务系统暂无该课程的教学大纲附件。", self._syl_card)
+                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                self._syl_content.addWidget(lbl)
+            else:
+                for syl in syls:
+                    row = QHBoxLayout()
+                    row.setSpacing(6)
+                    fname = str(syl.get("name") or "教学大纲.pdf")
+                    fn_lbl = BodyLabel(fname, self._syl_card)
+                    fn_lbl.setWordWrap(True)
+                    fn_lbl.setStyleSheet(f"color: {text_c}; background: transparent;")
+                    row.addWidget(fn_lbl, 1)
+
+                    btn_open = PrimaryPushButton(FIF.DOCUMENT, "打开 PDF", self._syl_card)
+                    btn_save = PushButton(FIF.SAVE, "另存为", self._syl_card)
+                    btn_pv = PushButton(FIF.GLOBE, "网页预览", self._syl_card)
+                    for b in (btn_open, btn_save, btn_pv):
+                        _ensure_btn_min_width(b)
+                    fjid = str(syl.get("fjid") or "")
+                    busy = fjid in self._syllabus_downloading
+                    btn_open.setEnabled(not busy)
+                    btn_save.setEnabled(not busy)
+                    btn_open.clicked.connect(lambda _c=False, s=syl: self._download_syllabus(s, save_as=False))
+                    btn_save.clicked.connect(lambda _c=False, s=syl: self._download_syllabus(s, save_as=True))
+                    pv_url = str(syl.get("preview_url") or "")
+                    btn_pv.setEnabled(bool(pv_url))
+                    btn_pv.clicked.connect(lambda _c=False, u=pv_url: self._open_web(u))
+                    row.addWidget(btn_open)
+                    row.addWidget(btn_save)
+                    row.addWidget(btn_pv)
+                    self._syl_content.addLayout(row)
+        else:
+            msg = "点击右上角「加载教学大纲」按需获取官方 PDF 大纲。" if jx02id else "需先从课程信息库获取到课程 ID 后才可加载教学大纲。"
+            lbl = CaptionLabel(msg, self._syl_card)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self._syl_content.addWidget(lbl)
+
+    def _merge_and_refresh_info(self, updated_catalog: Optional[dict[str, Any]] = None):
+        if callable(self._on_catalog_updated):
+            new_info = self._on_catalog_updated(
+                str(self._info.get("code") or self._seed.get("course_code") or self._seed.get("code") or ""),
+                str(self._info.get("name") or self._seed.get("course_name") or self._seed.get("name") or ""),
+                updated_catalog,
+            )
+            if isinstance(new_info, dict):
+                self._info = new_info
+                return
+        if isinstance(updated_catalog, dict):
+            courses = updated_catalog.get("courses") or {}
+            ck = str(self._info.get("code") or "").strip().upper()
+            if ck and ck in courses:
+                self._info = resolve_course_info(
+                    ck,
+                    str(self._info.get("name") or ""),
+                    catalog_courses=courses,
+                )
+
+    def _fetch_catalog_entry(self, *, auto: bool = False):
+        if self._loading_catalog:
+            return
+        user, pwd = self._creds()
+        cli = getattr(self.plugin, "jw_client", None)
+        store = getattr(self.plugin, "jw_store", None)
+        q = self._lookup_query()
+        if not user or not pwd or cli is None or not q:
+            if not auto:
+                self._toast("warning", "无法查询", "缺少账号凭据或课程编号/名称")
+            return
+        self._loading_catalog = True
+        self._render_all()
+
+        def _job():
+            return cli.query_course_catalog(user, pwd, q, page_index=1)
+
+        def _done(res):
+            self._loading_catalog = False
+            if self._closed:
+                return
+            try:
+                if isinstance(res, Exception):
+                    self._render_all()
+                    if not auto:
+                        self._toast("error", "查询课程信息失败", str(res))
+                    return
+                items = list((res or {}).get("items") or [])
+                if items and store is not None:
+                    updated_cat = store.merge_course_catalog_items(items)
+                    target_code = str(self._info.get("code") or "").strip().upper()
+                    if not target_code:
+                        norm_nm = jw_client.normalize_course_name(str(self._info.get("name") or ""))
+                        matched = next(
+                            (it for it in items if jw_client.normalize_course_name(str(it.get("name") or "")) == norm_nm),
+                            items[0],
+                        )
+                        self._info["code"] = str(matched.get("code") or "").strip().upper()
+                    self._merge_and_refresh_info(updated_cat)
+                    if not auto:
+                        self._toast("success", "已更新", "已从课程信息库同步该课程数据")
+                elif not auto:
+                    self._toast("warning", "未找到记录", f"课程信息库中未查询到「{q}」")
+                self._render_all()
+            except RuntimeError:
+                pass
+
+        run_bg(_job, "jw_catalog_one", _done)
+
+    def _fetch_secondary_detail(self):
+        jx02id = str(self._info.get("jx02id") or "").strip()
+        user, pwd = self._creds()
+        cli = getattr(self.plugin, "jw_client", None)
+        store = getattr(self.plugin, "jw_store", None)
+        if not jx02id or not user or not pwd or cli is None or self._loading_detail:
+            return
+        self._loading_detail = True
+        self._render_all()
+
+        def _job():
+            return cli.fetch_course_detail(user, pwd, jx02id)
+
+        def _done(res):
+            self._loading_detail = False
+            if self._closed:
+                return
+            try:
+                if isinstance(res, Exception):
+                    self._render_all()
+                    self._toast("error", "加载查看详情失败", str(res))
+                    return
+                self._info["detail"] = dict(res or {})
+                ck = str(self._info.get("code") or "").strip().upper()
+                if store is not None and ck:
+                    updated_cat = store.update_course_catalog_extra(ck, detail=self._info["detail"])
+                    self._merge_and_refresh_info(updated_cat)
+                self._render_all()
+            except RuntimeError:
+                pass
+
+        run_bg(_job, "jw_course_detail", _done)
+
+    def _fetch_syllabi(self):
+        jx02id = str(self._info.get("jx02id") or "").strip()
+        user, pwd = self._creds()
+        cli = getattr(self.plugin, "jw_client", None)
+        store = getattr(self.plugin, "jw_store", None)
+        if not jx02id or not user or not pwd or cli is None or self._loading_syllabi:
+            return
+        self._loading_syllabi = True
+        self._render_all()
+
+        def _job():
+            return cli.fetch_course_syllabi(user, pwd, jx02id)
+
+        def _done(res):
+            self._loading_syllabi = False
+            if self._closed:
+                return
+            try:
+                if isinstance(res, Exception):
+                    self._render_all()
+                    self._toast("error", "加载教学大纲失败", str(res))
+                    return
+                self._info["syllabi"] = list(res or [])
+                ck = str(self._info.get("code") or "").strip().upper()
+                if store is not None and ck:
+                    updated_cat = store.update_course_catalog_extra(ck, syllabi=self._info["syllabi"])
+                    self._merge_and_refresh_info(updated_cat)
+                self._render_all()
+            except RuntimeError:
+                pass
+
+        run_bg(_job, "jw_course_syllabi", _done)
+
+    def _download_syllabus(self, syl: dict[str, str], *, save_as: bool):
+        jx02id = str(syl.get("jx02id") or self._info.get("jx02id") or "").strip()
+        fjid = str(syl.get("fjid") or "").strip()
+        safe_name = _sanitize_pdf_filename(str(syl.get("name") or "syllabus.pdf"))
+        user, pwd = self._creds()
+        cli = getattr(self.plugin, "jw_client", None)
+        store = getattr(self.plugin, "jw_store", None)
+        if not jx02id or not fjid or not user or not pwd or cli is None:
+            self._toast("warning", "无法下载", "缺少教学大纲参数或账号凭据")
+            return
+
+        target_path: Optional[Path] = None
+        if save_as:
+            chosen, _ = QFileDialog.getSaveFileName(self, "另存教学大纲 PDF", safe_name, "PDF (*.pdf)")
+            if not chosen:
+                return
+            target_path = Path(chosen)
+        else:
+            import tempfile
+            base_dir = (store.base_dir / "syllabi") if store is not None else (Path(tempfile.gettempdir()) / "stu_jw_syllabi")
+            code_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", str(self._info.get("code") or "course"))
+            target_path = base_dir / f"{code_tag}_{fjid[:8]}_{safe_name}"
+            if target_path.is_file() and target_path.stat().st_size > 0:
+                _open_local_path(target_path)
+                return
+
+        self._syllabus_downloading.add(fjid)
+        self._render_all()
+
+        def _job():
+            return cli.download_course_syllabus(user, pwd, jx02id, fjid)
+
+        def _done(res):
+            self._syllabus_downloading.discard(fjid)
+            if self._closed:
+                return
+            try:
+                if isinstance(res, Exception) or not res:
+                    self._render_all()
+                    self._toast("error", "下载教学大纲失败", str(res or "空文件"))
+                    return
+                assert target_path is not None
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target_path.with_suffix(target_path.suffix + ".tmp")
+                tmp.write_bytes(bytes(res))
+                os.replace(tmp, target_path)
+                self._render_all()
+                if save_as:
+                    self._toast("success", "已保存", f"教学大纲已保存至 {target_path}")
+                else:
+                    _open_local_path(target_path)
+            except Exception as e:
+                self._render_all()
+                self._toast("error", "保存失败", str(e))
+
+        run_bg(_job, "jw_syllabus_dl", _done)
+
+    def _toast(self, level: str, title: str, content: str):
+        logger = getattr(getattr(self.plugin, "api", None), "logger", None)
+        show_toast(level, title, content, parent=self, logger=logger)
+
+    def _open_web(self, url: str):
+        if not url:
+            return
+        cli = getattr(self.plugin, "jw_client", None)
+        final_url = cli.resolve_web_url(url) if cli is not None else url
+        webbrowser.open(final_url)
+
+    def _open_catalog_web(self):
+        self._open_web(JW_COURSE_CATALOG_URL)
+
+    def _open_in_mystu(self):
+        cname = str(self._info.get("name") or self._seed.get("course_name") or "").strip()
+        if cname and callable(getattr(self.plugin, "show_panel", None)):
+            self.plugin.show_panel("mystu", mystu_course=cname)
+        self.accept()
+
+    def _mark_closed(self):
+        self._closed = True
+
+    def closeEvent(self, event):
+        self._mark_closed()
+        super().closeEvent(event)
+
+    def accept(self):
+        self._mark_closed()
+        super().accept()
+
+    def reject(self):
+        self._mark_closed()
+        super().reject()
+
+
 # =========================================================================
 # 课程详情弹窗
 # =========================================================================
 
 class CourseDetailDialog(FramelessDialog):
-    """点击课表课程卡片后弹出的详情窗（支持网课链接复制/打开与懒加载二维码）。"""
+    """点击课表课程卡片后弹出的详情窗（支持网课链接复制/打开、课程信息与懒加载二维码）。"""
 
-    def __init__(self, plugin, course: dict[str, Any], parent=None):
+    def __init__(
+        self,
+        plugin,
+        course: dict[str, Any],
+        parent=None,
+        *,
+        resolved_info: Optional[dict[str, Any]] = None,
+        on_open_catalog_detail=None,
+    ):
         super().__init__(parent, resizable=False, stay_on_top=False)
         self.plugin = plugin
         self.course = dict(course or {})
+        self._resolved_info = dict(resolved_info or {})
+        self._on_open_catalog_detail = on_open_catalog_detail
         self._closed = False
 
         cname = str(self.course.get("course_name") or "课程详情")
@@ -205,6 +938,10 @@ class CourseDetailDialog(FramelessDialog):
         title_lbl = SubtitleLabel(cname, root)
         title_lbl.setWordWrap(True)
         hdr.addWidget(title_lbl, 1)
+        assess_raw = str(self._resolved_info.get("assess") or "").strip()
+        if assess_raw:
+            a_txt, a_tone = _assess_display_and_tone(assess_raw)
+            hdr.addWidget(StatusPill(a_txt, a_tone, root), 0, Qt.AlignTop)
         pill = StatusPill("实验课" if is_lab else "理论课", "info" if is_lab else "accent", root)
         hdr.addWidget(pill, 0, Qt.AlignTop)
         lay.addLayout(hdr)
@@ -231,6 +968,25 @@ class CourseDetailDialog(FramelessDialog):
             ("上课时间", time_display),
             ("周次信息", weeks_raw or "—"),
         ]
+        if self._resolved_info.get("code"):
+            rows.append(("课程编号", str(self._resolved_info["code"])))
+        if assess_raw:
+            src = str(self._resolved_info.get("assess_source") or "").strip()
+            rows.append(("考核方式", f"{assess_raw}（{src}）" if src else assess_raw))
+        cat_txt = str(self._resolved_info.get("category") or "").strip()
+        if str(self._resolved_info.get("is_online") or "") == "是":
+            cat_txt = f"{cat_txt} · 网络课" if cat_txt else "网络课"
+        if cat_txt:
+            rows.append(("课程类别", cat_txt))
+        cr_parts = []
+        if self._resolved_info.get("credit"):
+            cr_parts.append(f"{_fmt_credit(self._resolved_info['credit'])} 学分")
+        if self._resolved_info.get("total_hours"):
+            cr_parts.append(f"{self._resolved_info['total_hours']} {self._resolved_info.get('hours_unit') or '学时'}")
+        if cr_parts:
+            rows.append(("学分 / 学时", " · ".join(cr_parts)))
+        if self._resolved_info.get("dept"):
+            rows.append(("开课单位", str(self._resolved_info["dept"])))
         if self.course.get("class_group"):
             rows.append(("班级 / 分组", str(self.course["class_group"])))
         if self.course.get("extra"):
@@ -297,6 +1053,11 @@ class CourseDetailDialog(FramelessDialog):
         btn_mystu.clicked.connect(self._open_in_mystu)
         _ensure_btn_min_width(btn_mystu)
         foot.addWidget(btn_mystu)
+        if self._resolved_info.get("code") or self.course.get("course_name"):
+            btn_cat = PushButton(FIF.INFO, "完整课程信息 / 教学大纲", root)
+            btn_cat.clicked.connect(self._open_full_catalog_detail)
+            _ensure_btn_min_width(btn_cat)
+            foot.addWidget(btn_cat)
         foot.addStretch(1)
         btn_close = PushButton("关闭", root)
         btn_close.clicked.connect(self.accept)
@@ -305,8 +1066,22 @@ class CourseDetailDialog(FramelessDialog):
         lay.addLayout(foot)
 
         self.add_content(root, 1)
-        self.fit_initial_size(460, 420 if qr_url else 320, min_w=380, min_h=240, parent=parent)
+        self.fit_initial_size(500, 480 if qr_url else 380, min_w=400, min_h=260, parent=parent)
         self.disable_auto_default()
+
+    def _open_full_catalog_detail(self):
+        if callable(self._on_open_catalog_detail):
+            self._on_open_catalog_detail(self.course, self._resolved_info)
+        else:
+            info = self._resolved_info or resolve_course_info(
+                str(self.course.get("course_code") or ""),
+                str(self.course.get("course_name") or ""),
+            )
+            dlg = CourseCatalogDetailDialog(self.plugin, self.course, info, parent=self.parentWidget())
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        self.accept()
 
     def _open_in_mystu(self):
         cname = str(self.course.get("course_name") or "").strip()
@@ -375,9 +1150,17 @@ class CourseDetailDialog(FramelessDialog):
 class _CourseCard(QFrame):
     clicked = Signal(dict)
 
-    def __init__(self, course: dict[str, Any], parent=None, *, show_weeks: bool = False):
+    def __init__(
+        self,
+        course: dict[str, Any],
+        parent=None,
+        *,
+        show_weeks: bool = False,
+        resolved_info: Optional[dict[str, Any]] = None,
+    ):
         super().__init__(parent)
         self.course = dict(course)
+        self.resolved_info = dict(resolved_info or {})
         self.setCursor(Qt.PointingHandCursor)
         self.setObjectName("jwCourseCard")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -392,6 +1175,28 @@ class _CourseCard(QFrame):
         self._lbl_name = QLabel(display_name, self)
         self._lbl_name.setWordWrap(True)
         lay.addWidget(self._lbl_name)
+
+        # 紧凑考核方式 / 网络课标签
+        assess_txt = str(self.resolved_info.get("assess") or "").strip()
+        is_online = str(self.resolved_info.get("is_online") or "") == "是"
+        self._lbl_assess: Optional[QLabel] = None
+        self._lbl_online: Optional[QLabel] = None
+        if assess_txt or is_online:
+            badge_row = QHBoxLayout()
+            badge_row.setContentsMargins(0, 1, 0, 1)
+            badge_row.setSpacing(3)
+            if assess_txt:
+                self._lbl_assess = QLabel(assess_txt, self)
+                self._lbl_assess.setObjectName("jwCourseAssessTag")
+                self._lbl_assess.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+                badge_row.addWidget(self._lbl_assess)
+            if is_online:
+                self._lbl_online = QLabel("网络", self)
+                self._lbl_online.setObjectName("jwCourseOnlineTag")
+                self._lbl_online.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+                badge_row.addWidget(self._lbl_online)
+            badge_row.addStretch(1)
+            lay.addLayout(badge_row)
 
         meta_parts: list[str] = []
         if self.course.get("room"):
@@ -412,6 +1217,17 @@ class _CourseCard(QFrame):
         lay.addStretch(1)
 
         tip_lines = [display_name]
+        if self.resolved_info.get("code"):
+            tip_lines.append(f"编号：{self.resolved_info['code']}")
+        if assess_txt:
+            src = str(self.resolved_info.get("assess_source") or "").strip()
+            tip_lines.append(f"考核：{assess_txt}（{src}）" if src else f"考核：{assess_txt}")
+        if self.resolved_info.get("category"):
+            tip_lines.append(f"类别：{self.resolved_info['category']}")
+        if self.resolved_info.get("credit"):
+            tip_lines.append(f"学分：{_fmt_credit(self.resolved_info['credit'])}")
+        if is_online:
+            tip_lines.append("形式：网络课")
         if self.course.get("teacher"):
             tip_lines.append(f"教师：{self.course['teacher']}")
         if self.course.get("room"):
@@ -436,6 +1252,28 @@ class _CourseCard(QFrame):
         )
         self._lbl_name.setStyleSheet(f"color: {accent}; font-size: 11px; font-weight: 700; background: transparent; border: none;")
         self._lbl_meta.setStyleSheet(f"color: {sub_c}; font-size: 10px; background: transparent; border: none;")
+        if self._lbl_assess is not None:
+            assess_txt = self._lbl_assess.text().strip()
+            if assess_txt == "考试":
+                t_bg = "#4A2C16" if dark else "#FEF3C7"
+                t_bd = "#B45309" if dark else "#F59E0B"
+                t_fg = "#FCD34D" if dark else "#B45309"
+            else:
+                t_bg = "#1E3A4C" if dark else "#E0F2FE"
+                t_bd = "#0284C7" if dark else "#7DD3FC"
+                t_fg = "#7DD3FC" if dark else "#0369A1"
+            self._lbl_assess.setStyleSheet(
+                f"color: {t_fg}; background: {t_bg}; border: 1px solid {t_bd}; "
+                f"border-radius: 3px; padding: 0px 4px; font-size: 9px; font-weight: 700;"
+            )
+        if self._lbl_online is not None:
+            o_bg = "#1E332B" if dark else "#DCFCE7"
+            o_bd = "#15803D" if dark else "#86EFAC"
+            o_fg = "#86EFAC" if dark else "#15803D"
+            self._lbl_online.setStyleSheet(
+                f"color: {o_fg}; background: {o_bg}; border: 1px solid {o_bd}; "
+                f"border-radius: 3px; padding: 0px 4px; font-size: 9px; font-weight: 600;"
+            )
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -471,9 +1309,11 @@ def _group_day_section_clusters(courses: list[dict[str, Any]]) -> list[tuple[int
 # =========================================================================
 
 class JwPageWidget(QWidget):
-    """汕头大学教务系统原生 Fluent 工作页（课表 / 成绩 / 考试 / 学业进度）。"""
+    """汕头大学教务系统原生 Fluent 工作页（课表与已选课程 / 成绩 / 考试 / 学业进度）。"""
 
     _SUB_KEYS = ("timetable", "grades", "exams", "progress")
+    _catalog_sync_progress = Signal(int, int, int, int)  # page, total_pages, total_count, cached_count
+    _catalog_enrich_tick = Signal()
 
     def __init__(self, plugin, parent=None):
         super().__init__(parent)
@@ -483,11 +1323,15 @@ class JwPageWidget(QWidget):
         self._current_sub = "timetable"
         self._busy_count = 0
         self._inflight_loads: set = set()
-        self._detail_dlgs: list[CourseDetailDialog] = []
+        self._detail_dlgs: list[FramelessDialog] = []
 
         # 各子页内存数据与加载标记
         self._tt_data: Optional[dict[str, Any]] = None
         self._tt_loaded = False
+        self._tt_view_mode = "grid"
+        self._selected_needs_backfill = False
+        self._selected_backfilling = False
+        self._selected_displayed: list[dict[str, Any]] = []
         self._grades_data: Optional[dict[str, Any]] = None
         self._grades_loaded = False
         self._grades_filtered: list[dict[str, Any]] = []
@@ -498,7 +1342,32 @@ class JwPageWidget(QWidget):
         self._progress_data: Optional[dict[str, Any]] = None
         self._progress_loaded = False
         self._progress_view_mode = "categories"
+        self._prog_courses_displayed: list[dict[str, Any]] = []
+        self._gen_courses_displayed: list[dict[str, Any]] = []
+        self._plan_displayed: list[dict[str, Any]] = []
+        self._gen_display_rows: list[dict[str, Any]] = []
         self._privacy_hidden = bool(_get_privacy_hidden())
+
+        # 跨账号共享课程库与被动本地缓存索引（零网络开销）
+        self._catalog_data: dict[str, Any] = {
+            "courses": {},
+            "sync_state": {"next_page": 1, "total_pages": 0, "total_count": 0, "complete": False, "updated_at": ""},
+            "updated_at": "",
+        }
+        self._passive_grades_rows: list[dict[str, Any]] = []
+        self._passive_plan_rows: list[dict[str, Any]] = []
+        self._course_indices: dict[str, Any] = build_course_lookup_indices()
+        self._course_data_ver = 0
+        self._prog_cat_render_sig = None
+        self._prog_gen_render_sig = None
+        self._prog_plan_render_sig = None
+        self._tt_grid_render_ver = -1
+        self._selected_render_ver = -1
+        self._catalog_syncing = False
+        self._catalog_sync_cancel: Optional[threading.Event] = None
+        self._catalog_enriching = False
+        self._catalog_enrich_cancel: Optional[threading.Event] = None
+        self._catalog_enrich_attempted: set[str] = set()
 
         # 动态着色引用的控件列表
         self._progress_from_cache = False
@@ -506,6 +1375,9 @@ class JwPageWidget(QWidget):
         self._course_cards: list[_CourseCard] = []
         self._grid_headers: list[QLabel] = []
         self._grid_cells: list[QFrame] = []
+
+        self._catalog_sync_progress.connect(self._on_catalog_sync_progress)
+        self._catalog_enrich_tick.connect(self._on_catalog_enrich_tick)
 
         self.setStyleSheet("background: transparent;")
         root = QVBoxLayout(self)
@@ -523,6 +1395,9 @@ class JwPageWidget(QWidget):
         self._sub_labels.append(self.lblAccount)
         self.pillStatus = StatusPill("未加载", "muted", top_card)
 
+        self.btnCatalogSync = PushButton(FIF.BOOK_SHELF, "课程库 (0)", top_card)
+        self.btnCatalogSync.clicked.connect(lambda *_: self._toggle_catalog_sync())
+
         self.btnWebMenu = DropDownPushButton(FIF.GLOBE, "教务网页", top_card)
         self.btnWebMenu.setToolTip("根据当前网络环境自动选择直连或 WebVPN 打开教务网页")
         web_menu = RoundMenu(parent=self.btnWebMenu)
@@ -534,6 +1409,7 @@ class JwPageWidget(QWidget):
 
         self.btnRefresh = PrimaryPushButton(FIF.SYNC, "刷新", top_card)
         self.btnRefresh.clicked.connect(lambda *_: self.refresh_current(force=True))
+        _ensure_btn_min_width(self.btnCatalogSync)
         _ensure_btn_min_width(self.btnWebMenu)
         _ensure_btn_min_width(self.btnRefresh)
 
@@ -541,6 +1417,7 @@ class JwPageWidget(QWidget):
         tl.addWidget(self.lblAccount)
         tl.addWidget(self.pillStatus)
         tl.addStretch(1)
+        tl.addWidget(self.btnCatalogSync)
         tl.addWidget(self.btnWebMenu)
         tl.addWidget(self.btnRefresh)
         root.addWidget(top_card)
@@ -549,6 +1426,25 @@ class JwPageWidget(QWidget):
         self.progressBar.setFixedHeight(3)
         self.progressBar.setVisible(False)
         root.addWidget(self.progressBar)
+
+        # 全校课程库同步内联进度条（仅同步期间显示）
+        self.catalogSyncBar = CardWidget(self)
+        self.catalogSyncBar.setVisible(False)
+        csl = QHBoxLayout(self.catalogSyncBar)
+        csl.setContentsMargins(12, 6, 12, 6)
+        csl.setSpacing(10)
+        self.lblCatalogSync = CaptionLabel("正在准备同步全校课程库…", self.catalogSyncBar)
+        self._sub_labels.append(self.lblCatalogSync)
+        self.progCatalogSync = ProgressBar(self.catalogSyncBar)
+        self.progCatalogSync.setRange(0, 100)
+        self.progCatalogSync.setValue(0)
+        self.btnCancelCatalogSync = PushButton("暂停/取消", self.catalogSyncBar)
+        self.btnCancelCatalogSync.clicked.connect(lambda *_: self._cancel_catalog_sync())
+        _ensure_btn_min_width(self.btnCancelCatalogSync)
+        csl.addWidget(self.lblCatalogSync)
+        csl.addWidget(self.progCatalogSync, 1)
+        csl.addWidget(self.btnCancelCatalogSync)
+        root.addWidget(self.catalogSyncBar)
 
         # ── 子页面导航 ──
         self.pivot = SegmentedWidget(self)
@@ -573,6 +1469,8 @@ class JwPageWidget(QWidget):
         self.pivot.setCurrentItem("timetable")
         self.stack.setCurrentWidget(self._page_timetable)
         self._sync_account_header()
+        self._hydrate_local_course_sources()
+        self._update_catalog_sync_button()
         self._apply_theme_styles()
 
     # ── 内部工具 ──
@@ -679,8 +1577,30 @@ class JwPageWidget(QWidget):
         bar.addWidget(self.lblTtMeta)
         lay.addLayout(bar)
 
+        # 视图切换条（周课表 / 本学期已选课程）
+        view_bar = QHBoxLayout()
+        view_bar.setContentsMargins(0, 0, 0, 0)
+        view_bar.setSpacing(8)
+        self.btnTtGrid = TogglePushButton("周课表", page)
+        self.btnTtGrid.setChecked(True)
+        self.btnTtGrid.clicked.connect(lambda *_: self._set_tt_view_mode("grid"))
+        self.btnTtSelected = TogglePushButton("已选课程 (0)", page)
+        self.btnTtSelected.clicked.connect(lambda *_: self._set_tt_view_mode("selected"))
+        _ensure_btn_min_width(self.btnTtGrid)
+        _ensure_btn_min_width(self.btnTtSelected)
+        view_bar.addWidget(self.btnTtGrid)
+        view_bar.addWidget(self.btnTtSelected)
+        view_bar.addStretch(1)
+        self.lblTtViewHint = CaptionLabel("考核优先级：成绩记录 > 执行计划 > 课程信息库 · 双击已选课程可查看详情与大纲", page)
+        self._sub_labels.append(self.lblTtViewHint)
+        view_bar.addWidget(self.lblTtViewHint)
+        lay.addLayout(view_bar)
+
+        self.ttViewStack = QStackedWidget(page)
+        self.ttViewStack.setStyleSheet("background: transparent;")
+
         # 7×13 小节周课表滚动区
-        self._tt_scroll = QScrollArea(page)
+        self._tt_scroll = QScrollArea(self.ttViewStack)
         self._tt_scroll.setWidgetResizable(True)
         self._tt_scroll.setFrameShape(QFrame.NoFrame)
         self._tt_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -692,7 +1612,55 @@ class JwPageWidget(QWidget):
         self._tt_grid.setContentsMargins(0, 0, 4, 0)
         self._tt_grid.setSpacing(4)
         self._tt_scroll.setWidget(self._tt_grid_host)
-        lay.addWidget(self._tt_scroll, 1)
+        self.ttViewStack.addWidget(self._tt_scroll)
+
+        # 本学期已选课程视图
+        selected_view = QWidget(self.ttViewStack)
+        selected_view.setStyleSheet("background: transparent;")
+        svl = QVBoxLayout(selected_view)
+        svl.setContentsMargins(0, 0, 0, 0)
+        svl.setSpacing(6)
+
+        sel_bar = QHBoxLayout()
+        sel_bar.setSpacing(8)
+        self.cmbSelectedAssess = ComboBox(selected_view)
+        self.cmbSelectedAssess.setMinimumWidth(120)
+        for key, label in _ASSESS_FILTER_OPTIONS:
+            self.cmbSelectedAssess.addItem(label, userData=key)
+        self.cmbSelectedAssess.currentIndexChanged.connect(lambda *_: self._render_selected_courses_table())
+        sel_bar.addWidget(self.cmbSelectedAssess)
+
+        self.editSelectedKw = LineEdit(selected_view)
+        self.editSelectedKw.setPlaceholderText("搜索已选课程 / 编号 / 教师 / 类别…")
+        self.editSelectedKw.setClearButtonEnabled(True)
+        self.editSelectedKw.setFixedWidth(260)
+        self.editSelectedKw.textChanged.connect(lambda *_: self._render_selected_courses_table())
+        sel_bar.addWidget(self.editSelectedKw)
+
+        sel_bar.addStretch(1)
+        self.lblSelectedMeta = CaptionLabel("", selected_view)
+        self._sub_labels.append(self.lblSelectedMeta)
+        sel_bar.addWidget(self.lblSelectedMeta)
+        svl.addLayout(sel_bar)
+
+        self.tableSelected = TableWidget(selected_view)
+        self.tableSelected.setColumnCount(10)
+        self.tableSelected.setHorizontalHeaderLabels(
+            ["课程编号", "课程名称", "教师", "学分", "总学时", "考核方式", "课程类别", "网络课", "开课单位", "性质/属性"]
+        )
+        self.tableSelected.verticalHeader().hide()
+        self.tableSelected.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tableSelected.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tableSelected.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        _configure_table_columns(
+            self.tableSelected, 1, {0: 84, 2: 88, 3: 46, 4: 52, 5: 68, 6: 116, 7: 54, 8: 124, 9: 112}
+        )
+        self.tableSelected.cellDoubleClicked.connect(self._on_selected_course_double_clicked)
+        install_row_hover(self.tableSelected)
+        svl.addWidget(self.tableSelected, 1)
+
+        self.ttViewStack.addWidget(selected_view)
+        lay.addWidget(self.ttViewStack, 1)
 
         # 底部可折叠附加区（备注 / 无课表课程 / 调停课变动）
         self.btnTtExtras = PushButton(FIF.DOCUMENT, "备注 / 无课表 / 调停课 (0)", page)
@@ -722,9 +1690,7 @@ class JwPageWidget(QWidget):
         self.tableNoSched.verticalHeader().hide()
         self.tableNoSched.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableNoSched.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableNoSched.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in (1, 2, 3):
-            self.tableNoSched.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(self.tableNoSched, 0, {1: 88, 2: 96, 3: 96})
         install_row_hover(self.tableNoSched)
         tables_row.addWidget(self.tableNoSched, 1)
 
@@ -734,9 +1700,7 @@ class JwPageWidget(QWidget):
         self.tableChanges.verticalHeader().hide()
         self.tableChanges.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableChanges.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableChanges.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in (1, 2, 3, 4):
-            self.tableChanges.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(self.tableChanges, 0, {1: 72, 2: 120, 3: 120, 4: 68})
         install_row_hover(self.tableChanges)
         tables_row.addWidget(self.tableChanges, 1)
 
@@ -828,9 +1792,486 @@ class JwPageWidget(QWidget):
 
         run_bg(_job, "jw_timetable", _done)
 
+    def _set_tt_view_mode(self, mode: str):
+        self._tt_view_mode = "selected" if mode == "selected" else "grid"
+        self.btnTtGrid.setChecked(self._tt_view_mode == "grid")
+        self.btnTtSelected.setChecked(self._tt_view_mode == "selected")
+        self.ttViewStack.setCurrentIndex(1 if self._tt_view_mode == "selected" else 0)
+        self.cmbTtWeek.setEnabled(self._tt_view_mode == "grid")
+        self.btnTtToday.setEnabled(self._tt_view_mode == "grid")
+        if self._tt_view_mode == "selected":
+            if self._tt_data is not None and self._selected_render_ver != self._course_data_ver:
+                self._render_selected_courses_table()
+            if self._selected_needs_backfill and not self._selected_backfilling:
+                self._backfill_selected_courses()
+        elif self._tt_data is not None and self._tt_grid_render_ver != self._course_data_ver:
+            self._render_timetable_grid()
+
+    def _hydrate_local_course_sources(self):
+        store = self._snapshot_store()
+        if store is not None:
+            try:
+                self._catalog_data = store.load_course_catalog()
+            except Exception:
+                pass
+            user, _pwd = self._current_creds()
+            if user:
+                try:
+                    g_snap = store.load(user, "grades")
+                    self._passive_grades_rows = list((g_snap or {}).get("grades") or [])
+                except Exception:
+                    self._passive_grades_rows = []
+                try:
+                    p_snap = store.load(user, "progress")
+                    self._passive_plan_rows = list((p_snap or {}).get("plan") or [])
+                except Exception:
+                    self._passive_plan_rows = []
+            else:
+                self._passive_grades_rows = []
+                self._passive_plan_rows = []
+        else:
+            self._passive_grades_rows = []
+            self._passive_plan_rows = []
+        self._rebuild_course_indices()
+
+    def _invalidate_course_render_cache(self):
+        self._course_data_ver += 1
+        self._prog_cat_render_sig = None
+        self._prog_gen_render_sig = None
+        self._prog_plan_render_sig = None
+
+    def _rebuild_course_indices(self):
+        grades_rows = (
+            list(self._grades_data.get("grades") or [])
+            if isinstance(self._grades_data, dict)
+            else self._passive_grades_rows
+        )
+        plan_rows = (
+            list(self._progress_data.get("plan") or [])
+            if isinstance(self._progress_data, dict)
+            else self._passive_plan_rows
+        )
+        catalog_courses = (self._catalog_data or {}).get("courses") or {}
+        self._course_indices = build_course_lookup_indices(
+            grades_rows=grades_rows,
+            plan_rows=plan_rows,
+            catalog_courses=catalog_courses,
+        )
+        self._invalidate_course_render_cache()
+
+    def _update_catalog_sync_button(self):
+        courses = (self._catalog_data or {}).get("courses") or {}
+        ss = (self._catalog_data or {}).get("sync_state") or {}
+        cnt = len(courses)
+        if self._catalog_syncing:
+            self.btnCatalogSync.setText(f"同步中 ({cnt})")
+            self.btnCatalogSync.setToolTip("正在串行同步全校课程库，点击可暂停/取消（进度自动保留断点）")
+        else:
+            self.btnCatalogSync.setText(f"课程库 ({cnt})")
+            total_pages = int(ss.get("total_pages") or 0)
+            next_page = int(ss.get("next_page") or 1)
+            updated_at = str((self._catalog_data or {}).get("updated_at") or "")
+            if ss.get("complete"):
+                tip = f"已缓存 {cnt} 门课程（全校已同步完成）"
+                if updated_at:
+                    tip += f"\n上次更新：{updated_at}"
+                tip += "\n点击可重新全量刷新全校课程库（约 2 分钟）"
+            elif total_pages > 0 and next_page > 1:
+                tip = f"已缓存 {cnt} 门课程（断点：第 {next_page}/{total_pages} 页）\n点击继续同步全校课程库"
+            else:
+                tip = f"已缓存 {cnt} 门课程（跨账号共享）\n点击同步全校课程信息库（约 2 分钟，可随时暂停/续传）"
+            self.btnCatalogSync.setToolTip(tip)
+        _ensure_btn_min_width(self.btnCatalogSync)
+
+    def _toggle_catalog_sync(self):
+        if self._catalog_syncing:
+            self._cancel_catalog_sync()
+        else:
+            self._start_full_catalog_sync()
+
+    def _cancel_catalog_sync(self):
+        ev = self._catalog_sync_cancel
+        if ev is not None:
+            ev.set()
+            self.lblCatalogSync.setText("正在停止全校课程库同步并保存断点…")
+
+    def _start_full_catalog_sync(self):
+        if self._catalog_syncing:
+            return
+        user, pwd = self._current_creds()
+        cli = self._jw_client()
+        store = self._snapshot_store()
+        if not user or not pwd or cli is None:
+            self._toast("warning", "无法同步课程库", "请先配置主程序账号与密码")
+            return
+
+        ss = (self._catalog_data or {}).get("sync_state") or {}
+        if not ss.get("complete") and int(ss.get("next_page") or 1) > 1:
+            start_page = int(ss["next_page"])
+        else:
+            start_page = 1
+
+        cancel_ev = threading.Event()
+        self._catalog_sync_cancel = cancel_ev
+        self._catalog_syncing = True
+        self.catalogSyncBar.setVisible(True)
+        self.progCatalogSync.setValue(0)
+        self.lblCatalogSync.setText(f"正在同步全校课程库：准备从第 {start_page} 页开始…")
+        self._update_catalog_sync_button()
+
+        gen = self._account_gen
+        pending_items: list[dict[str, Any]] = []
+
+        def _on_page(page_no: int, total_pages: int, total_count: int, items: list[dict[str, Any]]):
+            pending_items.extend(items)
+            if store is not None and (page_no % 10 == 0 or (total_pages > 0 and page_no >= total_pages)):
+                next_pg = 1 if (total_pages > 0 and page_no >= total_pages) else page_no + 1
+                is_done = total_pages > 0 and page_no >= total_pages
+                store.merge_course_catalog_items(
+                    pending_items,
+                    sync_state={
+                        "next_page": next_pg,
+                        "total_pages": total_pages,
+                        "total_count": total_count,
+                        "complete": is_done,
+                    },
+                )
+                pending_items.clear()
+                cached_cnt = len((store.load_course_catalog() or {}).get("courses") or {})
+            else:
+                cached_cnt = len((self._catalog_data or {}).get("courses") or {}) + len(pending_items)
+            if not self._disposed:
+                self._catalog_sync_progress.emit(page_no, total_pages, total_count, cached_cnt)
+
+        def _job():
+            try:
+                return cli.sync_course_catalog_pages(
+                    user,
+                    pwd,
+                    start_page=start_page,
+                    on_page=_on_page,
+                    cancel_event=cancel_ev,
+                )
+            finally:
+                if pending_items and store is not None:
+                    pass
+
+        def _done(res):
+            self._catalog_syncing = False
+            self._catalog_sync_cancel = None
+            if self._disposed:
+                return
+            try:
+                if isinstance(res, Exception):
+                    if store is not None and pending_items:
+                        self._catalog_data = store.merge_course_catalog_items(pending_items)
+                        pending_items.clear()
+                    self.catalogSyncBar.setVisible(False)
+                    self._update_catalog_sync_button()
+                    self._toast("error", "课程库同步失败", str(res))
+                    return
+                summary = dict(res or {})
+                if store is not None:
+                    self._catalog_data = store.merge_course_catalog_items(
+                        pending_items,
+                        sync_state={
+                            "next_page": int(summary.get("next_page") or 1),
+                            "total_pages": int(summary.get("total_pages") or 0),
+                            "total_count": int(summary.get("total_count") or 0),
+                            "complete": bool(summary.get("complete")),
+                        },
+                    )
+                    pending_items.clear()
+                self._rebuild_course_indices()
+                self._refresh_all_course_views()
+                self.catalogSyncBar.setVisible(False)
+                self._update_catalog_sync_button()
+                if gen == self._account_gen:
+                    total_cached = len((self._catalog_data or {}).get("courses") or {})
+                    if summary.get("cancelled"):
+                        self._toast("info", "已暂停同步", f"已保存断点（第 {summary.get('next_page', 1)} 页），当前共缓存 {total_cached} 门课程")
+                    else:
+                        self._toast("success", "同步完成", f"全校课程库同步完成，当前共缓存 {total_cached} 门课程")
+            except RuntimeError:
+                pass
+
+        run_bg(_job, "jw_catalog_sync", _done)
+
+    def _on_catalog_sync_progress(self, page_no: int, total_pages: int, total_count: int, cached_cnt: int):
+        if self._disposed:
+            return
+        pct = int(min(100, round(page_no / total_pages * 100))) if total_pages > 0 else 0
+        self.progCatalogSync.setValue(pct)
+        if total_pages > 0:
+            self.lblCatalogSync.setText(f"正在同步全校课程库：第 {page_no} / {total_pages} 页（约 {cached_cnt} / {total_count or '?'} 门）")
+        else:
+            self.lblCatalogSync.setText(f"正在同步全校课程库：第 {page_no} 页（约 {cached_cnt} 门）")
+        if page_no % 10 == 0:
+            store = self._snapshot_store()
+            if store is not None:
+                self._catalog_data = store.load_course_catalog()
+                self._rebuild_course_indices()
+                self._refresh_all_course_views()
+                self._update_catalog_sync_button()
+
+    def _on_catalog_enrich_tick(self):
+        if self._disposed:
+            return
+        store = self._snapshot_store()
+        if store is not None:
+            self._catalog_data = store.load_course_catalog()
+            self._rebuild_course_indices()
+            self._refresh_all_course_views()
+            self._update_catalog_sync_button()
+
+    def _refresh_all_course_views(self):
+        if self._current_sub == "timetable" and self._tt_data is not None:
+            if self._tt_view_mode == "selected":
+                self._render_selected_courses_table()
+            else:
+                self._render_timetable_grid()
+        elif self._current_sub == "progress" and self._progress_data is not None:
+            self._on_progress_filter_changed()
+
+    def _backfill_selected_courses(self):
+        if self._selected_backfilling or not isinstance(self._tt_data, dict):
+            return
+        user, pwd = self._current_creds()
+        cli = self._jw_client()
+        store = self._snapshot_store()
+        term = str(self._tt_data.get("term") or "")
+        if not user or not pwd or cli is None or not term:
+            return
+        self._selected_backfilling = True
+        self.lblSelectedMeta.setText("正在补充拉取本学期已选课程…")
+        gen = self._account_gen
+
+        def _job():
+            return cli.fetch_selected_courses(user, pwd, term)
+
+        def _done(res):
+            self._selected_backfilling = False
+            if self._disposed or gen != self._account_gen:
+                return
+            try:
+                if isinstance(res, Exception):
+                    self.lblSelectedMeta.setText("补充拉取已选课程失败，可点击右上角刷新")
+                    return
+                sel_list = list(res or [])
+                self._selected_needs_backfill = False
+                if isinstance(self._tt_data, dict):
+                    self._tt_data["selected_courses"] = sel_list
+                    if store is not None:
+                        store.save(user, "timetable_current", self._tt_data)
+                        if self._tt_data.get("term"):
+                            store.save(user, f"timetable_{self._tt_data['term']}", self._tt_data)
+                self.btnTtSelected.setText(f"已选课程 ({len(sel_list)})")
+                _ensure_btn_min_width(self.btnTtSelected)
+                self._render_timetable_grid()
+                self._render_selected_courses_table()
+                self._start_selected_catalog_enrichment(sel_list)
+            except RuntimeError:
+                pass
+
+        run_bg(_job, "jw_selected_backfill", _done)
+
+    def _start_selected_catalog_enrichment(self, selected_courses: list[dict[str, Any]]):
+        if not selected_courses or self._catalog_enriching or self._catalog_syncing:
+            return
+        user, pwd = self._current_creds()
+        cli = self._jw_client()
+        store = self._snapshot_store()
+        if not user or not pwd or cli is None or store is None:
+            return
+        cat_courses = (self._catalog_data or {}).get("courses") or {}
+        missing_codes: list[str] = []
+        seen: set[str] = set()
+        for sc in selected_courses:
+            ck = str(sc.get("course_code") or "").strip().upper()
+            if ck and ck not in seen and ck not in cat_courses and ck not in self._catalog_enrich_attempted:
+                seen.add(ck)
+                missing_codes.append(ck)
+        if not missing_codes:
+            return
+
+        self._catalog_enrich_attempted.update(missing_codes)
+        cancel_ev = threading.Event()
+        self._catalog_enrich_cancel = cancel_ev
+        self._catalog_enriching = True
+        gen = self._account_gen
+        self._render_selected_courses_table()
+
+        def _on_item(_code: str, _matched, page_items: list[dict[str, Any]]):
+            if page_items:
+                store.merge_course_catalog_items(page_items)
+            if not self._disposed:
+                self._catalog_enrich_tick.emit()
+
+        def _job():
+            return cli.fetch_course_catalog_for_codes(
+                user,
+                pwd,
+                missing_codes,
+                on_item=_on_item,
+                cancel_event=cancel_ev,
+            )
+
+        def _done(_res):
+            self._catalog_enriching = False
+            self._catalog_enrich_cancel = None
+            if self._disposed or gen != self._account_gen:
+                return
+            try:
+                self._catalog_data = store.load_course_catalog()
+                self._rebuild_course_indices()
+                self._refresh_all_course_views()
+                self._update_catalog_sync_button()
+            except RuntimeError:
+                pass
+
+        run_bg(_job, "jw_catalog_enrich", _done, log_level=None)
+
+    def _on_catalog_updated_from_dialog(self, code: str, name: str, updated_catalog: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        if isinstance(updated_catalog, dict):
+            self._catalog_data = updated_catalog
+        else:
+            store = self._snapshot_store()
+            if store is not None:
+                self._catalog_data = store.load_course_catalog()
+        self._rebuild_course_indices()
+        self._refresh_all_course_views()
+        self._update_catalog_sync_button()
+        return resolve_course_info(code, name, indices=self._course_indices)
+
+    def _open_catalog_detail(self, seed: dict[str, Any], info: Optional[dict[str, Any]] = None):
+        code = str((info or {}).get("code") or seed.get("course_code") or seed.get("code") or "")
+        name = str((info or {}).get("name") or seed.get("course_name") or seed.get("name") or "")
+        resolved = info if isinstance(info, dict) and info else resolve_course_info(code, name, indices=self._course_indices)
+        dlg = CourseCatalogDetailDialog(
+            self.plugin,
+            seed,
+            resolved,
+            on_catalog_updated=self._on_catalog_updated_from_dialog,
+            parent=self.window(),
+        )
+        self._detail_dlgs.append(dlg)
+
+        def _cleanup(*_a, d=dlg):
+            if d in self._detail_dlgs:
+                self._detail_dlgs.remove(d)
+
+        dlg.finished.connect(_cleanup)
+        dlg.destroyed.connect(_cleanup)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_selected_course_double_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self._selected_displayed):
+            seed, info = self._selected_displayed[row]
+            self._open_catalog_detail(seed, info)
+
+    def _render_selected_courses_table(self):
+        data = self._tt_data or {}
+        selected = list(data.get("selected_courses") or [])
+        assess_f = str(self.cmbSelectedAssess.currentData() or "all")
+        kw = (self.editSelectedKw.text() or "").strip().lower()
+
+        p = theme_palette()
+        displayed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        exam_cnt = 0
+        non_exam_cnt = 0
+        unknown_cnt = 0
+        for sc in selected:
+            code = str(sc.get("course_code") or "").strip().upper()
+            cname = str(sc.get("course_name") or "").strip()
+            info = resolve_course_info(code, cname, indices=self._course_indices)
+            assess_val = str(info.get("assess") or "").strip()
+            if assess_val == "考试":
+                exam_cnt += 1
+            elif assess_val:
+                non_exam_cnt += 1
+            else:
+                unknown_cnt += 1
+            if not matches_assess_filter(assess_val, assess_f):
+                continue
+            if kw:
+                hay = " ".join(str(x or "") for x in (
+                    code, cname, sc.get("teacher"), info.get("category"),
+                    info.get("dept"), assess_val, "网络课" if info.get("is_online") == "是" else "",
+                )).lower()
+                if kw not in hay:
+                    continue
+            displayed.append((sc, info))
+
+        self._selected_displayed = displayed
+        self._selected_render_ver = self._course_data_ver
+        self.btnTtSelected.setText(f"已选课程 ({len(selected)})")
+        _ensure_btn_min_width(self.btnTtSelected)
+
+        self.tableSelected.setUpdatesEnabled(False)
+        try:
+            self.tableSelected.setRowCount(len(displayed))
+            for r, (sc, info) in enumerate(displayed):
+                assess_val = str(info.get("assess") or "").strip()
+                assess_disp = assess_val or "—"
+                cat_disp = str(info.get("category") or "").strip() or "—"
+                online_disp = _online_badge_text(str(info.get("is_online") or ""))
+                dept_disp = str(info.get("dept") or "").strip() or "—"
+                nature = str(sc.get("course_nature") or info.get("nature") or "").strip()
+                attr = str(sc.get("course_attr") or info.get("attr") or "").strip()
+                na_disp = " / ".join(x for x in (nature, attr) if x) or "—"
+                credit_disp = _fmt_credit(sc.get("credit") or info.get("credit") or "") if (sc.get("credit") or info.get("credit")) else "—"
+                hours_disp = str(sc.get("hours") or info.get("total_hours") or "").strip() or "—"
+                vals = [
+                    str(sc.get("course_code") or info.get("code") or ""),
+                    str(sc.get("course_name") or info.get("name") or ""),
+                    str(sc.get("teacher") or ""),
+                    credit_disp,
+                    hours_disp,
+                    assess_disp,
+                    cat_disp,
+                    online_disp,
+                    dept_disp,
+                    na_disp,
+                ]
+                a_brush = _assess_foreground_brush(assess_val, p)
+                a_tip = _assess_tooltip(info)
+                for c, txt in enumerate(vals):
+                    item = QTableWidgetItem(txt)
+                    if c in (0, 3, 4, 5, 7):
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if c == 5:
+                        if a_brush is not None:
+                            item.setForeground(a_brush)
+                        item.setToolTip(a_tip)
+                    elif c in (1, 6, 8) and not info.get("catalog_hit"):
+                        item.setToolTip("双击可从课程信息库补齐完整信息与教学大纲")
+                    self.tableSelected.setItem(r, c, item)
+        finally:
+            self.tableSelected.setUpdatesEnabled(True)
+
+        meta_parts = [f"共 {len(selected)} 门"]
+        if len(displayed) != len(selected):
+            meta_parts.append(f"筛选显示 {len(displayed)} 门")
+        meta_parts.append(f"考试 {exam_cnt}")
+        meta_parts.append(f"考查/其他 {non_exam_cnt}")
+        if unknown_cnt > 0:
+            meta_parts.append(f"未知 {unknown_cnt}")
+        if self._catalog_enriching:
+            meta_parts.append("正在后台补齐课程信息…")
+        elif self._selected_needs_backfill and not selected:
+            meta_parts.append("旧缓存未含选课列表，切换后自动补拉")
+        self.lblSelectedMeta.setText(" · ".join(meta_parts))
+
     def _apply_timetable_data(self, data: dict[str, Any], *, from_cache: bool):
         self._tt_data = data
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
+
+        if from_cache and "selected_courses" not in data:
+            self._selected_needs_backfill = True
+        else:
+            self._selected_needs_backfill = False
 
         # 填充学期下拉
         terms = list(data.get("terms") or [])
@@ -889,7 +2330,13 @@ class JwPageWidget(QWidget):
             for c, txt in enumerate(vals):
                 self.tableChanges.setItem(r, c, QTableWidgetItem(txt))
 
+        selected = list(data.get("selected_courses") or [])
         self._render_timetable_grid()
+        self._render_selected_courses_table()
+        if selected:
+            self._start_selected_catalog_enrichment(selected)
+        elif self._tt_view_mode == "selected" and self._selected_needs_backfill:
+            self._backfill_selected_courses()
 
     def _clear_timetable_grid(self):
         self._course_cards.clear()
@@ -999,6 +2446,18 @@ class JwPageWidget(QWidget):
             self._tt_grid.setRowMinimumHeight(sec, row_min_h)
 
         # 7 列课程区域（按小节精准跨行）
+        selected_courses = list(self._tt_data.get("selected_courses") or [])
+
+        def _resolve_card_info(course_obj: dict[str, Any]) -> dict[str, Any]:
+            m_code, _m_sel = match_timetable_course_code(
+                course_obj, selected_courses, indices=self._course_indices
+            )
+            return resolve_course_info(
+                m_code,
+                str(course_obj.get("course_name") or ""),
+                indices=self._course_indices,
+            )
+
         for wd in range(1, 8):
             is_today_col = wd == today_col
             clusters = _group_day_section_clusters(day_buckets.get(wd, []))
@@ -1025,6 +2484,7 @@ class JwPageWidget(QWidget):
                         cluster_courses[0],
                         self._tt_grid_host,
                         show_weeks=(selected_week == 0),
+                        resolved_info=_resolve_card_info(cluster_courses[0]),
                     )
                     card.clicked.connect(self._open_course_detail)
                     self._course_cards.append(card)
@@ -1039,7 +2499,12 @@ class JwPageWidget(QWidget):
                     bl.setContentsMargins(2, 2, 2, 2)
                     bl.setSpacing(3)
                     for course in cluster_courses:
-                        card = _CourseCard(course, box, show_weeks=True)
+                        card = _CourseCard(
+                            course,
+                            box,
+                            show_weeks=True,
+                            resolved_info=_resolve_card_info(course),
+                        )
                         card.clicked.connect(self._open_course_detail)
                         self._course_cards.append(card)
                         bl.addWidget(card)
@@ -1052,9 +2517,25 @@ class JwPageWidget(QWidget):
         lab_cnt = len(self._tt_data.get("lab_courses") or [])
         week_desc = f"第 {selected_week} 周" if selected_week > 0 else "全部周次"
         self.lblTtMeta.setText(f"{week_desc} · 显示 {shown_count} 门次（实验课 {lab_cnt}）")
+        self._tt_grid_render_ver = self._course_data_ver
 
     def _open_course_detail(self, course: dict[str, Any]):
-        dlg = CourseDetailDialog(self.plugin, course, parent=self.window())
+        selected_courses = list((self._tt_data or {}).get("selected_courses") or [])
+        m_code, _m_sel = match_timetable_course_code(
+            course, selected_courses, indices=self._course_indices
+        )
+        info = resolve_course_info(
+            m_code,
+            str(course.get("course_name") or ""),
+            indices=self._course_indices,
+        )
+        dlg = CourseDetailDialog(
+            self.plugin,
+            course,
+            parent=self.window(),
+            resolved_info=info,
+            on_open_catalog_detail=self._open_catalog_detail,
+        )
         self._detail_dlgs.append(dlg)
 
         def _cleanup(*_a, d=dlg):
@@ -1170,9 +2651,9 @@ class JwPageWidget(QWidget):
         self.tableGrades.verticalHeader().hide()
         self.tableGrades.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableGrades.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableGrades.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for col in (0, 1, 3, 4, 5, 6, 7, 8):
-            self.tableGrades.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(
+            self.tableGrades, 2, {0: 112, 1: 86, 3: 56, 4: 50, 5: 52, 6: 76, 7: 56, 8: 96}
+        )
         install_row_hover(self.tableGrades)
 
         self.tableLevelExams = TableWidget(self.gradesStack)
@@ -1181,9 +2662,7 @@ class JwPageWidget(QWidget):
         self.tableLevelExams.verticalHeader().hide()
         self.tableLevelExams.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableLevelExams.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableLevelExams.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in (1, 2, 3, 4, 5):
-            self.tableLevelExams.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(self.tableLevelExams, 0, {1: 68, 2: 68, 3: 72, 4: 84, 5: 104})
         install_row_hover(self.tableLevelExams)
 
         self.gradesStack.addWidget(self.tableGrades)
@@ -1273,6 +2752,9 @@ class JwPageWidget(QWidget):
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
 
         grades = list(data.get("grades") or [])
+        self._passive_grades_rows = grades
+        self._rebuild_course_indices()
+        self._refresh_all_course_views()
         terms = sorted({str(g.get("term") or "") for g in grades if g.get("term")}, reverse=True)
         attrs = sorted({str(g.get("course_attr") or "") for g in grades if g.get("course_attr")})
         natures = sorted({str(g.get("course_nature") or "") for g in grades if g.get("course_nature")})
@@ -1454,9 +2936,9 @@ class JwPageWidget(QWidget):
         self.tableExams.verticalHeader().hide()
         self.tableExams.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableExams.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableExams.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (0, 2, 3, 4, 5, 6, 7, 8):
-            self.tableExams.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(
+            self.tableExams, 1, {0: 68, 2: 148, 3: 110, 4: 58, 5: 76, 6: 76, 7: 76, 8: 110}
+        )
         install_row_hover(self.tableExams)
         lay.addWidget(self.tableExams, 1)
         return page
@@ -1711,12 +3193,17 @@ class JwPageWidget(QWidget):
         bar.addWidget(self.btnProgGen)
         bar.addWidget(self.btnProgPlan)
         bar.addStretch(1)
+        self.cmbProgAssess = ComboBox(page)
+        self.cmbProgAssess.setMinimumWidth(116)
+        for key, label in _ASSESS_FILTER_OPTIONS:
+            self.cmbProgAssess.addItem(label, userData=key)
+        self.cmbProgAssess.currentIndexChanged.connect(lambda *_: self._on_progress_filter_changed())
+        bar.addWidget(self.cmbProgAssess)
         self.editPlanKw = LineEdit(page)
-        self.editPlanKw.setPlaceholderText("筛选执行计划课程 / 学期…")
+        self.editPlanKw.setPlaceholderText("筛选课程 / 编号 / 单位 / 网络课…")
         self.editPlanKw.setClearButtonEnabled(True)
         self.editPlanKw.setFixedWidth(220)
-        self.editPlanKw.setVisible(False)
-        self.editPlanKw.textChanged.connect(self._render_plan_table)
+        self.editPlanKw.textChanged.connect(lambda *_: self._on_progress_filter_changed())
         bar.addWidget(self.editPlanKw)
         lay.addLayout(bar)
 
@@ -1734,26 +3221,25 @@ class JwPageWidget(QWidget):
         self.tableProgCats.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableProgCats.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableProgCats.setFixedHeight(190)
-        self.tableProgCats.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in (1, 2, 3, 4, 5):
-            self.tableProgCats.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(self.tableProgCats, 0, {1: 76, 2: 76, 3: 64, 4: 64, 5: 64})
         self.tableProgCats.itemSelectionChanged.connect(self._on_prog_cat_selected)
         install_row_hover(self.tableProgCats)
         cvl.addWidget(self.tableProgCats)
 
-        self.lblProgCatDetail = CaptionLabel("点击上方任意课程体系查看对应课程明细", cat_view)
+        self.lblProgCatDetail = CaptionLabel("点击上方任意课程体系查看对应课程明细（双击课程可查看完整信息与大纲）", cat_view)
         self._sub_labels.append(self.lblProgCatDetail)
         cvl.addWidget(self.lblProgCatDetail)
 
         self.tableProgCourses = TableWidget(cat_view)
-        self.tableProgCourses.setColumnCount(6)
-        self.tableProgCourses.setHorizontalHeaderLabels(["课程编号", "课程名称", "学分", "性质/属性", "开课学期", "完成情况"])
+        self.tableProgCourses.setColumnCount(8)
+        self.tableProgCourses.setHorizontalHeaderLabels(["课程编号", "课程名称", "学分", "考核方式", "课程类别", "性质/属性", "开课学期", "完成情况"])
         self.tableProgCourses.verticalHeader().hide()
         self.tableProgCourses.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableProgCourses.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableProgCourses.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (0, 2, 3, 4, 5):
-            self.tableProgCourses.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(
+            self.tableProgCourses, 1, {0: 88, 2: 50, 3: 72, 4: 128, 5: 124, 6: 92, 7: 76}
+        )
+        self.tableProgCourses.cellDoubleClicked.connect(self._on_prog_course_double_clicked)
         install_row_hover(self.tableProgCourses)
         cvl.addWidget(self.tableProgCourses, 1)
         self.progStack.addWidget(cat_view)
@@ -1770,36 +3256,36 @@ class JwPageWidget(QWidget):
         self.tableProgGen.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableProgGen.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableProgGen.setFixedHeight(190)
-        self.tableProgGen.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in (1, 2, 3, 4):
-            self.tableProgGen.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(self.tableProgGen, 0, {1: 76, 2: 64, 3: 64, 4: 64})
         self.tableProgGen.itemSelectionChanged.connect(self._on_prog_gen_selected)
         install_row_hover(self.tableProgGen)
         gvl.addWidget(self.tableProgGen)
 
         self.tableProgGenCourses = TableWidget(gen_view)
-        self.tableProgGenCourses.setColumnCount(5)
-        self.tableProgGenCourses.setHorizontalHeaderLabels(["课程编号", "课程名称", "性质", "学分", "完成情况"])
+        self.tableProgGenCourses.setColumnCount(8)
+        self.tableProgGenCourses.setHorizontalHeaderLabels(["课程编号", "课程名称", "考核方式", "课程类别", "网络课", "性质", "学分", "完成情况"])
         self.tableProgGenCourses.verticalHeader().hide()
         self.tableProgGenCourses.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableProgGenCourses.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tableProgGenCourses.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (0, 2, 3, 4):
-            self.tableProgGenCourses.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(
+            self.tableProgGenCourses, 1, {0: 88, 2: 72, 3: 128, 4: 58, 5: 104, 6: 50, 7: 76}
+        )
+        self.tableProgGenCourses.cellDoubleClicked.connect(self._on_gen_course_double_clicked)
         install_row_hover(self.tableProgGenCourses)
         gvl.addWidget(self.tableProgGenCourses, 1)
         self.progStack.addWidget(gen_view)
 
         # 视图 C：执行计划
         self.tablePlan = TableWidget(self.progStack)
-        self.tablePlan.setColumnCount(8)
-        self.tablePlan.setHorizontalHeaderLabels(["开课学期", "课程编号", "课程名称", "开课单位", "学分", "学时", "考核", "性质/属性"])
+        self.tablePlan.setColumnCount(10)
+        self.tablePlan.setHorizontalHeaderLabels(["开课学期", "课程编号", "课程名称", "开课单位", "学分", "学时", "考核方式", "课程类别", "网络课", "性质/属性"])
         self.tablePlan.verticalHeader().hide()
         self.tablePlan.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tablePlan.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tablePlan.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for col in (0, 1, 3, 4, 5, 6, 7):
-            self.tablePlan.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        _configure_table_columns(
+            self.tablePlan, 2, {0: 110, 1: 86, 3: 130, 4: 46, 5: 50, 6: 68, 7: 118, 8: 54, 9: 112}
+        )
+        self.tablePlan.cellDoubleClicked.connect(self._on_plan_course_double_clicked)
         install_row_hover(self.tablePlan)
         self.progStack.addWidget(self.tablePlan)
 
@@ -1811,9 +3297,19 @@ class JwPageWidget(QWidget):
         self.btnProgCat.setChecked(mode == "categories")
         self.btnProgGen.setChecked(mode == "general")
         self.btnProgPlan.setChecked(mode == "plan")
-        self.editPlanKw.setVisible(mode == "plan")
         idx = {"categories": 0, "general": 1, "plan": 2}.get(mode, 0)
         self.progStack.setCurrentIndex(idx)
+        self._on_progress_filter_changed()
+
+    def _on_progress_filter_changed(self):
+        if self._progress_data is None:
+            return
+        if self._progress_view_mode == "categories":
+            self._on_prog_cat_selected()
+        elif self._progress_view_mode == "general":
+            self._on_prog_gen_selected()
+        else:
+            self._render_plan_table()
 
     def _load_progress(self, *, force: bool = False):
         user, pwd = self._current_creds()
@@ -1868,6 +3364,11 @@ class JwPageWidget(QWidget):
     def _apply_progress_data(self, data: dict[str, Any], *, from_cache: bool):
         self._progress_data = data
         self._progress_from_cache = bool(from_cache)
+        self._passive_plan_rows = list(data.get("plan") or [])
+        self._rebuild_course_indices()
+        if self._tt_data is not None:
+            self._render_timetable_grid()
+            self._render_selected_courses_table()
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
 
         req = float(data.get("required_total") or 0.0)
@@ -1953,31 +3454,80 @@ class JwPageWidget(QWidget):
         row = self.tableProgCats.currentRow()
         if 0 <= row < len(cats):
             self._render_prog_courses(cats[row])
+        else:
+            self._prog_courses_displayed = []
+            self.tableProgCourses.setRowCount(0)
+
+    def _on_prog_course_double_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self._prog_courses_displayed):
+            seed, info = self._prog_courses_displayed[row]
+            self._open_catalog_detail(seed, info)
 
     def _render_prog_courses(self, cat: dict[str, Any]):
-        courses = list(cat.get("courses") or [])
-        self.lblProgCatDetail.setText(f"{cat.get('name', '')} · 共 {len(courses)} 门课程")
+        all_courses = list(cat.get("courses") or [])
+        assess_f = str(self.cmbProgAssess.currentData() or "all")
+        kw = (self.editPlanKw.text() or "").strip().lower()
+        sig = (self._course_data_ver, id(cat), assess_f, kw)
+        if sig == self._prog_cat_render_sig:
+            return
+        self._prog_cat_render_sig = sig
+
         p = theme_palette()
         ok_brush = QBrush(QColor(str(p["success_fg"])))
         err_brush = QBrush(QColor(str(p["error_fg"])))
+
+        displayed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for cr in all_courses:
+            code = str(cr.get("code") or "").strip().upper()
+            cname = str(cr.get("name") or "").strip()
+            info = resolve_course_info(code, cname, indices=self._course_indices)
+            assess_val = str(info.get("assess") or "").strip()
+            if not matches_assess_filter(assess_val, assess_f):
+                continue
+            if kw:
+                hay = " ".join(str(x or "") for x in (
+                    code, cname, cr.get("nature"), cr.get("term"), info.get("category"),
+                    info.get("dept"), assess_val, "网络课" if info.get("is_online") == "是" else "",
+                )).lower()
+                if kw not in hay:
+                    continue
+            displayed.append((cr, info))
+
+        self._prog_courses_displayed = displayed
+        if len(displayed) != len(all_courses):
+            self.lblProgCatDetail.setText(f"{cat.get('name', '')} · 筛选显示 {len(displayed)} / {len(all_courses)} 门课程（双击查看详情与大纲）")
+        else:
+            self.lblProgCatDetail.setText(f"{cat.get('name', '')} · 共 {len(all_courses)} 门课程（双击查看详情与大纲）")
+
         self.tableProgCourses.setUpdatesEnabled(False)
         try:
-            self.tableProgCourses.setRowCount(len(courses))
-            for r, cr in enumerate(courses):
+            self.tableProgCourses.setRowCount(0)
+            self.tableProgCourses.setRowCount(len(displayed))
+            for r, (cr, info) in enumerate(displayed):
                 st = str(cr.get("status") or "")
+                assess_val = str(info.get("assess") or "").strip()
+                cat_disp = str(info.get("category") or "").strip() or "—"
                 vals = [
                     cr.get("code", ""),
                     cr.get("name", ""),
                     _fmt_credit(cr.get("credit", 0)),
+                    assess_val or "—",
+                    cat_disp,
                     " / ".join(x for x in (cr.get("nature", ""), cr.get("attr", "")) if x),
                     cr.get("term", ""),
                     st,
                 ]
+                a_brush = _assess_foreground_brush(assess_val, p)
+                a_tip = _assess_tooltip(info)
                 for c, txt in enumerate(vals):
                     item = QTableWidgetItem(str(txt))
-                    if c in (0, 2, 4, 5):
+                    if c in (0, 2, 3, 6, 7):
                         item.setTextAlignment(Qt.AlignCenter)
-                    if c == 5:
+                    if c == 3:
+                        if a_brush is not None:
+                            item.setForeground(a_brush)
+                        item.setToolTip(a_tip)
+                    elif c == 7:
                         if "已完成" in st or "已修" in st or "通过" in st:
                             item.setForeground(ok_brush)
                         elif "未修" in st or "未通过" in st:
@@ -1991,6 +3541,15 @@ class JwPageWidget(QWidget):
         row = self.tableProgGen.currentRow()
         if 0 <= row < len(rows):
             self._render_gen_courses(rows[row])
+        else:
+            self._gen_courses_displayed = []
+            self._prog_gen_render_sig = None
+            self.tableProgGenCourses.setRowCount(0)
+
+    def _on_gen_course_double_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self._gen_courses_displayed):
+            seed, info = self._gen_courses_displayed[row]
+            self._open_catalog_detail(seed, info)
 
     def _render_gen_courses(self, row_obj: dict[str, Any]):
         def _status_rank(cr: dict[str, Any]) -> int:
@@ -2001,27 +3560,66 @@ class JwPageWidget(QWidget):
                 return 1
             return 2
 
+        assess_f = str(self.cmbProgAssess.currentData() or "all")
+        kw = (self.editPlanKw.text() or "").strip().lower()
+        sig = (self._course_data_ver, id(row_obj), assess_f, kw)
+        if sig == self._prog_gen_render_sig:
+            return
+        self._prog_gen_render_sig = sig
+
         courses = sorted(list(row_obj.get("courses") or []), key=_status_rank)
         p = theme_palette()
         ok_brush = QBrush(QColor(str(p["success_fg"])))
         warn_brush = QBrush(QColor(str(p["warning_fg"])))
+
+        displayed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for cr in courses:
+            code = str(cr.get("code") or "").strip().upper()
+            cname = str(cr.get("name") or "").strip()
+            info = resolve_course_info(code, cname, indices=self._course_indices)
+            assess_val = str(info.get("assess") or "").strip()
+            if not matches_assess_filter(assess_val, assess_f):
+                continue
+            if kw:
+                hay = " ".join(str(x or "") for x in (
+                    code, cname, cr.get("nature"), info.get("category"),
+                    info.get("dept"), assess_val, "网络课" if info.get("is_online") == "是" else "",
+                )).lower()
+                if kw not in hay:
+                    continue
+            displayed.append((cr, info))
+
+        self._gen_courses_displayed = displayed
         self.tableProgGenCourses.setUpdatesEnabled(False)
         try:
-            self.tableProgGenCourses.setRowCount(len(courses))
-            for r, cr in enumerate(courses):
+            self.tableProgGenCourses.setRowCount(0)
+            self.tableProgGenCourses.setRowCount(len(displayed))
+            for r, (cr, info) in enumerate(displayed):
                 st = str(cr.get("status") or "")
+                assess_val = str(info.get("assess") or "").strip()
+                cat_disp = str(info.get("category") or "").strip() or "—"
+                online_disp = _online_badge_text(str(info.get("is_online") or ""))
                 vals = [
                     cr.get("code", ""),
                     cr.get("name", ""),
+                    assess_val or "—",
+                    cat_disp,
+                    online_disp,
                     cr.get("nature", ""),
                     _fmt_credit(cr.get("credit", 0)),
                     st,
                 ]
+                a_brush = _assess_foreground_brush(assess_val, p)
+                a_tip = _assess_tooltip(info)
                 for c, txt in enumerate(vals):
                     item = QTableWidgetItem(str(txt))
-                    if c in (0, 3, 4):
+                    if c in (0, 2, 4, 6, 7):
                         item.setTextAlignment(Qt.AlignCenter)
-                    if c == 4:
+                    if c == 2:
+                        if a_brush is not None:
+                            item.setForeground(a_brush)
+                        item.setToolTip(a_tip)
+                    elif c == 7:
                         if "已完成" in st or "已修" in st or "通过" in st:
                             item.setForeground(ok_brush)
                         elif "正修" in st or "在修" in st:
@@ -2030,18 +3628,48 @@ class JwPageWidget(QWidget):
         finally:
             self.tableProgGenCourses.setUpdatesEnabled(True)
 
+    def _on_plan_course_double_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self._plan_displayed):
+            seed, info = self._plan_displayed[row]
+            self._open_catalog_detail(seed, info)
+
     def _render_plan_table(self):
         plan = list((self._progress_data or {}).get("plan") or [])
+        assess_f = str(self.cmbProgAssess.currentData() or "all")
         kw = (self.editPlanKw.text() or "").strip().lower()
-        if kw:
-            plan = [
-                p_it for p_it in plan
-                if kw in f"{p_it.get('term', '')} {p_it.get('name', '')} {p_it.get('code', '')} {p_it.get('dept', '')}".lower()
-            ]
+        sig = (self._course_data_ver, assess_f, kw)
+        if sig == self._prog_plan_render_sig:
+            return
+        self._prog_plan_render_sig = sig
+
+        p = theme_palette()
+
+        displayed: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for it in plan:
+            code = str(it.get("code") or "").strip().upper()
+            cname = str(it.get("name") or "").strip()
+            info = resolve_course_info(code, cname, indices=self._course_indices)
+            assess_val = str(info.get("assess") or "").strip()
+            if not matches_assess_filter(assess_val, assess_f):
+                continue
+            if kw:
+                hay = " ".join(str(x or "") for x in (
+                    it.get("term"), cname, code, it.get("dept"), info.get("category"),
+                    assess_val, "网络课" if info.get("is_online") == "是" else "",
+                )).lower()
+                if kw not in hay:
+                    continue
+            displayed.append((it, info))
+
+        self._plan_displayed = displayed
         self.tablePlan.setUpdatesEnabled(False)
         try:
-            self.tablePlan.setRowCount(len(plan))
-            for r, it in enumerate(plan):
+            self.tablePlan.setRowCount(0)
+            self.tablePlan.setRowCount(len(displayed))
+            for r, (it, info) in enumerate(displayed):
+                assess_val = str(info.get("assess") or "").strip()
+                cat_disp = str(info.get("category") or "").strip() or "—"
+                online_disp = _online_badge_text(str(info.get("is_online") or ""))
                 vals = [
                     it.get("term", ""),
                     it.get("code", ""),
@@ -2049,13 +3677,21 @@ class JwPageWidget(QWidget):
                     it.get("dept", ""),
                     it.get("credit", ""),
                     it.get("hours", ""),
-                    it.get("assess", ""),
+                    assess_val or "—",
+                    cat_disp,
+                    online_disp,
                     " / ".join(x for x in (it.get("nature", ""), it.get("attr", "")) if x),
                 ]
+                a_brush = _assess_foreground_brush(assess_val, p)
+                a_tip = _assess_tooltip(info)
                 for c, txt in enumerate(vals):
                     item = QTableWidgetItem(str(txt))
-                    if c in (0, 1, 4, 5, 6):
+                    if c in (0, 1, 4, 5, 6, 8):
                         item.setTextAlignment(Qt.AlignCenter)
+                    if c == 6:
+                        if a_brush is not None:
+                            item.setForeground(a_brush)
+                        item.setToolTip(a_tip)
                     self.tablePlan.setItem(r, c, item)
         finally:
             self.tablePlan.setUpdatesEnabled(True)
@@ -2102,6 +3738,14 @@ class JwPageWidget(QWidget):
         except Exception:
             pass
         self._ensure_current_loaded(force=False)
+        if tab_key == "timetable" and self._tt_data is not None:
+            if self._tt_view_mode == "selected":
+                if self._selected_render_ver != self._course_data_ver:
+                    self._render_selected_courses_table()
+            elif self._tt_grid_render_ver != self._course_data_ver:
+                self._render_timetable_grid()
+        elif tab_key == "progress" and self._progress_data is not None:
+            self._on_progress_filter_changed()
 
     def _ensure_current_loaded(self, *, force: bool = False):
         if self._current_sub == "timetable":
@@ -2133,6 +3777,17 @@ class JwPageWidget(QWidget):
         self.btnRefresh.setEnabled(True)
         self.progressBar.stop()
         self.progressBar.setVisible(False)
+        if self._catalog_enrich_cancel is not None:
+            self._catalog_enrich_cancel.set()
+            self._catalog_enrich_cancel = None
+        if self._catalog_sync_cancel is not None:
+            self._catalog_sync_cancel.set()
+            self._catalog_sync_cancel = None
+        self._catalog_enriching = False
+        self._catalog_enrich_attempted.clear()
+        self._selected_needs_backfill = False
+        self._selected_backfilling = False
+        self.catalogSyncBar.setVisible(False)
         self._sync_account_header()
 
         for dlg in list(self._detail_dlgs):
@@ -2144,6 +3799,7 @@ class JwPageWidget(QWidget):
 
         self._tt_data = None
         self._tt_loaded = False
+        self._selected_displayed = []
         self._grades_data = None
         self._grades_loaded = False
         self._grades_filtered = []
@@ -2151,9 +3807,17 @@ class JwPageWidget(QWidget):
         self._exams_loaded = False
         self._progress_data = None
         self._progress_loaded = False
+        self._prog_courses_displayed = []
+        self._gen_courses_displayed = []
+        self._plan_displayed = []
         self._gen_display_rows = []
+        self._hydrate_local_course_sources()
+        self._update_catalog_sync_button()
 
         self._clear_timetable_grid()
+        self.tableSelected.setRowCount(0)
+        self.btnTtSelected.setText("已选课程 (0)")
+        self.lblSelectedMeta.setText("")
         self.tableNoSched.setRowCount(0)
         self.tableChanges.setRowCount(0)
         self.lblTtMeta.setText("")
@@ -2197,8 +3861,10 @@ class JwPageWidget(QWidget):
 
     def refresh_theme(self):
         self._apply_theme_styles()
+        self._invalidate_course_render_cache()
         if self._tt_data is not None:
             self._render_timetable_grid()
+            self._render_selected_courses_table()
         if self._grades_data is not None:
             self._render_grades_view()
         if self._exams_data is not None:
@@ -2208,6 +3874,10 @@ class JwPageWidget(QWidget):
 
     def dispose(self):
         self._disposed = True
+        if self._catalog_sync_cancel is not None:
+            self._catalog_sync_cancel.set()
+        if self._catalog_enrich_cancel is not None:
+            self._catalog_enrich_cancel.set()
         try:
             self.progressBar.stop()
         except Exception:
