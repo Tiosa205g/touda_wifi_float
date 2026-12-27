@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -366,6 +367,10 @@ class AssistantSettingsPage(QWidget):
 
         root.addWidget(mystu_card, 0)
 
+        # 避免空间紧张（如 800×600）时表单卡片被压缩，由底部可滚动记录区吸收高度变化
+        for card in self._cards:
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
         # ── 第六行：弹性底部卡片（最近桌面通知记录，四栏展示） ──
         log_card = ThemedCardWidget(self)
         self._cards.append(log_card)
@@ -401,6 +406,8 @@ class AssistantSettingsPage(QWidget):
         self._log_scroll = QScrollArea(log_card)
         self._log_scroll.setWidgetResizable(True)
         self._log_scroll.setFrameShape(QFrame.NoFrame)
+        self._log_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self._log_scroll.setMinimumHeight(40)
         self._log_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self._log_scroll.viewport().setStyleSheet("background: transparent;")
 

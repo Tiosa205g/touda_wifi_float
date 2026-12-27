@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+
 jobs:
   build:
     runs-on: windows-latest
@@ -30,8 +33,6 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: Install dependencies
-        env:
-          UV_INDEX_URL: https://pypi.org/simple
         shell: pwsh
         run: uv sync --extra dev
 
