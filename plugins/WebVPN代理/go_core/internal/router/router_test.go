@@ -109,3 +109,20 @@ func TestRouterBypassLocalLAN(t *testing.T) {
 		t.Errorf("192.168.1.1 should proxy when BypassLocalLAN=false")
 	}
 }
+
+func TestRouterGeneratePACWithSSO(t *testing.T) {
+	cfg := config.Default()
+	cfg.Mode = config.ModeDirect
+	cfg.DirectPassthrough = true
+	cfg.ProxyPort = 18118
+	r := New(cfg)
+
+	pac := r.GeneratePACWithSSO("127.0.0.1", []string{"sso.stu.edu.cn"})
+	if !strings.Contains(pac, `"sso.stu.edu.cn"`) || !strings.Contains(pac, "PROXY 127.0.0.1:18118; DIRECT") || !strings.Contains(pac, `return "DIRECT";`) {
+		t.Fatalf("unexpected direct+SSO PAC:\n%s", pac)
+	}
+	plain := r.GeneratePAC("127.0.0.1")
+	if strings.Contains(plain, "PROXY 127.0.0.1:18118") {
+		t.Fatalf("plain direct PAC should not route through proxy:\n%s", plain)
+	}
+}

@@ -502,6 +502,7 @@ const dashboardHTML = `<!doctype html>
         <div class="k" data-i18n="kTWFID">当前 TWFID</div><div class="v"><code id="twfidVal">-</code></div>
         <div class="k" data-i18n="kLastKeepalive">最近保活</div><div class="v" id="keepaliveInfo">-</div>
         <div class="k" data-i18n="kKeepaliveStats">保活统计</div><div class="v" id="keepaliveCounts">-</div>
+        <div class="k" id="ssoRowKey" style="display:none" data-i18n="kSSOSync">SSO 同步</div><div class="v" id="ssoRowVal" style="display:none">-</div>
       </div>
       <div class="actions">
         <button class="btn" id="btnLogin" onclick="triggerLogin()" data-i18n="btnLogin">自动刷新 WebVPN 登录</button>
@@ -722,6 +723,10 @@ const I18N = {
     kTWFID: '当前 TWFID',
     kLastKeepalive: '最近保活',
     kKeepaliveStats: '保活统计',
+    kSSOSync: 'SSO 登录态同步',
+    ssoSyncedFmt: '{user} · 已注入 {n} 次',
+    ssoPausedFmt: '登出保护暂停 ({sec}s)',
+    ssoIdle: '等待同步',
     btnLogin: '自动刷新 WebVPN 登录',
     btnKeepalive: '立即保活检测',
     sumManualTWFID: '手动粘贴 TWFID（备用）',
@@ -910,6 +915,10 @@ const I18N = {
     kTWFID: 'Current TWFID',
     kLastKeepalive: 'Last Check',
     kKeepaliveStats: 'Statistics',
+    kSSOSync: 'SSO Sync',
+    ssoSyncedFmt: '{user} · {n} injects',
+    ssoPausedFmt: 'Paused after logout ({sec}s)',
+    ssoIdle: 'Waiting',
     btnLogin: 'Auto-Refresh WebVPN Login',
     btnKeepalive: 'Check Now',
     sumManualTWFID: 'Paste TWFID Manually (Fallback)',
@@ -1430,6 +1439,22 @@ function renderStatus(s) {
     fail: s.auth.keepalive_fail,
     auto: s.auth.auto_login_ok
   });
+  const ssoKeyEl = document.getElementById('ssoRowKey');
+  const ssoValEl = document.getElementById('ssoRowVal');
+  if (s.sso && (s.sso.enabled || s.sso.has_session)) {
+    ssoKeyEl.style.display = '';
+    ssoValEl.style.display = '';
+    if (s.sso.paused) {
+      ssoValEl.textContent = t('ssoPausedFmt', { sec: s.sso.paused_remaining_sec || 0 });
+    } else if (s.sso.has_session) {
+      ssoValEl.textContent = t('ssoSyncedFmt', { user: s.sso.username || s.sso.host, n: s.sso.inject_count || 0 });
+    } else {
+      ssoValEl.textContent = s.sso.last_result || t('ssoIdle');
+    }
+  } else {
+    ssoKeyEl.style.display = 'none';
+    ssoValEl.style.display = 'none';
+  }
   const btnLogin = document.getElementById('btnLogin');
   btnLogin.style.display = standalone ? 'none' : '';
   btnLogin.disabled = !canManage || s.auth.login_in_progress;

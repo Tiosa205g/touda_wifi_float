@@ -1932,6 +1932,9 @@ class PluginsInterface(QWidget):
         self.nameLabel = StrongBodyLabel("", header)
         setFont(self.nameLabel, 16, QFont.Weight.Bold)
         hh.addWidget(self.nameLabel)
+        self.parentPill = StatusPill("", "info", header)
+        self.parentPill.hide()
+        hh.addWidget(self.parentPill)
         self.stateLabel = StatusPill("", "muted", header)
         hh.addWidget(self.stateLabel)
         hh.addStretch(1)
@@ -1976,6 +1979,7 @@ class PluginsInterface(QWidget):
     def refresh_theme(self):
         self.pageHeader.refresh_theme()
         self.summaryPill.refresh_theme()
+        self.parentPill.refresh_theme()
         self.stateLabel.refresh_theme()
 
     # ── 列表构建 ──
@@ -2025,7 +2029,7 @@ class PluginsInterface(QWidget):
                 item.setHidden(False)
                 continue
             entry = self._entries.get(pid, {})
-            haystack = f"{entry.get('name', '')} {entry.get('description', '')}".lower()
+            haystack = f"{entry.get('name', '')} {entry.get('parent_name', '')} {entry.get('description', '')}".lower()
             visible = (not kw) or (kw in haystack)
             item.setHidden(not visible)
             if visible:
@@ -2044,11 +2048,20 @@ class PluginsInterface(QWidget):
 
     @staticmethod
     def _item_text(entry: dict) -> str:
-        suffix = {
-            "enabled": "· 已启用",
-            "disabled": "· 已禁用",
-        }.get(entry["state"], "· 加载失败")
-        return f"{entry['name']}  {suffix}"
+        waiting = (
+            entry.get("is_subplugin")
+            and entry.get("state") == "enabled"
+            and entry.get("parent_state") != "enabled"
+        )
+        if waiting:
+            suffix = "· 等待主插件"
+        else:
+            suffix = {
+                "enabled": "· 已启用",
+                "disabled": "· 已禁用",
+            }.get(entry["state"], "· 加载失败")
+        prefix = "  └ " if entry.get("is_subplugin") else ""
+        return f"{prefix}{entry['name']}  {suffix}"
 
     def _on_select_row(self, row: int):
         if self._loading_list:
@@ -2065,18 +2078,38 @@ class PluginsInterface(QWidget):
 
         if not has:
             self.nameLabel.setText("未选择插件")
+            self.parentPill.hide()
             self.stateLabel.set_state("未选中", "muted")
             self.errorLabel.hide()
             self.descBrowser.setMarkdown("从左侧列表选择一个插件查看详情。")
             return
 
         self.nameLabel.setText(entry["name"])
-        kind_map = {"enabled": ("已启用", "success"), "disabled": ("已禁用", "muted")}
-        st_text, st_kind = kind_map.get(entry["state"], ("加载失败", "warning"))
+        if entry.get("is_subplugin") and entry.get("parent_name"):
+            self.parentPill.set_state(f"附属 · {entry['parent_name']}", "info")
+            self.parentPill.show()
+        else:
+            self.parentPill.hide()
+
+        waiting_parent = (
+            entry.get("is_subplugin")
+            and entry.get("state") == "enabled"
+            and entry.get("parent_state") != "enabled"
+        )
+        if waiting_parent:
+            st_text, st_kind = "等待主插件", "warning"
+        else:
+            kind_map = {"enabled": ("已启用", "success"), "disabled": ("已禁用", "muted")}
+            st_text, st_kind = kind_map.get(entry["state"], ("加载失败", "warning"))
         self.stateLabel.set_state(st_text, st_kind)
 
         if entry.get("error"):
             self.errorLabel.setText(f"加载失败：{entry['error']}")
+            self.errorLabel.show()
+        elif waiting_parent:
+            self.errorLabel.setText(
+                f"主插件「{entry.get('parent_name') or entry.get('parent_id')}」当前未启用，该附属插件已自动进入待机；重新启用主插件后将自动恢复同步。"
+            )
             self.errorLabel.show()
         else:
             self.errorLabel.hide()

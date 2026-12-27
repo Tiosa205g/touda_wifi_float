@@ -54,6 +54,31 @@ class Api:
             return None
         return self.pm.get_proxy_status()
 
+    def get_plugin(self, pid: str) -> object | None:
+        """按插件 ID 获取当前已启用的插件实例（未启用或不存在返回 None）。"""
+        if self.pm is None:
+            return None
+        return self.pm.get_plugin_object(pid)
+
+    def get_sso_service(self) -> object | None:
+        """跨插件获取只读/安全的 STU CAS SSO 同步服务对象（若无返回 None）。"""
+        if self.pm is None:
+            return None
+        return self.pm.get_sso_service()
+
+    def get_sso_status(self) -> dict | None:
+        """跨插件查询当前 SSO 同步安全状态快照（不含明文密码或 Cookie）。"""
+        svc = self.get_sso_service()
+        fn = getattr(svc, "get_status", None) if svc is not None else None
+        if not callable(fn):
+            return None
+        try:
+            st = fn()
+            return dict(st) if isinstance(st, dict) else None
+        except Exception:
+            logger.exception("获取 SSO 同步状态快照失败")
+            return None
+
     def get_network_env(self) -> dict:
         """获取主程序当前网络环境（mode / on_campus / in_proxy_mode）。"""
         parent = self.parent
@@ -106,6 +131,15 @@ class PluginSpec:
     @hook
     def get_totp_service(self) -> object | None:
         """可选：向主程序与其他插件提供只读 TOTP 取码与 WebVPN 密钥同步服务"""
+    @hook
+    def get_sso_service(self) -> object | None:
+        """可选：向主程序与其他插件提供 STU CAS SSO 登录态安全同步服务"""
+    @hook
+    def get_parent_id(self) -> str | None:
+        """可选：声明附属插件所属的主插件 ID（如 'WebVPN代理'）"""
+    @hook
+    def on_parent_state_changed(self, parent_id: str, enabled: bool):
+        """可选：当所属主插件运行时启用或禁用时收到通知"""
     @hook
     def get_proxy_status(self) -> dict | None:
         """可选：向主程序与其他插件提供代理运行与接管状态快照"""
@@ -162,6 +196,22 @@ def _load_plugin_module(rec: dict) -> dict:
         rec['error'] = f'导入失败: {e}'
         logger.info(f"加载插件失败 {main_py_path}：{str(e)}")
     return rec
+
+
+def _peek_plugin_parent_id_static(rec: dict) -> str:
+    """静态 AST 读取附属插件声明的 PARENT_PLUGIN_ID。"""
+    try:
+        src_text = open(rec['main_py'], 'r', encoding='utf-8').read()
+        tree = ast.parse(src_text)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == 'PARENT_PLUGIN_ID':
+                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                            return node.value.value.strip().replace(os.sep, '/')
+    except Exception:
+        pass
+    return ''
 
 
 def _peek_plugin_meta_static(rec: dict) -> tuple[str, str]:
@@ -244,10 +294,18 @@ class Manager:
         self._disabled_meta: dict[str, dict] = {}
         # 加载/启动失败的插件及原因
         self._errors: dict[str, str] = {}
+        # id -> 声明的父插件 id（附属插件）
+        self._parent_ids: dict[str, str] = {}
 
         disabled_ids = self._load_disabled_ids()
+        discovered = discover_plugins("./plugins", skip_import_ids=disabled_ids)
+        for rec in discovered:
+            self._parent_ids[rec['id']] = self._probe_parent_id(rec)
+        # 确保主插件先于其附属插件启动，保持同层发现顺序不变
+        discovered.sort(key=lambda r: 1 if self._parent_ids.get(r['id']) else 0)
+
         # 加载 plugins 目录下所有子目录中的 main.py 插件（已禁用插件跳过模块执行，按需懒加载）
-        for rec in discover_plugins("./plugins", skip_import_ids=disabled_ids):
+        for rec in discovered:
             pid = rec['id']
             self._registry[pid] = rec
             if pid in disabled_ids:
@@ -267,6 +325,29 @@ class Manager:
         logger.info(f'已加载的有效插件列表:{self.plugins}')
 
     # ── 内部：启动/探测 ──
+
+    def _ensure_parent_ids(self) -> dict[str, str]:
+        parent_ids = getattr(self, '_parent_ids', None)
+        if parent_ids is None:
+            parent_ids = {}
+            self._parent_ids = parent_ids
+        return parent_ids
+
+    def _probe_parent_id(self, rec: dict, instance=None) -> str:
+        """获取插件声明的父插件 ID（优先运行实例钩子，其次模块常量，最后静态 AST）。"""
+        if instance is not None and callable(getattr(instance, 'get_parent_id', None)):
+            try:
+                val = instance.get_parent_id()
+                if isinstance(val, str) and val.strip():
+                    return val.strip().replace(os.sep, '/')
+            except Exception:
+                pass
+        mod = rec.get('module')
+        if mod is not None:
+            raw = getattr(mod, 'PARENT_PLUGIN_ID', None)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip().replace(os.sep, '/')
+        return _peek_plugin_parent_id_static(rec)
 
     def _probe_meta(self, rec: dict) -> tuple:
         """未启动的插件探测名称与简介（延迟导入态优先静态读取，避免加载模块）"""
@@ -332,6 +413,7 @@ class Manager:
         except Exception:
             logger.exception(f'插件 {instance} 的 get_name/get_description 异常，使用兜底名称')
             name, description = pid, ''
+        self._ensure_parent_ids()[pid] = self._probe_parent_id(rec, instance=instance)
         try:
             self.pm.register(instance)
         except Exception:
@@ -371,14 +453,16 @@ class Manager:
     # ── 供设置界面使用 ──
 
     def get_plugin_entries(self) -> list[dict]:
-        """返回管理界面用的插件清单（按发现顺序）。
+        """返回管理界面用的插件清单（主插件紧跟其附属插件排序）。
 
         每条：{id, name, description, dir, state, error, object,
-              has_setting, has_config}
+              has_setting, has_config, parent_id, parent_name,
+              parent_state, is_subplugin}
         state: 'enabled' | 'disabled' | 'error'
         """
         running = {p['id']: p for p in self.plugins}
-        entries = []
+        raw_by_id: dict[str, dict] = {}
+        order: list[str] = []
         for pid, rec in self._registry.items():
             if pid in running:
                 p = running[pid]
@@ -393,7 +477,8 @@ class Manager:
                     name, desc = self._probe_meta(rec)
                 else:
                     name, desc = pid, ''
-            entries.append({
+            parent_id = self._ensure_parent_ids().get(pid) or self._probe_parent_id(rec, instance=obj)
+            raw_by_id[pid] = {
                 'id': pid,
                 'name': name or pid,
                 'description': desc or '',
@@ -403,7 +488,42 @@ class Manager:
                 'object': obj,
                 'has_setting': obj is not None and self.is_valid_func(obj, 'on_setting'),
                 'has_config': os.path.exists(os.path.join(rec['dir'], 'config.toml')),
-            })
+                'parent_id': parent_id or '',
+                'parent_name': '',
+                'parent_state': '',
+                'is_subplugin': False,
+            }
+            order.append(pid)
+
+        children_by_parent: dict[str, list[str]] = {}
+        roots: list[str] = []
+        for pid in order:
+            entry = raw_by_id[pid]
+            parent_id = entry['parent_id']
+            if parent_id and parent_id != pid and parent_id in raw_by_id:
+                parent_entry = raw_by_id[parent_id]
+                entry['is_subplugin'] = True
+                entry['parent_name'] = parent_entry['name']
+                entry['parent_state'] = parent_entry['state']
+                children_by_parent.setdefault(parent_id, []).append(pid)
+            else:
+                roots.append(pid)
+
+        entries: list[dict] = []
+        visited: set[str] = set()
+
+        def _append_tree(node_id: str):
+            if node_id in visited or node_id not in raw_by_id:
+                return
+            visited.add(node_id)
+            entries.append(raw_by_id[node_id])
+            for child_id in children_by_parent.get(node_id, ()):
+                _append_tree(child_id)
+
+        for rid in roots:
+            _append_tree(rid)
+        for pid in order:
+            _append_tree(pid)
         return entries
 
     def get_config_path(self, pid: str):
@@ -428,6 +548,7 @@ class Manager:
             self._disabled_meta.pop(pid, None)
             self._errors.pop(pid, None)
             self._persist_disabled_ids()
+            self._notify_children_parent_state(pid, True)
             self._notify_menus_changed()
             self._notify_plugins_changed()
             return True, ''
@@ -441,6 +562,7 @@ class Manager:
             self._disabled_meta[pid] = {'name': name, 'description': desc}
             self._errors.pop(pid, None)
             self._persist_disabled_ids()
+            self._notify_children_parent_state(pid, False)
             return True, ''
         obj = running['object']
         try:
@@ -458,9 +580,31 @@ class Manager:
             'description': running['description'],
         }
         self._persist_disabled_ids()
+        self._notify_children_parent_state(pid, False)
         self._notify_menus_changed()
         self._notify_plugins_changed()
         return True, ''
+
+    def _notify_children_parent_state(self, parent_id: str, enabled: bool):
+        """主插件启用或禁用后，通知所有运行中的附属插件切换工作/待机状态。"""
+        parent_ids = self._ensure_parent_ids()
+        for plg in list(self.plugins):
+            child_id = plg.get('id') or ''
+            if parent_ids.get(child_id) != parent_id:
+                continue
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'on_parent_state_changed'):
+                try:
+                    obj.on_parent_state_changed(parent_id, bool(enabled))
+                except Exception:
+                    logger.exception(f'通知附属插件 {child_id} 主插件状态变更失败')
+
+    def get_plugin_object(self, pid: str) -> object | None:
+        """返回指定 ID 的运行中插件实例（未启用或不存在返回 None）。"""
+        for plg in list(self.plugins):
+            if plg.get('id') == pid:
+                return plg.get('object')
+        return None
 
     def open_plg_setting_by_id(self, pid: str) -> tuple:
         """打开指定插件的设置界面（on_setting）。返回 (ok, message)"""
@@ -533,6 +677,19 @@ class Manager:
                         return svc
                 except Exception:
                     logger.exception(f"获取插件 {plg.get('name', '?')} 的 TOTP 服务失败")
+        return None
+
+    def get_sso_service(self) -> object | None:
+        """返回当前已启用的 STU CAS SSO 同步服务对象（若无返回 None）。"""
+        for plg in list(self.plugins):
+            obj = plg.get('object')
+            if obj is not None and self.is_valid_func(obj, 'get_sso_service'):
+                try:
+                    svc = obj.get_sso_service()
+                    if svc is not None:
+                        return svc
+                except Exception:
+                    logger.exception(f"获取插件 {plg.get('name', '?')} 的 SSO 服务失败")
         return None
 
     def get_proxy_status(self):

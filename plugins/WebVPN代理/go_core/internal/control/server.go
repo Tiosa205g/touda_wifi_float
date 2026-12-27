@@ -20,6 +20,7 @@ import (
 	"stu-webvpn4all/internal/logbuf"
 	"stu-webvpn4all/internal/proxy"
 	"stu-webvpn4all/internal/router"
+	"stu-webvpn4all/internal/sso"
 	"stu-webvpn4all/internal/traffic"
 )
 
@@ -70,6 +71,7 @@ type Server struct {
 	proxySrv *proxy.Server
 	tracker  *traffic.Tracker
 	logHub   *logbuf.Hub
+	ssoMgr   *sso.Manager
 	hooks    Hooks
 
 	authMu     sync.Mutex
@@ -97,6 +99,19 @@ func NewServer(store *config.Store, caMgr *ca.Manager, authMgr *auth.Manager, pr
 
 func (s *Server) SetLogHub(h *logbuf.Hub) {
 	s.logHub = h
+}
+
+func (s *Server) SetSSOManager(m *sso.Manager) {
+	s.mu.Lock()
+	s.ssoMgr = m
+	s.mu.Unlock()
+}
+
+func (s *Server) getSSOManager() *sso.Manager {
+	s.mu.Lock()
+	m := s.ssoMgr
+	s.mu.Unlock()
+	return m
 }
 
 func (s *Server) ListenAddr() string {
@@ -141,6 +156,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/mode", s.handleMode)
 	mux.HandleFunc("/settings", s.handleSettings)
 	mux.HandleFunc("/twfid", s.handleTWFID)
+	mux.HandleFunc("/sso/sync", s.handleSSOSync)
+	mux.HandleFunc("/sso/clear", s.handleSSOClear)
 	mux.HandleFunc("/keepalive", s.handleKeepalive)
 	mux.HandleFunc("/login", s.handleLogin)
 	mux.HandleFunc("/shutdown", s.handleShutdown)
@@ -391,6 +408,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		},
 		"traffic": s.trafficPayload(),
 	}
+	if ssoMgr := s.getSSOManager(); ssoMgr != nil {
+		payload["sso"] = ssoMgr.Snapshot()
+	}
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -592,6 +612,69 @@ func (s *Server) handleTWFID(w http.ResponseWriter, r *http.Request) {
 	s.authMgr.NotifyTWFIDUpdated(val)
 	go s.authMgr.KeepaliveOnce(false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) requireLocalControlToken(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return false
+	}
+	if !isLoopbackRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅允许本机操作 SSO 同步接口"})
+		return false
+	}
+	if s.hooks.ControlToken != "" && r.Header.Get("X-Control-Token") != s.hooks.ControlToken {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid control token"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSSOSync(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalControlToken(w, r) {
+		return
+	}
+	ssoMgr := s.getSSOManager()
+	if ssoMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "SSO 管理器未启用"})
+		return
+	}
+	var req sso.UpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效请求体"})
+		return
+	}
+	routeChanged := ssoMgr.Update(req)
+	if routeChanged && s.hooks.OnRuleChanged != nil {
+		s.hooks.OnRuleChanged()
+	}
+	if s.hooks.OnStateChanged != nil {
+		s.hooks.OnStateChanged()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sso": ssoMgr.Snapshot()})
+}
+
+func (s *Server) handleSSOClear(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalControlToken(w, r) {
+		return
+	}
+	ssoMgr := s.getSSOManager()
+	if ssoMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "SSO 管理器未启用"})
+		return
+	}
+	var req struct {
+		Disable bool `json:"disable"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	routeChanged := ssoMgr.Clear(req.Disable)
+	if routeChanged && s.hooks.OnRuleChanged != nil {
+		s.hooks.OnRuleChanged()
+	}
+	if s.hooks.OnStateChanged != nil {
+		s.hooks.OnStateChanged()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sso": ssoMgr.Snapshot()})
 }
 
 func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
@@ -836,9 +919,13 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 		proxyHost = "127.0.0.1"
 	}
 	rt := router.New(s.store.Get())
+	var extraSSO []string
+	if ssoMgr := s.getSSOManager(); ssoMgr != nil && ssoMgr.ShouldInterceptDirect(ssoMgr.Host(), isLoopbackRequest(r)) {
+		extraSSO = []string{ssoMgr.Host()}
+	}
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(rt.GeneratePAC(proxyHost)))
+	_, _ = w.Write([]byte(rt.GeneratePACWithSSO(proxyHost, extraSSO)))
 }
 
 func (s *Server) handleClashScript(w http.ResponseWriter, r *http.Request) {

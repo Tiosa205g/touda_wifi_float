@@ -227,7 +227,8 @@ func (s *Server) handleSOCKS5Conn(conn net.Conn, stopCh <-chan struct{}) {
 			_ = conn.Close()
 			return
 		}
-		s.routeTunnelConn(conn, origHost, origPort, cfg, decision, "SOCKS5")
+		isLocal := conn.RemoteAddr() != nil && isLoopbackRemoteAddr(conn.RemoteAddr().String())
+		s.routeTunnelConn(conn, origHost, origPort, cfg, decision, "SOCKS5", isLocal)
 
 	case socks5CmdUDPAssoc:
 		s.handleSOCKS5UDPAssociate(conn, stopCh)

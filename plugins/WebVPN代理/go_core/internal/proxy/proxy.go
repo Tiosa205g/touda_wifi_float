@@ -29,6 +29,7 @@ import (
 	"stu-webvpn4all/internal/logbuf"
 	"stu-webvpn4all/internal/rewriter"
 	"stu-webvpn4all/internal/router"
+	"stu-webvpn4all/internal/sso"
 	"stu-webvpn4all/internal/traffic"
 )
 
@@ -62,6 +63,7 @@ type Server struct {
 	authMgr *auth.Manager
 	tracker *traffic.Tracker
 	logHub  *logbuf.Hub
+	ssoMgr  *sso.Manager
 
 	mu           sync.Mutex
 	ln           net.Listener
@@ -176,6 +178,36 @@ func (s *Server) SetDirectDialContext(fn DirectDialFunc) {
 	s.dialMu.Unlock()
 }
 
+// SetSSOManager injects the in-memory SSO session manager.
+func (s *Server) SetSSOManager(m *sso.Manager) {
+	s.dialMu.Lock()
+	s.ssoMgr = m
+	s.dialMu.Unlock()
+}
+
+func (s *Server) getSSOManager() *sso.Manager {
+	s.dialMu.RLock()
+	m := s.ssoMgr
+	s.dialMu.RUnlock()
+	return m
+}
+
+// ShouldInterceptDirectSSO reports whether TUN should MITM host in direct mode
+// for local SSO cookie injection.
+func (s *Server) ShouldInterceptDirectSSO(host string) bool {
+	m := s.getSSOManager()
+	return m != nil && m.ShouldInterceptDirect(host, true)
+}
+
+func isLoopbackRemoteAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Server) dialDirect(ctx context.Context, network, addr string) (net.Conn, error) {
 	s.dialMu.RLock()
 	custom := s.directDial
@@ -277,14 +309,14 @@ func (s *Server) markAutoBypass(host, reason string) bool {
 	return !existed
 }
 
-func (s *Server) handleAutoBypassHTTP(w http.ResponseWriter, r *http.Request, cfg config.Config, scheme, host string, port int) bool {
+func (s *Server) handleAutoBypassHTTP(w http.ResponseWriter, r *http.Request, cfg config.Config, scheme, host string, port int, isLocal bool) bool {
 	reason, bypassed := s.isAutoBypassed(host)
 	if !bypassed {
 		return false
 	}
 	if cfg.DirectPassthrough {
 		s.directCount.Add(1)
-		s.forwardDirect(w, r, scheme, host, port)
+		s.forwardDirectWithClient(w, r, scheme, host, port, isLocal)
 		return true
 	}
 	s.blockedCount.Add(1)
@@ -603,6 +635,7 @@ func (s *Server) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 		s.handleConnect(w, r)
 		return
 	}
+	isLocal := isLoopbackRemoteAddr(r.RemoteAddr)
 	host, port := splitHostPortDefault(r.URL.Host, r.Host, 80)
 	if host == "" {
 		http.Error(w, "Missing target host", http.StatusBadRequest)
@@ -618,19 +651,20 @@ func (s *Server) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	case router.RouteBypass, router.RouteDirect:
 		s.directCount.Add(1)
-		s.forwardDirectHTTP(w, r, host, port)
+		s.forwardDirectWithClient(w, r, "http", host, port, isLocal)
 		return
 	default:
-		if s.handleAutoBypassHTTP(w, r, cfg, "http", host, port) {
+		if s.handleAutoBypassHTTP(w, r, cfg, "http", host, port, isLocal) {
 			return
 		}
-		s.forwardViaWebVPN(w, r, cfg, "http", host, port)
+		s.forwardViaWebVPNWithClient(w, r, cfg, "http", host, port, isLocal)
 	}
 }
 
 // ---- HTTPS CONNECT：非 WebVPN 纯 TCP 透传/阻断，WebVPN 动态 MITM (支持 HTTP/1.1 + HTTP/2 + WSS) ----
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	isLocal := isLoopbackRemoteAddr(r.RemoteAddr)
 	origHost, origPort := splitHostPortDefault(r.Host, r.URL.Host, 443)
 	if origHost == "" {
 		http.Error(w, "Invalid CONNECT target", http.StatusBadRequest)
@@ -663,25 +697,35 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// 若 bufio.Reader 里已有客户端预读字节，封装出来避免丢首包
 	wrappedClient := wrapBufferedConn(clientConn, bufRW.Reader)
-	s.routeTunnelConn(wrappedClient, origHost, origPort, cfg, decision, "CONNECT")
+	s.routeTunnelConn(wrappedClient, origHost, origPort, cfg, decision, "CONNECT", isLocal)
 }
 
 // routeTunnelConn 统一处理来自 HTTP CONNECT 与 SOCKS5 CONNECT 的 TCP 隧道分流与协议嗅探。
-func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort int, cfg config.Config, decision router.RouteDecision, protoLabel string) {
+func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort int, cfg config.Config, decision router.RouteDecision, protoLabel string, isLocal bool) {
 	// 1. 非 WebVPN 流量或已自动识别为不兼容 MITM / 网关失败的主机：按直连规则处理
-	if decision == router.RouteBypass || decision == router.RouteDirect {
+	//    若开启了直连模式 SSO 定向同步且命中目标 SSO 主机，则继续做轻量定向 MITM。
+	if decision == router.RouteBypass {
 		s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
 		return
 	}
-	if reason, bypassed := s.isAutoBypassed(origHost); bypassed {
-		if cfg.DirectPassthrough {
-			s.passthroughRawTCP(clientConn, origHost, origPort, "自动直连:"+reason)
-		} else {
-			s.blockedCount.Add(1)
-			s.emitLog("BLOCK", "warn", "%s %s:%d (%s) -> 直连透传已关闭，已阻断", protoLabel, origHost, origPort, reason)
-			clientConn.Close()
+	if decision == router.RouteDirect {
+		ssoMgr := s.getSSOManager()
+		if ssoMgr == nil || !ssoMgr.ShouldInterceptDirect(origHost, isLocal) {
+			s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
+			return
 		}
-		return
+	}
+	if decision == router.RouteWebVPN {
+		if reason, bypassed := s.isAutoBypassed(origHost); bypassed {
+			if cfg.DirectPassthrough {
+				s.passthroughRawTCP(clientConn, origHost, origPort, "自动直连:"+reason)
+			} else {
+				s.blockedCount.Add(1)
+				s.emitLog("BLOCK", "warn", "%s %s:%d (%s) -> 直连透传已关闭，已阻断", protoLabel, origHost, origPort, reason)
+				clientConn.Close()
+			}
+			return
+		}
 	}
 
 	// 2. 首包协议嗅探：
@@ -713,7 +757,7 @@ func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort 
 	sniffedClient := wrapBufferedConn(clientConn, peekReader)
 	if firstBytes[0] != 0x16 {
 		if isPlainHTTPPrefix(peekReader, firstBytes[0]) {
-			s.servePlainHTTPConn(sniffedClient, origHost, origPort)
+			s.servePlainHTTPConn(sniffedClient, origHost, origPort, isLocal)
 			return
 		}
 		if cfg.DirectPassthrough {
@@ -726,24 +770,24 @@ func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort 
 		return
 	}
 
-	// 3. WebVPN 流量：使用动态签发证书在本地解开 TLS（支持 HTTP/2 与 HTTP/1.1）
-	s.serveTLSConn(sniffedClient, origHost, origPort)
+	// 3. WebVPN 或直连定向 SSO 流量：使用动态签发证书在本地解开 TLS（支持 HTTP/2 与 HTTP/1.1）
+	s.serveTLSConn(sniffedClient, origHost, origPort, isLocal)
 }
 
-// HandleTUNConn 由 TUN 虚拟网卡转发引擎调用：将可走 WebVPN 的 TLS / 明文 HTTP 连接接入统一的 WebVPN 处理管线。
+// HandleTUNConn 由 TUN 虚拟网卡转发引擎调用：将可走 WebVPN 或定向 SSO 的 TLS / 明文 HTTP 连接接入统一管线。
 func (s *Server) HandleTUNConn(clientConn net.Conn, origHost string, origPort int, isTLS bool, isPlainHTTP bool) {
 	if isTLS {
-		s.serveTLSConn(clientConn, origHost, origPort)
+		s.serveTLSConn(clientConn, origHost, origPort, true)
 		return
 	}
 	if isPlainHTTP {
-		s.servePlainHTTPConn(clientConn, origHost, origPort)
+		s.servePlainHTTPConn(clientConn, origHost, origPort, true)
 		return
 	}
 	_ = clientConn.Close()
 }
 
-func (s *Server) servePlainHTTPConn(clientConn net.Conn, origHost string, origPort int) {
+func (s *Server) servePlainHTTPConn(clientConn net.Conn, origHost string, origPort int, isLocal bool) {
 	plainSrv := &http.Server{
 		ErrorLog: log.New(io.Discard, "", 0),
 		Handler: http.HandlerFunc(func(mw http.ResponseWriter, mr *http.Request) {
@@ -757,12 +801,12 @@ func (s *Server) servePlainHTTPConn(clientConn net.Conn, origHost string, origPo
 				http.Error(mw, "Blocked by STU WebVPN direct rule", http.StatusForbidden)
 			case router.RouteBypass, router.RouteDirect:
 				s.directCount.Add(1)
-				s.forwardDirectHTTP(mw, mr, reqHost, reqPort)
+				s.forwardDirectWithClient(mw, mr, "http", reqHost, reqPort, isLocal)
 			default:
-				if s.handleAutoBypassHTTP(mw, mr, curCfg, "http", reqHost, reqPort) {
+				if s.handleAutoBypassHTTP(mw, mr, curCfg, "http", reqHost, reqPort, isLocal) {
 					return
 				}
-				s.forwardViaWebVPN(mw, mr, curCfg, "http", reqHost, reqPort)
+				s.forwardViaWebVPNWithClient(mw, mr, curCfg, "http", reqHost, reqPort, isLocal)
 			}
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
@@ -771,7 +815,7 @@ func (s *Server) servePlainHTTPConn(clientConn net.Conn, origHost string, origPo
 	_ = plainSrv.Serve(newSingleConnListener(clientConn))
 }
 
-func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int) {
+func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int, isLocal bool) {
 	var helloMu sync.Mutex
 	var helloInfo struct {
 		sni      string
@@ -897,12 +941,12 @@ func (s *Server) serveTLSConn(clientConn net.Conn, origHost string, origPort int
 				http.Error(mw, "Blocked by STU WebVPN direct rule", http.StatusForbidden)
 			case router.RouteBypass, router.RouteDirect:
 				s.directCount.Add(1)
-				s.forwardDirectHTTPS(mw, mr, reqHost, reqPort)
+				s.forwardDirectWithClient(mw, mr, "https", reqHost, reqPort, isLocal)
 			default:
-				if s.handleAutoBypassHTTP(mw, mr, curCfg, "https", reqHost, reqPort) {
+				if s.handleAutoBypassHTTP(mw, mr, curCfg, "https", reqHost, reqPort, isLocal) {
 					return
 				}
-				s.forwardViaWebVPN(mw, mr, curCfg, "https", reqHost, reqPort)
+				s.forwardViaWebVPNWithClient(mw, mr, curCfg, "https", reqHost, reqPort, isLocal)
 			}
 		}),
 		ReadHeaderTimeout: 30 * time.Second,
@@ -1097,7 +1141,34 @@ func (o *tlsHandshakeObserver) Write(p []byte) (int, error) {
 
 // ---- WebVPN 转发核心（支持普通 HTTP/HTTPS、大文件流式、IDM 206 Range 与 WebSocket 101） ----
 
-func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHostPort, twfid string) (*http.Request, error) {
+const maxSSOLoginCheckBytes = 512 * 1024
+
+func (s *Server) prepareSSORequest(r *http.Request, origHost string, isLocal bool) (ssoActive bool, ssoCheckLogin bool, ssoMgr *sso.Manager) {
+	ssoMgr = s.getSSOManager()
+	if ssoMgr == nil {
+		return false, false, nil
+	}
+	isBypass := ssoMgr.IsBypassRequest(r.Header, isLocal)
+	r.Header.Del(sso.BypassHeaderName)
+	if isBypass || !ssoMgr.MatchesHost(origHost) || (!isLocal && !ssoMgr.AllowLAN()) {
+		return false, false, ssoMgr
+	}
+	if ssoMgr.IsLogoutPath(r.URL.Path) {
+		sec := ssoMgr.MarkBrowserLogout()
+		s.emitLog("SSO", "info", "检测到 %s%s 登出请求，已放行并暂停自动注入 %ds", origHost, r.URL.Path, sec)
+		return false, false, ssoMgr
+	}
+	if !ssoMgr.ShouldInject(origHost, isLocal) {
+		return false, false, ssoMgr
+	}
+	checkLogin := r.Method == http.MethodGet && ssoMgr.IsLoginPath(r.URL.Path)
+	if !ssoMgr.HasCookies() && checkLogin {
+		ssoMgr.TriggerReloginAndWait(6 * time.Second)
+	}
+	return true, checkLogin, ssoMgr
+}
+
+func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHostPort, twfid string, ssoMgr *sso.Manager, ssoInject bool, ssoCheckLogin bool) (*http.Request, error) {
 	// TCP 连接目标固定为 webvpn.stu.edu.cn:8118，真正泛域名放在 req.Host 头，
 	// 彻底消灭 >63 字符 DNS 标签崩溃并跳过泛域名 DNS 查询！
 	outURL := &url.URL{
@@ -1126,6 +1197,7 @@ func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHo
 	outReq.Host = webvpnHostPort
 
 	copyRequestHeaders(outReq.Header, r.Header)
+	outReq.Header.Del(sso.BypassHeaderName)
 	// 改写 Referer 与 Origin
 	for _, hdr := range []string{"Referer", "Origin"} {
 		if v := outReq.Header.Get(hdr); v != "" {
@@ -1135,11 +1207,19 @@ func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHo
 			}
 		}
 	}
-	// 规范合并多条 Cookie 并注入 TWFID（兼容 HTTP/2 拆分）
-	outReq.Header.Set("Cookie", rewriter.InjectTWFIDCookie(r.Header.Values("Cookie"), twfid))
-	// 避免上游返回 br/zstd 导致 HTML/JS 无法解压修复（保留 gzip/deflate）
+	// 规范合并多条 Cookie，按需注入 SSO Cookie 与 TWFID（保留两者共存）
+	cookieHeaders := r.Header.Values("Cookie")
+	if ssoInject && ssoMgr != nil && ssoMgr.HasCookies() {
+		merged := ssoMgr.InjectCookies(cookieHeaders)
+		outReq.Header.Set("Cookie", rewriter.InjectTWFIDCookie([]string{merged}, twfid))
+	} else {
+		outReq.Header.Set("Cookie", rewriter.InjectTWFIDCookie(cookieHeaders, twfid))
+	}
+	// 避免上游返回 br/zstd 导致 HTML/JS 无法解压修复或无法检测 CAS 登录表单（保留 gzip/deflate）
 	if ae := outReq.Header.Get("Accept-Encoding"); ae != "" {
 		outReq.Header.Set("Accept-Encoding", filterAcceptEncoding(ae))
+	} else if ssoCheckLogin {
+		outReq.Header.Set("Accept-Encoding", "gzip, deflate")
 	}
 	return outReq, nil
 }
@@ -1175,6 +1255,10 @@ func prepareReplayableBody(r *http.Request) ([]byte, bool) {
 }
 
 func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg config.Config, origScheme, origHost string, origPort int) {
+	s.forwardViaWebVPNWithClient(w, r, cfg, origScheme, origHost, origPort, true)
+}
+
+func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Request, cfg config.Config, origScheme, origHost string, origPort int, isLocal bool) {
 	startedAt := time.Now()
 	dispURL := shortDisplayURL(origScheme, origHost, origPort, r.URL)
 
@@ -1204,6 +1288,8 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		return
 	}
 
+	ssoActive, ssoCheckLogin, ssoMgr := s.prepareSSORequest(r, origHost, isLocal)
+
 	campusCfg := cfg
 	campusCfg.Mode = config.ModeCampus
 	campusRt := router.New(campusCfg)
@@ -1218,10 +1304,16 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 	webvpnHost := rewriter.EncodeHost(origHost, origScheme, origPort, cfg.BaseDomain)
 	webvpnHostPort := fmt.Sprintf("%s:%d", webvpnHost, cfg.WebVPNPort)
 
-	outReq, err := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid)
+	outReq, err := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid, ssoMgr, ssoActive, ssoCheckLogin)
 	if err != nil {
 		http.Error(w, "Build upstream request failed: "+err.Error(), http.StatusBadGateway)
 		return
+	}
+	if ssoActive && ssoMgr != nil && ssoMgr.HasCookies() {
+		ssoMgr.RecordInject()
+		if ssoCheckLogin {
+			s.emitLog("SSO", "info", "已通过 WebVPN 向 %s 注入 SSO 会话 Cookie", dispURL)
+		}
 	}
 
 	tr := s.selectWebVPNTransport(cfg, canFallbackDirect)
@@ -1249,7 +1341,7 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 			}
 			s.emitLog("DIRECT", "warn", "%s %s -> WebVPN 网关失败 (%s)，自动切入直连并重放%s", r.Method, dispURL, failReason, suffix)
 			s.directCount.Add(1)
-			s.forwardDirect(w, replayReq, origScheme, origHost, origPort)
+			s.forwardDirectWithClient(w, replayReq, origScheme, origHost, origPort, isLocal)
 			return
 		}
 	}
@@ -1272,7 +1364,8 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 		s.authMgr.MarkExpired()
 		canRetry := r.Method == http.MethodGet || r.Method == http.MethodHead || r.ContentLength == 0
 		if newTWFID, ok := s.authMgr.TriggerAutoReloginAndWait(6 * time.Second); ok && newTWFID != "" && canRetry {
-			if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, newTWFID); rerr == nil {
+			twfid = newTWFID
+			if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, newTWFID, ssoMgr, ssoActive, ssoCheckLogin); rerr == nil {
 				if retryResp, rerr2 := tr.RoundTrip(retryReq); rerr2 == nil {
 					resp.Body.Close()
 					resp = retryResp
@@ -1294,30 +1387,90 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 				return
 			}
 			copyResponseHeaders(w.Header(), resp.Header, cfg.BaseDomain, cfg.WebVPNPort)
+			if ssoActive && ssoMgr != nil {
+				ssoMgr.FilterResponseSetCookies(w.Header())
+			}
 			w.Header().Set("X-STU-WebVPN-Error", "TWFID-Expired")
 			w.WriteHeader(resp.StatusCode)
 			_, _ = io.Copy(w, resp.Body)
 			return
 		}
 	}
-	defer resp.Body.Close()
 	s.authMgr.MarkAlive()
 
-	// 2. 还原响应头 (Location / CORS / Set-Cookie)
+	// 1.5 检测 CAS 登录表单 (form#fm1)：若 SSO Cookie 失效，回调附属插件静默重登并无感重试一次
+	var prefetchedRaw []byte
+	prefetchedHitLimit := false
+	if ssoActive && ssoCheckLogin && ssoMgr != nil && resp.StatusCode == http.StatusOK && resp.ContentLength <= maxSSOLoginCheckBytes {
+		ctCheck := strings.ToLower(resp.Header.Get("Content-Type"))
+		if ctCheck == "" || strings.Contains(ctCheck, "text/html") || strings.Contains(ctCheck, "application/xhtml") {
+			rawBuf, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSSOLoginCheckBytes+1))
+			if readErr == nil {
+				if len(rawBuf) > maxSSOLoginCheckBytes {
+					prefetchedRaw = rawBuf
+					prefetchedHitLimit = true
+				} else {
+					encCheck := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+					decCheck, decOK := maybeDecompress(rawBuf, encCheck)
+					if decOK && ssoMgr.IsCASLoginForm(resp.StatusCode, ctCheck, decCheck) {
+						s.emitLog("SSO", "warn", "%s << 命中 CAS 登录表单，尝试静默重登并重试", dispURL)
+						ssoMgr.MarkExpired()
+						if ssoMgr.TriggerReloginAndWait(6 * time.Second) {
+							if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid, ssoMgr, true, true); rerr == nil {
+								if retryResp, rerr2 := tr.RoundTrip(retryReq); rerr2 == nil {
+									_ = resp.Body.Close()
+									resp = retryResp
+									ssoMgr.RecordInject()
+									prefetchedRaw = nil
+								} else {
+									prefetchedRaw = rawBuf
+								}
+							} else {
+								prefetchedRaw = rawBuf
+							}
+						} else {
+							prefetchedRaw = rawBuf
+						}
+					} else {
+						prefetchedRaw = rawBuf
+					}
+				}
+			}
+		}
+	}
+	defer resp.Body.Close()
+
+	// 2. 还原响应头 (Location / CORS / Set-Cookie)，并剔除受管 SSO Cookie 防止回写浏览器
 	copyResponseHeaders(w.Header(), resp.Header, cfg.BaseDomain, cfg.WebVPNPort)
+	if ssoActive && ssoMgr != nil {
+		ssoMgr.FilterResponseSetCookies(w.Header())
+	}
 
 	// 3. 判断是否需要对 HTML / CSS / JS 做内容清理与还原
 	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
 	isHTML := strings.Contains(ctype, "text/html") || strings.Contains(ctype, "application/xhtml")
 	isJS := strings.Contains(ctype, "javascript") || strings.Contains(ctype, "ecmascript")
 	isCSS := strings.Contains(ctype, "text/css")
-	needsBodyRewrite := resp.StatusCode != http.StatusPartialContent &&
+	needsBodyRewrite := !prefetchedHitLimit &&
+		resp.StatusCode != http.StatusPartialContent &&
 		resp.StatusCode != http.StatusNoContent &&
 		resp.StatusCode != http.StatusNotModified &&
 		((isHTML && cfg.RewriteHTML) || ((isJS || isCSS) && cfg.RewriteCSSJS)) &&
 		(resp.ContentLength <= maxRewriteBodyBytes)
 
 	if !needsBodyRewrite {
+		if prefetchedRaw != nil {
+			s.tracker.AddProxyDown(int64(len(prefetchedRaw)))
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(prefetchedRaw)
+			more := int64(0)
+			if prefetchedHitLimit {
+				more = s.streamBody(w, resp.Body, false, s.tracker.AddProxyDown)
+			}
+			s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
+				r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(prefetchedRaw))+more), time.Since(startedAt).Milliseconds())
+			return
+		}
 		// 对 4xx/5xx 的极小 JSON 响应（<=512B）抓取错误摘要输出到日志窗，便于快速排障，不影响大流量流式转发
 		if resp.StatusCode >= 400 && strings.Contains(ctype, "json") && resp.ContentLength >= 0 && resp.ContentLength <= 512 {
 			errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -1349,7 +1502,13 @@ func (s *Server) forwardViaWebVPN(w http.ResponseWriter, r *http.Request, cfg co
 	}
 
 	// 读取待改写正文（上限 5MB，超出则回退流式，避免爆内存）
-	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBodyBytes+1))
+	var rawBytes []byte
+	if prefetchedRaw != nil {
+		rawBytes = prefetchedRaw
+		err = nil
+	} else {
+		rawBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxRewriteBodyBytes+1))
+	}
 	if err != nil {
 		w.WriteHeader(resp.StatusCode)
 		return
@@ -1454,7 +1613,7 @@ func (s *Server) handleWebSocketViaWebVPN(w http.ResponseWriter, r *http.Request
 	fmt.Fprintf(&reqBuf, "Host: %s\r\n", webvpnHostPort)
 	for k, vals := range r.Header {
 		kl := strings.ToLower(k)
-		if kl == "host" || kl == "cookie" || kl == "proxy-connection" {
+		if kl == "host" || kl == "cookie" || kl == "proxy-connection" || strings.EqualFold(k, sso.BypassHeaderName) {
 			continue
 		}
 		for _, v := range vals {
@@ -1526,16 +1685,18 @@ func (s *Server) handleWebSocketViaWebVPN(w http.ResponseWriter, r *http.Request
 // ---- 直连普通 HTTP/HTTPS 请求转发（绝不经过上游 Clash，杜绝回环） ----
 
 func (s *Server) forwardDirectHTTP(w http.ResponseWriter, r *http.Request, host string, port int) {
-	s.forwardDirect(w, r, "http", host, port)
+	s.forwardDirectWithClient(w, r, "http", host, port, true)
 }
 
 func (s *Server) forwardDirectHTTPS(w http.ResponseWriter, r *http.Request, host string, port int) {
-	s.forwardDirect(w, r, "https", host, port)
+	s.forwardDirectWithClient(w, r, "https", host, port, true)
 }
 
 func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, host string, port int) {
-	startedAt := time.Now()
-	dispURL := shortDisplayURL(scheme, host, port, r.URL)
+	s.forwardDirectWithClient(w, r, scheme, host, port, true)
+}
+
+func (s *Server) buildDirectRequest(r *http.Request, scheme, host string, port int, ssoMgr *sso.Manager, ssoInject bool, ssoCheckLogin bool) (*http.Request, error) {
 	u := *r.URL
 	u.Scheme = scheme
 	if rewriter.IsDefaultPort(scheme, port) {
@@ -1549,19 +1710,88 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, u.String(), reqBody)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
+		return nil, err
 	}
 	outReq.ContentLength = r.ContentLength
 	copyRequestHeaders(outReq.Header, r.Header)
-	if cookies := r.Header.Values("Cookie"); len(cookies) > 0 {
+	outReq.Header.Del(sso.BypassHeaderName)
+	cookies := r.Header.Values("Cookie")
+	if ssoInject && ssoMgr != nil && ssoMgr.HasCookies() {
+		outReq.Header.Set("Cookie", ssoMgr.InjectCookies(cookies))
+	} else if len(cookies) > 0 {
 		outReq.Header.Set("Cookie", strings.Join(cookies, "; "))
+	}
+	if ssoCheckLogin {
+		if ae := outReq.Header.Get("Accept-Encoding"); ae != "" {
+			outReq.Header.Set("Accept-Encoding", filterAcceptEncoding(ae))
+		} else {
+			outReq.Header.Set("Accept-Encoding", "gzip, deflate")
+		}
+	}
+	return outReq, nil
+}
+
+func (s *Server) forwardDirectWithClient(w http.ResponseWriter, r *http.Request, scheme, host string, port int, isLocal bool) {
+	startedAt := time.Now()
+	dispURL := shortDisplayURL(scheme, host, port, r.URL)
+	ssoActive, ssoCheckLogin, ssoMgr := s.prepareSSORequest(r, host, isLocal)
+
+	outReq, err := s.buildDirectRequest(r, scheme, host, port, ssoMgr, ssoActive, ssoCheckLogin)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if ssoActive && ssoMgr != nil && ssoMgr.HasCookies() {
+		ssoMgr.RecordInject()
+		if ssoCheckLogin {
+			s.emitLog("SSO", "info", "已通过直连向 %s 注入 SSO 会话 Cookie", dispURL)
+		}
 	}
 	resp, err := s.directTransport.RoundTrip(outReq)
 	if err != nil {
 		s.emitLog("DIRECT", "err", "%s %s -> 直连失败: %v", r.Method, dispURL, err)
 		http.Error(w, "Direct upstream error: "+err.Error(), http.StatusBadGateway)
 		return
+	}
+
+	var prefetchedRaw []byte
+	prefetchedHitLimit := false
+	if ssoActive && ssoCheckLogin && ssoMgr != nil && resp.StatusCode == http.StatusOK && resp.ContentLength <= maxSSOLoginCheckBytes {
+		ctCheck := strings.ToLower(resp.Header.Get("Content-Type"))
+		if ctCheck == "" || strings.Contains(ctCheck, "text/html") || strings.Contains(ctCheck, "application/xhtml") {
+			rawBuf, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSSOLoginCheckBytes+1))
+			if readErr == nil {
+				if len(rawBuf) > maxSSOLoginCheckBytes {
+					prefetchedRaw = rawBuf
+					prefetchedHitLimit = true
+				} else {
+					encCheck := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+					decCheck, decOK := maybeDecompress(rawBuf, encCheck)
+					if decOK && ssoMgr.IsCASLoginForm(resp.StatusCode, ctCheck, decCheck) {
+						s.emitLog("SSO", "warn", "%s << 命中 CAS 登录表单，尝试静默重登并重试", dispURL)
+						ssoMgr.MarkExpired()
+						if ssoMgr.TriggerReloginAndWait(6 * time.Second) {
+							if retryReq, rerr := s.buildDirectRequest(r, scheme, host, port, ssoMgr, true, true); rerr == nil {
+								if retryResp, rerr2 := s.directTransport.RoundTrip(retryReq); rerr2 == nil {
+									_ = resp.Body.Close()
+									resp = retryResp
+									ssoMgr.RecordInject()
+									prefetchedRaw = nil
+								} else {
+									prefetchedRaw = rawBuf
+								}
+							} else {
+								prefetchedRaw = rawBuf
+							}
+						} else {
+							prefetchedRaw = rawBuf
+						}
+					} else {
+						prefetchedRaw = rawBuf
+					}
+				}
+			}
+		}
 	}
 	defer resp.Body.Close()
 
@@ -1572,6 +1802,21 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
+	}
+	if ssoActive && ssoMgr != nil {
+		ssoMgr.FilterResponseSetCookies(w.Header())
+	}
+	if prefetchedRaw != nil {
+		s.tracker.AddDirectDown(int64(len(prefetchedRaw)))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(prefetchedRaw)
+		more := int64(0)
+		if prefetchedHitLimit {
+			more = s.streamBody(w, resp.Body, false, s.tracker.AddDirectDown)
+		}
+		s.emitLog("DIRECT", "info", "%s %s << %d (%s, %dms)",
+			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(prefetchedRaw))+more), time.Since(startedAt).Milliseconds())
+		return
 	}
 	w.WriteHeader(resp.StatusCode)
 	nBytes := s.streamBody(w, resp.Body, strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream"), s.tracker.AddDirectDown)
@@ -1748,9 +1993,10 @@ func closeWrite(c net.Conn) {
 }
 
 func copyRequestHeaders(dst, src http.Header) {
+	bypassKey := http.CanonicalHeaderKey(sso.BypassHeaderName)
 	for k, vals := range src {
 		ck := http.CanonicalHeaderKey(k)
-		if hopByHopHeaders[ck] || ck == "Cookie" || ck == "Host" {
+		if hopByHopHeaders[ck] || ck == "Cookie" || ck == "Host" || ck == bypassKey {
 			continue
 		}
 		for _, v := range vals {

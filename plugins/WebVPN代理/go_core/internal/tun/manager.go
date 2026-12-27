@@ -877,7 +877,14 @@ func (m *Manager) processTCPConn(clientConn net.Conn, dstIP netip.Addr, dstPort 
 		m.emitBlockRateLimited("rule:"+targetHost, "TUN TCP %s:%d -> 已阻断（直连透传已关闭）", targetHost, dstPort)
 		_ = prefixed.Close()
 		return
-	case router.RouteBypass, router.RouteDirect:
+	case router.RouteBypass:
+		m.passthroughTUNDirect(prefixed, targetHost, dstIP, dstPort, "规则直连")
+		return
+	case router.RouteDirect:
+		if (isTLS || isHTTP) && m.proxySrv != nil && m.proxySrv.ShouldInterceptDirectSSO(targetHost) {
+			m.proxySrv.HandleTUNConn(prefixed, targetHost, dstPort, isTLS, isHTTP)
+			return
+		}
 		m.passthroughTUNDirect(prefixed, targetHost, dstIP, dstPort, "规则直连")
 		return
 	case router.RouteWebVPN:
@@ -1031,8 +1038,8 @@ func (m *Manager) handleUDP(r *udp.ForwarderRequest) bool {
 	cfg := m.store.Get()
 	rt := router.New(cfg)
 
-	// 5. QUIC (UDP 443) 命中 WebVPN 目标且未被自动旁路时主动丢弃，迫使浏览器回退到 TCP 443 走 WebVPN
-	if dstPort == 443 && rt.ShouldProxy(targetHost) {
+	// 5. QUIC (UDP 443) 命中 WebVPN 目标或直连定向 SSO 且未被自动旁路时主动丢弃，迫使浏览器回退到 TCP 443
+	if dstPort == 443 && (rt.ShouldProxy(targetHost) || (m.proxySrv != nil && m.proxySrv.ShouldInterceptDirectSSO(targetHost))) {
 		bypassed := false
 		if m.proxySrv != nil {
 			_, bypassed = m.proxySrv.IsAutoBypassed(targetHost)

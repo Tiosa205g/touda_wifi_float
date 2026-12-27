@@ -458,6 +458,7 @@ class WebVPNProxyDialog(FramelessDialog):
         for lbl in (
             getattr(self, 'lblTrafficState', None),
             getattr(self, 'lblAuthState', None),
+            getattr(self, 'lblSsoState', None),
             getattr(self, 'lblCaState', None),
         ):
             if lbl is not None:
@@ -500,24 +501,30 @@ class WebVPNProxyDialog(FramelessDialog):
         self.lblTrafficState.setStyleSheet(f'color: {sec_color}; background: transparent;')
         self.lblAuthState = self._configure_wrap_label(CaptionLabel('WebVPN TWFID: -', card))
         self.lblAuthState.setStyleSheet(f'color: {sec_color}; background: transparent;')
+        self.lblSsoState = self._configure_wrap_label(CaptionLabel('SSO 登录态同步: -', card))
+        self.lblSsoState.setStyleSheet(f'color: {sec_color}; background: transparent;')
         self.lblCaState = self._configure_wrap_label(CaptionLabel('本地 HTTPS 根证书: -', card))
         self.lblCaState.setStyleSheet(f'color: {sec_color}; background: transparent;')
 
         lay.addWidget(self.lblServiceState)
         lay.addWidget(self.lblTrafficState)
         lay.addWidget(self.lblAuthState)
+        lay.addWidget(self.lblSsoState)
         lay.addWidget(self.lblCaState)
 
         self.btnDaemon = PushButton(FIF.POWER_BUTTON, '启动内核', card)
         self.btnDaemon.clicked.connect(self._toggle_daemon)
         self.btnRelogin = PrimaryPushButton(FIF.SYNC, '刷新 WebVPN 登录', card)
         self.btnRelogin.clicked.connect(self._trigger_relogin)
+        self.btnSsoSetting = PushButton(FIF.SETTING, 'SSO 同步设置', card)
+        self.btnSsoSetting.clicked.connect(self._open_sso_settings)
         self.btnInstallCA = PushButton(FIF.CERTIFICATE, '安装根证书', card)
         self.btnInstallCA.clicked.connect(lambda: self._cert_action('install'))
         self.btnUninstallCA = PushButton(FIF.DELETE, '卸载证书', card)
         self.btnUninstallCA.clicked.connect(lambda: self._cert_action('uninstall'))
         lay.addWidget(self._make_flow_button_row(
-            card, self.btnDaemon, self.btnRelogin, self.btnInstallCA, self.btnUninstallCA,
+            card, self.btnDaemon, self.btnRelogin, self.btnSsoSetting,
+            self.btnInstallCA, self.btnUninstallCA,
         ))
 
         self.swPollLog = self._make_switch_row(
@@ -647,6 +654,13 @@ class WebVPNProxyDialog(FramelessDialog):
             self._set_switch(self.swPollLog, self.plugin.enable_poll_log)
             self._set_switch(self.swAutoOffCampus, self.plugin.auto_switch_off_campus)
             self._set_switch(self.swTrustClash, self.plugin.trust_clash_override)
+            pm = getattr(getattr(self.plugin, 'api', None), 'pm', None)
+            sso_enabled = (
+                pm is not None
+                and callable(getattr(pm, 'get_plugin_object', None))
+                and pm.get_plugin_object('WebVPN代理/sso_sync') is not None
+            )
+            self.btnSsoSetting.setEnabled(sso_enabled)
             if not st:
                 exe_ok = PROXY_EXE.exists()
                 self.lblServiceState.setText(
@@ -658,6 +672,11 @@ class WebVPNProxyDialog(FramelessDialog):
                 self.lblTrafficState.setText('代理流量: -')
                 self.lblAuthState.setText(
                     f'主程序 WebVPN TWFID: {"已就绪" if self.plugin.api.webvpn.twfid else "未登录"}'
+                )
+                self.lblSsoState.setText(
+                    'SSO 登录态同步: 等待代理内核启动'
+                    if sso_enabled
+                    else 'SSO 登录态同步: 未启用（可在「设置 → 插件管理」启用）'
                 )
                 self.lblCaState.setText('本地 HTTPS 根证书: 内核未运行')
                 for w in (self.cmbMode, self.swProxy, self.swSysProxy, self.swTun,
@@ -713,6 +732,25 @@ class WebVPNProxyDialog(FramelessDialog):
                 f"TWFID: {auth.get('masked_twfid', '-')} ({auth_state}) · "
                 f"保活: {auth.get('last_time', '-')} {auth.get('last_result', '')}"
             )
+            sso_info = st.get('sso') if isinstance(st.get('sso'), dict) else {}
+            if not sso_enabled:
+                self.lblSsoState.setText('SSO 登录态同步: 未启用（可在「设置 → 插件管理」启用）')
+            elif sso_info.get('paused'):
+                self.lblSsoState.setText(
+                    f"SSO 登录态同步: 登出保护暂停（剩余 {int(sso_info.get('paused_remaining_sec') or 0)}s）"
+                )
+            elif sso_info.get('login_in_progress'):
+                self.lblSsoState.setText('SSO 登录态同步: 正在登录同步…')
+            elif sso_info.get('has_session'):
+                user = sso_info.get('username') or sso_info.get('host') or 'sso.stu.edu.cn'
+                cnt = int(sso_info.get('inject_count') or 0)
+                self.lblSsoState.setText(f'SSO 登录态同步: 已同步（{user} · 已注入 {cnt} 次）')
+            elif sso_info.get('enabled'):
+                self.lblSsoState.setText(
+                    f"SSO 登录态同步: {sso_info.get('last_result') or '等待同步'}"
+                )
+            else:
+                self.lblSsoState.setText('SSO 登录态同步: 等待向内核推送')
 
             ca_installed = bool(ca.get('installed'))
             self.lblCaState.setText(
@@ -777,6 +815,15 @@ class WebVPNProxyDialog(FramelessDialog):
 
     def _trigger_relogin(self):
         self._run_action('刷新 WebVPN 登录', lambda: self.plugin.sync_webvpn_login(force=True))
+
+    def _open_sso_settings(self):
+        pm = getattr(getattr(self.plugin, 'api', None), 'pm', None)
+        if pm is not None and callable(getattr(pm, 'open_plg_setting_by_id', None)):
+            ok, msg = pm.open_plg_setting_by_id('WebVPN代理/sso_sync')
+            if not ok:
+                _toast('warning', '无法打开 SSO 同步设置', msg or '附属插件未启用', parent=self, logger=self.plugin.api.logger)
+        else:
+            _toast('warning', '无法打开 SSO 同步设置', '插件管理器不可用', parent=self, logger=self.plugin.api.logger)
 
     def _cert_action(self, act: str):
         label = '安装根证书' if act == 'install' else '卸载根证书'
@@ -2533,6 +2580,21 @@ class Plugin:
             'collapsible': True,
             'expanded': True,
             'header_actions': [btn_panel],
+        }
+
+    def get_control_info(self) -> dict:
+        """供附属插件获取当前本地控制接口地址、鉴权密钥与运行态。"""
+        st = self.get_cached_status() if hasattr(self, '_status_lock') else None
+        running = isinstance(st, dict)
+        tun = (st.get('tun_status') or {}) if running else {}
+        return {
+            'control_port': int(getattr(self, 'control_port', 18119) or 18119),
+            'proxy_port': int(getattr(self, 'proxy_port', 18118) or 18118),
+            'control_token': str(getattr(self, '_control_token', '') or ''),
+            'daemon_running': running,
+            'proxy_running': bool(st.get('proxy_running')) if running else False,
+            'tun_running': bool(tun.get('running')) if running else False,
+            'stop_requested': bool(getattr(self, '_stop_requested', False)),
         }
 
     def has_webvpn_credentials(self) -> bool:
