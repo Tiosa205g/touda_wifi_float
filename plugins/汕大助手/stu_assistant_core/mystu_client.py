@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable, Iterable, Optional
@@ -1447,6 +1448,29 @@ def export_assignments_ics(
     return "\r\n".join(lines) + "\r\n"
 
 
+_MAX_CONSECUTIVE_NET_ERRORS = 2
+
+
+class _MystuDownloadCancelled(Exception):
+    """内部异常：用于立即中止下载前/重试前的网络请求。"""
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """判定异常是否源于 requests 网络层失败（连接/超时/代理/SSL 等）。"""
+    if isinstance(exc, requests.RequestException):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    return isinstance(cause, requests.RequestException)
+
+
+def _norm_timeout(timeout, *, connect_cap: float = 5.0) -> tuple[float, float]:
+    """将单值 timeout 规范为 (connect_timeout, read_timeout)，避免断网/黑洞下双倍等待。"""
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    val = float(timeout)
+    return (min(val, connect_cap), val)
+
+
 # =========================================================================
 # MYSTU / Moodle HTTP 客户端
 # =========================================================================
@@ -1461,6 +1485,7 @@ class MystuClient:
         self._session_epoch = 0
         self._reset_pending = False
         self._close_pending = False
+        self._active_dl_resp: Optional[requests.Response] = None
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
@@ -1583,7 +1608,18 @@ class MystuClient:
         except Exception:
             return None
 
-    def _req(self, method: str, url: str, *, timeout: float = 20.0, **kwargs) -> requests.Response:
+    def _req(
+        self,
+        method: str,
+        url: str,
+        *,
+        timeout: float | tuple[float, float] = 20.0,
+        cancel_event: Optional[threading.Event] = None,
+        **kwargs,
+    ) -> requests.Response:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _MystuDownloadCancelled()
+        norm_timeout = _norm_timeout(timeout, connect_cap=5.0)
         if "proxies" not in kwargs:
             px = self._request_proxies()
             if px is not None:
@@ -1594,13 +1630,17 @@ class MystuClient:
             if vpn_u:
                 target = vpn_u
         try:
-            return self.session.request(method, target, timeout=timeout, **kwargs)
+            return self.session.request(method, target, timeout=norm_timeout, **kwargs)
         except requests.RequestException:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _MystuDownloadCancelled()
             if not self._use_webvpn:
                 vpn_u = self._to_webvpn_url(url)
                 if vpn_u:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _MystuDownloadCancelled()
                     self._use_webvpn = True
-                    return self.session.request(method, vpn_u, timeout=timeout, **kwargs)
+                    return self.session.request(method, vpn_u, timeout=norm_timeout, **kwargs)
             raise
 
     @staticmethod
@@ -1785,21 +1825,32 @@ class MystuClient:
         assignments: list[dict[str, Any]] = []
         grades: list[dict[str, Any]] = []
         warnings: list[str] = list(cat.get("warnings") or [])
+        consec_net_errors = 0
+        aborted_by_network = False
 
         for c in term_courses:
+            if aborted_by_network:
+                break
             mid = str(c.get("moodle_id") or "").strip()
             if not mid:
                 continue
             try:
                 c_html = self._get_moodle_html_locked(f"{MOODLE_COURSE_URL}?id={mid}", username, password)
+                consec_net_errors = 0
                 parsed = parse_moodle_course_page(c_html, c)
             except Exception as e:
                 warnings.append(f"课程「{c.get('name')}」读取失败：{e}")
+                if _is_network_error(e):
+                    consec_net_errors += 1
+                    if consec_net_errors >= _MAX_CONSECUTIVE_NET_ERRORS:
+                        aborted_by_network = True
+                        break
                 continue
 
             for stub in parsed["assignments"]:
                 try:
                     d_html = self._get_moodle_html_locked(stub["url"], username, password)
+                    consec_net_errors = 0
                     if stub.get("kind") == "assignment22":
                         detail = parse_moodle_assignment22_detail(d_html, stub)
                     else:
@@ -1808,14 +1859,31 @@ class MystuClient:
                 except Exception as e:
                     warnings.append(f"作业「{stub.get('title')}」详情读取失败：{e}")
                     assignments.append(normalize_assignment_status(stub))
+                    if _is_network_error(e):
+                        consec_net_errors += 1
+                        if consec_net_errors >= _MAX_CONSECUTIVE_NET_ERRORS:
+                            aborted_by_network = True
+                            break
+
+            if aborted_by_network:
+                break
 
             if parsed["has_moodle_content"] or parsed["assignments"]:
                 try:
                     g_html = self._get_moodle_html_locked(f"{MOODLE_GRADE_USER_URL}?id={mid}", username, password)
+                    consec_net_errors = 0
                     g_rows = parse_moodle_gradebook(g_html, c)
                     grades.extend(g_rows)
                 except Exception as e:
                     warnings.append(f"课程「{c.get('name')}」平时分读取失败：{e}")
+                    if _is_network_error(e):
+                        consec_net_errors += 1
+                        if consec_net_errors >= _MAX_CONSECUTIVE_NET_ERRORS:
+                            aborted_by_network = True
+                            break
+
+        if aborted_by_network:
+            warnings.append("网络不稳定或已断开，已提前中止剩余课程拉取，可稍后点击刷新重试")
 
         # 排序：有效待交（截止早的在前）→ 已逾期 → 已提交/已评分
         def _sort_key(a: dict[str, Any]):
@@ -1880,6 +1948,8 @@ class MystuClient:
                 files: list[dict[str, Any]] = []
                 warnings: list[str] = list(cat.get("warnings") or [])
                 seen: set[tuple[str, str]] = set()
+                consec_net_errors = 0
+                aborted_by_network = False
 
                 def _push(entry: dict[str, Any]):
                     key = (str(entry.get("source") or ""), str(entry.get("url") or ""))
@@ -1889,26 +1959,43 @@ class MystuClient:
                     files.append(entry)
 
                 for c in term_courses:
+                    if aborted_by_network:
+                        break
                     mid = str(c.get("moodle_id") or "").strip()
                     if not mid:
                         continue
                     try:
                         c_html = self._get_moodle_html_locked(f"{MOODLE_COURSE_URL}?id={mid}", username, password)
+                        consec_net_errors = 0
                         parsed = parse_moodle_course_page(c_html, c)
                     except Exception as e:
                         warnings.append(f"课程「{c.get('name')}」课件读取失败：{e}")
+                        if _is_network_error(e):
+                            consec_net_errors += 1
+                            if consec_net_errors >= _MAX_CONSECUTIVE_NET_ERRORS:
+                                aborted_by_network = True
+                                break
                         continue
                     for res in parsed["resources"]:
                         _push(res)
                     for fld in parsed["folders"]:
                         try:
                             f_html = self._get_moodle_html_locked(fld["url"], username, password)
+                            consec_net_errors = 0
                             for f_item in parse_moodle_folder_page(f_html, c, folder_name=fld["title"]):
                                 _push(f_item)
                         except Exception as e:
                             warnings.append(f"文件夹「{fld.get('title')}」展开失败：{e}")
+                            if _is_network_error(e):
+                                consec_net_errors += 1
+                                if consec_net_errors >= _MAX_CONSECUTIVE_NET_ERRORS:
+                                    aborted_by_network = True
+                                    break
 
-                if include_posts:
+                if aborted_by_network:
+                    warnings.append("网络不稳定或已断开，已提前中止剩余课件目录扫描，可稍后重试")
+
+                if include_posts and not aborted_by_network:
                     try:
                         raw_posts = self._get_v3_json_locked(
                             f"{MYSTU_POSTS_ALL_URL}?pageSize=50&pageNo=1",
@@ -2015,6 +2102,32 @@ class MystuClient:
             finally:
                 self._finish_pending_state_locked(start_epoch)
 
+    def abort_active_download(self):
+        """非阻塞中断当前正在流式读取的下载响应（供 UI 取消按钮调用）。"""
+        with self._state_lock:
+            resp = self._active_dl_resp
+        if resp is None:
+            return
+        try:
+            raw = getattr(resp, "raw", None)
+            conn = getattr(raw, "_connection", None)
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+
     def download_file(
         self,
         username: str,
@@ -2039,24 +2152,72 @@ class MystuClient:
                     if cand.is_file() and cand.stat().st_size > 0 and cand.suffix != ".part":
                         return {"status": "skipped", "path": str(cand), "bytes": cand.stat().st_size}
 
+        def _set_active_resp(r):
+            with self._state_lock:
+                self._active_dl_resp = r
+
+        def _clear_active_resp(r):
+            with self._state_lock:
+                if self._active_dl_resp is r:
+                    self._active_dl_resp = None
+
         with self._lock:
             start_epoch = self._flush_pending_reset_locked()
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"status": "cancelled", "path": "", "bytes": 0}
                 sso_user = _norm_user(username)
-                if self._logged_user != sso_user:
-                    self._login_locked(username, password)
-                if "courses/campus" in url and not self._moodle_inited:
-                    self._get_moodle_html_locked(MOODLE_MY_URL, username, password)
-
-                resp = self._req("GET", url, timeout=45.0, allow_redirects=True, stream=True)
                 try:
+                    if self._logged_user != sso_user:
+                        self._login_locked(username, password)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"status": "cancelled", "path": "", "bytes": 0}
+                    if "courses/campus" in url and not self._moodle_inited:
+                        self._get_moodle_html_locked(MOODLE_MY_URL, username, password)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"status": "cancelled", "path": "", "bytes": 0}
+
+                    resp = self._req(
+                        "GET",
+                        url,
+                        timeout=(5.0, 20.0),
+                        allow_redirects=True,
+                        stream=True,
+                        cancel_event=cancel_event,
+                    )
+                except _MystuDownloadCancelled:
+                    return {"status": "cancelled", "path": "", "bytes": 0}
+
+                _set_active_resp(resp)
+                try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"status": "cancelled", "path": "", "bytes": 0}
                     ct = str((resp.headers or {}).get("Content-Type") or "").lower()
                     if "text/html" in ct and ("sso.stu.edu.cn" in str(resp.url or "").lower() or "login/index.php" in str(resp.url or "").lower()):
+                        _clear_active_resp(resp)
                         resp.close()
+                        if cancel_event is not None and cancel_event.is_set():
+                            return {"status": "cancelled", "path": "", "bytes": 0}
                         self._logged_user = ""
                         self._moodle_inited = False
-                        self._login_locked(username, password)
-                        resp = self._req("GET", url, timeout=45.0, allow_redirects=True, stream=True)
+                        try:
+                            self._login_locked(username, password)
+                            if cancel_event is not None and cancel_event.is_set():
+                                return {"status": "cancelled", "path": "", "bytes": 0}
+                            resp = self._req(
+                                "GET",
+                                url,
+                                timeout=(5.0, 20.0),
+                                allow_redirects=True,
+                                stream=True,
+                                cancel_event=cancel_event,
+                            )
+                        except _MystuDownloadCancelled:
+                            return {"status": "cancelled", "path": "", "bytes": 0}
+                        _set_active_resp(resp)
+
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"status": "cancelled", "path": "", "bytes": 0}
 
                     if resp.status_code != 200:
                         raise MystuSystemError(f"下载失败（HTTP {resp.status_code}）")
@@ -2091,6 +2252,10 @@ class MystuClient:
                                 written += len(chunk)
                                 if progress_cb is not None:
                                     progress_cb(written, total)
+                        if cancel_event is not None and cancel_event.is_set():
+                            if tmp.exists():
+                                tmp.unlink()
+                            return {"status": "cancelled", "path": "", "bytes": written}
                         os.replace(tmp, target)
                     except Exception:
                         try:
@@ -2098,9 +2263,12 @@ class MystuClient:
                                 tmp.unlink()
                         except Exception:
                             pass
+                        if cancel_event is not None and cancel_event.is_set():
+                            return {"status": "cancelled", "path": "", "bytes": written}
                         raise
                     return {"status": "downloaded", "path": str(target), "bytes": written}
                 finally:
+                    _clear_active_resp(resp)
                     try:
                         resp.close()
                     except Exception:
@@ -2108,8 +2276,8 @@ class MystuClient:
             finally:
                 self._finish_pending_state_locked(start_epoch)
 
-    def resolve_web_url(self, url: str) -> str:
-        """根据当前网络模式与代理状态返回直连或 WebVPN URL。"""
+    def resolve_web_url(self, url: str = MYSTU_BASE_URL) -> str:
+        """根据当前网络环境决定直接打开原网址还是走 WebVPN 跳转链接（纯本地计算，严禁发起网络登录或写会话）。"""
         target = str(url or MYSTU_BASE_URL)
         api = self.api
         if api is not None:
@@ -2119,8 +2287,16 @@ class MystuClient:
                     return str(resolver(target))
                 except Exception:
                     pass
+            try:
+                env = api.get_network_env() if callable(getattr(api, "get_network_env", None)) else {}
+                if env.get("in_proxy_mode"):
+                    pst = api.get_proxy_status() if callable(getattr(api, "get_proxy_status", None)) else None
+                    if pst is not None and pst.is_effective:
+                        return target
+                if not env.get("on_campus", True):
+                    return get_vpn_url(target) or target
+            except Exception:
+                pass
         if self._use_webvpn:
-            vpn_u = self._to_webvpn_url(target)
-            if vpn_u:
-                return vpn_u
+            return get_vpn_url(target) or target
         return target

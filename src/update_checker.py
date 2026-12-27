@@ -141,18 +141,31 @@ def _clean_release_body(body: str) -> str:
     return cleaned
 
 
-def _http_get(url: str, extra_headers: Optional[dict] = None, timeout: float = REQUEST_TIMEOUT) -> requests.Response:
+def _norm_timeout(timeout, *, connect_cap: float = 3.5) -> tuple[float, float]:
+    """将单值 timeout 规范为 (connect_timeout, read_timeout)，避免断网/黑洞下双倍等待。"""
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    val = float(timeout)
+    return (min(val, connect_cap), val)
+
+
+def _http_get(
+    url: str,
+    extra_headers: Optional[dict] = None,
+    timeout: float | tuple[float, float] = REQUEST_TIMEOUT,
+) -> requests.Response:
     """发起 GET 请求；若系统代理配置为缺少依赖的 SOCKS 或代理链路异常，自动回退直连再试一次"""
+    norm_timeout = _norm_timeout(timeout, connect_cap=3.5)
     headers = dict(_HEADERS)
     if extra_headers:
         headers.update(extra_headers)
     try:
-        return requests.get(url, timeout=timeout, headers=headers)
+        return requests.get(url, timeout=norm_timeout, headers=headers)
     except (requests.exceptions.InvalidSchema, requests.exceptions.ProxyError) as e:
         logger.debug(f"代理请求失败({url})，尝试直连回退: {e}")
         return requests.get(
             url,
-            timeout=timeout,
+            timeout=norm_timeout,
             headers=headers,
             proxies={"http": None, "https": None},
         )
@@ -165,7 +178,7 @@ def _http_get(url: str, extra_headers: Optional[dict] = None, timeout: float = R
             logger.debug(f"经代理请求异常({url})，尝试直连回退: {e}")
             return requests.get(
                 url,
-                timeout=timeout,
+                timeout=norm_timeout,
                 headers=headers,
                 proxies={"http": None, "https": None},
             )

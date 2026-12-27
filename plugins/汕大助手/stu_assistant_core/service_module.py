@@ -67,6 +67,14 @@ from ui.components.settings_cards import StatusPill, theme_palette
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+
+def _norm_timeout(timeout, *, connect_cap: float = 5.0) -> tuple[float, float]:
+    """将单值 timeout 规范为 (connect_timeout, read_timeout)，避免断网/黑洞下双倍等待。"""
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    val = float(timeout)
+    return (min(val, connect_cap), val)
+
 from . import PLUGIN_AUTHOR, PLUGIN_NAME, PLUGIN_PATH, PLUGIN_VERSION
 
 WECHAT_BASE = 'http://wechat.stu.edu.cn'
@@ -520,14 +528,15 @@ class WechatServiceClient:
             pass
         return None
 
-    def _req(self, method: str, url: str, *, timeout: float = 12.0, **kwargs):
+    def _req(self, method: str, url: str, *, timeout: float | tuple[float, float] = 12.0, **kwargs):
+        norm_timeout = _norm_timeout(timeout, connect_cap=5.0)
         caller_set_proxies = 'proxies' in kwargs
         px = None
         if not caller_set_proxies:
             px = self._request_proxies()
             if px is not None:
                 kwargs['proxies'] = px
-        resp = self.session.request(method, url, timeout=timeout, **kwargs)
+        resp = self.session.request(method, url, timeout=norm_timeout, **kwargs)
         if (
             not caller_set_proxies
             and px != {'http': None, 'https': None}
@@ -535,7 +544,7 @@ class WechatServiceClient:
         ):
             retry_kwargs = dict(kwargs)
             retry_kwargs['proxies'] = {'http': None, 'https': None}
-            resp = self.session.request(method, url, timeout=timeout, **retry_kwargs)
+            resp = self.session.request(method, url, timeout=norm_timeout, **retry_kwargs)
         return resp
 
     @staticmethod
@@ -1537,6 +1546,9 @@ class ServicePageWidget(QWidget):
         self._account_gen = 0
         self._busy_count = 0
         self._req_gens: dict[str, int] = {}
+        self._inflight_channels: set[str] = set()
+        self._inflight_tx: Optional[tuple[tuple, int]] = None
+        self._tx_req_seq = 0
         self._bound = False
         self._loaded_tabs: set[str] = set()
         self._current_tab = initial_tab if initial_tab in self._TAB_KEYS else 'smartcard'
@@ -1712,21 +1724,66 @@ class ServicePageWidget(QWidget):
             self.progressBar.stop()
             self.progressBar.setVisible(False)
 
-    def _run_task(self, label: str, fn, on_ok, on_err=None, *, channel: Optional[str] = None):
+    def _run_task(
+        self,
+        label: str,
+        fn,
+        on_ok,
+        on_err=None,
+        *,
+        channel: Optional[str] = None,
+        dedup: bool = False,
+        disable_widgets: tuple = (),
+        on_finally=None,
+    ):
         gen = self._account_gen
+        inflight = getattr(self, '_inflight_channels', None)
+        if inflight is None:
+            inflight = set()
+            self._inflight_channels = inflight
+        if dedup and channel is not None and channel in inflight:
+            return
         req_gen = None
         if channel is not None:
             if not hasattr(self, '_req_gens'):
                 self._req_gens = {}
             req_gen = self._req_gens.get(channel, 0) + 1
             self._req_gens[channel] = req_gen
+            if dedup:
+                inflight.add(channel)
+        for w in disable_widgets:
+            if w is not None:
+                try:
+                    w.setEnabled(False)
+                except RuntimeError:
+                    pass
         self._set_busy(1)
 
+        def _release_ui(restore_widgets: bool):
+            if dedup and channel is not None and req_gen == getattr(self, '_req_gens', {}).get(channel):
+                inflight.discard(channel)
+            if restore_widgets:
+                for w in disable_widgets:
+                    if w is not None:
+                        try:
+                            w.setEnabled(True)
+                        except RuntimeError:
+                            pass
+            if callable(on_finally):
+                try:
+                    on_finally()
+                except Exception:
+                    pass
+
         def _done(res):
-            if self._disposed or gen != self._account_gen:
+            if self._disposed:
+                return
+            if gen != self._account_gen:
+                _release_ui(restore_widgets=False)
                 return
             try:
                 self._set_busy(-1)
+                _release_ui(restore_widgets=True)
                 if channel is not None and req_gen != getattr(self, '_req_gens', {}).get(channel):
                     return
                 if isinstance(res, Exception):
@@ -1746,7 +1803,18 @@ class ServicePageWidget(QWidget):
 
         run_bg(fn, label, _done)
 
-    def _run_service_call(self, label: str, fn_with_openid, on_ok, on_err=None, *, channel: Optional[str] = None):
+    def _run_service_call(
+        self,
+        label: str,
+        fn_with_openid,
+        on_ok,
+        on_err=None,
+        *,
+        channel: Optional[str] = None,
+        dedup: bool = False,
+        disable_widgets: tuple = (),
+        on_finally=None,
+    ):
         name, pwd, openid = self._current_acc()
         if not openid:
             return
@@ -1762,7 +1830,16 @@ class ServicePageWidget(QWidget):
                 self._notify_host()
             on_ok(res)
 
-        self._run_task(label, _task, _wrapped_ok, on_err, channel=channel)
+        self._run_task(
+            label,
+            _task,
+            _wrapped_ok,
+            on_err,
+            channel=channel,
+            dedup=dedup,
+            disable_widgets=disable_widgets,
+            on_finally=on_finally,
+        )
 
     def _reset_view_for_account_switch(self):
         """清空 4 个功能页的旧账号展示数据，避免切换瞬间串显旧账号信息。"""
@@ -1799,6 +1876,16 @@ class ServicePageWidget(QWidget):
         self._busy_count = 0
         if hasattr(self, '_req_gens'):
             self._req_gens.clear()
+        if hasattr(self, '_inflight_channels'):
+            self._inflight_channels.clear()
+        self._inflight_tx = None
+        for attr in ('btnCheckBind', 'btnRefreshBalance', 'btnQueryTx', 'btnRefreshLlb', 'btnRefreshVpn', 'btnRefreshMac'):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                try:
+                    btn.setEnabled(True)
+                except Exception:
+                    pass
         try:
             self.btnBuyLlb.setEnabled(bool(self._llb_radios))
         except Exception:
@@ -1958,6 +2045,8 @@ class ServicePageWidget(QWidget):
             _ok,
             _err,
             channel='binding',
+            dedup=True,
+            disable_widgets=(getattr(self, 'btnCheckBind', None),),
         )
 
     def _on_bind_action_clicked(self):
@@ -2031,6 +2120,7 @@ class ServicePageWidget(QWidget):
 
         btn_ref_bal = PushButton(FIF.SYNC, '刷新余额', bal_card)
         btn_ref_bal.clicked.connect(self.refresh_smartcard_balance)
+        self.btnRefreshBalance = btn_ref_bal
         btn_lost = PushButton(FIF.VPN, '一卡通挂失', bal_card)
         btn_lost.clicked.connect(self._open_smartcard_lost_dialog)
         bl.addWidget(btn_ref_bal)
@@ -2064,6 +2154,7 @@ class ServicePageWidget(QWidget):
         self.dpEnd.setDate(QDate(today.year, today.month, today.day))
         btn_query = PrimaryPushButton(FIF.SEARCH, '查询', tx_card)
         btn_query.clicked.connect(self.query_smartcard_transactions)
+        self.btnQueryTx = btn_query
 
         flt_row.addWidget(self.dpStart)
         flt_row.addWidget(lbl_to)
@@ -2124,6 +2215,8 @@ class ServicePageWidget(QWidget):
             lambda oid: self._service_client().fetch_smartcard_balance(oid),
             _ok,
             channel='smartcard_balance',
+            dedup=True,
+            disable_widgets=(getattr(self, 'btnRefreshBalance', None),),
         )
 
     def query_smartcard_transactions(self):
@@ -2137,6 +2230,13 @@ class ServicePageWidget(QWidget):
         if start_d > end_d:
             show_toast('warning', '日期范围有误', '起始日期不能晚于结束日期', parent=self._toast_host(), logger=self.plugin.api.logger)
             return
+        tx_range = (start_d, end_d)
+        inflight_tx = getattr(self, '_inflight_tx', None)
+        if inflight_tx is not None and inflight_tx[0] == tx_range:
+            return
+        tx_seq = getattr(self, '_tx_req_seq', 0) + 1
+        self._tx_req_seq = tx_seq
+        self._inflight_tx = (tx_range, tx_seq)
 
         def _ok(data: dict):
             recs = data.get('records') or []
@@ -2168,11 +2268,17 @@ class ServicePageWidget(QWidget):
             else:
                 self.lblTxSummary.setText(f'{start_d} 至 {end_d} 期间暂无交易记录')
 
+        def _clear_tx():
+            cur = getattr(self, '_inflight_tx', None)
+            if cur is not None and cur[1] == tx_seq:
+                self._inflight_tx = None
+
         self._run_service_call(
             '查询一卡通交易记录',
             lambda oid: self._service_client().fetch_smartcard_transactions(oid, start_d, end_d),
             _ok,
             channel='smartcard_tx',
+            on_finally=_clear_tx,
         )
 
     def _open_smartcard_lost_dialog(self):
@@ -2197,6 +2303,7 @@ class ServicePageWidget(QWidget):
         self.lblLlbBalance = BodyLabel('一卡通余额：正在查询…', bal_card)
         btn_ref = PushButton(FIF.SYNC, '刷新套餐与余额', bal_card)
         btn_ref.clicked.connect(self.refresh_llb_packages)
+        self.btnRefreshLlb = btn_ref
         bl.addWidget(self.lblLlbBalance, 1)
         bl.addWidget(btn_ref)
         lay.addWidget(bal_card)
@@ -2275,6 +2382,8 @@ class ServicePageWidget(QWidget):
             lambda oid: self._service_client().fetch_llb_packages(oid),
             _ok,
             channel='llb_packages',
+            dedup=True,
+            disable_widgets=(getattr(self, 'btnRefreshLlb', None),),
         )
 
     def _on_buy_llb_clicked(self):
@@ -2425,6 +2534,8 @@ class ServicePageWidget(QWidget):
             lambda oid: self._service_client().fetch_vpn_status(oid),
             self._render_vpn_status,
             channel='vpn_status',
+            dedup=True,
+            disable_widgets=(getattr(self, 'btnRefreshVpn', None),),
         )
 
     def _on_apply_vpn_clicked(self):
@@ -2510,6 +2621,7 @@ class ServicePageWidget(QWidget):
         self.btnDormWifi.clicked.connect(self._open_dorm_wifi_dialog)
         btn_ref = PushButton(FIF.SYNC, '刷新列表', page)
         btn_ref.clicked.connect(self.refresh_mac_list)
+        self.btnRefreshMac = btn_ref
         btn_add = PrimaryPushButton(FIF.ADD, '新增 MAC 绑定', page)
         btn_add.clicked.connect(self._open_add_mac_dialog)
 
@@ -2583,6 +2695,8 @@ class ServicePageWidget(QWidget):
             lambda oid: self._service_client().fetch_mac_data(oid),
             _ok,
             channel='mac_list',
+            dedup=True,
+            disable_widgets=(getattr(self, 'btnRefreshMac', None),),
         )
 
     def _open_add_mac_dialog(self):

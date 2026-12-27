@@ -66,6 +66,7 @@ READ_SET_MAX = 2000     # 逐条已读记录上限（按 docid 保留最新）
 DETAIL_CACHE_MAX = 20   # 通知详情内存缓存上限（含正文 HTML 与附件列表）
 ROUTE_CACHE_TTL = 300   # 首选访问通道记忆时长（秒）
 IMAGE_MAX_BYTES = 8 * 1024 * 1024
+IMAGE_FAIL_COOLDOWN_S = 15.0  # 全部路由失败后图片池短时熔断冷却时长（秒）
 
 SEARCH_BATCH_SIZE = 1000    # 跨页搜索单批拉取条数（兼顾直连速度与 WebVPN 稳定性）
 SEARCH_EXPAND_STEP = 2000   # 「搜更早」每次扩展条数
@@ -385,6 +386,9 @@ class OAClient:
         self._ca_lock = threading.Lock()
         self._preferred_route: str | None = None
         self._preferred_ts: float = 0.0
+        self._oa_fail_until: float = 0.0
+        self._ext_img_consec_fails: int = 0
+        self._ext_img_fail_until: float = 0.0
         self._merged_ca_cache: tuple[str, float, str] | None = None
 
     # ---- 连接池 ----
@@ -498,6 +502,7 @@ class OAClient:
         with self._route_lock:
             self._preferred_route = route
             self._preferred_ts = time.monotonic()
+            self._oa_fail_until = 0.0
 
     # ---- 请求 ----
 
@@ -539,6 +544,8 @@ class OAClient:
                 return res
             except Exception as e:
                 errors.append(f'{label}: {e}')
+        with self._route_lock:
+            self._oa_fail_until = time.monotonic() + IMAGE_FAIL_COOLDOWN_S
         raise OAFetchError('; '.join(errors))
 
     def _get_direct(self, url, trust_env: bool, timeout) -> bytes:
@@ -562,12 +569,14 @@ class OAClient:
             raise OAFetchError(f'WebVPN HTTP {r.status_code}')
         return r.content
 
-    def _get(self, url: str) -> bytes:
+    def _get(self, url: str, read_timeout: int | None = None) -> bytes:
         url = _normalize_oa_url(url)
+        rt_direct = int(read_timeout) if read_timeout else 15
+        rt_vpn = max(rt_direct + 4, 10) if read_timeout else 20
         route_map = {
-            'direct': ('直连', lambda: self._get_direct(url, False, (3, 15))),
-            'proxy': ('代理', lambda: self._get_direct(url, True, (3, 15))),
-            'webvpn': ('WebVPN', lambda: self._get_webvpn(url, (3, 20))),
+            'direct': ('直连', lambda: self._get_direct(url, False, (3, rt_direct))),
+            'proxy': ('代理', lambda: self._get_direct(url, True, (3, rt_direct))),
+            'webvpn': ('WebVPN', lambda: self._get_webvpn(url, (3, rt_vpn))),
         }
         errors = []
         for route in self._ordered_routes():
@@ -578,23 +587,48 @@ class OAClient:
                 return res
             except Exception as e:
                 errors.append(f'{label}: {e}')
+        with self._route_lock:
+            self._oa_fail_until = time.monotonic() + IMAGE_FAIL_COOLDOWN_S
         raise OAFetchError('; '.join(errors))
 
     def fetch_image(self, url: str) -> bytes:
-        """下载通知正文里的图片（OA 内链走三级回退，外链直连→代理）"""
+        """下载通知正文里的图片（OA 内链走三级回退，外链直连→代理；带短时断网熔断防止占满全局图片线程池）"""
         url = _normalize_oa_url(url)
+        now = time.monotonic()
         try:
             if _is_oa_url(url):
-                data = self._get(url)
+                with self._route_lock:
+                    cooldown_until = self._oa_fail_until
+                if now < cooldown_until:
+                    return b''
+                data = self._get(url, read_timeout=8)
                 return data if data and len(data) <= IMAGE_MAX_BYTES else b''
+            with self._route_lock:
+                ext_cooldown = self._ext_img_fail_until
+            if now < ext_cooldown:
+                return b''
+            net_failed = 0
             for mode in ('direct', 'proxy'):
                 try:
                     with self._borrow_session(mode) as s:
-                        r = s.get(url, timeout=(3, 8))
+                        r = s.get(url, timeout=(3, 6))
                     if r.status_code == 200 and r.content and len(r.content) <= IMAGE_MAX_BYTES:
+                        with self._route_lock:
+                            self._ext_img_consec_fails = 0
+                            self._ext_img_fail_until = 0.0
                         return r.content
+                except requests.RequestException:
+                    net_failed += 1
+                    continue
                 except Exception:
                     continue
+            with self._route_lock:
+                if net_failed >= 2:
+                    self._ext_img_consec_fails += 1
+                    if self._ext_img_consec_fails >= 2:
+                        self._ext_img_fail_until = time.monotonic() + IMAGE_FAIL_COOLDOWN_S
+                elif net_failed == 0:
+                    self._ext_img_consec_fails = 0
         except Exception:
             pass
         return b''

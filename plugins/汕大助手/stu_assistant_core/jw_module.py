@@ -482,6 +482,7 @@ class JwPageWidget(QWidget):
         self._account_gen = 0
         self._current_sub = "timetable"
         self._busy_count = 0
+        self._inflight_loads: set = set()
         self._detail_dlgs: list[CourseDetailDialog] = []
 
         # 各子页内存数据与加载标记
@@ -793,6 +794,10 @@ class JwPageWidget(QWidget):
         cli = self._jw_client()
         if cli is None:
             return
+        load_key = ("timetable", term)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
 
         gen = self._account_gen
         self._begin_busy("加载课表中…")
@@ -801,6 +806,7 @@ class JwPageWidget(QWidget):
             return cli.fetch_timetable_bundle(user, pwd, term=term)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             try:
@@ -1232,6 +1238,10 @@ class JwPageWidget(QWidget):
         cli = self._jw_client()
         if cli is None:
             return
+        load_key = ("grades",)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
 
         gen = self._account_gen
         self._begin_busy("加载成绩中…")
@@ -1240,6 +1250,7 @@ class JwPageWidget(QWidget):
             return cli.fetch_grades_bundle(user, pwd)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             try:
@@ -1483,6 +1494,10 @@ class JwPageWidget(QWidget):
         cli = self._jw_client()
         if cli is None:
             return
+        load_key = ("exams", term)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
 
         gen = self._account_gen
         self._begin_busy("加载考试安排中…")
@@ -1491,6 +1506,7 @@ class JwPageWidget(QWidget):
             return cli.fetch_exams_bundle(user, pwd, term=term)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             try:
@@ -1817,6 +1833,10 @@ class JwPageWidget(QWidget):
         cli = self._jw_client()
         if cli is None:
             return
+        load_key = ("progress",)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
 
         gen = self._account_gen
         self.lblProgCredits.setText("培养方案页面较大，正在加载（预计约 5~10 秒）…")
@@ -1826,6 +1846,7 @@ class JwPageWidget(QWidget):
             return cli.fetch_progress_bundle(user, pwd)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             try:
@@ -2107,6 +2128,7 @@ class JwPageWidget(QWidget):
 
     def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
         self._account_gen += 1
+        self._inflight_loads.clear()
         self._busy_count = 0
         self.btnRefresh.setEnabled(True)
         self.progressBar.stop()

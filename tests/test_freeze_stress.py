@@ -1073,3 +1073,339 @@ def test_single_instance_wake_burst_and_modal_safety(qapp):
         _pump(qapp, 20)
         assert stop_ms < 250.0, f"wake server stop too slow: {stop_ms:.1f}ms"
 
+
+# =========================================================================
+# 弱网 / 无网防卡顿回归测试（P0 ~ P2）
+# =========================================================================
+
+def test_mystu_resolve_web_url_never_calls_webvpn_login_or_mutates_cookies():
+    """MystuClient.resolve_web_url 必须纯本地计算，绝不调用 webvpn.login() 或写 session.cookies。"""
+    from src.touda import get_vpn_url
+    from stu_assistant_core import mystu_client
+
+    fake_webvpn = MagicMock()
+    fake_webvpn.twfid = ""
+    fake_webvpn.name = "u"
+    fake_webvpn.password = "p"
+    fake_webvpn.key = "k"
+
+    fake_api = SimpleNamespace(
+        webvpn=fake_webvpn,
+        get_network_env=lambda: {"in_proxy_mode": False, "on_campus": True},
+        get_proxy_status=lambda: None,
+    )
+    cli = mystu_client.MystuClient(api=fake_api)
+    try:
+        cli._use_webvpn = True
+        cookie_spy = MagicMock()
+        cli.session.cookies.set = cookie_spy
+        target = "https://my.stu.edu.cn/courses/campus/mod/assign/view.php?id=123"
+
+        t0 = time.perf_counter()
+        resolved = cli.resolve_web_url(target)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < 50.0, f"resolve_web_url took {dt_ms:.1f}ms"
+        assert resolved == get_vpn_url(target)
+        fake_webvpn.login.assert_not_called()
+        cookie_spy.assert_not_called()
+
+        # 代理模式且代理已生效时返回原 URL
+        fake_api.get_network_env = lambda: {"in_proxy_mode": True, "on_campus": False}
+        fake_api.get_proxy_status = lambda: SimpleNamespace(is_effective=True)
+        assert cli.resolve_web_url(target) == target
+
+        # 校外无有效代理时直接走纯字符串 WebVPN URL
+        cli._use_webvpn = False
+        fake_api.get_network_env = lambda: {"in_proxy_mode": False, "on_campus": False}
+        fake_api.get_proxy_status = lambda: None
+        assert cli.resolve_web_url(target) == get_vpn_url(target)
+        fake_webvpn.login.assert_not_called()
+    finally:
+        cli.close()
+
+
+def test_mystu_batch_fetch_circuit_breaks_on_consecutive_network_errors(monkeypatch):
+    """连续 2 次网络异常时，MYSTU 作业与课件批量拉取必须立即熔断早停并附带提示。"""
+    import requests
+    from stu_assistant_core import mystu_client
+
+    courses = [
+        {"course_id": str(i), "moodle_id": str(i), "name": f"课程{i}", "term_key": "2026-1"}
+        for i in range(1, 7)
+    ]
+    fake_cat = {
+        "terms": [{"key": "2026-1", "label": "2026秋"}],
+        "current_term": "2026-1",
+        "courses": courses,
+        "warnings": [],
+    }
+    cli = mystu_client.MystuClient()
+    try:
+        monkeypatch.setattr(cli, "_fetch_catalog_locked", lambda u, p: fake_cat)
+        moodle_calls = []
+
+        def _fail_moodle(url, u, p, **kw):
+            moodle_calls.append(url)
+            raise requests.ConnectionError("network unreachable")
+
+        monkeypatch.setattr(cli, "_get_moodle_html_locked", _fail_moodle)
+        res_a = cli._fetch_term_assignments_and_grades_locked("u", "p", "2026-1")
+        assert len(moodle_calls) == 2
+        assert any("提前中止" in w for w in res_a["warnings"])
+
+        moodle_calls.clear()
+        v3_spy = MagicMock()
+        monkeypatch.setattr(cli, "_get_v3_json_locked", v3_spy)
+        res_f = cli.fetch_term_files("u", "p", "2026-1", include_posts=True)
+        assert len(moodle_calls) == 2
+        v3_spy.assert_not_called()
+        assert any("提前中止" in w for w in res_f["warnings"])
+    finally:
+        cli.close()
+
+
+def test_mystu_download_cancel_skips_webvpn_fallback_and_aborts_socket(tmp_path, monkeypatch):
+    """取消下载时 _req 不得回退 WebVPN，abort_active_download 能立即打断阻塞流并清理 .part 文件。"""
+    import requests
+    from stu_assistant_core import mystu_client
+
+    cli = mystu_client.MystuClient()
+    try:
+        # 1. 请求失败时若 cancel_event 已置位，不得回退 _to_webvpn_url
+        ev1 = threading.Event()
+        vpn_spy = MagicMock(return_value="http://vpn")
+        monkeypatch.setattr(cli, "_to_webvpn_url", vpn_spy)
+
+        def _fail_and_cancel(method, url, **kw):
+            ev1.set()
+            raise requests.ConnectionError("dropped")
+
+        monkeypatch.setattr(cli.session, "request", _fail_and_cancel)
+        with pytest.raises(mystu_client._MystuDownloadCancelled):
+            cli._req("GET", "https://my.stu.edu.cn/test", cancel_event=ev1)
+        vpn_spy.assert_not_called()
+
+        # 2. 流式读取阻塞时调用 abort_active_download 立即返回 cancelled 并清理 .part
+        ev2 = threading.Event()
+        entered = threading.Event()
+        unblock = threading.Event()
+
+        class _FakeSock:
+            def shutdown(self, _how):
+                unblock.set()
+
+            def close(self):
+                unblock.set()
+
+        class _BlockingResp:
+            status_code = 200
+            url = "https://my.stu.edu.cn/file.pdf"
+            headers = {"Content-Type": "application/pdf", "Content-Length": "100"}
+            raw = SimpleNamespace(_connection=SimpleNamespace(sock=_FakeSock()))
+
+            def iter_content(self, chunk_size=65536):
+                yield b"abc"
+                entered.set()
+                unblock.wait(timeout=2.0)
+                raise OSError("socket aborted")
+
+            def close(self):
+                unblock.set()
+
+        cli._logged_user = "u"
+        cli._moodle_inited = True
+        monkeypatch.setattr(cli.session, "request", lambda *a, **kw: _BlockingResp())
+        dest = tmp_path / "lec.pdf"
+        out = {}
+
+        def _run_dl():
+            out["res"] = cli.download_file("u", "p", "https://my.stu.edu.cn/file.pdf", dest, cancel_event=ev2)
+
+        t = threading.Thread(target=_run_dl, daemon=True)
+        t.start()
+        assert entered.wait(timeout=1.5)
+        t0 = time.perf_counter()
+        ev2.set()
+        cli.abort_active_download()
+        t.join(timeout=1.5)
+        assert not t.is_alive()
+        assert (time.perf_counter() - t0) < 1.0
+        assert out["res"]["status"] == "cancelled"
+        assert not dest.exists()
+        assert not Path(str(dest) + ".part").exists()
+    finally:
+        cli.close()
+
+
+def test_clients_normalize_single_timeout_to_connect_read_tuple(monkeypatch):
+    """核心客户端与更新检查器应将单值 timeout 规范化为 (connect_timeout, read_timeout) 元组。"""
+    import src.update_checker as uc
+    from stu_assistant_core import jw_client, mystu_client
+
+    for cls, single_val in (
+        (mystu_client.MystuClient, 20.0),
+        (jw_client.JwClient, 15.0),
+        (power_module.PowerClient, 12.0),
+        (service_module.WechatServiceClient, 12.0),
+    ):
+        cli = cls()
+        try:
+            seen = []
+
+            def _fake_req(method, url, **kw):
+                seen.append(kw.get("timeout"))
+                return MagicMock(status_code=200, text="ok")
+
+            monkeypatch.setattr(cli.session, "request", _fake_req)
+            cli._req("GET", "https://example.com", timeout=single_val)
+            cli._req("GET", "https://example.com", timeout=(2.0, 9.0))
+            assert seen == [(5.0, single_val), (2.0, 9.0)], f"{cls.__name__}: {seen}"
+        finally:
+            cli.close()
+
+    uc_seen = []
+
+    def _fake_uc_get(url, **kw):
+        uc_seen.append(kw.get("timeout"))
+        return MagicMock(status_code=200)
+
+    monkeypatch.setattr(uc.requests, "get", _fake_uc_get)
+    uc._http_get("https://example.com", timeout=6.0)
+    uc._http_get("https://example.com", timeout=(1.5, 4.0))
+    assert uc_seen == [(3.5, 6.0), (1.5, 4.0)]
+
+
+def test_oa_fetch_image_cooldown_and_recovery(monkeypatch):
+    """OA 图片拉取应在全路由失败后短时冷却、成功后立即恢复，且外链 404 不触发冷却。"""
+    import requests
+
+    cli = oa_module.OAClient()
+    try:
+        # 1. OA 内链失败 -> 触发冷却 -> 冷却内直接返回 b"" -> _remember_route 恢复
+        oa_calls = []
+        should_fail = [True]
+
+        def _fake_direct(url, trust_env, timeout):
+            oa_calls.append(("direct", url, timeout))
+            if should_fail[0]:
+                raise requests.ConnectionError("down")
+            return b"PNGDATA"
+
+        def _fake_webvpn(url, timeout):
+            oa_calls.append(("webvpn", url, timeout))
+            raise requests.ConnectionError("vpn down")
+
+        monkeypatch.setattr(cli, "_get_direct", _fake_direct)
+        monkeypatch.setattr(cli, "_get_webvpn", _fake_webvpn)
+        img_url = oa_module.OA_DETAIL_FMT.format(1)
+        assert cli.fetch_image(img_url) == b""
+        assert len(oa_calls) >= 2
+        prev_cnt = len(oa_calls)
+        assert cli.fetch_image(img_url) == b""
+        assert len(oa_calls) == prev_cnt
+
+        should_fail[0] = False
+        cli._remember_route("direct")
+        assert cli.fetch_image(img_url) == b"PNGDATA"
+        assert len(oa_calls) > prev_cnt
+
+        # 2. 外链 404 不触发冷却；连续 2 次 RequestException 触发冷却
+        ext_calls = []
+        mode_resp = ["404"]
+
+        class _FakeExtSess:
+            def get(self, url, timeout=None):
+                ext_calls.append(timeout)
+                if mode_resp[0] == "404":
+                    return MagicMock(status_code=404, content=b"")
+                raise requests.ConnectionError("ext down")
+
+            def close(self):
+                pass
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _borrow(_mode):
+            yield _FakeExtSess()
+
+        monkeypatch.setattr(cli, "_borrow_session", _borrow)
+        assert cli.fetch_image("https://cdn.example.com/miss.png") == b""
+        assert cli._ext_img_consec_fails == 0
+        assert cli._ext_img_fail_until == 0.0
+
+        mode_resp[0] = "err"
+        assert cli.fetch_image("https://cdn.example.com/a.png") == b""
+        assert cli.fetch_image("https://cdn.example.com/b.png") == b""
+        assert cli._ext_img_fail_until > time.monotonic()
+        err_cnt = len(ext_calls)
+        assert cli.fetch_image("https://cdn.example.com/c.png") == b""
+        assert len(ext_calls) == err_cnt
+    finally:
+        cli.close()
+
+
+def test_mail_acquire_token_fails_fast_on_refresh_network_error(monkeypatch):
+    """refresh_token 网络异常时必须直接抛 MailError、仅请求 1 次且不清空本地 refresh_token。"""
+    import requests
+    from contextlib import contextmanager
+
+    mail_module._TOKEN_CACHE.clear()
+    posts = []
+
+    class _FakeMailSess:
+        def post(self, url, data=None, timeout=None):
+            posts.append((data.get("grant_type"), timeout))
+            raise requests.ConnectionError("offline")
+
+    @contextmanager
+    def _borrow():
+        yield _FakeMailSess()
+
+    monkeypatch.setattr(mail_module, "_borrow_http_session", _borrow)
+    monkeypatch.setattr(mail_module, "_get_cfg", lambda sec, key, default="": "saved_rt")
+    inv_spy = MagicMock()
+    monkeypatch.setattr(mail_module, "_invalidate_token", inv_spy)
+
+    with pytest.raises(mail_module.MailError, match="无法连接身份服务器"):
+        mail_module._acquire_token("graph", mail_module.SCOPE_GRAPH, "u@stu.edu.cn", "pwd")
+
+    assert posts == [("refresh_token", (5, 15))]
+    inv_spy.assert_not_called()
+
+
+def test_service_page_dedup_prevents_duplicate_refresh_threads(qapp, monkeypatch):
+    """ServicePageWidget 开启 dedup 的刷新按钮在途时不得重复派发 run_bg，完成后恢复可用。"""
+    page = service_module.ServicePageWidget.__new__(service_module.ServicePageWidget)
+    page._disposed = False
+    page._account_gen = 0
+    page._busy_count = 0
+    page._req_gens = {}
+    page._inflight_channels = set()
+    page._current_acc = lambda: ("u", "p", "oid")
+    page._service_client = lambda: MagicMock(fetch_smartcard_balance=lambda oid: {"balance": 10.0})
+    page._get_login_cache = lambda: {"name": "u", "ok": True}
+    page._set_login_cache = lambda n, ok: None
+    page._notify_host = lambda: None
+    page._set_busy = lambda delta: setattr(page, "_busy_count", max(0, page._busy_count + delta))
+    page.lblBalanceTitle = MagicMock()
+    page.lblBalanceVal = MagicMock()
+    page.lblBalanceSub = MagicMock()
+    page.btnRefreshBalance = QPushButton("刷新余额")
+
+    callbacks = []
+    monkeypatch.setattr(service_module, "run_bg", lambda fn, label, cb, **kw: callbacks.append(cb))
+
+    page.refresh_smartcard_balance()
+    page.refresh_smartcard_balance()
+    assert len(callbacks) == 1
+    assert not page.btnRefreshBalance.isEnabled()
+
+    callbacks[0]({"balance": 12.5, "pending": 0.0, "holder": "test"})
+    assert page.btnRefreshBalance.isEnabled()
+    assert page._busy_count == 0
+
+    page.refresh_smartcard_balance()
+    assert len(callbacks) == 2
+
+

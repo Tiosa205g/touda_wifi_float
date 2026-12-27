@@ -22,6 +22,14 @@ from . import PLUGIN_CFG as _DEFAULT_PLUGIN_CFG, PLUGIN_PATH, config_store
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+
+def _norm_timeout(timeout, *, connect_cap: float = 5.0) -> tuple[float, float]:
+    """将单值 timeout 规范为 (connect_timeout, read_timeout)，避免断网/黑洞下双倍等待。"""
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    val = float(timeout)
+    return (min(val, connect_cap), val)
+
 # 允许测试通过 patch jw_client.PLUGIN_CFG 隔离配置
 PLUGIN_CFG: Path = _DEFAULT_PLUGIN_CFG
 
@@ -2025,7 +2033,8 @@ class JwClient:
         except Exception:
             return None
 
-    def _req(self, method: str, url: str, *, timeout: float = 15.0, **kwargs) -> requests.Response:
+    def _req(self, method: str, url: str, *, timeout: float | tuple[float, float] = 15.0, **kwargs) -> requests.Response:
+        norm_timeout = _norm_timeout(timeout, connect_cap=5.0)
         if "proxies" not in kwargs:
             px = self._request_proxies()
             if px is not None:
@@ -2036,13 +2045,13 @@ class JwClient:
             if vpn_u:
                 target = vpn_u
         try:
-            return self.session.request(method, target, timeout=timeout, **kwargs)
+            return self.session.request(method, target, timeout=norm_timeout, **kwargs)
         except requests.RequestException:
             if not self._use_webvpn:
                 vpn_u = self._to_webvpn_url(url)
                 if vpn_u:
                     self._use_webvpn = True
-                    return self.session.request(method, vpn_u, timeout=timeout, **kwargs)
+                    return self.session.request(method, vpn_u, timeout=norm_timeout, **kwargs)
             raise
 
     @staticmethod

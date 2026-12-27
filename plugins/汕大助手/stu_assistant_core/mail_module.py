@@ -452,7 +452,11 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
                     r = s.post(TOKEN_URL, data={
                         'grant_type': 'refresh_token', 'client_id': CLIENT_ID,
                         'refresh_token': refresh, 'scope': scope,
-                    }, timeout=(8, 15))
+                    }, timeout=(5, 15))
+                except requests.RequestException as e:
+                    # 网络不可达/超时直接快速失败并保留 refresh_token，避免断网时再耗费一轮密码流等待
+                    raise MailError(f'无法连接身份服务器：{e}') from e
+                try:
                     j = r.json()
                     if 'access_token' in j:
                         _cache_token(cache_key, acct_low, j)
@@ -469,7 +473,7 @@ def _acquire_token(cache_key: str, scope: str, account: str, password: str) -> s
                 r = s.post(TOKEN_URL, data={
                     'grant_type': 'password', 'client_id': CLIENT_ID,
                     'username': account, 'password': password, 'scope': scope,
-                }, timeout=(8, 15))
+                }, timeout=(5, 15))
             except requests.RequestException as e:
                 raise MailError(f'无法连接身份服务器：{e}') from e
 

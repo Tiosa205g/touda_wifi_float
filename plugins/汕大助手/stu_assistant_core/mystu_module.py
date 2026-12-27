@@ -8,6 +8,8 @@ import threading
 from typing import Any, Optional
 import webbrowser
 
+import requests
+
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
@@ -563,6 +565,8 @@ class MystuPageWidget(QWidget):
         # 批量同步任务状态
         self._syncing = False
         self._sync_cancel_event: Optional[threading.Event] = None
+        self._inflight_loads: set = set()
+        self._load_gens: dict[str, int] = {}
 
         # 跨模块跳转待匹配目标
         self._pending_focus_course: Optional[tuple[str, str, Optional[str]]] = None
@@ -1055,6 +1059,12 @@ class MystuPageWidget(QWidget):
         if cli is None or not user or not pwd:
             self.pillStatus.set_state("缺少凭据", "warning")
             return
+        load_key = ("assignments", target_term)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
+        req_gen = self._load_gens.get("assignments", 0) + 1
+        self._load_gens["assignments"] = req_gen
         gen = self._account_gen
         self._begin_busy()
 
@@ -1062,9 +1072,12 @@ class MystuPageWidget(QWidget):
             return cli.fetch_term_assignments_and_grades(user, pwd, target_term)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             self._end_busy()
+            if req_gen != self._load_gens.get("assignments"):
+                return
             if isinstance(res, Exception):
                 self.pillStatus.set_state("加载失败", "error")
                 self._toast("error", "作业/平时分加载失败", str(res))
@@ -1358,6 +1371,13 @@ class MystuPageWidget(QWidget):
     def _cancel_sync(self):
         if self._sync_cancel_event is not None:
             self._sync_cancel_event.set()
+            cli = self._mystu_client()
+            abort_fn = getattr(cli, "abort_active_download", None) if cli is not None else None
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
             self.lblSyncStatus.setText("正在取消…")
 
     def _on_sync_progress(self, done_cnt: int, total: int, cur_name: str):
@@ -1396,6 +1416,8 @@ class MystuPageWidget(QWidget):
             skipped = 0
             failed = 0
             cancelled = False
+            aborted_by_network = False
+            consec_net_errors = 0
             last_path = ""
             total = len(items)
             for idx, f in enumerate(items, 1):
@@ -1423,21 +1445,37 @@ class MystuPageWidget(QWidget):
                     st = res.get("status")
                     if st == "downloaded":
                         dl_ok += 1
+                        consec_net_errors = 0
                         last_path = str(res.get("path") or "")
                     elif st == "skipped":
                         skipped += 1
+                        consec_net_errors = 0
                         last_path = str(res.get("path") or "")
                     elif st == "cancelled":
                         cancelled = True
                         break
-                except Exception:
+                except Exception as e:
                     failed += 1
-            self._sync_progress_sig.emit(total, total, "完成" if not cancelled else "已取消")
+                    cause = getattr(e, "__cause__", None)
+                    if isinstance(e, requests.RequestException) or isinstance(cause, requests.RequestException):
+                        consec_net_errors += 1
+                        if consec_net_errors >= 3:
+                            aborted_by_network = True
+                            break
+                    else:
+                        consec_net_errors = 0
+            end_msg = "完成"
+            if cancelled:
+                end_msg = "已取消"
+            elif aborted_by_network:
+                end_msg = "网络异常已中止"
+            self._sync_progress_sig.emit(total, total, end_msg)
             return {
                 "downloaded": dl_ok,
                 "skipped": skipped,
                 "failed": failed,
                 "cancelled": cancelled,
+                "aborted_by_network": aborted_by_network,
                 "last_path": last_path,
             }
 
@@ -1458,13 +1496,16 @@ class MystuPageWidget(QWidget):
             skipped = int(res.get("skipped") or 0)
             failed = int(res.get("failed") or 0)
             cancelled = bool(res.get("cancelled"))
+            aborted_by_network = bool(res.get("aborted_by_network"))
             msg = f"新下载 {dl_ok} · 跳过已存在 {skipped}"
             if failed:
                 msg += f" · 失败 {failed}"
             if cancelled:
                 msg = f"已取消（{msg}）"
+            elif aborted_by_network:
+                msg = f"网络异常已提前中止剩余文件（{msg}）"
             self.lblSyncStatus.setText(msg)
-            self._toast("warning" if (failed or cancelled) else "success", "课件同步完成", msg)
+            self._toast("warning" if (failed or cancelled or aborted_by_network) else "success", "课件同步完成", msg)
             self._render_files_table()
 
         run_bg(_job, "mystu_sync_files", _done, log_level=None)
@@ -1485,6 +1526,12 @@ class MystuPageWidget(QWidget):
         if cli is None or not user or not pwd:
             self.pillStatus.set_state("缺少凭据", "warning")
             return
+        load_key = ("files", target_term)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
+        req_gen = self._load_gens.get("files", 0) + 1
+        self._load_gens["files"] = req_gen
         gen = self._account_gen
         self._begin_busy()
 
@@ -1492,9 +1539,12 @@ class MystuPageWidget(QWidget):
             return cli.fetch_term_files(user, pwd, target_term, include_posts=True)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             self._end_busy()
+            if req_gen != self._load_gens.get("files"):
+                return
             if isinstance(res, Exception):
                 self.pillStatus.set_state("课件加载失败", "error")
                 self._toast("error", "课件加载失败", str(res))
@@ -1686,6 +1736,12 @@ class MystuPageWidget(QWidget):
         if cli is None or not user or not pwd:
             self.pillStatus.set_state("缺少凭据", "warning")
             return
+        load_key = ("posts", page_no, append)
+        if load_key in self._inflight_loads:
+            return
+        self._inflight_loads.add(load_key)
+        req_gen = self._load_gens.get("posts", 0) + 1
+        self._load_gens["posts"] = req_gen
         gen = self._account_gen
         self._begin_busy()
 
@@ -1693,9 +1749,12 @@ class MystuPageWidget(QWidget):
             return cli.fetch_course_posts(user, pwd, page_no=page_no, page_size=50)
 
         def _done(res):
+            self._inflight_loads.discard(load_key)
             if self._disposed or gen != self._account_gen:
                 return
             self._end_busy()
+            if req_gen != self._load_gens.get("posts"):
+                return
             if isinstance(res, Exception):
                 self.pillStatus.set_state("动态加载失败", "error")
                 self._toast("error", "课程动态加载失败", str(res))
@@ -1797,6 +1856,8 @@ class MystuPageWidget(QWidget):
 
     def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
         self._account_gen += 1
+        self._inflight_loads.clear()
+        self._load_gens.clear()
         self._cancel_sync()
         self._busy_count = 0
         self.progressBar.setVisible(False)
