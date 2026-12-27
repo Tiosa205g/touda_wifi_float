@@ -291,3 +291,77 @@ def test_plugins_interface_and_sso_dialog_smoke(tmp_path):
             dlg.deleteLater()
     finally:
         mod.PLUGIN_CFG = old_cfg
+
+
+def test_plugins_interface_subplugin_layout_and_theme_refresh(tmp_path):
+    """验证 PluginsInterface 附属插件页面在标准及最小窗口下无裁切/挤压，且明暗主题刷新正常。"""
+    from PySide6.QtGui import QImage
+    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets.common.config import qconfig
+    from src.plugin_manager import Manager, discover_plugins
+    from ui.components.settings_cards import StatusPill, theme_palette
+    import ui.windows.settings_window as sw_mod
+
+    _app()
+    app = QApplication.instance()
+    recs = discover_plugins(str(REPO_ROOT / "plugins"))
+    parent_rec = next(r for r in recs if r["id"] == "WebVPN代理")
+    sso_rec = next(r for r in recs if r["id"] == "WebVPN代理/sso_sync")
+    sso_desc = (REPO_ROOT / "plugins" / "WebVPN代理" / "sso_sync" / "readme.md").read_text(encoding="utf-8")
+
+    # StatusPill error 语义色必须使用 error_fg 而非回退到 info accent
+    prev_theme = qconfig.themeMode.value
+    try:
+        err_pill = StatusPill("同步失败", "error")
+        assert theme_palette()["error_fg"] in err_pill.styleSheet()
+        err_pill.deleteLater()
+
+        for parent_enabled in (True, False):
+            mgr = object.__new__(Manager)
+            mgr._registry = {"WebVPN代理": parent_rec, "WebVPN代理/sso_sync": sso_rec}
+            mgr._parent_ids = {"WebVPN代理": "", "WebVPN代理/sso_sync": "WebVPN代理"}
+            if parent_enabled:
+                mgr.plugins = [
+                    {"id": "WebVPN代理", "name": "WebVPN全局代理", "description": "parent", "object": MagicMock()},
+                    {"id": "WebVPN代理/sso_sync", "name": "WebVPN SSO 登录态同步", "description": sso_desc, "object": MagicMock()},
+                ]
+                mgr._disabled_meta = {}
+            else:
+                mgr.plugins = [
+                    {"id": "WebVPN代理/sso_sync", "name": "WebVPN SSO 登录态同步", "description": sso_desc, "object": MagicMock()},
+                ]
+                mgr._disabled_meta = {"WebVPN代理": {"name": "WebVPN全局代理", "description": "parent"}}
+            mgr._errors = {}
+
+            win = sw_mod.SettingsWindow(version="v1", pm=mgr, initial_tab="pluginsInterface")
+            try:
+                assert win.minimumSizeHint().width() <= 900
+                pi = win.pluginsInterface
+                pi.listWidget.setCurrentRow(1)
+                pi._on_select_row(1)
+
+                for w, h in ((1040, 660), (900, 560)):
+                    win.resize(w, h)
+                    win.show()
+                    app.processEvents()
+
+                    assert pi.nameLabel.geometry().x() + pi.nameLabel.geometry().width() <= pi.nameLabel.parentWidget().width()
+                    for ctrl in (pi.parentPill, pi.stateLabel, pi.switch, pi.btnSetting, pi.btnDir):
+                        assert ctrl.isVisibleTo(pi)
+                        g = ctrl.geometry()
+                        assert g.width() >= ctrl.sizeHint().width(), f"{ctrl!r} width {g.width()} < hint {ctrl.sizeHint().width()}"
+                        assert g.x() + g.width() <= ctrl.parentWidget().width(), f"{ctrl!r} clipped: right={g.x() + g.width()} > {ctrl.parentWidget().width()}"
+
+                    for th in (Theme.LIGHT, Theme.DARK):
+                        setTheme(th)
+                        pi.refresh_theme()
+                        app.processEvents()
+                        img = QImage(pi.size(), QImage.Format_ARGB32)
+                        pi.render(img)
+                        assert not img.isNull()
+            finally:
+                win.close()
+                app.processEvents()
+    finally:
+        setTheme(prev_theme)
+        app.processEvents()

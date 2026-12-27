@@ -111,6 +111,8 @@ class StatusPill(QLabel):
         self._kind = kind
         self.setText(text)
         self.refresh_theme()
+        self.adjustSize()
+        self.updateGeometry()
 
     def refresh_theme(self):
         p = theme_palette()
@@ -118,6 +120,7 @@ class StatusPill(QLabel):
             "info": (p["accent"], p["accent_bg"], p["accent_border"]),
             "success": (p["success_fg"], p["success_bg"], p["success_border"]),
             "warning": (p["warning_fg"], p["warning_bg"], p["warning_border"]),
+            "error": (p["error_fg"], p["error_bg"], p["error_border"]),
             "muted": (p["muted_fg"], p["muted_bg"], p["surface_border"]),
         }
         fg, bg, bd = mapping.get(self._kind, mapping["info"])

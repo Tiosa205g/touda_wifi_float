@@ -91,11 +91,15 @@ class StuAssistantWindow(FramelessDialog):
         ("mystu", FIF.BOOK_SHELF, "MYSTU"),
     )
 
-    def __init__(self, plugin, initial_module: str = "oa", parent=None):
+    def __init__(self, plugin, initial_module: str | None = None, parent=None):
         super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._closed = False
-        self._current_key = initial_module if initial_module in ("oa", "mail", "service", "power", "jw", "mystu", "settings") else "oa"
+        init_key = initial_module if initial_module is not None else config_store.resolve_startup_module()
+        self._current_key = init_key if init_key in (*config_store.VALID_MODULES, "settings") else config_store.DEFAULT_MODULE
+        self._last_content_module: str | None = (
+            self._current_key if self._current_key in config_store.VALID_MODULES else None
+        )
         self._pages: dict[str, QWidget] = {}
         self._nav_buttons: dict[str, _NavButton] = {}
 
@@ -256,8 +260,10 @@ class StuAssistantWindow(FramelessDialog):
         mystu_course: Optional[str] = None,
     ):
         if key not in self._nav_buttons:
-            key = "oa"
+            key = config_store.DEFAULT_MODULE
         self._current_key = key
+        if key in config_store.VALID_MODULES:
+            self._last_content_module = key
         for k, btn in self._nav_buttons.items():
             btn.setChecked(k == key)
         self._refresh_nav_icons()
@@ -486,6 +492,11 @@ class StuAssistantWindow(FramelessDialog):
             return
         self._closed = True
         self._persist_geometry()
+        try:
+            if self._last_content_module in config_store.VALID_MODULES:
+                config_store.save_last_module(self._last_content_module)
+        except Exception:
+            pass
         for page in self._pages.values():
             fn = getattr(page, "dispose", None)
             if callable(fn):

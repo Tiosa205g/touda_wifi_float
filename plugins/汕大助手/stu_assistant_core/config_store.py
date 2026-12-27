@@ -9,6 +9,11 @@ from typing import Any
 from src.config import CfgParse
 from . import PLUGIN_CFG, PLUGIN_PATH
 
+VALID_MODULES = ("oa", "mail", "service", "power", "jw", "mystu")
+DEFAULT_MODULE = "oa"
+LAST_MODULE_PREF = "last"
+VALID_DEFAULT_MODULE_PREFS = (*VALID_MODULES, LAST_MODULE_PREF)
+
 
 def cfg_obj(cfg_path: Path | None = None) -> CfgParse:
     path = Path(cfg_path) if cfg_path is not None else PLUGIN_CFG
@@ -174,3 +179,37 @@ def save_json_list(
     if max_len is not None and max_len > 0:
         data = data[-max_len:]
     set_cfg(section, option, json.dumps(data, ensure_ascii=False), cfg_path=cfg_path, fsync=fsync)
+
+
+def get_default_module_pref(cfg_path: Path | None = None) -> str:
+    raw = str(get_cfg("panel", "default_module", DEFAULT_MODULE, cfg_path=cfg_path) or "").strip().lower()
+    return raw if raw in VALID_DEFAULT_MODULE_PREFS else DEFAULT_MODULE
+
+
+def set_default_module_pref(module_key: str, cfg_path: Path | None = None, *, fsync: bool = True):
+    key = str(module_key or "").strip().lower()
+    if key not in VALID_DEFAULT_MODULE_PREFS:
+        key = DEFAULT_MODULE
+    set_cfg("panel", "default_module", key, cfg_path=cfg_path, fsync=fsync)
+
+
+def get_last_module(cfg_path: Path | None = None) -> str:
+    raw = str(get_cfg("panel", "last_module", DEFAULT_MODULE, cfg_path=cfg_path) or "").strip().lower()
+    return raw if raw in VALID_MODULES else DEFAULT_MODULE
+
+
+def save_last_module(module_key: str, cfg_path: Path | None = None):
+    key = str(module_key or "").strip().lower()
+    if key not in VALID_MODULES:
+        return
+    try:
+        set_cfg("panel", "last_module", key, cfg_path=cfg_path, fsync=False)
+    except Exception:
+        pass
+
+
+def resolve_startup_module(cfg_path: Path | None = None) -> str:
+    pref = get_default_module_pref(cfg_path=cfg_path)
+    if pref == LAST_MODULE_PREF:
+        return get_last_module(cfg_path=cfg_path)
+    return pref

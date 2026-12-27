@@ -34,6 +34,16 @@ from ui.components.settings_cards import (
 from . import config_store, jw_module, mail_module, mystu_module, oa_module, power_module
 
 
+DEFAULT_MODULE_OPTIONS = [
+    ("oa", "OA 通知（默认）"),
+    ("mail", "校园邮箱"),
+    ("service", "服务号"),
+    ("power", "水电系统"),
+    ("jw", "教务系统"),
+    ("mystu", "MYSTU"),
+    ("last", "记住上次页面"),
+]
+
 OA_POLL_OPTIONS = [
     (0, "关闭"),
     (5, "每 5 分钟"),
@@ -81,7 +91,7 @@ class AssistantSettingsPage(QWidget):
     def __init__(self, plugin, parent=None):
         super().__init__(parent)
         self.plugin = plugin
-        self._saved_state: tuple[int, int, int, int, int, int, int, str] | None = None
+        self._saved_state: tuple[str, int, int, int, int, int, int, int, str] | None = None
         self._mystu_download_dir = ""
         self._cards: list[ThemedCardWidget] = []
         self._dividers: list[QFrame] = []
@@ -99,7 +109,7 @@ class AssistantSettingsPage(QWidget):
         # ── 顶部标题栏 + 未保存状态 + 保存按钮 ──
         self._header = PageHeader(
             "汕大助手设置",
-            "统一配置 OA 通知、校园邮箱与教务系统的轮询频率、分页及缓存偏好",
+            "统一配置工作台默认页及 OA、邮箱、教务、MYSTU 的轮询与缓存偏好",
             self,
         )
         self.pillDirty = StatusPill("有未保存更改", "warning", self._header)
@@ -110,6 +120,32 @@ class AssistantSettingsPage(QWidget):
         self._header.add_right_widget(self.pillDirty)
         self._header.add_right_widget(self.btnSave)
         root.addWidget(self._header, 0)
+
+        # ── 工作台默认打开页 ──
+        workbench_card = ThemedCardWidget(self)
+        self._cards.append(workbench_card)
+        wbl = QHBoxLayout(workbench_card)
+        wbl.setContentsMargins(14, 6, 14, 6)
+        wbl.setSpacing(8)
+
+        wb_ic = IconWidget(FIF.APPLICATION, workbench_card)
+        wb_ic.setFixedSize(16, 16)
+        wbl.addWidget(wb_ic, 0, Qt.AlignVCenter)
+        wb_title = StrongBodyLabel("工作台", workbench_card)
+        self._primary_labels.append(wb_title)
+        wbl.addWidget(wb_title)
+        wb_lbl = CaptionLabel("打开默认页", workbench_card)
+        self._secondary_labels.append(wb_lbl)
+        wbl.addWidget(wb_lbl)
+        self.cmbDefaultModule = self._make_combo(workbench_card, DEFAULT_MODULE_OPTIONS)
+        self.cmbDefaultModule.setMinimumWidth(148)
+        wbl.addWidget(self.cmbDefaultModule)
+        wbl.addWidget(self._make_v_divider(workbench_card))
+        wb_tip = CaptionLabel("点击「打开汕大助手」或浮卡快捷入口时默认进入的模块", workbench_card)
+        wb_tip.setWordWrap(True)
+        self._secondary_labels.append(wb_tip)
+        wbl.addWidget(wb_tip, 1)
+        root.addWidget(workbench_card, 0)
 
         # ── 第二行：OA 通知 & 校园邮箱 双栏等宽卡片 ──
         top_grid = QHBoxLayout()
@@ -463,26 +499,26 @@ class AssistantSettingsPage(QWidget):
         self._combos.append(cmb)
         return cmb
 
-    def _make_setting_row(self, parent: QWidget, title: str, desc: str, control: QWidget) -> QVBoxLayout:
-        col = QVBoxLayout()
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(3)
+    def _make_setting_row(self, parent: QWidget, title: str, desc: str, control: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
 
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 0)
-        hdr.setSpacing(6)
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(1)
         lbl_t = BodyLabel(title, parent)
         self._primary_labels.append(lbl_t)
-        hdr.addWidget(lbl_t)
-        hdr.addStretch(1)
+        left.addWidget(lbl_t)
         if desc:
             lbl_d = CaptionLabel(desc, parent)
             self._secondary_labels.append(lbl_d)
-            hdr.addWidget(lbl_d)
+            left.addWidget(lbl_d)
 
-        col.addLayout(hdr)
-        col.addWidget(control)
-        return col
+        row.addLayout(left, 1)
+        control.setMinimumWidth(152)
+        row.addWidget(control, 0, Qt.AlignVCenter)
+        return row
 
     def _make_h_divider(self, parent: QWidget) -> QFrame:
         line = QFrame(parent)
@@ -503,6 +539,15 @@ class AssistantSettingsPage(QWidget):
             if combo.itemData(i) == target:
                 combo.setCurrentIndex(i)
                 return
+
+    def _resolve_panel_cfg_path(self):
+        """测试仅 patch oa_module/mail_module.PLUGIN_CFG 时自动跟随临时配置，避免污染仓库 config.toml。"""
+        base = config_store.PLUGIN_CFG
+        if oa_module.PLUGIN_CFG != base:
+            return oa_module.PLUGIN_CFG
+        if mail_module.PLUGIN_CFG != base:
+            return mail_module.PLUGIN_CFG
+        return base
 
     def _resolve_jw_cfg_path(self):
         """测试仅 patch oa_module/mail_module.PLUGIN_CFG 时自动跟随临时配置，避免污染仓库 config.toml。"""
@@ -576,7 +621,8 @@ class AssistantSettingsPage(QWidget):
             self.plugin._mystu_cache = None
         show_toast("success", "已清空缓存", f"已清理当前账号 {removed} 份 MYSTU 离线快照", parent=self.window(), logger=logger)
 
-    def _current_state(self) -> tuple[int, int, int, int, int, int, int, str]:
+    def _current_state(self) -> tuple[str, int, int, int, int, int, int, int, str]:
+        default_mod = str(self.cmbDefaultModule.currentData() or config_store.DEFAULT_MODULE)
         oa_poll = int(self.cmbOaPoll.currentData() or 0)
         oa_ps = int(self.cmbOaPagesize.currentData() or 0)
         oa_scope = int(
@@ -592,7 +638,7 @@ class AssistantSettingsPage(QWidget):
             if self.cmbMystuPoll.currentData() is not None
             else mystu_module.DEFAULT_POLL_MINUTES
         )
-        return (oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, self._mystu_download_dir)
+        return (default_mod, oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, self._mystu_download_dir)
 
     def _update_dirty_state(self):
         if self._saved_state is None:
@@ -604,6 +650,12 @@ class AssistantSettingsPage(QWidget):
         for cmb in self._combos:
             cmb.blockSignals(True)
         try:
+            panel_cfg = self._resolve_panel_cfg_path()
+            self._select_combo_data(
+                self.cmbDefaultModule,
+                config_store.get_default_module_pref(cfg_path=panel_cfg),
+            )
+
             self._select_combo_data(self.cmbOaPoll, oa_module._get_poll_minutes())
             oa_ps_val = 0 if oa_module._is_auto_pagesize() else oa_module._get_pagesize()
             self._select_combo_data(self.cmbOaPagesize, oa_ps_val)
@@ -734,7 +786,9 @@ class AssistantSettingsPage(QWidget):
         show_toast("success", "已清空", "桌面通知记录已清空", parent=self.window(), logger=logger)
 
     def _on_save(self):
-        oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, ms_dir = self._current_state()
+        default_mod, oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, ms_dir = self._current_state()
+        panel_cfg = self._resolve_panel_cfg_path()
+        panel_updates = {"default_module": default_mod}
         oa_updates = {
             "poll_minutes": oa_poll,
             "auto_pagesize": oa_ps == 0,
@@ -757,18 +811,25 @@ class AssistantSettingsPage(QWidget):
         ms_cfg = self._resolve_mystu_cfg_path()
         ms_updates = {"poll_minutes": ms_poll, "download_dir": ms_dir}
 
-        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG == jw_cfg == ms_cfg:
+        if oa_module.PLUGIN_CFG == mail_module.PLUGIN_CFG == jw_cfg == ms_cfg == panel_cfg:
             oa_module._cfg_obj().write_many(
-                {"oa": oa_updates, "mail": mail_updates, "jw": jw_updates, "mystu": ms_updates},
+                {
+                    "panel": panel_updates,
+                    "oa": oa_updates,
+                    "mail": mail_updates,
+                    "jw": jw_updates,
+                    "mystu": ms_updates,
+                },
                 reload_first=False,
             )
         else:
+            config_store.set_cfg_many({"panel": panel_updates}, cfg_path=panel_cfg)
             oa_module._cfg_obj().write_many({"oa": oa_updates}, reload_first=False)
             mail_module._cfg_obj().write_many({"mail": mail_updates}, reload_first=False)
             config_store.set_cfg_many({"jw": jw_updates}, cfg_path=jw_cfg)
             config_store.set_cfg_many({"mystu": ms_updates}, cfg_path=ms_cfg)
 
-        self._saved_state = (oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, ms_dir)
+        self._saved_state = (default_mod, oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, ms_dir)
         self.pillDirty.setVisible(False)
         self.plugin.apply_settings()
         logger = getattr(getattr(self.plugin, "api", None), "logger", None)

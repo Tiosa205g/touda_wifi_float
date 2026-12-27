@@ -665,6 +665,10 @@ class SSOSyncSettingsDialog(FramelessDialog):
 
     def _on_theme_changed(self):
         _, text_color, sec_color, _ = _theme_colors()
+        try:
+            self.pillState.refresh_theme()
+        except RuntimeError:
+            pass
         for hdr in getattr(self, '_theme_hdrs', ()):
             try:
                 hdr.setStyleSheet(f'color: {text_color}; font-size: 14px; background: transparent;')

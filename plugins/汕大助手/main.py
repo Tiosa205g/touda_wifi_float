@@ -394,7 +394,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 except RuntimeError:
                     self._panel_win = None
 
-            target = module_key or "oa"
+            target = module_key or config_store.resolve_startup_module()
             win = StuAssistantWindow(self, initial_module=target)
             self._panel_win = win
             weak_self = weakref.ref(self)

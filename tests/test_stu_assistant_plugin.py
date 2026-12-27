@@ -783,7 +783,12 @@ def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
                 assert spage.pillLogCount.text() == "2 条"
                 assert spage.btnClearLog.isEnabled() is True
 
-                # 修改 OA 搜索范围与教务出分检查间隔后显示未保存提示
+                # 修改默认页、OA 搜索范围与教务出分检查间隔后显示未保存提示
+                idx_jw_mod = next(
+                    i for i in range(spage.cmbDefaultModule.count())
+                    if spage.cmbDefaultModule.itemData(i) == "jw"
+                )
+                spage.cmbDefaultModule.setCurrentIndex(idx_jw_mod)
                 idx_5000 = next(
                     i for i in range(spage.cmbOaScope.count())
                     if spage.cmbOaScope.itemData(i) == 5000
@@ -806,6 +811,7 @@ def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
                 spage._on_save()
                 qapp.processEvents()
                 assert spage.pillDirty.isVisible() is False
+                assert config_store.get_default_module_pref(cfg_path=cfg_path) == "jw"
                 assert oa_module._get_search_scope() == 5000
                 assert oa_page._search_scope == 5000
                 assert oa_module.SEARCH_SCOPES[oa_page.combo_scope.currentIndex()][0] == 5000
@@ -822,10 +828,12 @@ def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
                     img = QImage(spage.size(), QImage.Format_ARGB32)
                     spage.render(img)
                     assert not img.isNull()
+                assert spage.cmbDefaultModule.isVisible() is True
                 assert spage.cmbMystuPoll.isVisible() is True
                 assert spage.btnMystuDir.isVisible() is True
                 assert spage.btnMystuClearCache.isVisible() is True
                 assert spage.width() >= spage.minimumSizeHint().width()
+                assert spage.height() >= spage.minimumSizeHint().height()
 
                 # 清空通知日志（包含 MYSTU）
                 mystu_client._append_notify_log(
@@ -845,3 +853,80 @@ def test_stu_assistant_settings_page_layout_dirty_state_logs_and_theme(qapp):
                 win.close()
                 setTheme(prev_theme)
                 qapp.processEvents()
+
+
+def test_default_module_config_and_startup_behavior(qapp):
+    """汕大助手支持配置打开默认页与「记住上次页面」，且显式模块参数始终优先。"""
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "panel.toml"
+        assert config_store.get_default_module_pref(cfg_path=cfg_path) == "oa"
+        assert config_store.resolve_startup_module(cfg_path=cfg_path) == "oa"
+
+        # 非法值回退到 oa
+        config_store.set_default_module_pref("unknown_mod", cfg_path=cfg_path)
+        assert config_store.get_default_module_pref(cfg_path=cfg_path) == "oa"
+        assert config_store.resolve_startup_module(cfg_path=cfg_path) == "oa"
+
+        # 显式指定模块
+        config_store.set_default_module_pref("jw", cfg_path=cfg_path)
+        assert config_store.resolve_startup_module(cfg_path=cfg_path) == "jw"
+
+        # 「记住上次页面」模式
+        config_store.save_last_module("mystu", cfg_path=cfg_path)
+        config_store.save_last_module("settings", cfg_path=cfg_path)
+        assert config_store.get_last_module(cfg_path=cfg_path) == "mystu"
+        config_store.set_default_module_pref("last", cfg_path=cfg_path)
+        assert config_store.resolve_startup_module(cfg_path=cfg_path) == "mystu"
+
+        plg = assistant_mod.Plugin()
+        plg.api = MagicMock()
+        plg.api.parent = MagicMock()
+        plg.api.pm = MagicMock()
+        plg.sdk = MagicMock()
+        plg.oa_client = MagicMock()
+        plg.service_client = MagicMock()
+        plg.power_client = MagicMock()
+        plg.jw_client = MagicMock()
+        plg.jw_store = None
+        plg.mystu_client = MagicMock()
+        plg.mystu_store = None
+        plg._oa_new_count = 0
+        plg._mail_unread = 0
+        plg._service_login_cache = {"name": "", "ok": False, "ts": 0.0}
+        plg._power_cache = None
+        plg._jw_cache = None
+        plg._mystu_cache = None
+        plg._panel_win = None
+        plg._compose_dlgs = []
+        plg._disabled = False
+
+        with patch.object(config_store, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None), \
+             patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
+             patch("stu_assistant_core.service_module.run_bg", lambda *a, **kw: None), \
+             patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None), \
+             patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None), \
+             patch("stu_assistant_core.mystu_module.run_bg", lambda *a, **kw: None):
+            # 配置为 mystu 时无参打开直接进入 mystu
+            config_store.set_default_module_pref("mystu", cfg_path=cfg_path)
+            plg.show_panel()
+            assert plg._panel_win.current_module() == "mystu"
+            plg._panel_win.close()
+            qapp.processEvents()
+
+            # 显式传入 mail 时优先打开 mail
+            plg.show_panel("mail")
+            assert plg._panel_win.current_module() == "mail"
+            # 切到 jw 再切到 settings 后关闭，last_module 应记住 jw 而非 settings
+            plg._panel_win.switch_to_module("jw")
+            plg._panel_win.switch_to_module("settings")
+            plg._panel_win.close()
+            qapp.processEvents()
+            assert config_store.get_last_module(cfg_path=cfg_path) == "jw"
+
+            # 切为「记住上次页面」模式后无参打开恢复 jw
+            config_store.set_default_module_pref("last", cfg_path=cfg_path)
+            plg.show_panel()
+            assert plg._panel_win.current_module() == "jw"
+            plg._panel_win.close()
+            qapp.processEvents()

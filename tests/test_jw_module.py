@@ -1512,3 +1512,142 @@ def test_jw_progress_large_tables_switch_without_freeze(qapp):
             finally:
                 page.dispose()
                 page.close()
+
+
+def test_jw_table_headers_interactive_drag_behavior(qapp):
+    """验证教务全部 11 张表锁定视口总宽，拖动分隔线仅成对调整左右相邻两列。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QHeaderView
+
+    fake_plugin = MagicMock()
+    fake_plugin.api = MagicMock()
+    fake_plugin.api.logger = MagicMock()
+    fake_plugin.sdk = MagicMock()
+    fake_plugin.jw_store = None
+    fake_plugin.jw_client = MagicMock()
+    fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+
+    with patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
+        page = jw_module.JwPageWidget(fake_plugin)
+        page.resize(1200, 740)
+        page.show()
+        try:
+            tables = (
+                page.tableSelected,
+                page.tableNoSched,
+                page.tableChanges,
+                page.tableGrades,
+                page.tableLevelExams,
+                page.tableExams,
+                page.tableProgCats,
+                page.tableProgCourses,
+                page.tableProgGen,
+                page.tableProgGenCourses,
+                page.tablePlan,
+            )
+            for tbl in tables:
+                hh = tbl.horizontalHeader()
+                n = tbl.columnCount()
+                assert hh.stretchLastSection() is False
+                assert hh.cascadingSectionResizes() is False
+                assert tbl.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+                for col in range(n - 1):
+                    assert hh.sectionResizeMode(col) == QHeaderView.Interactive
+                assert hh.sectionResizeMode(n - 1) == QHeaderView.Fixed
+
+            # 切到课表 -> 已选课程，验证宽/窄视口下总宽始终等于视口且无横向滚动条
+            page.switch_to_tab("timetable")
+            page._set_tt_view_mode("selected")
+            qapp.processEvents()
+            tbl = page.tableSelected
+            hh = tbl.horizontalHeader()
+            n = tbl.columnCount()
+            min_w = tbl._col_controller.MIN_COL_WIDTH
+
+            for w, h in ((1200, 740), (600, 500), (1100, 600)):
+                page.resize(w, h)
+                qapp.processEvents()
+                widths = [tbl.columnWidth(c) for c in range(n)]
+                assert sum(widths) == tbl.viewport().width()
+                assert all(cw >= min_w for cw in widths)
+                assert tbl.horizontalScrollBar().maximum() == 0
+
+            # 模拟真实鼠标拖拽分隔线 1|2（课程名称 | 教师）
+            def _drag_divider(left_col: int, dx: int):
+                x0 = hh.sectionPosition(left_col + 1)
+                y0 = hh.height() // 2
+                hvp = hh.viewport()
+                QTest.mousePress(hvp, Qt.LeftButton, Qt.NoModifier, QPoint(x0, y0))
+                qapp.processEvents()
+                QTest.mouseMove(hvp, QPoint(x0 + dx, y0))
+                qapp.processEvents()
+                QTest.mouseRelease(hvp, Qt.LeftButton, Qt.NoModifier, QPoint(x0 + dx, y0))
+                qapp.processEvents()
+
+            w_before = [tbl.columnWidth(c) for c in range(n)]
+            p_before = [hh.sectionPosition(c) for c in range(n)]
+            vp_w = tbl.viewport().width()
+
+            # 右拖 +30px：仅列 1 加宽 30、列 2 减窄 30，其余列宽与位置完全不变
+            _drag_divider(1, 30)
+            assert tbl.columnWidth(1) == w_before[1] + 30
+            assert tbl.columnWidth(2) == w_before[2] - 30
+            for c in range(n):
+                if c not in (1, 2):
+                    assert tbl.columnWidth(c) == w_before[c]
+                    assert hh.sectionPosition(c) == p_before[c]
+            assert sum(tbl.columnWidth(c) for c in range(n)) == vp_w
+
+            # 大幅右拖超过第 2 列最小宽度：第 2 列钳制在 36px，总宽不变且其他列不动
+            pair_12 = tbl.columnWidth(1) + tbl.columnWidth(2)
+            _drag_divider(1, 500)
+            assert tbl.columnWidth(2) == min_w
+            assert tbl.columnWidth(1) == pair_12 - min_w
+            for c in range(n):
+                if c not in (1, 2):
+                    assert tbl.columnWidth(c) == w_before[c]
+                    assert hh.sectionPosition(c) == p_before[c]
+            assert sum(tbl.columnWidth(c) for c in range(n)) == vp_w
+
+            # 左拖 -40px：列 1 变窄、列 2 变宽，其余列宽与位置不变
+            w_mid = [tbl.columnWidth(c) for c in range(n)]
+            _drag_divider(1, -40)
+            assert tbl.columnWidth(1) == w_mid[1] - 40
+            assert tbl.columnWidth(2) == w_mid[2] + 40
+            for c in range(n):
+                if c not in (1, 2):
+                    assert tbl.columnWidth(c) == w_mid[c]
+                    assert hh.sectionPosition(c) == p_before[c]
+            assert sum(tbl.columnWidth(c) for c in range(n)) == vp_w
+
+            # 拖拽最后一条内部分隔线 (n-2)|(n-1)：仅调整最后两列，其余列不动
+            w_pre_last = [tbl.columnWidth(c) for c in range(n)]
+            p_pre_last = [hh.sectionPosition(c) for c in range(n)]
+            _drag_divider(n - 2, -25)
+            assert tbl.columnWidth(n - 2) == w_pre_last[n - 2] - 25
+            assert tbl.columnWidth(n - 1) == w_pre_last[n - 1] + 25
+            for c in range(n - 2):
+                assert tbl.columnWidth(c) == w_pre_last[c]
+                assert hh.sectionPosition(c) == p_pre_last[c]
+            assert sum(tbl.columnWidth(c) for c in range(n)) == vp_w
+
+            # 直接调整最后一列右边界应被拒绝并恢复原状
+            saved_widths = [tbl.columnWidth(c) for c in range(n)]
+            hh.resizeSection(n - 1, saved_widths[-1] + 50)
+            qapp.processEvents()
+            assert [tbl.columnWidth(c) for c in range(n)] == saved_widths
+
+            # 放大窗口时按比例铺满新视口，缩回原窗口时精确还原手动列宽（无舍入漂移）
+            page.resize(1300, 620)
+            qapp.processEvents()
+            wider_widths = [tbl.columnWidth(c) for c in range(n)]
+            assert sum(wider_widths) == tbl.viewport().width()
+            assert all(cw >= min_w for cw in wider_widths)
+
+            page.resize(1100, 600)
+            qapp.processEvents()
+            assert [tbl.columnWidth(c) for c in range(n)] == saved_widths
+        finally:
+            page.dispose()
+            page.close()

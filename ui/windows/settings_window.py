@@ -11,13 +11,17 @@ from typing import Dict, List, Optional
 import pyotp
 import shiboken6
 from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -29,6 +33,7 @@ from qfluentwidgets import (
     CardWidget,
     ComboBox,
     EditableComboBox,
+    FlowLayout,
     FluentIcon as FIF,
     InfoBar,
     LineEdit,
@@ -1869,6 +1874,101 @@ class LinksInterface(_BaseInterface):
         self.reload_types()
 
 
+class _PluginListItemDelegate(QStyledItemDelegate):
+    """插件列表双行自绘委托：名称与状态分离展示，附属插件缩进显示避免长名截断。"""
+
+    def sizeHint(self, option, index) -> QSize:
+        entry = index.data(Qt.UserRole + 1)
+        return QSize(0, 50 if isinstance(entry, dict) else 40)
+
+    def paint(self, painter: QPainter, option, index):
+        p = theme_palette()
+        entry = index.data(Qt.UserRole + 1)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+
+        if not isinstance(entry, dict):
+            text = str(index.data(Qt.DisplayRole) or "")
+            font = QFont(option.font)
+            font.setPixelSize(12)
+            painter.setFont(font)
+            painter.setPen(QColor(str(p["subtext"])))
+            painter.drawText(
+                option.rect.adjusted(10, 0, -10, 0),
+                Qt.AlignVCenter | Qt.AlignLeft,
+                text,
+            )
+            painter.restore()
+            return
+
+        rect = option.rect.adjusted(2, 1, -2, -1)
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+        if selected:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(parse_css_color(p["list_sel"]))
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setBrush(QColor(str(p["accent"])))
+            painter.drawRoundedRect(
+                QRectF(rect.left() + 2, rect.top() + (rect.height() - 22) / 2.0, 3.0, 22.0),
+                1.5,
+                1.5,
+            )
+        elif hovered:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(parse_css_color(p["list_hover"]))
+            painter.drawRoundedRect(rect, 6, 6)
+
+        is_sub = bool(entry.get("is_subplugin"))
+        base_x = rect.left() + 10
+        name_x = rect.left() + (24 if is_sub else 10)
+        avail_w = max(20, rect.right() - name_x - 8)
+
+        name_font = QFont(option.font)
+        name_font.setPixelSize(13)
+        name_font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
+        painter.setFont(name_font)
+
+        if is_sub:
+            painter.setPen(QColor(str(p["subtext"])))
+            painter.drawText(QRect(base_x, rect.top() + 6, 14, 20), Qt.AlignVCenter | Qt.AlignLeft, "└")
+
+        painter.setPen(QColor(str(p["accent"] if selected else p["text"])))
+        fm_name = QFontMetrics(name_font)
+        elided_name = fm_name.elidedText(str(entry.get("name") or ""), Qt.ElideRight, avail_w)
+        painter.drawText(QRect(name_x, rect.top() + 6, avail_w, 20), Qt.AlignVCenter | Qt.AlignLeft, elided_name)
+
+        waiting_parent = (
+            is_sub
+            and entry.get("state") == "enabled"
+            and entry.get("parent_state") != "enabled"
+        )
+        if waiting_parent:
+            st_text, st_color = "等待主插件", str(p["warning_fg"])
+        elif entry.get("state") == "enabled":
+            st_text, st_color = "已启用", str(p["success_fg"])
+        elif entry.get("state") == "disabled":
+            st_text, st_color = "已禁用", str(p["subtext"])
+        else:
+            st_text, st_color = "加载失败", str(p["error_fg"])
+
+        st_font = QFont(option.font)
+        st_font.setPixelSize(11)
+        painter.setFont(st_font)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(st_color))
+        dot_y = rect.top() + 33
+        painter.drawEllipse(QRectF(name_x, dot_y, 6.0, 6.0))
+        painter.setPen(QColor(str(p["subtext"])))
+        painter.drawText(
+            QRect(name_x + 11, rect.top() + 26, max(20, avail_w - 11), 18),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            st_text,
+        )
+        painter.restore()
+
+
 class PluginsInterface(QWidget):
     """插件管理：左侧搜索与列表，右侧卡片式详情（简介 / 启停 / 设置 / 目录）"""
 
@@ -1880,6 +1980,7 @@ class PluginsInterface(QWidget):
         self._entries: Dict[str, dict] = {}
         self._current_id = None
         self._loading_list = False
+        self._error_kind = "error"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(32, 20, 32, 24)
@@ -1900,7 +2001,7 @@ class PluginsInterface(QWidget):
 
         # ── 左侧：搜索 + 插件列表卡片 ──
         leftCard = ThemedCardWidget(self)
-        leftCard.setFixedWidth(256)
+        leftCard.setFixedWidth(268)
         lv = QVBoxLayout(leftCard)
         lv.setContentsMargins(12, 12, 12, 12)
         lv.setSpacing(10)
@@ -1912,7 +2013,9 @@ class PluginsInterface(QWidget):
 
         self.listWidget = QListWidget(leftCard)
         self.listWidget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.listWidget.setMouseTracking(True)
         self.listWidget.setSpacing(2)
+        self.listWidget.setItemDelegate(_PluginListItemDelegate(self.listWidget))
         self.listWidget.currentRowChanged.connect(self._on_select_row)
         lv.addWidget(self.listWidget, 1)
         root.addWidget(leftCard)
@@ -1925,34 +2028,63 @@ class PluginsInterface(QWidget):
 
         header = QWidget(rightCard)
         header.setStyleSheet("background: transparent;")
-        hh = QHBoxLayout(header)
-        hh.setContentsMargins(0, 0, 0, 0)
-        hh.setSpacing(10)
+        hv = QVBoxLayout(header)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.setSpacing(8)
 
+        # 第 1 行：完整插件名称（允许在窄窗口下自然换行）
         self.nameLabel = StrongBodyLabel("", header)
         setFont(self.nameLabel, 16, QFont.Weight.Bold)
-        hh.addWidget(self.nameLabel)
-        self.parentPill = StatusPill("", "info", header)
+        self.nameLabel.setWordWrap(True)
+        self.nameLabel.setMinimumWidth(0)
+        self.nameLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        hv.addWidget(self.nameLabel)
+
+        # 第 2 行：状态徽标与附属关系徽标（自适应换行，隐藏时不占空间）
+        self._badgeWrap = QWidget(header)
+        self._badgeWrap.setStyleSheet("background: transparent;")
+        self._badgeWrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._badgeLayout = FlowLayout(self._badgeWrap, needAni=False, isTight=True)
+        self._badgeLayout.setContentsMargins(0, 0, 0, 0)
+        self._badgeLayout.setHorizontalSpacing(8)
+        self._badgeLayout.setVerticalSpacing(6)
+        self.stateLabel = StatusPill("", "muted", self._badgeWrap)
+        self.parentPill = StatusPill("", "info", self._badgeWrap)
         self.parentPill.hide()
-        hh.addWidget(self.parentPill)
-        self.stateLabel = StatusPill("", "muted", header)
-        hh.addWidget(self.stateLabel)
-        hh.addStretch(1)
+        self._badgeLayout.addWidget(self.stateLabel)
+        self._badgeLayout.addWidget(self.parentPill)
+        hv.addWidget(self._badgeWrap)
+
+        # 第 3 行：启停开关与快捷操作按钮
+        actionRow = QHBoxLayout()
+        actionRow.setContentsMargins(0, 0, 0, 0)
+        actionRow.setSpacing(8)
 
         self.switch = SwitchButton(header)
         self.switch.setOnText("启用")
         self.switch.setOffText("禁用")
+        self.switch.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.switch.checkedChanged.connect(self._on_toggle)
-        hh.addWidget(self.switch)
+        actionRow.addWidget(self.switch)
 
         self.btnSetting = PushButton(FIF.SETTING, "设置", header)
+        self.btnSetting.setMinimumWidth(max(self.btnSetting.sizeHint().width(), self.btnSetting.minimumSizeHint().width()))
         self.btnSetting.clicked.connect(self._on_setting)
-        hh.addWidget(self.btnSetting)
+        actionRow.addWidget(self.btnSetting)
 
         self.btnDir = PushButton(FIF.FOLDER, "目录", header)
+        self.btnDir.setMinimumWidth(max(self.btnDir.sizeHint().width(), self.btnDir.minimumSizeHint().width()))
         self.btnDir.clicked.connect(self._on_dir)
-        hh.addWidget(self.btnDir)
+        actionRow.addWidget(self.btnDir)
+        actionRow.addStretch(1)
+        hv.addLayout(actionRow)
+
         rv.addWidget(header)
+
+        self._headerDivider = QFrame(rightCard)
+        self._headerDivider.setFrameShape(QFrame.NoFrame)
+        self._headerDivider.setFixedHeight(1)
+        rv.addWidget(self._headerDivider)
 
         self.errorLabel = CaptionLabel("", rightCard)
         self.errorLabel.setWordWrap(True)
@@ -1974,13 +2106,19 @@ class PluginsInterface(QWidget):
 
         root.addWidget(rightCard, 1)
         outer.addLayout(root, 1)
+        self.refresh_theme()
         self.reload()
 
     def refresh_theme(self):
+        p = theme_palette()
         self.pageHeader.refresh_theme()
         self.summaryPill.refresh_theme()
         self.parentPill.refresh_theme()
         self.stateLabel.refresh_theme()
+        self.nameLabel.setStyleSheet(f"color: {p['text']}; background: transparent;")
+        self._headerDivider.setStyleSheet(f"background: {p['divider']}; border: none;")
+        self._apply_error_label_style()
+        self.listWidget.viewport().update()
 
     # ── 列表构建 ──
 
@@ -2009,8 +2147,24 @@ class PluginsInterface(QWidget):
                 self._entries[entry["id"]] = entry
                 item = QListWidgetItem(self._item_text(entry))
                 item.setData(Qt.UserRole, entry["id"])
-                item.setToolTip(self._summary(entry, 120) or entry["name"])
-                item.setSizeHint(QSize(0, 40))
+                item.setData(Qt.UserRole + 1, entry)
+                waiting = (
+                    entry.get("is_subplugin")
+                    and entry.get("state") == "enabled"
+                    and entry.get("parent_state") != "enabled"
+                )
+                status_txt = (
+                    "等待主插件" if waiting
+                    else {"enabled": "已启用", "disabled": "已禁用"}.get(entry["state"], "加载失败")
+                )
+                tip_lines = [f"{entry['name']}（{status_txt}）"]
+                if entry.get("is_subplugin") and entry.get("parent_name"):
+                    tip_lines.append(f"附属主插件：{entry['parent_name']}")
+                summary = self._summary(entry, 120)
+                if summary:
+                    tip_lines.append(summary)
+                item.setToolTip("\n".join(tip_lines))
+                item.setSizeHint(QSize(0, 50))
                 self.listWidget.addItem(item)
 
         self.listWidget.blockSignals(False)
@@ -2080,6 +2234,8 @@ class PluginsInterface(QWidget):
             self.nameLabel.setText("未选择插件")
             self.parentPill.hide()
             self.stateLabel.set_state("未选中", "muted")
+            self._badgeLayout.invalidate()
+            self._badgeWrap.updateGeometry()
             self.errorLabel.hide()
             self.descBrowser.setMarkdown("从左侧列表选择一个插件查看详情。")
             return
@@ -2102,11 +2258,17 @@ class PluginsInterface(QWidget):
             kind_map = {"enabled": ("已启用", "success"), "disabled": ("已禁用", "muted")}
             st_text, st_kind = kind_map.get(entry["state"], ("加载失败", "warning"))
         self.stateLabel.set_state(st_text, st_kind)
+        self._badgeLayout.invalidate()
+        self._badgeWrap.updateGeometry()
 
         if entry.get("error"):
+            self._error_kind = "error"
+            self._apply_error_label_style()
             self.errorLabel.setText(f"加载失败：{entry['error']}")
             self.errorLabel.show()
         elif waiting_parent:
+            self._error_kind = "warning"
+            self._apply_error_label_style()
             self.errorLabel.setText(
                 f"主插件「{entry.get('parent_name') or entry.get('parent_id')}」当前未启用，该附属插件已自动进入待机；重新启用主插件后将自动恢复同步。"
             )
@@ -2221,13 +2383,10 @@ class PluginsInterface(QWidget):
 
     def _apply_error_label_style(self):
         p = theme_palette()
+        fg = p["warning_fg"] if getattr(self, "_error_kind", "error") == "warning" else p["error_fg"]
         self.errorLabel.setStyleSheet(
-            f"color: {p['error_fg']}; background: transparent; font-size: 12px;"
+            f"color: {fg}; background: transparent; font-size: 12px;"
         )
-
-    def refresh_theme(self):
-        super().refresh_theme()
-        self._apply_error_label_style()
 
 
 class _SettingsTitleBar(TitleBarBase):
