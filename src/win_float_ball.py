@@ -1,5 +1,7 @@
 import os
 import re
+import sys
+import ctypes
 import weakref
 import webbrowser
 import base64
@@ -17,6 +19,20 @@ from ui.float_ball import UI_FloatBall
 from ui.skins import list_skins, reload_custom_skins, reload_custom_skins_if_changed
 from ui.skins.base import format_remaining_quota
 from src import touda, config, update_checker
+from src.fullscreen_monitor import (
+    FULLSCREEN_HIDE_MODE_ALL,
+    FULLSCREEN_HIDE_MODE_LIST,
+    FULLSCREEN_HIDE_MODE_OFF,
+    FULLSCREEN_HIDE_MODE_OPTIONS,
+    FullscreenWindowInfo,
+    detect_fullscreen_window_for_hwnd,
+    format_fullscreen_label,
+    matches_fullscreen_rule,
+    normalize_fullscreen_hide_apps,
+    normalize_fullscreen_hide_mode,
+    normalize_fullscreen_rule,
+    should_hide_for_fullscreen,
+)
 from src.logging_config import logger
 from src.memory_utils import schedule_memory_reclaim
 from src.network_mode import (
@@ -584,6 +600,18 @@ class FloatBall(QWidget):
         self._traffic_display_mode = _normalize_traffic_mode(
             self.main_cfg.get("ui", "traffic_display", "always")
         )
+        self._fullscreen_hide_mode = normalize_fullscreen_hide_mode(
+            self.main_cfg.get("ui", "fullscreen_hide_mode", FULLSCREEN_HIDE_MODE_LIST)
+        )
+        self._fullscreen_hide_apps = normalize_fullscreen_hide_apps(
+            self.main_cfg.get("ui", "fullscreen_hide_apps", [])
+        )
+        self._manually_hidden: bool = False
+        self._fullscreen_hidden: bool = False
+        self._fullscreen_hidden_app: Optional[str] = None
+        self._fullscreen_temp_reveal_key: Optional[str] = None
+        self._menu_fullscreen_target: Optional[FullscreenWindowInfo] = None
+        self._act_fullscreen_hide: Optional[Action] = None
         self._last_wifi_tip = "Touda WiFi · 正在初始化\n左键拖拽 | 双击刷新状态 | 右键菜单"
         self._network_mode: str = normalize_network_mode(
             self.main_cfg.get("network", "mode", NETWORK_MODE_AUTO)
@@ -666,6 +694,12 @@ class FloatBall(QWidget):
         self._screen_fix_timer.setSingleShot(True)
         self._screen_fix_timer.setInterval(200)
         self._screen_fix_timer.timeout.connect(self._ensure_on_valid_screen)
+
+        # 全屏自动隐藏检测定时器（仅在规则生效或全屏已隐藏时启用，平时 0% CPU）
+        self._fullscreen_timer = QTimer(self)
+        self._fullscreen_timer.setTimerType(Qt.CoarseTimer)
+        self._fullscreen_timer.setInterval(500)
+        self._fullscreen_timer.timeout.connect(self._check_fullscreen_state)
         for sig_name in ("screenAdded", "screenRemoved", "primaryScreenChanged"):
             sig = getattr(self.app, sig_name, None)
             if sig is not None:
@@ -730,6 +764,7 @@ class FloatBall(QWidget):
 
         if self._docked_edge and self._edge_auto_hide:
             self._hide_timer.start(1200)
+        self._sync_fullscreen_monitor_timer()
 
     # ── 网络工作模式（自动感知 / 仅校外代理 / 仅校园网）与状态联动 ──
     def get_network_mode(self) -> str:
@@ -1075,6 +1110,286 @@ class FloatBall(QWidget):
 
     def is_edge_auto_hide_enabled(self) -> bool:
         return self._edge_auto_hide
+
+    # ── 全屏自动隐藏控制接口 ──
+    def get_fullscreen_hide_mode(self) -> str:
+        return normalize_fullscreen_hide_mode(
+            getattr(self, "_fullscreen_hide_mode", FULLSCREEN_HIDE_MODE_LIST)
+        )
+
+    def get_fullscreen_hide_apps(self) -> list[str]:
+        return list(
+            normalize_fullscreen_hide_apps(getattr(self, "_fullscreen_hide_apps", ()))
+        )
+
+    def is_fullscreen_hidden(self) -> bool:
+        return bool(getattr(self, "_fullscreen_hidden", False))
+
+    def _sync_settings_fullscreen_ui(self):
+        tray = getattr(self, "tray", None)
+        sw = getattr(tray, "_settings_win", None) if tray is not None else None
+        pages = getattr(sw, "_page_instances", None) if sw is not None else None
+        si = pages.get("skinInterface") if isinstance(pages, dict) else None
+        if si is not None and callable(getattr(si, "reload_fullscreen_config", None)):
+            try:
+                si.reload_fullscreen_config()
+            except RuntimeError:
+                pass
+
+    def _sync_fullscreen_monitor_timer(self):
+        timer = getattr(self, "_fullscreen_timer", None)
+        if timer is None:
+            return
+        manual_hidden = bool(getattr(self, "_manually_hidden", False))
+        fs_hidden = bool(getattr(self, "_fullscreen_hidden", False))
+        mode = self.get_fullscreen_hide_mode()
+        apps = self.get_fullscreen_hide_apps()
+        should_run = (not manual_hidden) and (
+            fs_hidden
+            or mode == FULLSCREEN_HIDE_MODE_ALL
+            or (mode == FULLSCREEN_HIDE_MODE_LIST and len(apps) > 0)
+        )
+        if should_run:
+            if not timer.isActive():
+                timer.start()
+        elif timer.isActive():
+            timer.stop()
+
+    def stop_fullscreen_monitor(self):
+        timer = getattr(self, "_fullscreen_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+
+    def set_fullscreen_hide_mode(self, mode: str, *, persist: bool = True):
+        norm = normalize_fullscreen_hide_mode(mode)
+        self._fullscreen_hide_mode = norm
+        self._fullscreen_temp_reveal_key = None
+        if persist and getattr(self, "main_cfg", None) is not None:
+            try:
+                self.main_cfg.write("ui", "fullscreen_hide_mode", norm)
+            except Exception:
+                logger.exception("保存全屏自动隐藏模式失败")
+        self._dynamic_spec = None
+        self._sync_settings_fullscreen_ui()
+        self._sync_fullscreen_monitor_timer()
+        self._check_fullscreen_state()
+
+    def set_fullscreen_hide_apps(self, apps, *, persist: bool = True):
+        norm_apps = normalize_fullscreen_hide_apps(apps)
+        self._fullscreen_hide_apps = norm_apps
+        temp_key = getattr(self, "_fullscreen_temp_reveal_key", None)
+        if temp_key and self.get_fullscreen_hide_mode() == FULLSCREEN_HIDE_MODE_LIST:
+            if temp_key not in norm_apps:
+                self._fullscreen_temp_reveal_key = None
+        if persist and getattr(self, "main_cfg", None) is not None:
+            try:
+                self.main_cfg.write("ui", "fullscreen_hide_apps", norm_apps)
+            except Exception:
+                logger.exception("保存全屏自动隐藏列表失败")
+        self._dynamic_spec = None
+        self._sync_settings_fullscreen_ui()
+        self._sync_fullscreen_monitor_timer()
+        self._check_fullscreen_state()
+
+    def add_fullscreen_hide_app(
+        self,
+        rule: str,
+        *,
+        persist: bool = True,
+        auto_enable_list_mode: bool = True,
+    ) -> bool:
+        norm_rule = normalize_fullscreen_rule(rule)
+        if not norm_rule:
+            return False
+        apps = self.get_fullscreen_hide_apps()
+        changed_apps = norm_rule not in apps
+        if changed_apps:
+            apps.append(norm_rule)
+            self._fullscreen_hide_apps = apps
+        cur_mode = self.get_fullscreen_hide_mode()
+        switched_mode = bool(
+            auto_enable_list_mode and cur_mode == FULLSCREEN_HIDE_MODE_OFF
+        )
+        if switched_mode:
+            self._fullscreen_hide_mode = FULLSCREEN_HIDE_MODE_LIST
+        if persist and getattr(self, "main_cfg", None) is not None:
+            try:
+                if switched_mode:
+                    self.main_cfg.write_many(
+                        {
+                            "ui": {
+                                "fullscreen_hide_mode": FULLSCREEN_HIDE_MODE_LIST,
+                                "fullscreen_hide_apps": apps,
+                            }
+                        }
+                    )
+                elif changed_apps:
+                    self.main_cfg.write("ui", "fullscreen_hide_apps", apps)
+            except Exception:
+                logger.exception("添加全屏自动隐藏规则失败")
+        if changed_apps or switched_mode:
+            self._dynamic_spec = None
+            self._sync_settings_fullscreen_ui()
+        self._sync_fullscreen_monitor_timer()
+        self._check_fullscreen_state()
+        return changed_apps or switched_mode
+
+    def remove_fullscreen_hide_app(self, rule: str, *, persist: bool = True) -> bool:
+        norm_rule = normalize_fullscreen_rule(rule)
+        if not norm_rule:
+            return False
+        apps = self.get_fullscreen_hide_apps()
+        new_apps = [item for item in apps if item != norm_rule]
+        if len(new_apps) == len(apps):
+            return False
+        self._fullscreen_hide_apps = new_apps
+        if getattr(self, "_fullscreen_temp_reveal_key", None) == norm_rule:
+            self._fullscreen_temp_reveal_key = None
+        if persist and getattr(self, "main_cfg", None) is not None:
+            try:
+                self.main_cfg.write("ui", "fullscreen_hide_apps", new_apps)
+            except Exception:
+                logger.exception("移除全屏自动隐藏规则失败")
+        self._dynamic_spec = None
+        self._sync_settings_fullscreen_ui()
+        self._sync_fullscreen_monitor_timer()
+        self._check_fullscreen_state()
+        return True
+
+    def _detect_fullscreen_window(self) -> Optional[FullscreenWindowInfo]:
+        try:
+            if not self.testAttribute(Qt.WA_WState_Created):
+                return None
+            return detect_fullscreen_window_for_hwnd(int(self.winId()))
+        except Exception:
+            return None
+
+    def _raise_topmost_no_activate(self):
+        if sys.platform != "win32":
+            return
+        try:
+            if not self.testAttribute(Qt.WA_WState_Created):
+                return
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32")
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            HWND_TOPMOST = -1
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+
+    def _apply_fullscreen_hide(self, info: FullscreenWindowInfo):
+        was_hidden = bool(getattr(self, "_fullscreen_hidden", False))
+        self._fullscreen_hidden = True
+        self._fullscreen_hidden_app = info.rule_key
+        if not was_hidden:
+            logger.info(f"检测到全屏窗口 {info.display_name}，已自动隐藏悬浮球")
+        super().setHidden(True)
+
+    def _restore_from_fullscreen_hide(self):
+        prev_app = getattr(self, "_fullscreen_hidden_app", None)
+        self._fullscreen_hidden = False
+        self._fullscreen_hidden_app = None
+        if prev_app:
+            logger.info(f"已退出全屏窗口 {prev_app}，自动恢复悬浮球")
+        prev_no_act = self.testAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        try:
+            super().setHidden(False)
+        finally:
+            self.setAttribute(Qt.WA_ShowWithoutActivating, prev_no_act)
+        self._raise_topmost_no_activate()
+
+    def _check_fullscreen_state(self):
+        if getattr(self, "_manually_hidden", False):
+            self._sync_fullscreen_monitor_timer()
+            return
+        if getattr(self, "_FloatBall__is_dragging", False) or self._is_menu_open():
+            return
+        mode = self.get_fullscreen_hide_mode()
+        apps = self.get_fullscreen_hide_apps()
+        fs_info = self._detect_fullscreen_window()
+        matched = should_hide_for_fullscreen(mode, apps, fs_info)
+
+        temp_key = getattr(self, "_fullscreen_temp_reveal_key", None)
+        if temp_key and (
+            not matched or fs_info is None or fs_info.rule_key != temp_key
+        ):
+            self._fullscreen_temp_reveal_key = None
+            temp_key = None
+
+        if temp_key and matched and fs_info is not None and fs_info.rule_key == temp_key:
+            self._sync_fullscreen_monitor_timer()
+            return
+
+        if matched and fs_info is not None:
+            if not getattr(self, "_fullscreen_hidden", False):
+                self._apply_fullscreen_hide(fs_info)
+            elif getattr(self, "_fullscreen_hidden_app", None) != fs_info.rule_key:
+                self._fullscreen_hidden_app = fs_info.rule_key
+        elif getattr(self, "_fullscreen_hidden", False):
+            self._restore_from_fullscreen_hide()
+
+        self._sync_fullscreen_monitor_timer()
+
+    def setHidden(self, hidden: bool):
+        if hidden:
+            self._manually_hidden = True
+            self._fullscreen_hidden = False
+            self._fullscreen_hidden_app = None
+            self._fullscreen_temp_reveal_key = None
+            timer = getattr(self, "_fullscreen_timer", None)
+            if timer is not None:
+                timer.stop()
+            super().setHidden(True)
+            return
+
+        self._manually_hidden = False
+        if getattr(self, "_fullscreen_hidden", False):
+            fs_key = getattr(self, "_fullscreen_hidden_app", None)
+            if not fs_key:
+                cur_fs = self._detect_fullscreen_window()
+                fs_key = cur_fs.rule_key if cur_fs is not None else None
+            self._fullscreen_temp_reveal_key = fs_key
+            self._fullscreen_hidden = False
+            self._fullscreen_hidden_app = None
+        else:
+            cur_fs = self._detect_fullscreen_window()
+            if should_hide_for_fullscreen(
+                self.get_fullscreen_hide_mode(),
+                self.get_fullscreen_hide_apps(),
+                cur_fs,
+            ):
+                self._fullscreen_temp_reveal_key = cur_fs.rule_key
+        super().setHidden(False)
+        self._sync_fullscreen_monitor_timer()
 
     # ── 实时流量监控与浮窗联动 ──
     def _sync_capsule_proxy_layout(self, pm=None):
@@ -1583,6 +1898,9 @@ class FloatBall(QWidget):
         """从托盘或重复启动唤醒悬浮球：取消隐藏、展开贴边状态并置顶显示"""
         if self.isHidden():
             self.setHidden(False)
+        else:
+            self._manually_hidden = False
+            self._sync_fullscreen_monitor_timer()
         if self.isMinimized():
             self.showNormal()
         self._reveal_from_edge(animate=True)
@@ -2179,11 +2497,13 @@ class FloatBall(QWidget):
         self._hide_timer.stop()
         self._hide_traffic_popover()
         self._reveal_from_edge(animate=False)
+        self._menu_fullscreen_target = self._detect_fullscreen_window()
         if self._cached_menu is None:
             self._cached_menu = self._build_menu()
             self._cached_menu.closedSignal.connect(self._on_menu_closed)
         else:
             self._refresh_dynamic_menus()
+            self._update_fullscreen_menu_action()
         for m in (self._cached_menu, getattr(self, "_webvpn_menu", None)):
             if m is not None:
                 try:
@@ -2235,10 +2555,102 @@ class FloatBall(QWidget):
                 triggered=lambda: getattr(self, "tray", None) and self.tray.open_settings(),
             )
         )
+        self._act_fullscreen_hide = Action(
+            FIF.FULL_SCREEN,
+            "对该全屏窗口隐藏",
+            triggered=self._on_fullscreen_menu_action_triggered,
+        )
+        menu.addAction(self._act_fullscreen_hide)
+        self._update_fullscreen_menu_action()
         menu.addAction(
             Action(FIF.HIDE, "隐藏", triggered=lambda: self.setHidden(True))
         )
         return menu
+
+    def _update_fullscreen_menu_action(self):
+        act = getattr(self, "_act_fullscreen_hide", None)
+        if act is None:
+            return
+        target = getattr(self, "_menu_fullscreen_target", None)
+        mode = self.get_fullscreen_hide_mode()
+        apps = self.get_fullscreen_hide_apps()
+
+        if target is None:
+            desired_enabled = False
+            desired_text = "对该全屏窗口隐藏"
+            desired_icon = FIF.FULL_SCREEN
+            desired_tip = "当前屏幕未检测到全屏窗口（可在「设置 → 外观与皮肤」中调整）"
+        else:
+            label = format_fullscreen_label(target)
+            in_list = any(matches_fullscreen_rule(target, r) for r in apps)
+            desired_enabled = True
+            if mode == FULLSCREEN_HIDE_MODE_LIST and in_list:
+                desired_text = f"取消对该全屏窗口隐藏 ({label})"
+                desired_icon = FIF.VIEW
+                desired_tip = f"将 {target.display_name} 从全屏自动隐藏列表中移除"
+            elif mode == FULLSCREEN_HIDE_MODE_ALL:
+                desired_text = f"恢复对该全屏窗口隐藏 ({label})"
+                desired_icon = FIF.FULL_SCREEN
+                desired_tip = "当前为「隐藏所有全屏窗口」模式，点击后立即重新隐藏"
+            else:
+                desired_text = f"对该全屏窗口隐藏 ({label})"
+                desired_icon = FIF.FULL_SCREEN
+                desired_tip = f"将该全屏窗口 ({target.display_name}) 加入自动隐藏列表并立即隐藏"
+
+        if act.text() != desired_text:
+            act.setText(desired_text)
+        if act.isEnabled() != desired_enabled:
+            act.setEnabled(desired_enabled)
+        if getattr(act, "fluentIcon", None) is not desired_icon:
+            act.setIcon(desired_icon)
+        if act.toolTip() != desired_tip:
+            act.setToolTip(desired_tip)
+
+    def _on_fullscreen_menu_action_triggered(self):
+        target = getattr(self, "_menu_fullscreen_target", None)
+        if target is None:
+            return
+        mode = self.get_fullscreen_hide_mode()
+        apps = self.get_fullscreen_hide_apps()
+        in_list = any(matches_fullscreen_rule(target, r) for r in apps)
+
+        if mode == FULLSCREEN_HIDE_MODE_LIST and in_list:
+            self.remove_fullscreen_hide_app(target.rule_key, persist=True)
+            return
+
+        if mode == FULLSCREEN_HIDE_MODE_ALL:
+            self._fullscreen_temp_reveal_key = None
+            self._apply_fullscreen_hide(target)
+            self._sync_fullscreen_monitor_timer()
+            return
+
+        self._fullscreen_temp_reveal_key = None
+        self.add_fullscreen_hide_app(
+            target.rule_key,
+            persist=True,
+            auto_enable_list_mode=True,
+        )
+        if not self.is_fullscreen_hidden():
+            self._apply_fullscreen_hide(target)
+            self._sync_fullscreen_monitor_timer()
+
+    def _open_fullscreen_settings(self):
+        tray = getattr(self, "tray", None)
+        if tray is None or not callable(getattr(tray, "open_settings", None)):
+            return
+        tray.open_settings("skinInterface")
+
+        def _scroll():
+            sw = getattr(tray, "_settings_win", None)
+            pages = getattr(sw, "_page_instances", None) if sw is not None else None
+            si = pages.get("skinInterface") if isinstance(pages, dict) else None
+            if si is not None and callable(getattr(si, "scroll_to_fullscreen_section", None)):
+                try:
+                    si.scroll_to_fullscreen_section()
+                except RuntimeError:
+                    pass
+
+        QTimer.singleShot(0, _scroll)
 
     def _refresh_dynamic_menus(self, force: bool = False):
         """刷新动态菜单区（账号/链接/插件/外观）。
@@ -2307,7 +2719,7 @@ class FloatBall(QWidget):
                 except Exception:
                     plugins.append((plg.get("name", "?"), "ERROR"))
 
-            # 外观与吸边区：当前皮肤 + 主题配色 + 强调色 + 明暗模式/生效明暗 + 可用皮肤列表 + 吸边设置 + 实时流量显示模式
+            # 外观与吸边区：当前皮肤 + 主题配色 + 强调色 + 明暗模式/生效明暗 + 可用皮肤列表 + 吸边设置 + 全屏隐藏设置 + 实时流量显示模式
             appearance = (
                 self.get_skin_id(),
                 get_current_color_scheme_id(),
@@ -2317,6 +2729,8 @@ class FloatBall(QWidget):
                 is_dark_theme(),
                 self._edge_snap_enabled,
                 self._edge_auto_hide,
+                self.get_fullscreen_hide_mode(),
+                tuple(self.get_fullscreen_hide_apps()),
                 self.get_traffic_display_mode(),
                 tuple(s.metadata.id for s in list_skins()),
             )
@@ -2457,6 +2871,34 @@ class FloatBall(QWidget):
         )
         auto_hide_act.setEnabled(self._edge_snap_enabled)
         menu.addAction(auto_hide_act)
+
+        fs_sub = MyRoundMenu("全屏自动隐藏", parent=menu)
+        cur_fs_mode = self.get_fullscreen_hide_mode()
+        fs_count = len(self.get_fullscreen_hide_apps())
+        for fs_mode_id, fs_mode_label in FULLSCREEN_HIDE_MODE_OPTIONS:
+            fs_prefix = "✓ " if fs_mode_id == cur_fs_mode else "   "
+            label_text = (
+                f"{fs_prefix}{fs_mode_label} ({fs_count})"
+                if fs_mode_id == FULLSCREEN_HIDE_MODE_LIST and fs_count > 0
+                else f"{fs_prefix}{fs_mode_label}"
+            )
+            fs_sub.addAction(
+                Action(
+                    text=label_text,
+                    triggered=lambda _checked=False, m=fs_mode_id: self.set_fullscreen_hide_mode(
+                        m, persist=True
+                    ),
+                )
+            )
+        fs_sub.addSeparator()
+        fs_sub.addAction(
+            Action(
+                FIF.SETTING,
+                "管理全屏隐藏设置…",
+                triggered=self._open_fullscreen_settings,
+            )
+        )
+        menu.addMenu(fs_sub)
         menu.addSeparator()
 
         traffic_sub = MyRoundMenu("实时流量显示", parent=menu)

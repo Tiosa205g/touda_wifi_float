@@ -2,30 +2,46 @@
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
+    Action,
     BodyLabel,
     CaptionLabel,
     CardWidget,
     FluentIcon as FIF,
     IconWidget,
+    LineEdit,
     PillPushButton,
     PushButton,
+    RoundMenu,
     SettingCard,
     StrongBodyLabel,
     SubtitleLabel,
     ToolButton,
     TransparentPushButton,
     setFont,
+)
+
+from src.fullscreen_monitor import (
+    FULLSCREEN_HIDE_MODE_ALL,
+    FULLSCREEN_HIDE_MODE_LIST,
+    FULLSCREEN_HIDE_MODE_OFF,
+    enumerate_running_window_apps,
+    normalize_fullscreen_hide_apps,
+    normalize_fullscreen_hide_mode,
+    normalize_fullscreen_rule,
 )
 
 from ui.theme import (
@@ -832,3 +848,246 @@ class AccentColorCard(ThemedCardWidget):
             )
             self.statusPill.set_state("跟随配色", "muted")
         self.statusPill.refresh_theme()
+
+
+class FullscreenHideListCard(ThemedCardWidget):
+    """指定全屏隐藏窗口规则管理卡片：支持手动输入、选择当前运行窗口、双击/Delete 移除与清空。"""
+
+    appsChanged = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._mode = FULLSCREEN_HIDE_MODE_LIST
+        self._apps: list[str] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+
+        ic = IconWidget(FIF.APPLICATION, self)
+        ic.setFixedSize(18, 18)
+        head.addWidget(ic, 0, Qt.AlignVCenter)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        self.titleLabel = StrongBodyLabel("指定全屏隐藏窗口", self)
+        setFont(self.titleLabel, 14, QFont.Weight.DemiBold)
+        self.descLabel = CaptionLabel("", self)
+        self.descLabel.setWordWrap(True)
+        title_col.addWidget(self.titleLabel)
+        title_col.addWidget(self.descLabel)
+        head.addLayout(title_col, 1)
+
+        self.statusPill = StatusPill("", "muted", self)
+        head.addWidget(self.statusPill, 0, Qt.AlignVCenter)
+        root.addLayout(head)
+
+        add_row = QHBoxLayout()
+        add_row.setContentsMargins(0, 0, 0, 0)
+        add_row.setSpacing(8)
+        self.editApp = LineEdit(self)
+        self.editApp.setPlaceholderText("输入进程名，如 chrome.exe 或 YuanShen.exe")
+        self.editApp.setClearButtonEnabled(True)
+        self.editApp.returnPressed.connect(self._on_add_clicked)
+        self.btnAdd = PushButton(FIF.ADD, "添加", self)
+        self.btnAdd.clicked.connect(self._on_add_clicked)
+        self.btnPickWindow = PushButton(FIF.APPLICATION, "选择窗口", self)
+        self.btnPickWindow.clicked.connect(self._open_window_picker)
+        add_row.addWidget(self.editApp, 1)
+        add_row.addWidget(self.btnAdd)
+        add_row.addWidget(self.btnPickWindow)
+        root.addLayout(add_row)
+
+        self.appList = QListWidget(self)
+        self.appList.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.appList.setFixedHeight(128)
+        self.appList.itemSelectionChanged.connect(self._sync_action_buttons)
+        self.appList.itemDoubleClicked.connect(lambda _item: self.remove_selected())
+        self.appList.installEventFilter(self)
+        root.addWidget(self.appList)
+
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(8)
+        self.hintLabel = CaptionLabel(
+            "在全屏窗口中右键悬浮球，也可一键将该窗口加入此列表",
+            self,
+        )
+        self.hintLabel.setWordWrap(True)
+        foot.addWidget(self.hintLabel, 1)
+        self.btnRemove = PushButton(FIF.DELETE, "移除选中", self)
+        self.btnRemove.clicked.connect(self.remove_selected)
+        self.btnClear = TransparentPushButton(FIF.DELETE, "清空", self)
+        self.btnClear.clicked.connect(self.clear_all)
+        foot.addWidget(self.btnRemove)
+        foot.addWidget(self.btnClear)
+        root.addLayout(foot)
+
+        self.set_state(self._mode, self._apps)
+        self.refresh_theme()
+        self._sync_card_height()
+
+    def eventFilter(self, obj, event):
+        app_list = getattr(self, "appList", None)
+        if app_list is not None and obj is app_list and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+                self.remove_selected()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _sync_card_height(self):
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        target_h = max(248, self.sizeHint().height())
+        if self.height() != target_h or self.minimumHeight() != target_h:
+            self.setFixedHeight(target_h)
+            parent = self.parentWidget()
+            if parent is not None and hasattr(parent, "adjustSize"):
+                try:
+                    parent.adjustSize()
+                    parent.updateGeometry()
+                except Exception:
+                    pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_card_height()
+
+    def _sync_action_buttons(self):
+        has_sel = self.appList.currentRow() >= 0 and len(self._apps) > 0
+        self.btnRemove.setEnabled(has_sel)
+        self.btnClear.setEnabled(len(self._apps) > 0)
+
+    def _render_list(self, select_rule: Optional[str] = None):
+        self.appList.clear()
+        for idx, rule in enumerate(self._apps):
+            item = QListWidgetItem(rule)
+            item.setData(Qt.UserRole, rule)
+            self.appList.addItem(item)
+            if select_rule is not None and rule == select_rule:
+                self.appList.setCurrentRow(idx)
+        self._sync_action_buttons()
+
+    def _sync_status(self):
+        count = len(self._apps)
+        if self._mode == FULLSCREEN_HIDE_MODE_ALL:
+            self.descLabel.setText(
+                "当前为「隐藏所有全屏窗口」模式，以下列表暂不单独限制，切换回指定模式后生效"
+            )
+            self.statusPill.set_state("全局生效", "success")
+        elif self._mode == FULLSCREEN_HIDE_MODE_OFF:
+            self.descLabel.setText(
+                "当前已关闭全屏自动隐藏，你仍可提前编辑列表，开启后自动按此列表生效"
+            )
+            self.statusPill.set_state("已关闭", "muted")
+        else:
+            self.descLabel.setText(
+                "仅当下列进程或窗口类处于全屏状态时自动隐藏悬浮球（支持 class:窗口类名）"
+            )
+            self.statusPill.set_state(
+                f"已配置 {count} 项",
+                "info" if count > 0 else "muted",
+            )
+        self.statusPill.refresh_theme()
+
+    def set_state(self, mode: str, apps):
+        self._mode = normalize_fullscreen_hide_mode(mode)
+        self._apps = normalize_fullscreen_hide_apps(apps)
+        self._render_list()
+        self._sync_status()
+        self._sync_card_height()
+
+    def apps(self) -> list[str]:
+        return list(self._apps)
+
+    def add_rule(self, raw: str) -> tuple[bool, str]:
+        rule = normalize_fullscreen_rule(raw)
+        if not rule:
+            return False, "请输入有效的进程名或 class:窗口类名"
+        if rule in self._apps:
+            self._render_list(select_rule=rule)
+            return False, f"「{rule}」已在列表中"
+        self._apps.append(rule)
+        self._render_list(select_rule=rule)
+        self._sync_status()
+        self.appsChanged.emit(list(self._apps))
+        return True, rule
+
+    def _on_add_clicked(self):
+        ok, _msg = self.add_rule(self.editApp.text())
+        if ok:
+            self.editApp.clear()
+
+    def _open_window_picker(self):
+        menu = RoundMenu(parent=self)
+        running = enumerate_running_window_apps()
+        existing = set(self._apps)
+        if not running:
+            empty_act = Action("（未检测到其他运行窗口）", parent=menu)
+            empty_act.setEnabled(False)
+            menu.addAction(empty_act)
+        else:
+            for app_info in running:
+                title_part = app_info.title.strip()
+                if len(title_part) > 28:
+                    title_part = title_part[:27] + "…"
+                label = (
+                    f"{app_info.process_name} — {title_part}"
+                    if title_part
+                    else app_info.process_name
+                )
+                already = app_info.rule_key in existing
+                if already:
+                    label = f"✓ {label}"
+                act = Action(
+                    label,
+                    parent=menu,
+                    triggered=lambda _c=False, rk=app_info.rule_key: self.add_rule(rk),
+                )
+                act.setEnabled(not already)
+                menu.addAction(act)
+        pos = self.btnPickWindow.mapToGlobal(self.btnPickWindow.rect().bottomLeft())
+        menu.closedSignal.connect(menu.deleteLater)
+        menu.exec(pos)
+
+    def remove_selected(self) -> Optional[str]:
+        item = self.appList.currentItem()
+        if item is None:
+            return None
+        rule = str(item.data(Qt.UserRole) or item.text()).strip()
+        if rule not in self._apps:
+            return None
+        self._apps = [a for a in self._apps if a != rule]
+        self._render_list()
+        self._sync_status()
+        self.appsChanged.emit(list(self._apps))
+        return rule
+
+    def clear_all(self) -> int:
+        count = len(self._apps)
+        if count == 0:
+            return 0
+        self._apps = []
+        self._render_list()
+        self._sync_status()
+        self.appsChanged.emit([])
+        return count
+
+    def refresh_theme(self):
+        p = theme_palette()
+        self.descLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
+        self.hintLabel.setTextColor(QColor(p["subtext"]), QColor(p["subtext"]))
+        self.appList.setStyleSheet(
+            f"QListWidget {{ background: {p['list_bg']}; border: 1px solid {p['list_border']}; "
+            f"border-radius: 8px; outline: none; padding: 4px; }}"
+            f"QListWidget::item {{ padding: 6px 10px; border-radius: 6px; color: {p['text']}; }}"
+            f"QListWidget::item:hover {{ background: {p['list_hover']}; color: {p['text']}; }}"
+            f"QListWidget::item:selected {{ background: {p['list_sel']}; color: {p['accent']}; font-weight: 600; }}"
+        )
+        self._sync_status()

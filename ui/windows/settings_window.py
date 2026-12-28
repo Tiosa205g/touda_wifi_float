@@ -58,6 +58,12 @@ from qfluentwidgets import (
 from qfluentwidgets.components.widgets.frameless_window import FramelessWindow
 
 from src.config import CfgParse
+from src.fullscreen_monitor import (
+    FULLSCREEN_HIDE_MODE_LIST,
+    FULLSCREEN_HIDE_MODE_OPTIONS,
+    normalize_fullscreen_hide_apps,
+    normalize_fullscreen_hide_mode,
+)
 from src.logging_config import is_source, logger
 from src.memory_utils import schedule_memory_reclaim
 from ui.components.frameless_dialog import FramelessDialog
@@ -68,6 +74,7 @@ from ui.components.settings_cards import (
     CollapsibleTipCard,
     ColorSchemePicker,
     FormFieldRow,
+    FullscreenHideListCard,
     GuideBanner,
     PageHeader,
     StatusPill,
@@ -666,7 +673,7 @@ class SkinInterface(_BaseInterface):
 
         self.addHeader(
             "外观与皮肤",
-            "切换界面明暗主题、自定义悬浮球视觉皮肤与状态预览，并配置屏幕边缘吸附与实时流量显示",
+            "切换界面明暗主题、自定义悬浮球视觉皮肤与状态预览，并配置屏幕吸边、全屏自动隐藏及实时流量显示",
         )
 
         # ── 皮肤预览主卡片 ──
@@ -816,6 +823,34 @@ class SkinInterface(_BaseInterface):
             )
         )
 
+        # ── 全屏自动隐藏 ──
+        self.fullscreenGroup = self.addGroup("全屏自动隐藏")
+
+        self.cmbFullscreenHideMode = ComboBox(self.scrollWidget)
+        self.cmbFullscreenHideMode.setMinimumWidth(190)
+        for fs_id, fs_label in FULLSCREEN_HIDE_MODE_OPTIONS:
+            self.cmbFullscreenHideMode.addItem(fs_label, userData=fs_id)
+        try:
+            self.cmbFullscreenHideMode.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        except Exception:
+            pass
+        self.cmbFullscreenHideMode.currentIndexChanged.connect(self.applyFullscreenHideMode)
+        self.fullscreenGroup.addSettingCard(
+            make_setting_card(
+                FIF.FULL_SCREEN,
+                "全屏自动隐藏",
+                "当悬浮球所在显示器出现全屏窗口时自动隐藏，退出全屏后无感恢复",
+                self.cmbFullscreenHideMode,
+                parent=self.fullscreenGroup,
+            )
+        )
+
+        self.fullscreenHideListCard = FullscreenHideListCard(self.fullscreenGroup)
+        self.fullscreenHideListCard.appsChanged.connect(self.applyFullscreenHideApps)
+        self.fullscreenGroup.addSettingCard(self.fullscreenHideListCard)
+        self.registerThemeTarget(self.fullscreenHideListCard)
+        self.fullscreenGroup.adjustSize()
+
         # ── 实时流量显示 ──
         g_traffic = self.addGroup("实时流量显示")
 
@@ -911,6 +946,62 @@ class SkinInterface(_BaseInterface):
             self.switchEdgeSnap.blockSignals(False)
             self.switchEdgeAutoHide.blockSignals(False)
             self.cmbTrafficMode.blockSignals(False)
+        self.reload_fullscreen_config()
+
+    def reload_fullscreen_config(self):
+        """从配置同步全屏自动隐藏模式与规则列表（不触发保存信号）。"""
+        fs_mode = normalize_fullscreen_hide_mode(
+            self.mainCfg.get("ui", "fullscreen_hide_mode", FULLSCREEN_HIDE_MODE_LIST)
+        )
+        fs_apps = normalize_fullscreen_hide_apps(
+            self.mainCfg.get("ui", "fullscreen_hide_apps", [])
+        )
+        self.cmbFullscreenHideMode.blockSignals(True)
+        try:
+            idx = self.cmbFullscreenHideMode.findData(fs_mode)
+            self.cmbFullscreenHideMode.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.cmbFullscreenHideMode.blockSignals(False)
+        self.fullscreenHideListCard.set_state(fs_mode, fs_apps)
+        self.fullscreenGroup.adjustSize()
+
+    def applyFullscreenHideMode(self, *_):
+        mode = normalize_fullscreen_hide_mode(self.cmbFullscreenHideMode.currentData())
+        self.mainCfg.write("ui", "fullscreen_hide_mode", mode)
+        self.fullscreenHideListCard.set_state(mode, self.fullscreenHideListCard.apps())
+        if self._host is not None and hasattr(self._host, "set_fullscreen_hide_mode"):
+            try:
+                self._host.set_fullscreen_hide_mode(mode, persist=False)
+            except Exception:
+                logger.exception("即时更新全屏自动隐藏模式失败")
+        InfoBar.success(
+            title="已应用",
+            content=f"全屏自动隐藏：{self.cmbFullscreenHideMode.currentText()}",
+            duration=1200,
+            parent=self,
+        )
+
+    def applyFullscreenHideApps(self, apps: list):
+        norm_apps = normalize_fullscreen_hide_apps(apps)
+        self.mainCfg.write("ui", "fullscreen_hide_apps", norm_apps)
+        if self._host is not None and hasattr(self._host, "set_fullscreen_hide_apps"):
+            try:
+                self._host.set_fullscreen_hide_apps(norm_apps, persist=False)
+            except Exception:
+                logger.exception("即时更新全屏自动隐藏列表失败")
+        InfoBar.success(
+            title="已保存",
+            content=f"全屏隐藏窗口列表已更新（当前 {len(norm_apps)} 项）",
+            duration=1200,
+            parent=self,
+        )
+
+    def scroll_to_fullscreen_section(self):
+        """滚动定位到「全屏自动隐藏」设置分组。"""
+        try:
+            self.ensureWidgetVisible(self.fullscreenGroup, 0, 24)
+        except Exception:
+            pass
 
     def reloadSkins(self):
         self._load_config()

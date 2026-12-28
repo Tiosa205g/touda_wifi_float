@@ -282,8 +282,16 @@ class Tray(QSystemTrayIcon):
             if callable(mode_fn):
                 self._traffic_enabled = mode_fn() != "off"
             hidden = parent.isHidden()
-            self.actToggleBall.setText("显示悬浮球" if hidden else "隐藏悬浮球")
-            self.actToggleBall.setIcon(FIF.VIEW if hidden else FIF.HIDE)
+            if hidden:
+                fs_hidden_fn = getattr(parent, "is_fullscreen_hidden", None)
+                is_fs_hidden = bool(callable(fs_hidden_fn) and fs_hidden_fn())
+                self.actToggleBall.setText(
+                    "显示悬浮球（全屏已隐藏）" if is_fs_hidden else "显示悬浮球"
+                )
+                self.actToggleBall.setIcon(FIF.VIEW)
+            else:
+                self.actToggleBall.setText("隐藏悬浮球")
+                self.actToggleBall.setIcon(FIF.HIDE)
         try:
             self.menu.view.viewport().update()
         except Exception:
@@ -385,6 +393,10 @@ class Tray(QSystemTrayIcon):
                     ui_updates["edge_auto_hide"] = parent.is_edge_auto_hide_enabled()
                 if hasattr(parent, 'get_traffic_display_mode'):
                     ui_updates["traffic_display"] = parent.get_traffic_display_mode()
+                if hasattr(parent, 'get_fullscreen_hide_mode'):
+                    ui_updates["fullscreen_hide_mode"] = parent.get_fullscreen_hide_mode()
+                if hasattr(parent, 'get_fullscreen_hide_apps'):
+                    ui_updates["fullscreen_hide_apps"] = parent.get_fullscreen_hide_apps()
                 if ui_updates:
                     updates["ui"] = ui_updates
                 mainc.write_many(updates, reload_first=False)
@@ -404,6 +416,12 @@ class Tray(QSystemTrayIcon):
                 pass
 
             # 必须在卸载插件前停止流量监控线程与浮窗，防止采集线程与插件清理竞争
+            try:
+                if hasattr(parent, 'stop_fullscreen_monitor'):
+                    parent.stop_fullscreen_monitor()
+            except Exception:
+                logger.exception("停止全屏监控异常")
+
             try:
                 if hasattr(parent, 'stop_traffic_monitor'):
                     parent.stop_traffic_monitor()

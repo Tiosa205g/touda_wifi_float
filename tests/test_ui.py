@@ -4043,6 +4043,307 @@ def test_traffic_popover_with_totp_webvpn_and_stu_shortcuts(qapp):
         qapp.processEvents()
 
 
+def test_float_ball_fullscreen_hide_menu_and_state_machine(qapp):
+    from PySide6.QtCore import QTimer
+    from qfluentwidgets import FluentIcon as FIF
+    from src.fullscreen_monitor import (
+        FULLSCREEN_HIDE_MODE_ALL,
+        FULLSCREEN_HIDE_MODE_LIST,
+        FULLSCREEN_HIDE_MODE_OFF,
+        FullscreenWindowInfo,
+    )
+    from src.tray import Tray
+    from src.win_float_ball import MyRoundMenu
+    from PySide6.QtGui import QIcon
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        cfg_path = tmp_path / "main.toml"
+        cfg_path.write_text(
+            '[main]\ncurrent_account = 0\n[ui]\nfullscreen_hide_mode = "off"\nfullscreen_hide_apps = []\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+
+        fake_fs = FullscreenWindowInfo(
+            hwnd=999,
+            process_name="PotPlayerMini64.exe",
+            rule_key="potplayermini64.exe",
+            window_class="PotPlayer64",
+            title="Movie.mp4",
+            monitor_rect=(0, 0, 1920, 1080),
+        )
+        active_fs = [None]
+
+        # 使用最小真实 FloatBall（复用 QWidget 可见性语义，避免初始化网络/后台线程）
+        fb = FloatBall.__new__(FloatBall)
+        from PySide6.QtWidgets import QWidget
+
+        QWidget.__init__(fb)
+        fb.main_cfg = CfgParse(str(cfg_path))
+        fb.pm = MagicMock()
+        fb.pm.plugins = []
+        fb.ui = MagicMock()
+        fb.ui.waterBall = WaterBall(108)
+        fb.ui.waterBall.pause_animation()
+        fb._edge_snap_enabled = True
+        fb._edge_auto_hide = False
+        fb._docked_edge = None
+        fb._is_tucked = False
+        fb._pending_update = None
+        fb._traffic_display_mode = "off"
+        fb._fullscreen_hide_mode = FULLSCREEN_HIDE_MODE_OFF
+        fb._fullscreen_hide_apps = []
+        fb._manually_hidden = False
+        fb._fullscreen_hidden = False
+        fb._fullscreen_hidden_app = None
+        fb._fullscreen_temp_reveal_key = None
+        fb._menu_fullscreen_target = None
+        fb._act_fullscreen_hide = None
+        fb._cached_menu = None
+        fb._link_menu = None
+        fb._webvpn_menu = None
+        fb._account_menu = None
+        fb._plugin_menu = None
+        fb._appearance_menu = None
+        fb._dynamic_spec = None
+        fb._hide_timer = QTimer(fb)
+        fb._dock_watch_timer = QTimer(fb)
+        fb._fullscreen_timer = QTimer(fb)
+        fb._fullscreen_timer.setInterval(500)
+        fb._fullscreen_timer.timeout.connect(fb._check_fullscreen_state)
+        fb._hide_traffic_popover = MagicMock()
+        fb._reveal_from_edge = MagicMock()
+        fb._sync_traffic_capsule_visibility = MagicMock()
+        fb._sync_dock_watch = MagicMock()
+        fb._ensure_on_valid_screen = MagicMock()
+        fb._is_menu_open = lambda: False
+        fb.create_links_menu = lambda _m: None
+        fb._detect_fullscreen_window = lambda: active_fs[0]
+        fb._raise_topmost_no_activate = MagicMock()
+        fb.setWindowIcon(QIcon("res/ico/favicon.ico"))
+        fb.show()
+        qapp.processEvents()
+
+        tray = Tray(parent=fb, version="v1.4.9.4")
+        fb.tray = tray
+        try:
+            with patch("src.win_float_ball._cfg_dir", return_value=str(tmp_path)):
+                # 1. 无全屏窗口时：右键项禁用
+                fb._menu_fullscreen_target = None
+                menu = fb._build_menu()
+                fb._cached_menu = menu
+                assert fb._act_fullscreen_hide is not None
+                assert fb._act_fullscreen_hide.isEnabled() is False
+                assert fb._act_fullscreen_hide.text() == "对该全屏窗口隐藏"
+
+                # 2. 外观与吸边子菜单：切换皮肤仍在 _subMenus[0]，包含「全屏自动隐藏」子菜单
+                assert "切换皮肤" in fb._appearance_menu._subMenus[0].title()
+                fs_sub = next(m for m in fb._appearance_menu._subMenus if "全屏自动隐藏" in m.title())
+                all_act = next(a for a in fs_sub.actions() if "隐藏所有全屏窗口" in a.text())
+                all_act.trigger()
+                assert fb.get_fullscreen_hide_mode() == FULLSCREEN_HIDE_MODE_ALL
+                CfgParse.clear_cache()
+                assert CfgParse(str(cfg_path)).get("ui", "fullscreen_hide_mode") == "all"
+
+                # 切回 off，模拟在全屏窗口上右键悬浮球并点击「对该全屏窗口隐藏」
+                fb.set_fullscreen_hide_mode(FULLSCREEN_HIDE_MODE_OFF, persist=True)
+                active_fs[0] = fake_fs
+                fb._menu_fullscreen_target = fake_fs
+                fb._update_fullscreen_menu_action()
+                assert fb._act_fullscreen_hide.isEnabled() is True
+                assert "PotPlayerMini64.exe" in fb._act_fullscreen_hide.text()
+                assert fb._act_fullscreen_hide.fluentIcon == FIF.FULL_SCREEN
+
+                fb._on_fullscreen_menu_action_triggered()
+                assert fb.get_fullscreen_hide_mode() == FULLSCREEN_HIDE_MODE_LIST
+                assert fb.get_fullscreen_hide_apps() == ["potplayermini64.exe"]
+                assert fb.is_fullscreen_hidden() is True
+                assert fb._manually_hidden is False
+                assert fb.isHidden() is True
+                CfgParse.clear_cache()
+                c = CfgParse(str(cfg_path))
+                assert c.get("ui", "fullscreen_hide_mode") == "list"
+                assert list(c.get("ui", "fullscreen_hide_apps")) == ["potplayermini64.exe"]
+
+                # 托盘菜单应区分全屏隐藏文案
+                tray.onMenuShow()
+                assert tray.actToggleBall.text() == "显示悬浮球（全屏已隐藏）"
+
+                # 3. 全屏期间通过托盘临时显示：保持可见且右键项变为「取消对该全屏窗口隐藏」
+                fb.reveal_and_raise()
+                assert fb.isHidden() is False
+                assert fb.is_fullscreen_hidden() is False
+                assert fb._fullscreen_temp_reveal_key == "potplayermini64.exe"
+                fb._check_fullscreen_state()
+                assert fb.isHidden() is False
+
+                fb._menu_fullscreen_target = fake_fs
+                fb._update_fullscreen_menu_action()
+                assert "取消对该全屏窗口隐藏" in fb._act_fullscreen_hide.text()
+                assert fb._act_fullscreen_hide.fluentIcon == FIF.VIEW
+
+                # 4. 退出并重新进入同一全屏窗口后应再次自动隐藏
+                active_fs[0] = None
+                fb._check_fullscreen_state()
+                assert fb._fullscreen_temp_reveal_key is None
+                active_fs[0] = fake_fs
+                fb._check_fullscreen_state()
+                assert fb.isHidden() is True
+                assert fb.is_fullscreen_hidden() is True
+
+                # 5. 退出全屏自动无感恢复
+                active_fs[0] = None
+                fb._check_fullscreen_state()
+                assert fb.isHidden() is False
+                assert fb.is_fullscreen_hidden() is False
+                fb._raise_topmost_no_activate.assert_called()
+
+                # 6. 手动隐藏后即使退出全屏也不得自动恢复；托盘显示普通文案
+                active_fs[0] = fake_fs
+                fb._check_fullscreen_state()
+                assert fb.isHidden() is True
+                fb.setHidden(True)
+                assert fb._manually_hidden is True
+                assert fb.is_fullscreen_hidden() is False
+                tray.onMenuShow()
+                assert tray.actToggleBall.text() == "显示悬浮球"
+                active_fs[0] = None
+                fb._check_fullscreen_state()
+                assert fb.isHidden() is True
+
+                # 7. 点击「取消对该全屏窗口隐藏」移除规则；all 模式显示「恢复对该全屏窗口隐藏」
+                fb.setHidden(False)
+                active_fs[0] = fake_fs
+                fb._menu_fullscreen_target = fake_fs
+                fb._update_fullscreen_menu_action()
+                fb._on_fullscreen_menu_action_triggered()
+                assert fb.get_fullscreen_hide_apps() == []
+                assert fb.isHidden() is False
+
+                fb.set_fullscreen_hide_mode(FULLSCREEN_HIDE_MODE_ALL, persist=True)
+                assert fb.is_fullscreen_hidden() is True
+                fb.reveal_and_raise()
+                fb._menu_fullscreen_target = fake_fs
+                fb._update_fullscreen_menu_action()
+                assert "恢复对该全屏窗口隐藏" in fb._act_fullscreen_hide.text()
+                fb._on_fullscreen_menu_action_triggered()
+                assert fb.is_fullscreen_hidden() is True
+        finally:
+            fb.stop_fullscreen_monitor()
+            tray._disconnect_icon_theme_watchers()
+            tray.hide()
+            if fb._cached_menu is not None:
+                fb._cached_menu.close()
+                fb._cached_menu.deleteLater()
+            fb.ui.waterBall.stop_animation()
+            fb.close()
+
+
+def test_settings_window_fullscreen_hide_controls_and_layout(qapp):
+    from src.fullscreen_monitor import RunningWindowApp
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        (tmp_path / "main.toml").write_text("[main]\ncurrent_account = 0\n", encoding="utf-8")
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+        (tmp_path / "account_0.toml").write_text(
+            '[setting]\nname = "u0"\npassword = "YWJj"\n', encoding="utf-8"
+        )
+
+        fake_host = MagicMock()
+        sample_windows = [
+            RunningWindowApp("chrome.exe", "chrome.exe", "YouTube"),
+            RunningWindowApp("vlc.exe", "vlc.exe", "Concert.mkv"),
+        ]
+        with patch.object(sw_mod, "_get_config_dir", return_value=str(tmp_path)), patch(
+            "ui.components.settings_cards.enumerate_running_window_apps",
+            return_value=sample_windows,
+        ):
+            win = sw_mod.SettingsWindow(version="v1.4.9.4", pm=None, host=fake_host)
+            try:
+                win.resize(960, 680)
+                si = win.skinInterface
+                win.navigate_to("skinInterface")
+                win.show()
+                qapp.processEvents()
+
+                # 布局几何校验：分组与卡片无裁切、无重叠
+                g_dock = si.switchEdgeSnap.parentWidget().parentWidget()
+                g_fs = si.fullscreenGroup
+                g_traffic = si.cmbTrafficMode.parentWidget().parentWidget()
+                card = si.fullscreenHideListCard
+                assert card.height() >= 220
+                assert card.geometry().bottom() <= g_fs.height()
+                assert g_dock.geometry().bottom() < g_fs.geometry().top()
+                assert g_fs.geometry().bottom() < g_traffic.geometry().top()
+
+                # 切换模式并验证持久化与宿主即时生效
+                idx_all = si.cmbFullscreenHideMode.findData("all")
+                assert idx_all >= 0
+                si.cmbFullscreenHideMode.setCurrentIndex(idx_all)
+                fake_host.set_fullscreen_hide_mode.assert_called_with("all", persist=False)
+                assert CfgParse(str(tmp_path / "main.toml")).get("ui", "fullscreen_hide_mode") == "all"
+                assert card.statusPill.text() == "全局生效"
+
+                idx_list = si.cmbFullscreenHideMode.findData("list")
+                si.cmbFullscreenHideMode.setCurrentIndex(idx_list)
+                fake_host.set_fullscreen_hide_mode.assert_called_with("list", persist=False)
+
+                # 添加、去重、选择窗口、移除与清空
+                ok, res = card.add_rule("Chrome")
+                assert ok is True and res == "chrome.exe"
+                fake_host.set_fullscreen_hide_apps.assert_called_with(["chrome.exe"], persist=False)
+                assert list(CfgParse(str(tmp_path / "main.toml")).get("ui", "fullscreen_hide_apps")) == [
+                    "chrome.exe"
+                ]
+
+                ok_dup, _msg = card.add_rule("C:\\Program Files\\chrome.exe")
+                assert ok_dup is False
+                assert card.appList.count() == 1
+
+                # 「选择窗口」菜单应标记已添加项并允许新增其他窗口
+                captured_menus = []
+                from qfluentwidgets import RoundMenu as _OrigRoundMenu
+
+                def _spy_exec(self_menu, _pos, *args, **kwargs):
+                    captured_menus.append(self_menu)
+                    return None
+
+                with patch.object(_OrigRoundMenu, "exec", _spy_exec):
+                    card._open_window_picker()
+                assert len(captured_menus) == 1
+                picker_acts = captured_menus[0].actions()
+                assert len(picker_acts) == 2
+                assert "✓ chrome.exe" in picker_acts[0].text()
+                assert picker_acts[0].isEnabled() is False
+                assert "vlc.exe" in picker_acts[1].text()
+                assert picker_acts[1].isEnabled() is True
+                picker_acts[1].trigger()
+                captured_menus[0].deleteLater()
+                assert card.apps() == ["chrome.exe", "vlc.exe"]
+                assert card.statusPill.text() == "已配置 2 项"
+
+                card.appList.setCurrentRow(0)
+                removed = card.remove_selected()
+                assert removed == "chrome.exe"
+                assert card.apps() == ["vlc.exe"]
+                assert list(CfgParse(str(tmp_path / "main.toml")).get("ui", "fullscreen_hide_apps")) == [
+                    "vlc.exe"
+                ]
+
+                cleared = card.clear_all()
+                assert cleared == 1
+                assert card.apps() == []
+                assert list(CfgParse(str(tmp_path / "main.toml")).get("ui", "fullscreen_hide_apps")) == []
+                assert card.btnClear.isEnabled() is False
+            finally:
+                win.close()
+                qapp.processEvents()
+
+
 
 
 
