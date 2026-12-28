@@ -636,6 +636,22 @@ class SSOSyncService:
             return ''
         return self._plugin.client.get_cookie_header()
 
+    def get_bypass_header(self, host: str = 'sso.stu.edu.cn') -> dict[str, str]:
+        if not str(host or '').strip():
+            return {}
+        target = _norm_sso_host(host)
+        if not target or target != self._plugin.client.host:
+            return {}
+        if getattr(self._plugin, '_stop_requested', False) or not getattr(self._plugin, '_parent_enabled', True):
+            return {}
+        info = self._plugin._get_parent_control_info()
+        if not info or not info.get('daemon_running'):
+            return {}
+        token = str(getattr(self._plugin, '_callback_token', '') or '') or str(info.get('control_token') or '')
+        if not token:
+            return {}
+        return {BYPASS_HEADER_NAME: token}
+
 
 class SSOSyncSettingsDialog(FramelessDialog):
     """WebVPN SSO 登录态同步专属设置弹窗。"""

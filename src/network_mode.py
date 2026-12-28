@@ -11,6 +11,7 @@ from typing import Iterable, Optional
 from urllib.parse import urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -22,6 +23,7 @@ from src.logging_config import logger
 NETWORK_MODE_AUTO = "auto"
 NETWORK_MODE_PROXY_ONLY = "proxy_only"
 NETWORK_MODE_CAMPUS_ONLY = "campus_only"
+SSO_BYPASS_HEADER_NAME = "X-STU-SSO-Bypass"
 
 NETWORK_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     (NETWORK_MODE_AUTO, "自动感知（推荐）"),
@@ -539,3 +541,85 @@ def resolve_shared_stu_credentials(
             return v_name, v_pwd, "webvpn"
 
     return "", "", ""
+
+
+def resolve_sso_bypass_header(api, url: str) -> dict[str, str]:
+    """返回目标 SSO 主机所需的本地代理旁路头（非 SSO 主机或未启用时返回空字典）。"""
+    if api is None or not url:
+        return {}
+    try:
+        host = (urlsplit(str(url)).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return {}
+    if not host:
+        return {}
+
+    try:
+        get_svc = getattr(api, "get_sso_service", None)
+        svc = get_svc() if callable(get_svc) else None
+        get_hdr = getattr(svc, "get_bypass_header", None) if svc is not None else None
+        if callable(get_hdr):
+            hdr = get_hdr(host)
+            if isinstance(hdr, dict):
+                return {str(k): str(v) for k, v in hdr.items() if k and v}
+    except Exception:
+        pass
+
+    try:
+        proxy_plg = None
+        get_plg = getattr(api, "get_plugin", None)
+        if callable(get_plg):
+            proxy_plg = get_plg("WebVPN代理")
+        else:
+            pm = getattr(api, "pm", None)
+            get_obj = getattr(pm, "get_plugin_object", None) if pm is not None else None
+            if callable(get_obj):
+                proxy_plg = get_obj("WebVPN代理")
+        if proxy_plg is None:
+            return {}
+        get_st = getattr(proxy_plg, "get_cached_status", None)
+        st = get_st() if callable(get_st) else None
+        if not isinstance(st, dict):
+            return {}
+        sso_info = st.get("sso") if isinstance(st.get("sso"), dict) else {}
+        if not sso_info.get("enabled"):
+            return {}
+        sso_host = str(sso_info.get("host") or "sso.stu.edu.cn").strip().lower().rstrip(".")
+        if host != sso_host:
+            return {}
+        token = ""
+        get_ctrl = getattr(proxy_plg, "get_control_info", None)
+        ctrl = get_ctrl() if callable(get_ctrl) else None
+        if isinstance(ctrl, dict):
+            token = str(ctrl.get("control_token") or "")
+        if not token:
+            token = str(getattr(proxy_plg, "_control_token", "") or "")
+        if token:
+            return {SSO_BYPASS_HEADER_NAME: token}
+    except Exception:
+        pass
+    return {}
+
+
+class _SSOBypassHTTPAdapter(HTTPAdapter):
+    """按跳注入 X-STU-SSO-Bypass，避免 302 跨站点重定向时泄露或遗留旁路头。"""
+
+    def __init__(self, api, *args, **kwargs):
+        self._api = api
+        super().__init__(*args, **kwargs)
+
+    def add_headers(self, request, **kwargs):
+        super().add_headers(request, **kwargs)
+        request.headers.pop(SSO_BYPASS_HEADER_NAME, None)
+        hdrs = resolve_sso_bypass_header(self._api, getattr(request, "url", "") or "")
+        for k, v in hdrs.items():
+            request.headers[k] = v
+
+
+def install_sso_bypass_adapter(session: requests.Session, api) -> None:
+    """为 requests.Session 挂载逐跳 SSO 旁路适配器（仅命中 SSO 主机时附加旁路头）。"""
+    if session is None or api is None:
+        return
+    adapter = _SSOBypassHTTPAdapter(api)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)

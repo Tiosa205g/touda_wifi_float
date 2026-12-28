@@ -1486,6 +1486,9 @@ class JwPageWidget(QWidget):
         self.plugin = plugin
         self._disposed = False
         self._account_gen = 0
+        self._active_account: str = jw_client._norm_user(self._current_creds()[0])
+        self._tt_default_term: str = ""
+        self._exam_default_term: str = ""
         self._current_sub = "timetable"
         self._busy_count = 0
         self._inflight_loads: set = set()
@@ -1564,6 +1567,10 @@ class JwPageWidget(QWidget):
         self.btnCatalogSync = PushButton(FIF.BOOK_SHELF, "课程库 (0)", top_card)
         self.btnCatalogSync.clicked.connect(lambda *_: self._toggle_catalog_sync())
 
+        self.btnCourseGrabber = PushButton(FIF.SEND, "自动抢课", top_card)
+        self.btnCourseGrabber.setToolTip("打开「教务自动抢课」附属插件控制台")
+        self.btnCourseGrabber.clicked.connect(lambda *_: self._open_course_grabber())
+
         self.btnWebMenu = DropDownPushButton(FIF.GLOBE, "教务网页", top_card)
         self.btnWebMenu.setToolTip("根据当前网络环境自动选择直连或 WebVPN 打开教务网页")
         web_menu = RoundMenu(parent=self.btnWebMenu)
@@ -1576,6 +1583,7 @@ class JwPageWidget(QWidget):
         self.btnRefresh = PrimaryPushButton(FIF.SYNC, "刷新", top_card)
         self.btnRefresh.clicked.connect(lambda *_: self.refresh_current(force=True))
         _ensure_btn_min_width(self.btnCatalogSync)
+        _ensure_btn_min_width(self.btnCourseGrabber)
         _ensure_btn_min_width(self.btnWebMenu)
         _ensure_btn_min_width(self.btnRefresh)
 
@@ -1584,6 +1592,7 @@ class JwPageWidget(QWidget):
         tl.addWidget(self.pillStatus)
         tl.addStretch(1)
         tl.addWidget(self.btnCatalogSync)
+        tl.addWidget(self.btnCourseGrabber)
         tl.addWidget(self.btnWebMenu)
         tl.addWidget(self.btnRefresh)
         root.addWidget(top_card)
@@ -1637,6 +1646,7 @@ class JwPageWidget(QWidget):
         self._sync_account_header()
         self._hydrate_local_course_sources()
         self._update_catalog_sync_button()
+        self.refresh_grabber_entry()
         self._apply_theme_styles()
 
     # ── 内部工具 ──
@@ -1661,6 +1671,41 @@ class JwPageWidget(QWidget):
     def _sync_account_header(self):
         name, _pwd = self._current_creds()
         self.lblAccount.setText(f"· {name}" if name else "")
+
+    @staticmethod
+    def _should_update_current_snapshot(
+        store: Optional[JwSnapshotStore],
+        user: str,
+        current_key: str,
+        requested_term: str,
+        result_term: str,
+        default_term: str,
+    ) -> bool:
+        if not requested_term:
+            return True
+        eff_term = str(result_term or requested_term or "")
+        if eff_term and default_term and eff_term == default_term:
+            return True
+        if store is None:
+            return False
+        existing = store.load(user, current_key)
+        if not isinstance(existing, dict) or not existing.get("term"):
+            return True
+        return str(existing.get("term")) == eff_term
+
+    def _ensure_account_synced(self, *, is_active: bool = True, trigger_load: bool = True) -> bool:
+        cur = jw_client._norm_user(self._current_creds()[0])
+        if cur != self._active_account:
+            cli = self._jw_client()
+            reset_fn = getattr(cli, "reset_session", None) if cli is not None else None
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
+            self.on_account_changed(is_active=(is_active and trigger_load), defer_load=False)
+            return True
+        return False
 
     def _open_web(self, url: str):
         try:
@@ -1913,6 +1958,8 @@ class JwPageWidget(QWidget):
         if not force and store is not None:
             cached = store.load(user, cache_key)
             if _is_valid_timetable_data(cached):
+                if not term and cached.get("term"):
+                    self._tt_default_term = str(cached["term"])
                 self._tt_loaded = True
                 self._apply_timetable_data(cached, from_cache=True)
                 return
@@ -1926,6 +1973,10 @@ class JwPageWidget(QWidget):
         load_key = ("timetable", term)
         if load_key in self._inflight_loads:
             return
+        if force:
+            reset_fn = getattr(cli, "reset_session", None)
+            if callable(reset_fn):
+                reset_fn()
         self._inflight_loads.add(load_key)
 
         gen = self._account_gen
@@ -1936,7 +1987,11 @@ class JwPageWidget(QWidget):
 
         def _done(res):
             self._inflight_loads.discard(load_key)
-            if self._disposed or gen != self._account_gen:
+            if (
+                self._disposed
+                or gen != self._account_gen
+                or jw_client._norm_user(self._current_creds()[0]) != jw_client._norm_user(user)
+            ):
                 return
             try:
                 self._end_busy()
@@ -1946,10 +2001,15 @@ class JwPageWidget(QWidget):
                     return
                 self._tt_loaded = True
                 if store is not None and _is_valid_timetable_data(res):
-                    if not term:
+                    res_term = str(res.get("term") or "")
+                    if not term and res_term:
+                        self._tt_default_term = res_term
+                    if self._should_update_current_snapshot(
+                        store, user, "timetable_current", term, res_term, self._tt_default_term
+                    ):
                         store.save(user, "timetable_current", res)
-                    if res.get("term"):
-                        store.save(user, f"timetable_{res['term']}", res)
+                    if res_term:
+                        store.save(user, f"timetable_{res_term}", res)
                 self._apply_timetable_data(res, from_cache=False)
                 self._sync_plugin_summary()
             except RuntimeError:
@@ -2216,7 +2276,11 @@ class JwPageWidget(QWidget):
 
         def _done(res):
             self._selected_backfilling = False
-            if self._disposed or gen != self._account_gen:
+            if (
+                self._disposed
+                or gen != self._account_gen
+                or jw_client._norm_user(self._current_creds()[0]) != jw_client._norm_user(user)
+            ):
                 return
             try:
                 if isinstance(res, Exception):
@@ -2227,9 +2291,13 @@ class JwPageWidget(QWidget):
                 if isinstance(self._tt_data, dict):
                     self._tt_data["selected_courses"] = sel_list
                     if store is not None:
-                        store.save(user, "timetable_current", self._tt_data)
-                        if self._tt_data.get("term"):
-                            store.save(user, f"timetable_{self._tt_data['term']}", self._tt_data)
+                        tt_term = str(self._tt_data.get("term") or term)
+                        if self._should_update_current_snapshot(
+                            store, user, "timetable_current", term, tt_term, self._tt_default_term
+                        ):
+                            store.save(user, "timetable_current", self._tt_data)
+                        if tt_term:
+                            store.save(user, f"timetable_{tt_term}", self._tt_data)
                 self.btnTtSelected.setText(f"已选课程 ({len(sel_list)})")
                 _ensure_btn_min_width(self.btnTtSelected)
                 self._render_timetable_grid()
@@ -2885,6 +2953,10 @@ class JwPageWidget(QWidget):
         load_key = ("grades",)
         if load_key in self._inflight_loads:
             return
+        if force:
+            reset_fn = getattr(cli, "reset_session", None)
+            if callable(reset_fn):
+                reset_fn()
         self._inflight_loads.add(load_key)
 
         gen = self._account_gen
@@ -2895,7 +2967,11 @@ class JwPageWidget(QWidget):
 
         def _done(res):
             self._inflight_loads.discard(load_key)
-            if self._disposed or gen != self._account_gen:
+            if (
+                self._disposed
+                or gen != self._account_gen
+                or jw_client._norm_user(self._current_creds()[0]) != jw_client._norm_user(user)
+            ):
                 return
             try:
                 self._end_busy()
@@ -3132,6 +3208,8 @@ class JwPageWidget(QWidget):
         if not force and store is not None:
             cached = store.load(user, cache_key)
             if _is_valid_exams_data(cached):
+                if not term and cached.get("term"):
+                    self._exam_default_term = str(cached["term"])
                 self._exams_loaded = True
                 self._apply_exams_data(cached, from_cache=True)
                 return
@@ -3144,6 +3222,10 @@ class JwPageWidget(QWidget):
         load_key = ("exams", term)
         if load_key in self._inflight_loads:
             return
+        if force:
+            reset_fn = getattr(cli, "reset_session", None)
+            if callable(reset_fn):
+                reset_fn()
         self._inflight_loads.add(load_key)
 
         gen = self._account_gen
@@ -3154,7 +3236,11 @@ class JwPageWidget(QWidget):
 
         def _done(res):
             self._inflight_loads.discard(load_key)
-            if self._disposed or gen != self._account_gen:
+            if (
+                self._disposed
+                or gen != self._account_gen
+                or jw_client._norm_user(self._current_creds()[0]) != jw_client._norm_user(user)
+            ):
                 return
             try:
                 self._end_busy()
@@ -3164,10 +3250,15 @@ class JwPageWidget(QWidget):
                     return
                 self._exams_loaded = True
                 if store is not None and _is_valid_exams_data(res):
-                    if not term:
+                    res_term = str(res.get("term") or "")
+                    if not term and res_term:
+                        self._exam_default_term = res_term
+                    if self._should_update_current_snapshot(
+                        store, user, "exams_current", term, res_term, self._exam_default_term
+                    ):
                         store.save(user, "exams_current", res)
-                    if res.get("term"):
-                        store.save(user, f"exams_{res['term']}", res)
+                    if res_term:
+                        store.save(user, f"exams_{res_term}", res)
                 self._apply_exams_data(res, from_cache=False)
                 self._sync_plugin_summary()
             except RuntimeError:
@@ -3497,6 +3588,10 @@ class JwPageWidget(QWidget):
         load_key = ("progress",)
         if load_key in self._inflight_loads:
             return
+        if force:
+            reset_fn = getattr(cli, "reset_session", None)
+            if callable(reset_fn):
+                reset_fn()
         self._inflight_loads.add(load_key)
 
         gen = self._account_gen
@@ -3508,7 +3603,11 @@ class JwPageWidget(QWidget):
 
         def _done(res):
             self._inflight_loads.discard(load_key)
-            if self._disposed or gen != self._account_gen:
+            if (
+                self._disposed
+                or gen != self._account_gen
+                or jw_client._norm_user(self._current_creds()[0]) != jw_client._norm_user(user)
+            ):
                 return
             try:
                 self._end_busy()
@@ -3866,6 +3965,8 @@ class JwPageWidget(QWidget):
     # =========================================================================
 
     def _sync_plugin_summary(self):
+        if self._active_account != jw_client._norm_user(self._current_creds()[0]):
+            return
         updater = getattr(self.plugin, "update_jw_cache", None)
         if callable(updater) and isinstance(self._tt_data, dict):
             summary = build_jw_summary(
@@ -3902,6 +4003,7 @@ class JwPageWidget(QWidget):
             self.pivot.setCurrentItem(tab_key)
         except Exception:
             pass
+        self._ensure_account_synced(is_active=True, trigger_load=False)
         self._ensure_current_loaded(force=False)
         if tab_key == "timetable" and self._tt_data is not None:
             if self._tt_view_mode == "selected":
@@ -3929,14 +4031,40 @@ class JwPageWidget(QWidget):
                 self._load_progress(force=force)
 
     def refresh_current(self, force: bool = True):
+        self._ensure_account_synced(is_active=True, trigger_load=not force)
         self._ensure_current_loaded(force=force)
+
+    def refresh_grabber_entry(self):
+        btn = getattr(self, "btnCourseGrabber", None)
+        if btn is None:
+            return
+        getter = getattr(self.plugin, "get_course_grabber_plugin", None)
+        grabber = getter() if callable(getter) else None
+        try:
+            btn.setVisible(grabber is not None)
+        except RuntimeError:
+            pass
+
+    def _open_course_grabber(self):
+        getter = getattr(self.plugin, "get_course_grabber_plugin", None)
+        grabber = getter() if callable(getter) else None
+        if grabber is None:
+            return
+        opener = getattr(grabber, "on_setting", None)
+        if callable(opener):
+            opener()
 
     def on_activated(self):
         self._sync_account_header()
+        self.refresh_grabber_entry()
+        self._ensure_account_synced(is_active=True, trigger_load=False)
         self._ensure_current_loaded(force=False)
 
     def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
         self._account_gen += 1
+        self._active_account = jw_client._norm_user(self._current_creds()[0])
+        self._tt_default_term = ""
+        self._exam_default_term = ""
         self._inflight_loads.clear()
         self._busy_count = 0
         self.btnRefresh.setEnabled(True)
@@ -3954,6 +4082,22 @@ class JwPageWidget(QWidget):
         self._selected_backfilling = False
         self.catalogSyncBar.setVisible(False)
         self._sync_account_header()
+
+        for cmb, default_label in (
+            (self.cmbTtTerm, None),
+            (self.cmbTtWeek, None),
+            (self.cmbExamTerm, None),
+            (self.cmbGradeTerm, "全部学期"),
+            (self.cmbGradeAttr, "全部属性"),
+            (self.cmbGradeNature, "全部性质"),
+        ):
+            cmb.blockSignals(True)
+            try:
+                cmb.clear()
+                if default_label is not None:
+                    cmb.addItem(default_label, userData="")
+            finally:
+                cmb.blockSignals(False)
 
         for dlg in list(self._detail_dlgs):
             try:

@@ -12,6 +12,7 @@ from urllib.parse import urljoin
 import requests
 import urllib3
 from bs4 import BeautifulSoup
+from src.network_mode import install_sso_bypass_adapter
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
@@ -508,6 +509,7 @@ class PowerClient:
         self.session.trust_env = True
         self.session.verify = False
         self.session.headers.update({"User-Agent": _BROWSER_UA})
+        install_sso_bypass_adapter(self.session, api)
         self._logged_user = ""
         self._use_webvpn = False
 
@@ -656,19 +658,30 @@ class PowerClient:
         if not sso_user or not password:
             raise PowerSystemError("请先在主程序设置中配置校园网或 WebVPN 账号密码。")
 
-        if self._logged_user and self._logged_user != sso_user:
-            self.session.cookies.clear()
-            self._logged_user = ""
+        self.session.cookies.clear()
+        self._logged_user = ""
 
         r = self._req("GET", POWER_HOME_URL, timeout=12.0, allow_redirects=True)
         text = _decode_power_response(r)
-        if not self._is_sso_page(r, text):
-            self._logged_user = sso_user
-            return
+        form = None
+        if self._is_sso_page(r, text):
+            soup = BeautifulSoup(text, "lxml")
+            form = soup.find("form", id="fm1")
 
-        soup = BeautifulSoup(text, "lxml")
-        form = soup.find("form", id="fm1")
         if form is None:
+            self.session.cookies.clear()
+            renew_url = "https://sso.stu.edu.cn/login?service=http%3A%2F%2Fpower.stu.edu.cn%2Fdefault.aspx&renew=true"
+            r = self._req("GET", renew_url, timeout=12.0, allow_redirects=True)
+            text = _decode_power_response(r)
+            if self._is_sso_page(r, text):
+                soup = BeautifulSoup(text, "lxml")
+                form = soup.find("form", id="fm1")
+
+        if form is None:
+            if not self._is_sso_page(r, text):
+                raise PowerSystemError(
+                    "检测到代理或统一认证会话自动接管了登录态，无法以当前所选账号登录水电系统，请检查 WebVPN 代理 SSO 同步设置后重试。"
+                )
             raise PowerSystemError("未找到 STU 统一认证登录表单，可能网络不可达或认证页变更。")
 
         action = form.get("action") or r.url

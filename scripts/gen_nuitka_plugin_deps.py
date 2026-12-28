@@ -30,14 +30,19 @@ MAIN_COVERED = {
 
 
 def _collect_local_plugin_modules(plugin_dir: Path) -> set[str]:
-    """收集各插件目录下的本地模块/子包顶层名，避免被误识别为第三方冻结依赖。"""
+    """收集各插件（含二级附属插件）目录下的本地模块/子包顶层名，避免被误识别为第三方冻结依赖。"""
     local_mods: set[str] = set()
     if not plugin_dir.is_dir():
         return local_mods
-    for entry in plugin_dir.iterdir():
-        if not entry.is_dir() or entry.name in ("__pycache__", "example"):
+    skip_dirs = {"__pycache__", "example", "go_core", ".git"}
+    for root, dirs, files in os.walk(plugin_dir):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        if "main.py" not in files:
             continue
-        for child in entry.iterdir():
+        cur = Path(root)
+        for child in cur.iterdir():
+            if child.name in skip_dirs:
+                continue
             if child.is_dir() and (child / "__init__.py").exists():
                 local_mods.add(child.name)
             elif child.is_file() and child.suffix == ".py" and child.stem != "main":

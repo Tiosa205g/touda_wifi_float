@@ -18,6 +18,7 @@ from bs4 import BeautifulSoup
 import requests
 import urllib3
 
+from src.network_mode import install_sso_bypass_adapter
 from src.touda import get_vpn_url
 from . import PLUGIN_CFG as _DEFAULT_PLUGIN_CFG, PLUGIN_PATH, config_store
 
@@ -1490,6 +1491,7 @@ class MystuClient:
         self.session.trust_env = True
         self.session.verify = False
         self.session.headers.update({"User-Agent": _BROWSER_UA})
+        install_sso_bypass_adapter(self.session, api)
         self._logged_user = ""
         self._v3_inited = False
         self._moodle_inited = False
@@ -1677,39 +1679,55 @@ class MystuClient:
         sso_user = _norm_user(username)
         if not sso_user or not password:
             raise MystuSystemError("请先在主程序设置中配置校园网或 WebVPN 账号密码。")
-        if self._logged_user and self._logged_user != sso_user:
-            self.session.cookies.clear()
-            self._logged_user = ""
-            self._v3_inited = False
-            self._moodle_inited = False
+        self.session.cookies.clear()
+        self._logged_user = ""
+        self._v3_inited = False
+        self._moodle_inited = False
 
         r = self._req("GET", f"{MYSTU_BASE_URL}/", timeout=20.0, allow_redirects=True)
         text = self._decode_resp(r)
+        form = None
         if self._is_sso_page(r, text):
             soup = BeautifulSoup(text, "lxml")
             form = soup.find("form", id="fm1")
             if form is None:
                 r = self._req("GET", MYSTU_CAS_LOGIN_URL, timeout=20.0, allow_redirects=True)
                 text = self._decode_resp(r)
+                if self._is_sso_page(r, text):
+                    soup = BeautifulSoup(text, "lxml")
+                    form = soup.find("form", id="fm1")
+
+        if form is None:
+            self.session.cookies.clear()
+            renew_url = f"{MYSTU_CAS_LOGIN_URL}{'&' if '?' in MYSTU_CAS_LOGIN_URL else '?'}renew=true"
+            r = self._req("GET", renew_url, timeout=20.0, allow_redirects=True)
+            text = self._decode_resp(r)
+            if self._is_sso_page(r, text):
                 soup = BeautifulSoup(text, "lxml")
                 form = soup.find("form", id="fm1")
-            if form is None:
-                raise MystuSystemError("未找到 STU 统一认证登录表单，可能网络不可达或认证页变更。")
-            action = form.get("action") or r.url
-            login_url = urljoin(r.url or "https://sso.stu.edu.cn/login", action)
-            payload = {
-                inp["name"]: inp.get("value", "")
-                for inp in form.find_all("input")
-                if inp.get("name")
-            }
-            payload["username"] = sso_user
-            payload["password"] = password
-            r2 = self._req("POST", login_url, data=payload, timeout=20.0, allow_redirects=True)
-            text2 = self._decode_resp(r2)
-            if self._is_sso_page(r2, text2):
-                raise MystuSystemError("MYSTU SSO 登录未通过，请检查账号密码是否正确。")
-            if r2.status_code != 200:
-                raise MystuSystemError(f"MYSTU 登录返回异常状态码 HTTP {r2.status_code}")
+
+        if form is None:
+            if not self._is_sso_page(r, text):
+                raise MystuSystemError(
+                    "检测到代理或统一认证会话自动接管了登录态，无法以当前所选账号登录 MYSTU，请检查 WebVPN 代理 SSO 同步设置后重试。"
+                )
+            raise MystuSystemError("未找到 STU 统一认证登录表单，可能网络不可达或认证页变更。")
+
+        action = form.get("action") or r.url
+        login_url = urljoin(r.url or "https://sso.stu.edu.cn/login", action)
+        payload = {
+            inp["name"]: inp.get("value", "")
+            for inp in form.find_all("input")
+            if inp.get("name")
+        }
+        payload["username"] = sso_user
+        payload["password"] = password
+        r2 = self._req("POST", login_url, data=payload, timeout=20.0, allow_redirects=True)
+        text2 = self._decode_resp(r2)
+        if self._is_sso_page(r2, text2):
+            raise MystuSystemError("MYSTU SSO 登录未通过，请检查账号密码是否正确。")
+        if r2.status_code != 200:
+            raise MystuSystemError(f"MYSTU 登录返回异常状态码 HTTP {r2.status_code}")
 
         self._logged_user = sso_user
         self._moodle_inited = False

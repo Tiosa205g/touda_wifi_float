@@ -996,18 +996,26 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     # ── 教务系统离线缓存水合、轻量预热与隐私安全出分轮询 ──
 
     def update_jw_cache(self, data: dict):
-        self._jw_cache = data
+        payload = dict(data) if isinstance(data, dict) else {}
+        if not payload.get("account"):
+            acc = self.get_current_account()
+            name = str((acc or {}).get("name") or "").strip()
+            if name:
+                payload["account"] = jw_module.jw_client._norm_user(name)
+        self._jw_cache = payload
         self._jw_cache_gen = getattr(self, "_account_gen", 0)
         self._notify_host_changed()
 
     def _hydrate_jw_cache_from_store(self):
         store = getattr(self, "jw_store", None)
         if store is None:
+            self._jw_cache = None
             return
         try:
             acc = self.get_current_account()
             name = str((acc or {}).get("name") or "").strip()
             if not name:
+                self._jw_cache = None
                 return
             tt = store.load(name, "timetable_current")
             exams = store.load(name, "exams_current")
@@ -1018,17 +1026,64 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                     exams,
                 )
                 self._jw_cache = {
+                    "account": jw_module.jw_client._norm_user(name),
                     "term": (tt or {}).get("term") or (exams or {}).get("term") or "",
                     "timetable": tt,
                     "exams": exams,
                     "summary": summary,
                 }
                 self._jw_cache_gen = getattr(self, "_account_gen", 0)
+            else:
+                self._jw_cache = None
         except Exception:
+            self._jw_cache = None
+
+    def get_course_grabber_plugin(self):
+        api = getattr(self, "api", None)
+        if api is None:
+            return None
+        getter = getattr(api, "get_plugin", None)
+        if callable(getter):
+            try:
+                return getter("汕大助手/course_grabber")
+            except Exception:
+                return None
+        pm = getattr(api, "pm", None)
+        if pm is not None and callable(getattr(pm, "get_plugin_object", None)):
+            try:
+                return pm.get_plugin_object("汕大助手/course_grabber")
+            except Exception:
+                return None
+        return None
+
+    def is_course_grabber_pausing_jw(self) -> bool:
+        grabber = self.get_course_grabber_plugin()
+        if grabber is None:
+            return False
+        fn = getattr(grabber, "should_pause_parent_jw_poll", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return False
+
+    def refresh_course_grabber_entry(self):
+        win = getattr(self, "_panel_win", None)
+        if win is None:
+            return
+        try:
+            if not win._closed:
+                jw_page = win.get_page("jw")
+                if jw_page is not None and hasattr(jw_page, "refresh_grabber_entry"):
+                    jw_page.refresh_grabber_entry()
+        except RuntimeError:
             pass
 
     def _warmup_jw_summary(self):
         if getattr(self, "_disabled", False) or getattr(self, "_jw_warming", False):
+            return
+        if self.is_course_grabber_pausing_jw():
             return
         cli = getattr(self, "jw_client", None)
         if cli is None:
@@ -1048,6 +1103,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             if gen != getattr(self, "_account_gen", 0):
                 return
             self._jw_warming = False
+            cur_user = jw_module.jw_client._norm_user((self.get_current_account() or {}).get("name", ""))
+            if cur_user != jw_module.jw_client._norm_user(name):
+                return
             if getattr(self, "_disabled", False) or isinstance(res, Exception) or not isinstance(res, dict):
                 return
             store = getattr(self, "jw_store", None)
@@ -1069,6 +1127,8 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
     def _jw_grade_poll_tick(self):
         if getattr(self, "_jw_polling", False) or getattr(self, "_disabled", False):
             return
+        if self.is_course_grabber_pausing_jw():
+            return
         cli = getattr(self, "jw_client", None)
         if cli is None:
             return
@@ -1087,6 +1147,9 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
             if gen != getattr(self, "_account_gen", 0):
                 return
             self._jw_polling = False
+            cur_user = jw_module.jw_client._norm_user((self.get_current_account() or {}).get("name", ""))
+            if cur_user != jw_module.jw_client._norm_user(name):
+                return
             if getattr(self, "_disabled", False):
                 return
             if isinstance(res, Exception):

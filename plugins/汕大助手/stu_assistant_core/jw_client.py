@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 import requests
 import urllib3
 
+from src.network_mode import install_sso_bypass_adapter
 from src.touda import get_vpn_url
 from . import PLUGIN_CFG as _DEFAULT_PLUGIN_CFG, PLUGIN_PATH, config_store
 
@@ -285,6 +286,7 @@ class JwSnapshotStore:
         if not account or not isinstance(payload, dict):
             return False
         data = dict(payload)
+        data["account"] = _norm_user(account)
         data.setdefault("cached_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         target = self._file_path(account, key)
         tmp = target.with_suffix(".json.tmp")
@@ -311,7 +313,12 @@ class JwSnapshotStore:
                 return None
             try:
                 raw = json.loads(target.read_text(encoding="utf-8"))
-                return raw if isinstance(raw, dict) else None
+                if not isinstance(raw, dict):
+                    return None
+                acct_tag = str(raw.get("account") or "").strip()
+                if acct_tag and _norm_user(acct_tag) != _norm_user(account):
+                    return None
+                return raw
             except Exception:
                 return None
 
@@ -2723,6 +2730,7 @@ class JwClient:
         self.session.trust_env = True
         self.session.verify = False
         self.session.headers.update({"User-Agent": _BROWSER_UA})
+        install_sso_bypass_adapter(self.session, api)
         self._logged_user = ""
         self._use_webvpn = False
 
@@ -2923,32 +2931,43 @@ class JwClient:
         sso_user = _norm_user(username)
         if not sso_user or not password:
             raise JwSystemError("请先在主程序设置中配置校园网或 WebVPN 账号密码。")
-        if self._logged_user and self._logged_user != sso_user:
-            self.session.cookies.clear()
-            self._logged_user = ""
+        self.session.cookies.clear()
+        self._logged_user = ""
 
         r = self._req("GET", f"{JW_BASE_URL}/", timeout=15.0, allow_redirects=True)
         text = self._decode_resp(r)
-        if not self._is_sso_page(r, text):
-            self._logged_user = sso_user
-            return
+        form = None
+        if self._is_sso_page(r, text):
+            js_sso_url = self._extract_js_sso_redirect(text)
+            if js_sso_url:
+                r = self._req("GET", js_sso_url, timeout=15.0, allow_redirects=True)
+                text = self._decode_resp(r)
 
-        js_sso_url = self._extract_js_sso_redirect(text)
-        if js_sso_url:
-            r = self._req("GET", js_sso_url, timeout=15.0, allow_redirects=True)
-            text = self._decode_resp(r)
+            if self._is_sso_page(r, text):
+                soup = BeautifulSoup(text, "lxml")
+                form = soup.find("form", id="fm1")
+            if form is None:
+                r = self._req("GET", JW_CAS_LOGIN_URL, timeout=15.0, allow_redirects=True)
+                text = self._decode_resp(r)
+                if self._is_sso_page(r, text):
+                    soup = BeautifulSoup(text, "lxml")
+                    form = soup.find("form", id="fm1")
 
-        soup = BeautifulSoup(text, "lxml")
-        form = soup.find("form", id="fm1")
         if form is None:
-            r = self._req("GET", JW_CAS_LOGIN_URL, timeout=15.0, allow_redirects=True)
+            # 空 Cookie 仍意外进入已登录页或未取到表单时，强制带 renew=true 重新认证，绝不盲信外部会话
+            self.session.cookies.clear()
+            renew_url = f"{JW_CAS_LOGIN_URL}{'&' if '?' in JW_CAS_LOGIN_URL else '?'}renew=true"
+            r = self._req("GET", renew_url, timeout=15.0, allow_redirects=True)
             text = self._decode_resp(r)
+            if self._is_sso_page(r, text):
+                soup = BeautifulSoup(text, "lxml")
+                form = soup.find("form", id="fm1")
+
+        if form is None:
             if not self._is_sso_page(r, text):
-                self._logged_user = sso_user
-                return
-            soup = BeautifulSoup(text, "lxml")
-            form = soup.find("form", id="fm1")
-        if form is None:
+                raise JwSystemError(
+                    "检测到代理或统一认证会话自动接管了登录态，无法以当前所选账号登录教务系统，请检查 WebVPN 代理 SSO 同步设置后重试。"
+                )
             raise JwSystemError("未找到 STU 统一认证登录表单，可能网络不可达或认证页变更。")
 
         action = form.get("action") or r.url

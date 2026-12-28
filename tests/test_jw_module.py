@@ -1651,3 +1651,259 @@ def test_jw_table_headers_interactive_drag_behavior(qapp):
         finally:
             page.dispose()
             page.close()
+
+
+def test_snapshot_store_account_tag_validation():
+    """JwSnapshotStore 写入归属账号标记，拒绝跨账号错放的快照，同时兼容历史无标记文件。"""
+    import json
+
+    with tempfile.TemporaryDirectory() as td:
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        assert store.save("24accA@stu.edu.cn", "timetable_current", {"term": "2026-2027-1", "courses": []}) is True
+
+        src_file = store._file_path("24accA", "timetable_current")
+        raw = json.loads(src_file.read_text(encoding="utf-8"))
+        assert raw["account"] == "24acca"
+
+        # 模拟错账快照写入 24accB 目录
+        dst_file = store._file_path("24accB", "timetable_current")
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        dst_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        assert store.load("24accB", "timetable_current") is None
+        assert store.load("24accA", "timetable_current")["term"] == "2026-2027-1"
+
+        # 无 account 字段的历史快照仍保持兼容读取
+        dst_file.write_text(json.dumps({"term": "2025-2026-2", "courses": []}, ensure_ascii=False), encoding="utf-8")
+        assert store.load("24accB", "timetable_current")["term"] == "2025-2026-2"
+
+
+def test_sso_bypass_adapter_per_hop_isolation():
+    """_SSOBypassHTTPAdapter 仅向 SSO 主机注入 X-STU-SSO-Bypass，跨站跳转自动剥离。"""
+    import requests
+    from src.network_mode import SSO_BYPASS_HEADER_NAME, install_sso_bypass_adapter, resolve_sso_bypass_header
+
+    svc = MagicMock()
+    svc.get_bypass_header.side_effect = lambda h: {SSO_BYPASS_HEADER_NAME: "tok123"} if h == "sso.stu.edu.cn" else {}
+    api = MagicMock()
+    api.get_sso_service.return_value = svc
+
+    sess = requests.Session()
+    install_sso_bypass_adapter(sess, api)
+    adapter = sess.get_adapter("https://sso.stu.edu.cn/login")
+
+    req_sso = requests.Request("GET", "https://sso.stu.edu.cn/login").prepare()
+    adapter.add_headers(req_sso)
+    assert req_sso.headers.get(SSO_BYPASS_HEADER_NAME) == "tok123"
+
+    req_jw = requests.Request(
+        "GET",
+        "https://jw.stu.edu.cn/jsxsd/",
+        headers={SSO_BYPASS_HEADER_NAME: "stale"},
+    ).prepare()
+    adapter.add_headers(req_jw)
+    assert SSO_BYPASS_HEADER_NAME not in req_jw.headers
+    sess.close()
+
+    # get_sso_service 不可用时，兜底读取 WebVPN代理 插件状态与 control_token
+    proxy_plg = MagicMock()
+    proxy_plg.get_cached_status.return_value = {"sso": {"enabled": True, "host": "sso.stu.edu.cn"}}
+    proxy_plg.get_control_info.return_value = {"control_token": "fallback-tok"}
+    api2 = MagicMock()
+    api2.get_sso_service.return_value = None
+    api2.get_plugin.return_value = proxy_plg
+    assert resolve_sso_bypass_header(api2, "https://sso.stu.edu.cn/login") == {SSO_BYPASS_HEADER_NAME: "fallback-tok"}
+    assert resolve_sso_bypass_header(api2, "https://jw.stu.edu.cn/") == {}
+
+
+def test_jw_client_clears_cookies_and_forces_renew_on_proxy_hijack():
+    """JwClient._login_locked 始终清空残余 Cookie；遇外部代理静默登录时强制带 renew=true 重认证。"""
+    sso_form_html = (
+        '<form id="fm1" action="/login?service=http%3A%2F%2Fjw.stu.edu.cn%2F" method="post">'
+        '<input type="hidden" name="lt" value="LT-RN"/>'
+        '<input type="hidden" name="execution" value="e1s1"/>'
+        '<input type="hidden" name="_eventId" value="submit"/>'
+        '</form>'
+    )
+
+    # 场景 A：空 Cookie 首次请求 JW_BASE_URL/ 被代理接管返回首页，改走 renew=true 成功以新账号提交
+    cli = jw_client.JwClient(api=None)
+    cli.session.cookies.set("JSESSIONID", "stale-cookie", domain="jw.stu.edu.cn")
+    seen_urls = []
+    submitted = {}
+
+    def fake_req_renew(method, url, **kwargs):
+        seen_urls.append((method, url))
+        if url == f"{jw_client.JW_BASE_URL}/":
+            assert len(cli.session.cookies) == 0
+            return _make_resp(200, "<html><title>教务系统首页</title></html>", url=jw_client.JW_HOME_URL)
+        if method == "GET" and "renew=true" in url:
+            return _make_resp(200, sso_form_html, url=url)
+        if method == "POST" and "sso.stu.edu.cn" in url:
+            submitted.update(kwargs.get("data") or {})
+            return _make_resp(200, "<html><title>教务系统首页</title></html>", url=jw_client.JW_HOME_URL)
+        if url == jw_client.JW_GRADES_QUERY_URL:
+            return _make_resp(200, '<form><select id="kksj"></select></form>', url=url)
+        if url == jw_client.JW_GRADES_LIST_URL:
+            return _make_resp(200, '<table id="dataList"></table>', url=url)
+        if url == jw_client.JW_LEVEL_EXAMS_URL:
+            return _make_resp(200, '<table id="dataList"></table>', url=url)
+        raise AssertionError(f"unexpected {method} {url}")
+
+    cli.session.request = fake_req_renew
+    try:
+        cli.fetch_grades_bundle("24new@stu.edu.cn", "newpwd")
+        assert any("renew=true" in u for m, u in seen_urls if m == "GET")
+        assert submitted.get("username") == "24new"
+        assert submitted.get("password") == "newpwd"
+        assert cli._logged_user == "24new"
+    finally:
+        cli.close()
+
+    # 场景 B：renew=true 仍被代理接管返回无表单非 SSO 页面 -> 必须报错，不能盲信
+    cli2 = jw_client.JwClient(api=None)
+
+    def fake_req_hijacked(method, url, **kwargs):
+        return _make_resp(200, "<html><title>已被接管</title></html>", url=jw_client.JW_HOME_URL)
+
+    cli2.session.request = fake_req_hijacked
+    try:
+        with pytest.raises(jw_client.JwSystemError):
+            cli2.fetch_grades_bundle("24new@stu.edu.cn", "newpwd")
+        assert cli2._logged_user == ""
+    finally:
+        cli2.close()
+
+
+def test_jw_page_refresh_updates_current_and_guards_account_drift(qapp):
+    """刷新重置会话并同步更新 current 快照（历史学期不覆盖），切号清空筛选，漂移与迟到回调被拦截。"""
+    def _tt_payload(term: str, course_name: str, cached_at: str) -> dict:
+        return {
+            "term": term,
+            "terms": [("2026-2027-1", "2026年秋季学期"), ("2025-2026-2", "2026年春季学期")],
+            "current_week": 1,
+            "courses": [{
+                "kind": "theory",
+                "course_name": course_name,
+                "teacher": "张老师",
+                "room": "A101",
+                "weekday": 1,
+                "big_period": 0,
+                "weeks": [1],
+                "sections": [1, 2],
+                "section_label": "01-02节",
+                "start_time": "08:00",
+                "end_time": "09:40",
+                "time_range": "08:00-09:40",
+                "week_sec_raw": "1(周)[01-02节]",
+                "online_info": "",
+                "qr_url": "",
+            }],
+            "lab_courses": [],
+            "remarks": [],
+            "no_schedule_courses": [],
+            "changes": [],
+            "calendar": {"term": term, "weeks": [], "date_to_week": {}},
+            "cached_at": cached_at,
+        }
+
+    def _ex_payload(term: str, course_name: str, cached_at: str) -> dict:
+        return {
+            "term": term,
+            "terms": [("2026-2027-1", "2026年秋季学期"), ("2025-2026-2", "2026年春季学期")],
+            "exams": [{
+                "course_name": course_name,
+                "exam_time": "2027-01-10 09:00~11:00",
+                "start_iso": "2027-01-10T09:00:00",
+                "end_iso": "2027-01-10T11:00:00",
+                "room": "E101",
+                "seat": "1",
+                "campus": "主校区",
+                "session": "01",
+                "teacher": "李老师",
+                "ticket": "",
+                "note": "",
+            }],
+            "in_class_exams": [],
+            "cached_at": cached_at,
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        store.save("24accA", "timetable_current", _tt_payload("2026-2027-1", "旧课A", "2026-12-25 10:00:00"))
+        store.save("24accA", "exams_current", _ex_payload("2026-2027-1", "旧考A", "2026-12-25 10:00:00"))
+
+        cur_acc = {"name": "24accA", "pwd": "pwdA"}
+        fake_plugin = MagicMock()
+        fake_plugin.api = MagicMock()
+        fake_plugin.api.logger = MagicMock()
+        fake_plugin.sdk = MagicMock()
+        fake_plugin.jw_store = store
+        fake_plugin.jw_client = MagicMock()
+        fake_plugin.get_current_account.side_effect = lambda: dict(cur_acc)
+
+        pending_jobs = []
+
+        def _capture_bg(fn, name, cb=None, log_level=None):
+            pending_jobs.append((name, fn, cb))
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", _capture_bg):
+            page = jw_module.JwPageWidget(fake_plugin)
+            try:
+                page.on_activated()
+                assert page._tt_loaded is True
+                assert page._tt_default_term == "2026-2027-1"
+
+                # 1. 手动刷新当前学期课表：必须调用 reset_session 且同时更新 timetable_current 与 timetable_2026-2027-1
+                page.refresh_current(force=True)
+                fake_plugin.jw_client.reset_session.assert_called_once()
+                _nm, _fn, cb_tt = pending_jobs.pop()
+                cb_tt(_tt_payload("2026-2027-1", "新课A", "2026-12-28 12:00:00"))
+                assert store.load("24accA", "timetable_current")["courses"][0]["course_name"] == "新课A"
+                assert store.load("24accA", "timetable_2026-2027-1")["courses"][0]["course_name"] == "新课A"
+
+                # 2. 刷新历史学期课表：保存 timetable_2025-2026-2，但不覆盖 timetable_current
+                page._load_timetable(term="2025-2026-2", force=True)
+                _nm, _fn, cb_hist = pending_jobs.pop()
+                cb_hist(_tt_payload("2025-2026-2", "历史课A", "2026-12-28 12:01:00"))
+                assert store.load("24accA", "timetable_2025-2026-2")["courses"][0]["course_name"] == "历史课A"
+                assert store.load("24accA", "timetable_current")["courses"][0]["course_name"] == "新课A"
+
+                # 3. 考试页手动刷新：同步更新 exams_current 与 exams_2026-2027-1
+                page.switch_to_tab("exams")
+                page.refresh_current(force=True)
+                _nm, _fn, cb_ex = pending_jobs.pop()
+                cb_ex(_ex_payload("2026-2027-1", "新考A", "2026-12-28 12:02:00"))
+                assert store.load("24accA", "exams_current")["exams"][0]["course_name"] == "新考A"
+                assert store.load("24accA", "exams_2026-2027-1")["exams"][0]["course_name"] == "新考A"
+
+                # 刷新历史学期考试：不覆盖 exams_current
+                page._load_exams(term="2025-2026-2", force=True)
+                _nm, _fn, cb_ex_hist = pending_jobs.pop()
+                cb_ex_hist(_ex_payload("2025-2026-2", "历史考A", "2026-12-28 12:03:00"))
+                assert store.load("24accA", "exams_2025-2026-2")["exams"][0]["course_name"] == "历史考A"
+                assert store.load("24accA", "exams_current")["exams"][0]["course_name"] == "新考A"
+
+                # 4. 发起请求后账号悄悄漂移且未 bumping _account_gen，回调必须被丢弃
+                page.refresh_current(force=True)
+                _nm, _fn, cb_stale = pending_jobs.pop()
+                cur_acc["name"] = "24accB"
+                cb_stale(_ex_payload("2026-2027-1", "串号考", "2026-12-28 12:04:00"))
+                assert store.load("24accA", "exams_current")["exams"][0]["course_name"] == "新考A"
+                assert store.load("24accB", "exams_current") is None
+
+                # 5. 激活时检测账号漂移 -> 自动重置会话、清空筛选下拉并切换到 24accB
+                fake_plugin.jw_client.reset_session.reset_mock()
+                page.on_activated()
+                fake_plugin.jw_client.reset_session.assert_called_once()
+                assert page._active_account == "24accb"
+                assert page.cmbTtTerm.count() == 0
+                assert page.cmbTtWeek.count() == 0
+                assert page.cmbExamTerm.count() == 0
+                assert page.cmbGradeTerm.count() == 1
+                assert page.cmbGradeTerm.itemText(0) == "全部学期"
+            finally:
+                page.dispose()
+                page.close()

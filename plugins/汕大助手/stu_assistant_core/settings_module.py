@@ -613,6 +613,28 @@ class AssistantSettingsPage(QWidget):
         removed = store.clear_account(name) if name else 0
         if hasattr(self.plugin, "_jw_cache"):
             self.plugin._jw_cache = None
+        cli = getattr(self.plugin, "jw_client", None)
+        reset_fn = getattr(cli, "reset_session", None) if cli is not None else None
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:
+                pass
+        win = getattr(self.plugin, "_panel_win", None)
+        if win is not None:
+            try:
+                if not getattr(win, "_closed", True):
+                    jw_page = win.get_page("jw")
+                    if jw_page is not None and callable(getattr(jw_page, "on_account_changed", None)):
+                        jw_page.on_account_changed(is_active=False, defer_load=False)
+            except RuntimeError:
+                pass
+        notify_fn = getattr(self.plugin, "_notify_host_changed", None)
+        if callable(notify_fn):
+            try:
+                notify_fn()
+            except Exception:
+                pass
         show_toast("success", "已清空缓存", f"已清理当前账号 {removed} 份教务离线快照", parent=self.window(), logger=logger)
 
     def _clear_mystu_cache(self):
@@ -626,6 +648,28 @@ class AssistantSettingsPage(QWidget):
         removed = store.clear_account(name) if name else 0
         if hasattr(self.plugin, "_mystu_cache"):
             self.plugin._mystu_cache = None
+        cli = getattr(self.plugin, "mystu_client", None)
+        reset_fn = getattr(cli, "reset_session", None) if cli is not None else None
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except Exception:
+                pass
+        win = getattr(self.plugin, "_panel_win", None)
+        if win is not None:
+            try:
+                if not getattr(win, "_closed", True):
+                    ms_page = win.get_page("mystu")
+                    if ms_page is not None and callable(getattr(ms_page, "on_account_changed", None)):
+                        ms_page.on_account_changed(is_active=False, defer_load=False)
+            except RuntimeError:
+                pass
+        notify_fn = getattr(self.plugin, "_notify_host_changed", None)
+        if callable(notify_fn):
+            try:
+                notify_fn()
+            except Exception:
+                pass
         show_toast("success", "已清空缓存", f"已清理当前账号 {removed} 份 MYSTU 离线快照", parent=self.window(), logger=logger)
 
     def _current_state(self) -> tuple[str, int, int, int, int, int, int, int, str]:

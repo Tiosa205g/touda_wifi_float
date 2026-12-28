@@ -930,3 +930,36 @@ def test_default_module_config_and_startup_behavior(qapp):
             assert plg._panel_win.current_module() == "jw"
             plg._panel_win.close()
             qapp.processEvents()
+
+
+def test_settings_clear_jw_cache_resets_client_and_open_page(qapp):
+    """设置页清理教务缓存时同步重置 jw_client 会话、已打开的 jw 页面与宿主角标。"""
+    from stu_assistant_core import settings_module
+
+    fake_jw_page = MagicMock()
+    fake_win = MagicMock()
+    fake_win._closed = False
+    fake_win.get_page.side_effect = lambda k: fake_jw_page if k == "jw" else None
+
+    fake_plugin = MagicMock()
+    fake_plugin.api = MagicMock()
+    fake_plugin.api.logger = MagicMock()
+    fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+    fake_plugin.jw_store = MagicMock()
+    fake_plugin.jw_store.clear_account.return_value = 3
+    fake_plugin.jw_client = MagicMock()
+    fake_plugin._jw_cache = {"term": "2026-2027-1"}
+    fake_plugin._panel_win = fake_win
+
+    page = settings_module.AssistantSettingsPage(fake_plugin)
+    try:
+        with patch("stu_assistant_core.settings_module.show_toast"):
+            page._clear_jw_cache()
+        fake_plugin.jw_store.clear_account.assert_called_once_with("24demo")
+        assert fake_plugin._jw_cache is None
+        fake_plugin.jw_client.reset_session.assert_called_once()
+        fake_jw_page.on_account_changed.assert_called_once_with(is_active=False, defer_load=False)
+        fake_plugin._notify_host_changed.assert_called_once()
+    finally:
+        page.close()
+        qapp.processEvents()

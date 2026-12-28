@@ -365,3 +365,37 @@ def test_plugins_interface_subplugin_layout_and_theme_refresh(tmp_path):
     finally:
         setTheme(prev_theme)
         app.processEvents()
+
+
+def test_sso_service_get_bypass_header():
+    """SSOSyncService.get_bypass_header 仅在守护运行且命中 SSO 主机时返回 callback token。"""
+    mod, cls = _load_sso_module()
+    plg = cls()
+    plg.client = mod.SSOCasClient("sso.stu.edu.cn")
+    plg._callback_token = "cb-token-123"
+    plg._parent_enabled = True
+    plg._stop_requested = False
+    ctrl = {"daemon_running": True, "control_token": "ctrl-token-456"}
+    plg._get_parent_control_info = lambda: ctrl
+    svc = mod.SSOSyncService(plg)
+
+    assert svc.get_bypass_header("sso.stu.edu.cn") == {mod.BYPASS_HEADER_NAME: "cb-token-123"}
+    assert svc.get_bypass_header("SSO.STU.EDU.CN.") == {mod.BYPASS_HEADER_NAME: "cb-token-123"}
+    assert svc.get_bypass_header("jw.stu.edu.cn") == {}
+    assert svc.get_bypass_header("") == {}
+
+    ctrl["daemon_running"] = False
+    assert svc.get_bypass_header("sso.stu.edu.cn") == {}
+    ctrl["daemon_running"] = True
+
+    plg._parent_enabled = False
+    assert svc.get_bypass_header("sso.stu.edu.cn") == {}
+    plg._parent_enabled = True
+
+    plg._stop_requested = True
+    assert svc.get_bypass_header("sso.stu.edu.cn") == {}
+    plg._stop_requested = False
+
+    # 无 callback_token 时回退 control_token
+    plg._callback_token = ""
+    assert svc.get_bypass_header("sso.stu.edu.cn") == {mod.BYPASS_HEADER_NAME: "ctrl-token-456"}
