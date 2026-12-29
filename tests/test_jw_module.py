@@ -2400,3 +2400,185 @@ def test_jw_page_widget_heals_poisoned_selected_cache_and_term_switch_isolation(
             finally:
                 page4.dispose()
                 page4.close()
+
+
+def test_catalog_sync_refresh_breakpoint_and_early_cancel(qapp):
+    def _make_page(store):
+        fake_plugin = MagicMock()
+        fake_plugin.api = MagicMock()
+        fake_plugin.api.logger = MagicMock()
+        fake_plugin.sdk = MagicMock()
+        fake_plugin.jw_store = store
+        fake_plugin.jw_client = MagicMock()
+        fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+        page = jw_module.JwPageWidget(fake_plugin)
+        page._toast = MagicMock()
+        return page, fake_plugin
+
+    def _run_bg_sync(fn, _name, done_cb):
+        try:
+            res = fn()
+        except Exception as exc:
+            res = exc
+        if callable(done_cb):
+            done_cb(res)
+
+    # 1. 全量缓存后再次点击刷新：不重复累加 pending_items，区分刷新进度与已缓存门数
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        seed = [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(1, 26)]
+        store.merge_course_catalog_items(
+            seed,
+            sync_state={"next_page": 1, "total_pages": 5, "total_count": 25, "complete": True},
+        )
+        labels: list[str] = []
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", _run_bg_sync):
+            page, fake_plugin = _make_page(store)
+            try:
+                page.on_activated()
+
+                def fake_refresh(_user, _pwd, *, start_page=1, on_page=None, cancel_event=None):
+                    assert start_page == 1
+                    assert "刷新" in page.lblCatalogSync.text()
+                    pages = [
+                        [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(1, 6)],
+                        [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(6, 11)],
+                        [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(11, 16)],
+                        [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(16, 21)],
+                        [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(21, 25)] + [{"code": "C026", "name": "新课26"}],
+                    ]
+                    for idx, batch in enumerate(pages, start=1):
+                        on_page(idx, 5, 25, batch)
+                        qapp.processEvents()
+                        labels.append(page.lblCatalogSync.text())
+                    return {
+                        "cancelled": False,
+                        "complete": True,
+                        "last_page": 5,
+                        "next_page": 1,
+                        "total_pages": 5,
+                        "total_count": 25,
+                        "pages_done": 5,
+                        "fetched_items": 25,
+                    }
+
+                fake_plugin.jw_client.sync_course_catalog_pages.side_effect = fake_refresh
+                page._start_full_catalog_sync()
+
+                for idx, expected_synced in enumerate((5, 10, 15, 20), start=1):
+                    lbl = labels[idx - 1]
+                    assert "刷新" in lbl
+                    assert f"第 {idx} / 5 页" in lbl
+                    assert f"约 {expected_synced} / 25 门" in lbl
+                    assert "已缓存 25 门" in lbl
+                assert "刷新" in labels[4]
+                assert "第 5 / 5 页" in labels[4]
+                assert "约 25 / 25 门" in labels[4]
+                assert "已缓存 26 门" in labels[4]
+
+                final_cat = store.load_course_catalog()
+                assert len(final_cat["courses"]) == 26
+                assert final_cat["sync_state"]["complete"] is True
+                assert "26" in page.btnCatalogSync.text()
+            finally:
+                page.dispose()
+                page.close()
+
+    # 2. 断点续传：初始进度条保持断点比例，续传页数与课程数不重复累加
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        store.merge_course_catalog_items(
+            [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(1, 11)],
+            sync_state={"next_page": 3, "total_pages": 5, "total_count": 25, "complete": False},
+        )
+        seen_label = []
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", _run_bg_sync):
+            page, fake_plugin = _make_page(store)
+            try:
+                page.on_activated()
+
+                def fake_resume(_user, _pwd, *, start_page=1, on_page=None, cancel_event=None):
+                    assert start_page == 3
+                    assert page.progCatalogSync.value() == 40
+                    assert "继续" in page.lblCatalogSync.text()
+                    on_page(3, 5, 25, [{"code": f"C{i:03d}", "name": f"课程{i}"} for i in range(11, 16)])
+                    qapp.processEvents()
+                    seen_label.append(page.lblCatalogSync.text())
+                    return {
+                        "cancelled": True,
+                        "complete": False,
+                        "last_page": 3,
+                        "next_page": 4,
+                        "total_pages": 5,
+                        "total_count": 25,
+                        "pages_done": 1,
+                        "fetched_items": 5,
+                    }
+
+                fake_plugin.jw_client.sync_course_catalog_pages.side_effect = fake_resume
+                page._start_full_catalog_sync()
+
+                assert len(seen_label) == 1
+                assert "同步" in seen_label[0]
+                assert "第 3 / 5 页" in seen_label[0]
+                assert "约 15 / 25 门" in seen_label[0]
+                ss = store.load_course_catalog()["sync_state"]
+                assert ss["next_page"] == 4
+                assert ss["total_pages"] == 5
+                assert ss["total_count"] == 25
+                assert ss["complete"] is False
+            finally:
+                page.dispose()
+                page.close()
+
+    # 3. 首页完成前取消：保留原有 sync_state，且取消后迟到的进度信号不覆盖停止提示
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        store.merge_course_catalog_items(
+            [{"code": "C001", "name": "课程1"}, {"code": "C002", "name": "课程2"}],
+            sync_state={"next_page": 1, "total_pages": 538, "total_count": 5912, "complete": True},
+        )
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", _run_bg_sync):
+            page, fake_plugin = _make_page(store)
+            try:
+                page.on_activated()
+
+                def fake_cancel(_user, _pwd, *, start_page=1, on_page=None, cancel_event=None):
+                    page._cancel_catalog_sync()
+                    stop_text = page.lblCatalogSync.text()
+                    page._catalog_sync_progress.emit(1, 538, 5912, 11, 2)
+                    qapp.processEvents()
+                    assert page.lblCatalogSync.text() == stop_text
+                    return {
+                        "cancelled": True,
+                        "complete": False,
+                        "last_page": 0,
+                        "next_page": 1,
+                        "total_pages": 0,
+                        "total_count": 0,
+                        "pages_done": 0,
+                        "fetched_items": 0,
+                    }
+
+                fake_plugin.jw_client.sync_course_catalog_pages.side_effect = fake_cancel
+                page._start_full_catalog_sync()
+
+                ss = store.load_course_catalog()["sync_state"]
+                assert ss["complete"] is True
+                assert ss["total_pages"] == 538
+                assert ss["total_count"] == 5912
+            finally:
+                page.dispose()
+                page.close()

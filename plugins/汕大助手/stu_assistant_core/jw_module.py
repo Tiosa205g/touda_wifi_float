@@ -1482,7 +1482,7 @@ class JwPageWidget(QWidget):
     """汕头大学教务系统原生 Fluent 工作页（课表与已选课程 / 成绩 / 考试 / 学业进度）。"""
 
     _SUB_KEYS = ("timetable", "grades", "exams", "progress")
-    _catalog_sync_progress = Signal(int, int, int, int)  # page, total_pages, total_count, cached_count
+    _catalog_sync_progress = Signal(int, int, int, int, int)  # page, total_pages, total_count, synced_count, cached_count
     _catalog_enrich_tick = Signal()
 
     def __init__(self, plugin, parent=None):
@@ -1537,7 +1537,10 @@ class JwPageWidget(QWidget):
         self._tt_grid_render_ver = -1
         self._selected_render_ver = -1
         self._catalog_syncing = False
+        self._catalog_sync_is_refresh = False
         self._catalog_sync_cancel: Optional[threading.Event] = None
+        self._catalog_checkpoint_lock = threading.Lock()
+        self._catalog_checkpoint_snapshot: Optional[dict[str, Any]] = None
         self._catalog_enriching = False
         self._catalog_enrich_cancel: Optional[threading.Event] = None
         self._catalog_enrich_attempted: set[str] = set()
@@ -2156,29 +2159,65 @@ class JwPageWidget(QWidget):
             self._toast("warning", "无法同步课程库", "请先配置主程序账号与密码")
             return
 
+        if store is not None:
+            self._catalog_data = store.load_course_catalog()
+        courses_snapshot = (self._catalog_data or {}).get("courses") or {}
+        known_codes: set[str] = {
+            str(k or "").strip().upper()
+            for k in courses_snapshot.keys()
+            if str(k or "").strip()
+        }
         ss = (self._catalog_data or {}).get("sync_state") or {}
+        prev_total_pages = int(ss.get("total_pages") or 0)
+        prev_total_count = int(ss.get("total_count") or 0)
         if not ss.get("complete") and int(ss.get("next_page") or 1) > 1:
             start_page = int(ss["next_page"])
         else:
             start_page = 1
 
+        is_refresh = bool(known_codes) and (
+            bool(ss.get("complete"))
+            or (prev_total_count > 0 and len(known_codes) >= prev_total_count)
+        )
+        init_pct = (
+            int(min(100, round((start_page - 1) / prev_total_pages * 100)))
+            if (start_page > 1 and prev_total_pages > 0)
+            else 0
+        )
+
         cancel_ev = threading.Event()
+        with self._catalog_checkpoint_lock:
+            self._catalog_checkpoint_snapshot = None
         self._catalog_sync_cancel = cancel_ev
         self._catalog_syncing = True
+        self._catalog_sync_is_refresh = is_refresh
         self.catalogSyncBar.setVisible(True)
-        self.progCatalogSync.setValue(0)
-        self.lblCatalogSync.setText(f"正在同步全校课程库：准备从第 {start_page} 页开始…")
+        self.progCatalogSync.setValue(init_pct)
+        action_verb = "刷新" if is_refresh else "同步"
+        prep_verb = "继续" if start_page > 1 else "开始"
+        self.lblCatalogSync.setText(f"正在{action_verb}全校课程库：准备从第 {start_page} 页{prep_verb}…")
         self._update_catalog_sync_button()
 
         gen = self._account_gen
         pending_items: list[dict[str, Any]] = []
+        fetched_in_run = 0
+        inferred_page_size = 0
 
         def _on_page(page_no: int, total_pages: int, total_count: int, items: list[dict[str, Any]]):
+            nonlocal fetched_in_run, inferred_page_size
             pending_items.extend(items)
+            fetched_in_run += len(items)
+            if items and (total_pages <= 0 or page_no < total_pages):
+                inferred_page_size = len(items)
+            for it in items:
+                if isinstance(it, dict):
+                    ck = str(it.get("code") or "").strip().upper()
+                    if ck:
+                        known_codes.add(ck)
             if store is not None and (page_no % 10 == 0 or (total_pages > 0 and page_no >= total_pages)):
                 next_pg = 1 if (total_pages > 0 and page_no >= total_pages) else page_no + 1
                 is_done = total_pages > 0 and page_no >= total_pages
-                store.merge_course_catalog_items(
+                merged_cat = store.merge_course_catalog_items(
                     pending_items,
                     sync_state={
                         "next_page": next_pg,
@@ -2188,11 +2227,28 @@ class JwPageWidget(QWidget):
                     },
                 )
                 pending_items.clear()
-                cached_cnt = len((store.load_course_catalog() or {}).get("courses") or {})
+                merged_courses = (merged_cat or {}).get("courses") or {}
+                known_codes.update(merged_courses.keys())
+                cached_cnt = len(merged_courses)
+                with self._catalog_checkpoint_lock:
+                    self._catalog_checkpoint_snapshot = merged_cat
             else:
-                cached_cnt = len((self._catalog_data or {}).get("courses") or {}) + len(pending_items)
+                cached_cnt = len(known_codes)
+            if start_page == 1:
+                synced_cnt = fetched_in_run
+                if total_count > 0:
+                    synced_cnt = min(synced_cnt, total_count)
+            elif total_pages > 0 and page_no >= total_pages and total_count > 0:
+                synced_cnt = total_count
+            else:
+                ps = inferred_page_size
+                if ps <= 0 and total_pages > 0 and total_count > 0:
+                    ps = (total_count + total_pages - 1) // total_pages
+                synced_cnt = ((page_no - 1) * ps + len(items)) if ps > 0 else fetched_in_run
+                if total_count > 0:
+                    synced_cnt = min(synced_cnt, total_count)
             if not self._disposed:
-                self._catalog_sync_progress.emit(page_no, total_pages, total_count, cached_cnt)
+                self._catalog_sync_progress.emit(page_no, total_pages, total_count, synced_cnt, cached_cnt)
 
         def _job():
             try:
@@ -2209,7 +2265,10 @@ class JwPageWidget(QWidget):
 
         def _done(res):
             self._catalog_syncing = False
+            self._catalog_sync_is_refresh = False
             self._catalog_sync_cancel = None
+            with self._catalog_checkpoint_lock:
+                self._catalog_checkpoint_snapshot = None
             if self._disposed:
                 return
             try:
@@ -2222,16 +2281,24 @@ class JwPageWidget(QWidget):
                     self._toast("error", "课程库同步失败", str(res))
                     return
                 summary = dict(res or {})
+                pages_done = int(summary.get("pages_done") or 0)
+                is_complete = bool(summary.get("complete"))
+                is_cancelled = bool(summary.get("cancelled"))
                 if store is not None:
-                    self._catalog_data = store.merge_course_catalog_items(
-                        pending_items,
-                        sync_state={
-                            "next_page": int(summary.get("next_page") or 1),
-                            "total_pages": int(summary.get("total_pages") or 0),
-                            "total_count": int(summary.get("total_count") or 0),
-                            "complete": bool(summary.get("complete")),
-                        },
-                    )
+                    if pages_done > 0 or is_complete:
+                        self._catalog_data = store.merge_course_catalog_items(
+                            pending_items,
+                            sync_state={
+                                "next_page": int(summary.get("next_page") or 1),
+                                "total_pages": int(summary.get("total_pages") or prev_total_pages),
+                                "total_count": int(summary.get("total_count") or prev_total_count),
+                                "complete": is_complete,
+                            },
+                        )
+                    elif pending_items:
+                        self._catalog_data = store.merge_course_catalog_items(pending_items)
+                    else:
+                        self._catalog_data = store.load_course_catalog()
                     pending_items.clear()
                 self._rebuild_course_indices()
                 self._refresh_all_course_views()
@@ -2239,8 +2306,12 @@ class JwPageWidget(QWidget):
                 self._update_catalog_sync_button()
                 if gen == self._account_gen:
                     total_cached = len((self._catalog_data or {}).get("courses") or {})
-                    if summary.get("cancelled"):
+                    if is_cancelled and pages_done == 0:
+                        self._toast("info", "已取消同步", f"同步尚未开始即已取消，当前共缓存 {total_cached} 门课程")
+                    elif is_cancelled:
                         self._toast("info", "已暂停同步", f"已保存断点（第 {summary.get('next_page', 1)} 页），当前共缓存 {total_cached} 门课程")
+                    elif not is_complete and pages_done == 0:
+                        self._toast("warning", "同步未获取到数据", f"教务系统未返回有效课程页，当前共缓存 {total_cached} 门课程")
                     else:
                         self._toast("success", "同步完成", f"全校课程库同步完成，当前共缓存 {total_cached} 门课程")
             except RuntimeError:
@@ -2248,22 +2319,47 @@ class JwPageWidget(QWidget):
 
         run_bg(_job, "jw_catalog_sync", _done)
 
-    def _on_catalog_sync_progress(self, page_no: int, total_pages: int, total_count: int, cached_cnt: int):
+    def _on_catalog_sync_progress(self, page_no: int, total_pages: int, total_count: int, synced_cnt: int, cached_cnt: int):
         if self._disposed:
             return
-        pct = int(min(100, round(page_no / total_pages * 100))) if total_pages > 0 else 0
-        self.progCatalogSync.setValue(pct)
-        if total_pages > 0:
-            self.lblCatalogSync.setText(f"正在同步全校课程库：第 {page_no} / {total_pages} 页（约 {cached_cnt} / {total_count or '?'} 门）")
-        else:
-            self.lblCatalogSync.setText(f"正在同步全校课程库：第 {page_no} 页（约 {cached_cnt} 门）")
-        if page_no % 10 == 0:
-            store = self._snapshot_store()
-            if store is not None:
-                self._catalog_data = store.load_course_catalog()
+        is_checkpoint = (page_no % 10 == 0) or (total_pages > 0 and page_no >= total_pages)
+        if is_checkpoint and self._catalog_syncing:
+            with self._catalog_checkpoint_lock:
+                snap = self._catalog_checkpoint_snapshot
+                self._catalog_checkpoint_snapshot = None
+            if snap is None:
+                store = self._snapshot_store()
+                if store is not None:
+                    snap = store.load_course_catalog()
+            if snap is not None:
+                self._catalog_data = snap
                 self._rebuild_course_indices()
                 self._refresh_all_course_views()
                 self._update_catalog_sync_button()
+        if not self._catalog_syncing or (self._catalog_sync_cancel is not None and self._catalog_sync_cancel.is_set()):
+            return
+        pct = int(min(100, round(page_no / total_pages * 100))) if total_pages > 0 else 0
+        self.progCatalogSync.setValue(pct)
+        action_verb = "刷新" if self._catalog_sync_is_refresh else "同步"
+        show_cached_suffix = self._catalog_sync_is_refresh or (cached_cnt > synced_cnt)
+        if total_pages > 0:
+            if show_cached_suffix:
+                self.lblCatalogSync.setText(
+                    f"正在{action_verb}全校课程库：第 {page_no} / {total_pages} 页（约 {synced_cnt} / {total_count or '?'} 门，已缓存 {cached_cnt} 门）"
+                )
+            else:
+                self.lblCatalogSync.setText(
+                    f"正在{action_verb}全校课程库：第 {page_no} / {total_pages} 页（约 {synced_cnt} / {total_count or '?'} 门）"
+                )
+        else:
+            if show_cached_suffix:
+                self.lblCatalogSync.setText(
+                    f"正在{action_verb}全校课程库：第 {page_no} 页（约 {synced_cnt} 门，已缓存 {cached_cnt} 门）"
+                )
+            else:
+                self.lblCatalogSync.setText(
+                    f"正在{action_verb}全校课程库：第 {page_no} 页（约 {synced_cnt} 门）"
+                )
 
     def _on_catalog_enrich_tick(self):
         if self._disposed:
@@ -4151,6 +4247,9 @@ class JwPageWidget(QWidget):
         if self._catalog_sync_cancel is not None:
             self._catalog_sync_cancel.set()
             self._catalog_sync_cancel = None
+        self._catalog_sync_is_refresh = False
+        with self._catalog_checkpoint_lock:
+            self._catalog_checkpoint_snapshot = None
         self._catalog_enriching = False
         self._catalog_enrich_attempted.clear()
         self._selected_needs_backfill = False
