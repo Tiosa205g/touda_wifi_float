@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import base64
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import re
 import threading
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 import tomlkit
 
@@ -171,6 +172,153 @@ def parse_remaining_int(val: Any) -> int | None:
         return int(m.group(0))
     except ValueError:
         return None
+
+
+_DATETIME_WITH_TIME_RE = re.compile(
+    r"(?P<y>\d{4})\s*[-/年.]\s*(?P<m>\d{1,2})\s*[-/月.]\s*(?P<d>\d{1,2})\s*日?\s*"
+    r"[T\s]+\s*(?P<h>\d{1,2})\s*:\s*(?P<mi>\d{1,2})(?:\s*:\s*(?P<s>\d{1,2}))?"
+)
+_DATE_ONLY_RE = re.compile(
+    r"(?P<y>\d{4})\s*[-/年.]\s*(?P<m>\d{1,2})\s*[-/月.]\s*(?P<d>\d{1,2})\s*日?"
+)
+_RANGE_SEP_RE = re.compile(r"\s*(?:[~～至—–到]|\s-\s)\s*")
+_HM_RE = re.compile(r"^\s*(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?\s*$")
+
+
+def format_datetime_str(dt: datetime) -> str:
+    """统一格式化本地 naive datetime 为 YYYY-MM-DD HH:MM:SS。"""
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_datetime_str(text: str, *, allow_date_only: bool = False, end_of_day: bool = False) -> Optional[datetime]:
+    """解析常见日期时间文本（返回本地 naive datetime；默认要求包含时分）。"""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    m = _DATETIME_WITH_TIME_RE.search(s)
+    if m:
+        try:
+            return datetime(
+                int(m.group("y")),
+                int(m.group("m")),
+                int(m.group("d")),
+                int(m.group("h")),
+                int(m.group("mi")),
+                int(m.group("s") or 0),
+            )
+        except ValueError:
+            return None
+    if allow_date_only:
+        md = _DATE_ONLY_RE.search(s)
+        if md:
+            try:
+                if end_of_day:
+                    return datetime(int(md.group("y")), int(md.group("m")), int(md.group("d")), 23, 59, 59)
+                return datetime(int(md.group("y")), int(md.group("m")), int(md.group("d")), 0, 0, 0)
+            except ValueError:
+                return None
+    return None
+
+
+def parse_time_range(time_range: str) -> tuple[str, str]:
+    """解析强智 xklc_list 选课时间列，返回 (start_time, end_time) 字符串。
+
+    注意：单个纯日期（如 "2026-12-28"）无具体时分信息，必须返回 ("", "")，避免误判已结束/未开始。
+    """
+    raw = re.sub(r"\s+", " ", str(time_range or "").replace("\xa0", " ")).strip()
+    if not raw:
+        return "", ""
+
+    # 1. 明确出现两个完整日期时间
+    dt_matches = list(_DATETIME_WITH_TIME_RE.finditer(raw))
+    if len(dt_matches) >= 2:
+        start_dt = parse_datetime_str(dt_matches[0].group(0))
+        end_dt = parse_datetime_str(dt_matches[1].group(0))
+        if start_dt and end_dt:
+            return format_datetime_str(start_dt), format_datetime_str(end_dt)
+
+    # 2. 同日简写：2026-12-30 12:30 ~ 17:00 或 2026-12-30 12:30:00-17:00:00
+    if len(dt_matches) == 1:
+        m0 = dt_matches[0]
+        start_dt = parse_datetime_str(m0.group(0))
+        tail = raw[m0.end():].strip()
+        if start_dt and tail:
+            m_tail = re.match(
+                r"^(?:[~～至—–到]|-)\s*(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?",
+                tail,
+            )
+            if m_tail:
+                try:
+                    end_dt = datetime(
+                        start_dt.year,
+                        start_dt.month,
+                        start_dt.day,
+                        int(m_tail.group(1)),
+                        int(m_tail.group(2)),
+                        int(m_tail.group(3) or 0),
+                    )
+                    return format_datetime_str(start_dt), format_datetime_str(end_dt)
+                except ValueError:
+                    pass
+        if start_dt:
+            return format_datetime_str(start_dt), ""
+
+    # 3. 两个纯日期范围：2026-12-30 ~ 2027-01-05
+    date_matches = list(_DATE_ONLY_RE.finditer(raw))
+    if len(date_matches) >= 2:
+        parts = _RANGE_SEP_RE.split(raw, maxsplit=1)
+        if len(parts) == 2:
+            start_dt = parse_datetime_str(date_matches[0].group(0), allow_date_only=True, end_of_day=False)
+            end_dt = parse_datetime_str(date_matches[1].group(0), allow_date_only=True, end_of_day=True)
+            if start_dt and end_dt:
+                return format_datetime_str(start_dt), format_datetime_str(end_dt)
+
+    # 4. 单个纯日期 -> 保守返回空
+    return "", ""
+
+
+def parse_hm_str(text: str) -> Optional[tuple[int, int]]:
+    """解析 HH:MM（允许可选 :SS），返回 (hour, minute)。"""
+    m = _HM_RE.match(str(text or ""))
+    if not m:
+        return None
+    h = int(m.group(1))
+    mi = int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return None
+    return (h, mi)
+
+
+def is_within_daily_window(
+    now: datetime,
+    start_hm: str,
+    end_hm: str,
+) -> tuple[bool, Optional[datetime]]:
+    """判断 now 是否落在每日开放时段 [start_hm, end_hm) 内；若不在则返回下次开放时刻。
+
+    支持普通时段（如 08:00~23:00）与跨零点时段（如 22:00~06:00）。
+    若格式无效或起止相同，视为全天开放返回 (True, None)。
+    """
+    sp = parse_hm_str(start_hm)
+    ep = parse_hm_str(end_hm)
+    if sp is None or ep is None or sp == ep:
+        return True, None
+
+    s_min = sp[0] * 60 + sp[1]
+    e_min = ep[0] * 60 + ep[1]
+    cur_min = now.hour * 60 + now.minute
+
+    today_open = now.replace(hour=sp[0], minute=sp[1], second=0, microsecond=0)
+    if s_min < e_min:
+        if s_min <= cur_min < e_min:
+            return True, None
+        next_open = today_open if cur_min < s_min else (today_open + timedelta(days=1))
+        return False, next_open
+
+    # 跨零点：如 22:00 ~ 06:00
+    if cur_min >= s_min or cur_min < e_min:
+        return True, None
+    return False, today_open
 
 
 @dataclass
@@ -359,6 +507,14 @@ class GrabberSettings:
     pause_parent_jw_poll: bool = True
     notify_on_success: bool = True
     auto_skip_already_selected: bool = True
+    schedule_enabled: bool = False
+    schedule_start: str = ""
+    schedule_end: str = ""
+    pre_login_sec: int = 90
+    auto_follow_round_time: bool = True
+    daily_window_enabled: bool = False
+    daily_window_start: str = "08:00"
+    daily_window_end: str = "23:00"
 
     def to_dict(self) -> dict[str, Any]:
         src = self.credential_source if self.credential_source in CRED_SOURCE_LABELS else "shared"
@@ -376,6 +532,14 @@ class GrabberSettings:
             "pause_parent_jw_poll": bool(self.pause_parent_jw_poll),
             "notify_on_success": bool(self.notify_on_success),
             "auto_skip_already_selected": bool(self.auto_skip_already_selected),
+            "schedule_enabled": bool(self.schedule_enabled),
+            "schedule_start": str(self.schedule_start or "").strip(),
+            "schedule_end": str(self.schedule_end or "").strip(),
+            "pre_login_sec": max(15, min(600, _to_int(self.pre_login_sec, 90))),
+            "auto_follow_round_time": bool(self.auto_follow_round_time),
+            "daily_window_enabled": bool(self.daily_window_enabled),
+            "daily_window_start": str(self.daily_window_start or "08:00").strip() or "08:00",
+            "daily_window_end": str(self.daily_window_end or "23:00").strip() or "23:00",
         }
 
     @classmethod
@@ -398,6 +562,14 @@ class GrabberSettings:
             pause_parent_jw_poll=_to_bool(d.get("pause_parent_jw_poll"), True),
             notify_on_success=_to_bool(d.get("notify_on_success"), True),
             auto_skip_already_selected=_to_bool(d.get("auto_skip_already_selected"), True),
+            schedule_enabled=_to_bool(d.get("schedule_enabled"), False),
+            schedule_start=str(d.get("schedule_start") or "").strip(),
+            schedule_end=str(d.get("schedule_end") or "").strip(),
+            pre_login_sec=max(15, min(600, _to_int(d.get("pre_login_sec"), 90))),
+            auto_follow_round_time=_to_bool(d.get("auto_follow_round_time"), True),
+            daily_window_enabled=_to_bool(d.get("daily_window_enabled"), False),
+            daily_window_start=str(d.get("daily_window_start") or "08:00").strip() or "08:00",
+            daily_window_end=str(d.get("daily_window_end") or "23:00").strip() or "23:00",
         )
 
 
@@ -410,6 +582,39 @@ class RoundInfo:
     time_range: str = ""
     round_type: str = "1"
     xkid: str = ""
+    start_time: str = ""
+    end_time: str = ""
+    op_text: str = ""
+
+    def start_dt(self) -> Optional[datetime]:
+        return parse_datetime_str(self.start_time)
+
+    def end_dt(self) -> Optional[datetime]:
+        return parse_datetime_str(self.end_time)
+
+    def time_status(self, now: Optional[datetime] = None) -> str:
+        cur = now if now is not None else datetime.now()
+        edt = self.end_dt()
+        sdt = self.start_dt()
+        op = str(self.op_text or "")
+        if (edt is not None and cur > edt) or ("已结束" in op):
+            return "ended"
+        if (sdt is not None and cur < sdt) or ("未开始" in op) or ("未开放" in op):
+            return "not_started"
+        if self.round_type == "0":
+            return "preview"
+        if self.round_type == "1" and str(self.xkid or "").strip():
+            return "open"
+        return "unavailable"
+
+    def status_label(self, now: Optional[datetime] = None) -> str:
+        return {
+            "ended": "已结束",
+            "not_started": "未开始",
+            "preview": "预选预览",
+            "open": "开放中",
+            "unavailable": "暂不可进入",
+        }.get(self.time_status(now), "暂不可进入")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

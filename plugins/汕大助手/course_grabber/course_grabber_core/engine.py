@@ -17,20 +17,34 @@ from .client import (
     XsxkRoundNotOpenError,
     XsxkSessionExpiredError,
     pick_round,
+    pick_upcoming_round,
 )
 from .matcher import match_course
-from .models import CourseCandidate, GrabTarget, GrabberSettings, RoundInfo
+from .models import (
+    CourseCandidate,
+    GrabTarget,
+    GrabberSettings,
+    RoundInfo,
+    format_datetime_str,
+    is_within_daily_window,
+    parse_datetime_str,
+    parse_hm_str,
+)
 
 STATE_LABELS: dict[str, tuple[str, str]] = {
     "idle": ("已就绪", "muted"),
     "waiting_parent": ("等待主插件", "warning"),
     "logging_in": ("正在登录", "info"),
+    "scheduled_wait": ("预约等待开窗", "info"),
+    "pre_login": ("开窗前预登录", "info"),
+    "outside_hours": ("非开放时段", "warning"),
     "waiting_round": ("等待开窗", "info"),
     "entering_round": ("进入轮次中", "info"),
     "running": ("抢课运行中", "success"),
     "dry_run": ("试运行中", "info"),
     "cooldown": ("限流冷却", "warning"),
     "captcha_paused": ("验证码暂停", "error"),
+    "window_ended": ("开放时间已结束", "muted"),
     "completed": ("全部完成", "success"),
     "error": ("运行出错", "error"),
 }
@@ -69,6 +83,8 @@ class CourseGrabberEngine:
         self._state = "idle"
         self._status_msg = "尚未启动"
         self._active_round: Optional[RoundInfo] = None
+        self._next_open_at: Optional[datetime] = None
+        self._last_rounds: list[dict[str, Any]] = []
         self._cooldown_until = 0.0
         self._last_keepalive_ts = 0.0
         self._dry_run = True
@@ -162,6 +178,10 @@ class CourseGrabberEngine:
         with self._lock:
             now_mono = time.monotonic()
             rem = max(0, int(round(self._cooldown_until - now_mono))) if self._cooldown_until > now_mono else 0
+            next_open = self._next_open_at
+            open_rem = 0
+            if next_open is not None:
+                open_rem = max(0, int(round((next_open - self.client.now_dt()).total_seconds())))
             return {
                 "state": self._state,
                 "status_msg": self._status_msg,
@@ -169,6 +189,11 @@ class CourseGrabberEngine:
                 "dry_run": self._dry_run,
                 "active_round": self._active_round.to_dict() if self._active_round else None,
                 "cooldown_remaining_sec": rem,
+                "next_open_at": format_datetime_str(next_open) if next_open is not None else "",
+                "open_countdown_sec": open_rem,
+                "last_rounds": [dict(r) for r in self._last_rounds],
+                "clock_offset_sec": round(self.client.get_clock_offset_sec(), 2),
+                "clock_synced": self.client.is_clock_synced(),
                 "stats": {
                     **self._stats,
                     "request_count": self.client.limiter.request_count,
@@ -177,6 +202,18 @@ class CourseGrabberEngine:
                 "matched_candidates": [dict(v) for v in self._matched_map.values()],
                 "logs": list(self._logs),
             }
+
+    @staticmethod
+    def _round_to_dict(r: RoundInfo, now: datetime) -> dict[str, Any]:
+        d = r.to_dict()
+        d["status"] = r.time_status(now)
+        d["status_label"] = r.status_label(now)
+        return d
+
+    def _record_rounds(self, rounds: list[RoundInfo], now: datetime):
+        enriched = [self._round_to_dict(r, now) for r in rounds]
+        with self._lock:
+            self._last_rounds = enriched
 
     def start(
         self,
@@ -189,6 +226,24 @@ class CourseGrabberEngine:
             return False, "抢课任务已在运行中"
         if not str(username or "").strip() or not str(password or ""):
             return False, "未配置可用的教务账号或密码"
+
+        if settings.schedule_enabled:
+            raw_s = str(settings.schedule_start or "").strip()
+            raw_e = str(settings.schedule_end or "").strip()
+            sdt = parse_datetime_str(raw_s) if raw_s else None
+            edt = parse_datetime_str(raw_e) if raw_e else None
+            if raw_s and sdt is None:
+                return False, "预约开始时间格式无效，请使用 YYYY-MM-DD HH:MM:SS"
+            if raw_e and edt is None:
+                return False, "预约结束时间格式无效，请使用 YYYY-MM-DD HH:MM:SS"
+            if sdt is not None and edt is not None and edt <= sdt:
+                return False, "预约结束时间必须晚于开始时间"
+            if edt is not None and edt <= self.client.now_dt():
+                return False, f"预约结束时间（{format_datetime_str(edt)}）已过，请重新设置"
+
+        if settings.daily_window_enabled:
+            if parse_hm_str(settings.daily_window_start) is None or parse_hm_str(settings.daily_window_end) is None:
+                return False, "每日开放时段格式无效，请使用 HH:MM（如 08:00 与 23:00）"
 
         enabled_targets = sorted(
             [GrabTarget.from_dict(t.to_dict()) for t in (targets or ()) if t.enabled],
@@ -207,6 +262,7 @@ class CourseGrabberEngine:
         with self._lock:
             self._dry_run = bool(settings.dry_run)
             self._active_round = None
+            self._next_open_at = None
             self._stats["cycle_count"] = 0
             self._stats["rate_limit_count"] = 0
             self._stats["relogin_count"] = 0
@@ -223,7 +279,7 @@ class CourseGrabberEngine:
 
         mode_txt = "试运行（只检索匹配不提交）" if settings.dry_run else "正式抢课（命中即提交）"
         self._log("INFO", f"启动任务：{mode_txt}，共 {len(enabled_targets)} 条启用目标，请求间隔 {settings.min_request_interval_sec:.1f}s")
-        self._set_state("logging_in", "正在登录统一身份认证…")
+        self._set_state("logging_in", "正在准备启动任务…")
 
         th = threading.Thread(
             target=self._run_loop,
@@ -243,7 +299,8 @@ class CourseGrabberEngine:
             th.join(timeout=wait_sec)
         if th is None or not th.is_alive():
             with self._lock:
-                if self._state not in ("waiting_parent", "captcha_paused", "completed"):
+                self._next_open_at = None
+                if self._state not in ("waiting_parent", "captcha_paused", "completed", "window_ended"):
                     self._state = "idle"
                     self._status_msg = "已停止"
             self._emit_changed()
@@ -276,6 +333,79 @@ class CourseGrabberEngine:
         self.client.reset_session()
         self._sleep(wait_s)
 
+    def _log_clock_offset_if_needed(self):
+        if self.client.is_clock_synced():
+            off = self.client.get_clock_offset_sec()
+            if abs(off) >= 1.0:
+                direction = "慢" if off > 0 else "快"
+                self._log("INFO", f"已通过教务服务器校准时钟：本机比服务器{direction} {abs(off):.1f}s")
+
+    def _set_next_open_at(self, dt: Optional[datetime]):
+        with self._lock:
+            self._next_open_at = dt
+
+    def _wait_until_open(
+        self,
+        target_dt: datetime,
+        reason_state: str,
+        label: str,
+        username: str,
+        password: str,
+        settings: GrabberSettings,
+        need_login: bool,
+    ) -> tuple[bool, bool]:
+        """休眠等待目标开放时刻，并在临近开窗 pre_login_sec 秒内自动预登录热身与校时。
+
+        返回 (should_continue, need_login)。
+        """
+        pre_sec = max(15, int(settings.pre_login_sec or 90))
+        target_str = format_datetime_str(target_dt)
+        self._set_next_open_at(target_dt)
+        logged_wait = False
+
+        while not self._stop_event.is_set():
+            now = self.client.now_dt()
+            rem = (target_dt - now).total_seconds()
+            if rem <= 0:
+                self._set_next_open_at(None)
+                return True, need_login
+
+            if rem > pre_sec:
+                if not logged_wait:
+                    self._log("INFO", f"{label}：将在 {target_str} 开放（提前 {pre_sec}s 预登录）")
+                    logged_wait = True
+                self._set_state(reason_state, f"{label}（目标 {target_str}）")
+                if not self._sleep(min(rem - pre_sec, 30.0)):
+                    return False, need_login
+                continue
+
+            # 进入预登录热身窗口
+            if need_login:
+                self._set_state("pre_login", f"临近开窗（{target_str}），正在提前登录并校准时钟…")
+                try:
+                    self.client.login(username, password, self._stop_event)
+                    self._last_keepalive_ts = time.monotonic()
+                    need_login = False
+                    self._log("INFO", f"开窗前预登录成功，等待 {target_str} 准点进入")
+                    self._log_clock_offset_if_needed()
+                except XsxkRoundNotOpenError as exc:
+                    self._log("INFO", f"预登录暂未开放（{exc}），等待开窗后再试")
+                    self._set_state(reason_state, f"{label}：系统暂未开放登录（目标 {target_str}）")
+                    retry_wait = min(max(0.2, rem), max(settings.min_request_interval_sec, 5.0))
+                    if not self._sleep(retry_wait):
+                        return False, need_login
+                    continue
+                rem = (target_dt - self.client.now_dt()).total_seconds()
+                if rem <= 0:
+                    self._set_next_open_at(None)
+                    return True, need_login
+
+            self._set_state(reason_state, f"{label}（目标 {target_str}）")
+            if not self._sleep(min(rem, 1.0)):
+                return False, need_login
+
+        return False, need_login
+
     def _run_loop(
         self,
         username: str,
@@ -288,9 +418,76 @@ class CourseGrabberEngine:
                 need_login = True
                 need_round = True
                 selected_codes: set[str] = set()
+                sched_start_dt = parse_datetime_str(settings.schedule_start) if settings.schedule_enabled else None
+                sched_end_dt = parse_datetime_str(settings.schedule_end) if settings.schedule_enabled else None
+                discovered_open_dt: Optional[datetime] = None
+                burst_until_mono = 0.0
 
                 while not self._stop_event.is_set():
                     try:
+                        now = self.client.now_dt()
+
+                        # 0. 预约结束时间检查
+                        if sched_end_dt is not None and now >= sched_end_dt:
+                            msg = f"已到达预约结束时间（{format_datetime_str(sched_end_dt)}），任务自动结束"
+                            self._set_next_open_at(None)
+                            self._log("INFO", msg)
+                            self._set_state("window_ended", msg)
+                            if settings.notify_on_success:
+                                self._notify("抢课任务已到结束时间", msg)
+                            return
+
+                        # 0.1 每日开放时段检查
+                        if settings.daily_window_enabled:
+                            in_win, next_daily = is_within_daily_window(
+                                now,
+                                settings.daily_window_start,
+                                settings.daily_window_end,
+                            )
+                            if not in_win and next_daily is not None:
+                                ok_w, need_login = self._wait_until_open(
+                                    next_daily,
+                                    "outside_hours",
+                                    f"当前不在每日开放时段（{settings.daily_window_start}-{settings.daily_window_end}）",
+                                    username,
+                                    password,
+                                    settings,
+                                    need_login,
+                                )
+                                if not ok_w:
+                                    break
+                                need_round = True
+                                burst_until_mono = time.monotonic() + 120.0
+                                continue
+
+                        # 0.2 预约开始时间 / 自动识别的下一轮开放时间
+                        target_open_dt: Optional[datetime] = None
+                        target_open_label = "预约等待选课开放"
+                        if sched_start_dt is not None and sched_start_dt > now:
+                            target_open_dt = sched_start_dt
+                            target_open_label = "预约等待开抢"
+                        elif discovered_open_dt is not None and discovered_open_dt > now:
+                            target_open_dt = discovered_open_dt
+                            target_open_label = "等待选课轮次开放"
+
+                        if target_open_dt is not None:
+                            ok_w, need_login = self._wait_until_open(
+                                target_open_dt,
+                                "scheduled_wait",
+                                target_open_label,
+                                username,
+                                password,
+                                settings,
+                                need_login,
+                            )
+                            if not ok_w:
+                                break
+                            if discovered_open_dt is not None and target_open_dt == discovered_open_dt:
+                                discovered_open_dt = None
+                            need_round = True
+                            burst_until_mono = time.monotonic() + 120.0
+                            continue
+
                         # 1. SSO 登录
                         if need_login:
                             self._set_state("logging_in", "正在登录教务 SSO…")
@@ -299,16 +496,55 @@ class CourseGrabberEngine:
                             need_login = False
                             need_round = True
                             self._log("INFO", "教务 SSO 登录成功")
+                            self._log_clock_offset_if_needed()
 
                         # 2. 探测并进入轮次
                         if need_round:
                             self._set_state("waiting_round", "正在检查开放的选课轮次…")
                             rounds = self.client.fetch_rounds(self._stop_event)
-                            chosen = pick_round(rounds, settings.round_keyword)
+                            now = self.client.now_dt()
+                            self._record_rounds(rounds, now)
+                            chosen = pick_round(rounds, settings.round_keyword, now=now)
                             if chosen is None:
-                                self._log("INFO", f"当前暂无开放选课轮次，{settings.round_wait_interval_sec:.0f}s 后重试")
-                                self._set_state("waiting_round", f"未开放选课，等待中（{settings.round_wait_interval_sec:.0f}s 后重试）")
-                                if not self._sleep(settings.round_wait_interval_sec):
+                                upcoming = pick_upcoming_round(rounds, settings.round_keyword, now=now)
+                                if (
+                                    upcoming is not None
+                                    and settings.auto_follow_round_time
+                                    and upcoming.start_dt() is not None
+                                    and upcoming.start_dt() > now
+                                ):
+                                    discovered_open_dt = upcoming.start_dt()
+                                    self._log(
+                                        "INFO",
+                                        f"检测到未开始轮次「{upcoming.name or upcoming.term}」，"
+                                        f"将于 {format_datetime_str(discovered_open_dt)} 自动唤醒开抢",
+                                    )
+                                    continue
+
+                                in_burst = time.monotonic() < burst_until_mono
+                                wait_s = (
+                                    max(settings.min_request_interval_sec, 3.0)
+                                    if in_burst
+                                    else settings.round_wait_interval_sec
+                                )
+                                if rounds:
+                                    statuses = {r.time_status(now) for r in rounds}
+                                    if upcoming is not None and upcoming.start_dt() is not None:
+                                        reason_txt = (
+                                            f"下一轮「{upcoming.name or upcoming.term}」"
+                                            f"将于 {format_datetime_str(upcoming.start_dt())} 开放"
+                                        )
+                                    elif statuses == {"ended"}:
+                                        reason_txt = "当前列表中的选课轮次均已结束"
+                                    elif statuses <= {"preview", "ended"}:
+                                        reason_txt = "当前仅开放预选预览，尚未开放正式选课"
+                                    else:
+                                        reason_txt = "当前暂无可进入的正式选课轮次"
+                                else:
+                                    reason_txt = "当前暂无开放选课轮次"
+                                self._log("INFO", f"{reason_txt}，{wait_s:.0f}s 后重试")
+                                self._set_state("waiting_round", f"{reason_txt}（{wait_s:.0f}s 后重试）")
+                                if not self._sleep(wait_s):
                                     break
                                 if settings.keepalive_interval_sec > 0 and (time.monotonic() - self._last_keepalive_ts) >= settings.keepalive_interval_sec:
                                     self._last_keepalive_ts = time.monotonic()
@@ -518,8 +754,10 @@ class CourseGrabberEngine:
                             break
                     except XsxkRoundNotOpenError as exc:
                         self._log("INFO", f"{exc}，切回等待开窗")
+                        if not getattr(self.client, "_logged_user", ""):
+                            need_login = True
                         need_round = True
-                        self._set_state("waiting_round", "等待选课轮次开放…")
+                        self._set_state("waiting_round", f"等待选课开放：{exc}")
                         if not self._sleep(settings.round_wait_interval_sec):
                             break
                     except XsxkCaptchaRequiredError as exc:
@@ -537,7 +775,8 @@ class CourseGrabberEngine:
         finally:
             with self._lock:
                 self._thread = None
-                if self._state not in ("waiting_parent", "captcha_paused", "completed", "error"):
+                self._next_open_at = None
+                if self._state not in ("waiting_parent", "captcha_paused", "completed", "window_ended", "error"):
                     self._state = "idle"
                     self._status_msg = "已停止"
             self._emit_changed()
@@ -549,21 +788,47 @@ class CourseGrabberEngine:
             return {
                 "ok": True,
                 "message": "任务正在运行中，已返回当前缓存轮次",
-                "rounds": [snap["active_round"]] if snap["active_round"] else [],
+                "rounds": [snap["active_round"]] if snap["active_round"] else list(snap.get("last_rounds") or ()),
             }
         with self._op_lock:
             ev = threading.Event()
             try:
                 self.client.login(username, password, ev)
+                self._log_clock_offset_if_needed()
                 rounds = self.client.fetch_rounds(ev)
-                if rounds:
-                    msg = f"登录成功，检测到 {len(rounds)} 个选课轮次"
-                else:
+                now = self.client.now_dt()
+                self._record_rounds(rounds, now)
+                enriched = [self._round_to_dict(r, now) for r in rounds]
+                for r, rd in zip(rounds, enriched):
+                    tr_part = f" | 时间: {r.time_range}" if r.time_range else ""
+                    self._log(
+                        "INFO",
+                        f"[轮次明细] {r.term} {r.name or r.xkid[:8]} [{rd['status_label']}]{tr_part}",
+                    )
+                if not rounds:
                     msg = "登录成功，当前学校暂未开放选课轮次"
+                else:
+                    open_cnt = sum(1 for rd in enriched if rd["status"] == "open")
+                    preview_cnt = sum(1 for rd in enriched if rd["status"] == "preview")
+                    ended_cnt = sum(1 for rd in enriched if rd["status"] == "ended")
+                    upcoming = pick_upcoming_round(rounds, "", now=now)
+                    if open_cnt > 0:
+                        msg = f"登录成功，检测到 {len(rounds)} 个轮次（{open_cnt} 个开放中）"
+                    elif upcoming is not None and upcoming.start_dt() is not None:
+                        msg = (
+                            f"登录成功，当前未开放；下一轮「{upcoming.name or upcoming.term}」"
+                            f"开放时间：{format_datetime_str(upcoming.start_dt())}"
+                        )
+                    elif preview_cnt > 0 and ended_cnt + preview_cnt == len(rounds):
+                        msg = f"登录成功，检测到 {preview_cnt} 个预选预览轮次（暂未开放正式选课）"
+                    elif ended_cnt == len(rounds):
+                        msg = f"登录成功，检测到 {len(rounds)} 个轮次（均已结束）"
+                    else:
+                        msg = f"登录成功，检测到 {len(rounds)} 个选课轮次（暂未开放）"
                 self._log("INFO", f"[检测轮次] {msg}")
-                return {"ok": True, "message": msg, "rounds": [r.to_dict() for r in rounds]}
-            except XsxkRoundNotOpenError:
-                msg = "登录成功，当前学校暂未开放选课轮次"
+                return {"ok": True, "message": msg, "rounds": enriched}
+            except XsxkRoundNotOpenError as exc:
+                msg = f"教务或选课系统当前暂未开放：{exc}"
                 self._log("INFO", f"[检测轮次] {msg}")
                 return {"ok": True, "message": msg, "rounds": []}
             except Exception as exc:
@@ -592,8 +857,17 @@ class CourseGrabberEngine:
             try:
                 self.client.login(username, password, ev)
                 rounds = self.client.fetch_rounds(ev)
-                chosen = pick_round(rounds, round_keyword)
+                now = self.client.now_dt()
+                self._record_rounds(rounds, now)
+                chosen = pick_round(rounds, round_keyword, now=now)
                 if chosen is None:
+                    upcoming = pick_upcoming_round(rounds, round_keyword, now=now)
+                    if upcoming is not None and upcoming.start_dt() is not None:
+                        return (
+                            False,
+                            f"当前未开放正式选课轮次（下一轮「{upcoming.name or upcoming.term}」"
+                            f"开放时间：{format_datetime_str(upcoming.start_dt())}）",
+                        )
                     return False, "当前未开放正式选课轮次"
                 self.client.enter_round(chosen.xkid, ev, check_shell_types=(ctype,))
                 ok, msg = self.client.enroll_course(ctype, lid, eid, ev)

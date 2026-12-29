@@ -1100,3 +1100,535 @@ def test_target_table_native_checkbox_and_resize_stability(tmp_path):
         mod.PLUGIN_CFG = old_cfg
 
 
+def test_xsxk_client_relogin_same_user_no_false_hijack_and_error_classification():
+    """同账号复用不误报代理接管；会话失效先清 Cookie 再登录；区分 WebVPN/HTTP/未开放/真接管错误。"""
+    from course_grabber_core.client import (
+        XsxkClient,
+        XsxkError,
+        XsxkRoundNotOpenError,
+    )
+
+    js_redirect = (
+        "<script>(function(g){})(globalThis);</script>"
+        "<script>proxyLoc(window.location).href='https://sso.stu.edu.cn/login?service=http%3A%2F%2Fjw.stu.edu.cn%2F'</script>"
+    )
+    sso_form = (
+        '<form id="fm1" action="/login?service=http%3A%2F%2Fjw.stu.edu.cn%2F" method="post">'
+        '<input type="hidden" name="execution" value="e1s1">'
+        '<input name="username"><input name="password"></form>'
+    )
+
+    def _resp(status=200, text="", url="https://jw.stu.edu.cn/", headers=None):
+        r = MagicMock()
+        r.status_code = status
+        r.url = url
+        r.content = text.encode("utf-8")
+        r.text = text
+        r.headers = dict(headers or {})
+        return r
+
+    cli = XsxkClient(min_interval_sec=0.3)
+    try:
+        server = {
+            "sid": "SID1",
+            "tgc_alive": True,
+            "mode": "normal",
+            "login_posts": 0,
+            "keepalive_hits": 0,
+            "cookies_at_root": [],
+            "renew_seen": False,
+        }
+
+        def fake_request(method, url, **kwargs):
+            if server["mode"] == "webvpn_expired":
+                return _resp(503, "WebVPN 会话 TWFID 已过期", url=url, headers={"X-STU-WebVPN-Error": "TWFID-Expired"})
+            if server["mode"] == "http_503":
+                return _resp(503, "<html>Service Unavailable</html>", url=url)
+            if server["mode"] == "not_open":
+                return _resp(200, "<html>当前未开放选课，请稍后再试</html>", url=url)
+            if server["mode"] == "true_hijack":
+                return _resp(200, "<html><title>已被代理接管</title></html>", url="https://jw.stu.edu.cn/jsxsd/main")
+
+            if method == "GET" and url.endswith("/jsxsd/framework/blankPage.jsp"):
+                server["keepalive_hits"] += 1
+                if server["tgc_alive"] and cli.session.cookies.get("JSESSIONID") == server["sid"]:
+                    return _resp(200, "<html>ok</html>", url=url)
+                return _resp(200, sso_form, url="https://sso.stu.edu.cn/login")
+
+            if method == "GET" and url.rstrip("/") == "https://jw.stu.edu.cn":
+                server["cookies_at_root"].append(cli.session.cookies.get("TGC"))
+                return _resp(200, js_redirect, url="https://jw.stu.edu.cn/")
+
+            if method == "GET" and "sso.stu.edu.cn/login" in url:
+                if "renew=true" in url:
+                    server["renew_seen"] = True
+                    return _resp(200, sso_form, url=url)
+                # 模拟残余 TGC 触发自动跳转回 jw（无 fm1）
+                if cli.session.cookies.get("TGC"):
+                    return _resp(200, "<html><title>已登录首页</title></html>", url="https://jw.stu.edu.cn/jsxsd/framework/xsMain.jsp")
+                return _resp(200, sso_form, url=url)
+
+            if method == "POST" and "sso.stu.edu.cn/login" in url:
+                server["login_posts"] += 1
+                cli.session.cookies.set("TGC", "TGT-OWN", domain="sso.stu.edu.cn")
+                cli.session.cookies.set("JSESSIONID", server["sid"], domain="jw.stu.edu.cn")
+                return _resp(200, "<html><title>教务首页</title></html>", url="https://jw.stu.edu.cn/jsxsd/framework/xsMain.jsp")
+
+            raise AssertionError(f"unexpected {method} {url}")
+
+        cli.session.request = fake_request
+
+        # 1. 首次登录成功
+        cli.login("24demo", "pwd")
+        assert server["login_posts"] == 1
+        assert cli._logged_user == "24demo"
+
+        # 2. 同账号再次 login() 且服务端会话有效 -> blankPage.jsp 快速复用，不误报代理接管
+        cli.login("24demo", "pwd")
+        assert server["keepalive_hits"] == 1
+        assert server["login_posts"] == 1
+
+        # 3. 服务端会话失效但本地仍残余 TGC -> 先清空 Cookie 再干净登录，不误报代理接管
+        server["tgc_alive"] = False
+        cli.session.cookies.set("TGC", "TGT-STALE", domain="sso.stu.edu.cn")
+        cli.login("24demo", "pwd")
+        assert server["login_posts"] == 2
+        assert server["cookies_at_root"][-1] is None
+
+        # 4. WebVPN TWFID 过期 -> 明确报错
+        server["mode"] = "webvpn_expired"
+        with pytest.raises(XsxkError, match="TWFID"):
+            cli.login("24demo", "pwd")
+        assert cli._logged_user == ""
+
+        # 5. 非 200 HTTP 状态 -> 明确报 HTTP 503
+        server["mode"] = "http_503"
+        with pytest.raises(XsxkError, match="HTTP 503"):
+            cli.login("24demo", "pwd")
+
+        # 6. 系统维护/未开放 -> 抛出 XsxkRoundNotOpenError
+        server["mode"] = "not_open"
+        with pytest.raises(XsxkRoundNotOpenError, match="未开放"):
+            cli.login("24demo", "pwd")
+
+        # 7. renew=true 后仍被外部代理静默接管 -> 正确报错且 _logged_user 清空
+        server["mode"] = "true_hijack"
+        with pytest.raises(XsxkError, match="自动接管"):
+            cli.login("24demo", "pwd")
+        assert cli._logged_user == ""
+    finally:
+        cli.close()
+
+
+def test_round_time_range_parsing_daily_window_and_pick_round():
+    """测试选课时间窗解析（含单日期兼容、预告行）、pick_round/pick_upcoming_round 与每日开放时段。"""
+    from datetime import datetime
+    from course_grabber_core.client import parse_rounds_html, pick_round, pick_upcoming_round
+    from course_grabber_core.models import is_within_daily_window, parse_time_range
+
+    assert parse_time_range("2026-12-30 12:30 ~ 2027-01-05 17:00") == (
+        "2026-12-30 12:30:00",
+        "2027-01-05 17:00:00",
+    )
+    assert parse_time_range("2026-12-30 12:30~17:00") == (
+        "2026-12-30 12:30:00",
+        "2026-12-30 17:00:00",
+    )
+    assert parse_time_range("2026-12-30 至 2027-01-05") == (
+        "2026-12-30 00:00:00",
+        "2027-01-05 23:59:59",
+    )
+    assert parse_time_range("2026-12-30 09:00") == ("2026-12-30 09:00:00", "")
+    # 单个纯日期必须返回空，保证现有单测与简略页面兼容
+    assert parse_time_range("2026-12-28") == ("", "")
+
+    html = (
+        "<table><tbody>"
+        "<tr><td>2026-2027-2</td><td>已结束补选</td><td>2026-12-20 09:00~2026-12-21 17:00</td>"
+        "<td><a onclick=\"jrxk('1','AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA','')\">进入选课</a></td></tr>"
+        "<tr><td>2026-2027-2</td><td>第一轮正选</td><td>2026-12-30 12:30~2027-01-05 17:00</td>"
+        "<td>未开始</td></tr>"
+        "<tr><td>2026-2027-2</td><td>预选预览</td><td>2026-12-28 08:00~2027-01-05 17:00</td>"
+        "<td><a onclick=\"jrxk('0','BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB','')\">预览</a></td></tr>"
+        "<tr><td>2026-2027-2</td><td>即时选课</td><td>2026-12-29 08:00~2026-12-29 20:00</td>"
+        "<td><a onclick=\"jrxk('1','CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC','')\">进入选课</a></td></tr>"
+        "</tbody></table>"
+    )
+    rounds = parse_rounds_html(html)
+    assert len(rounds) == 4
+    r_ended, r_upcoming, r_preview, r_open = rounds
+    assert r_upcoming.xkid == "" and r_upcoming.op_text == "未开始"
+    now = datetime(2026, 12, 29, 13, 0, 0)
+    assert r_ended.time_status(now) == "ended"
+    assert r_upcoming.time_status(now) == "not_started"
+    assert r_preview.time_status(now) == "preview"
+    assert r_open.time_status(now) == "open"
+
+    # 跳过已结束、未开始、预览，精确选中开放中
+    assert pick_round(rounds, "", now=now).xkid == "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+    # 存在其他开放轮次时按优先级回退至开放轮次；仅含已结束/未开始/预览时返回 None 并由 pick_upcoming_round 命中预告行
+    assert pick_round(rounds, "第一轮正选", now=now).xkid == "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+    assert pick_round([r_ended, r_upcoming, r_preview], "第一轮正选", now=now) is None
+    assert pick_upcoming_round(rounds, "第一轮正选", now=now).name == "第一轮正选"
+
+    # 每日开放时段（普通 + 跨零点）
+    ok_d, nxt_d = is_within_daily_window(datetime(2026, 12, 29, 7, 30), "08:00", "23:00")
+    assert ok_d is False and nxt_d == datetime(2026, 12, 29, 8, 0, 0)
+    ok_d2, nxt_d2 = is_within_daily_window(datetime(2026, 12, 29, 23, 30), "08:00", "23:00")
+    assert ok_d2 is False and nxt_d2 == datetime(2026, 12, 30, 8, 0, 0)
+    assert is_within_daily_window(datetime(2026, 12, 29, 12, 0), "08:00", "23:00") == (True, None)
+    assert is_within_daily_window(datetime(2026, 12, 29, 23, 30), "22:00", "06:00") == (True, None)
+    assert is_within_daily_window(datetime(2026, 12, 29, 12, 0), "22:00", "06:00") == (
+        False,
+        datetime(2026, 12, 29, 22, 0, 0),
+    )
+
+
+def test_engine_scheduled_wait_pre_login_clock_sync_and_window_end():
+    """测试服务器 Date 校时、auto_follow_round_time 自动倒计时+预登录、schedule_end 与每日时段休眠。"""
+    from datetime import datetime, timedelta
+    from email.utils import format_datetime
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import (
+        GrabTarget,
+        GrabberSettings,
+        RoundInfo,
+        format_datetime_str,
+    )
+
+    # 1. 服务器 Date 校时（模拟本机慢 10s）
+    cli = XsxkClient(min_interval_sec=0.3)
+    try:
+        fake_r = MagicMock()
+        fake_r.headers = {"Date": format_datetime(datetime.now().astimezone() + timedelta(seconds=10))}
+        cli._update_server_clock(fake_r)
+        assert cli.is_clock_synced() is True
+        assert 8.0 <= cli.get_clock_offset_sec() <= 12.0
+    finally:
+        cli.close()
+
+    # 2. auto_follow_round_time 发现未开始轮次 -> scheduled_wait -> pre_login -> 到点进入
+    mock_cli = MagicMock()
+    mock_cli.limiter = MagicMock(request_count=0)
+    mock_cli.get_clock_offset_sec.return_value = 0.0
+    mock_cli.is_clock_synced.return_value = False
+    mock_cli.now_dt.side_effect = lambda: datetime.now()
+    mock_cli._logged_user = "u"
+    login_calls = []
+    mock_cli.login.side_effect = lambda u, p, ev=None: login_calls.append(time.monotonic())
+
+    open_at = datetime.now() + timedelta(seconds=1.6)
+    end_at = open_at + timedelta(seconds=60)
+    round_state = {"calls": 0}
+
+    def fake_fetch_rounds(ev=None):
+        round_state["calls"] += 1
+        if datetime.now() < open_at:
+            return [RoundInfo(
+                term="2026-2027-2",
+                name="第一轮正选",
+                time_range=f"{format_datetime_str(open_at)}~{format_datetime_str(end_at)}",
+                round_type="0",
+                xkid="",
+                start_time=format_datetime_str(open_at),
+                end_time=format_datetime_str(end_at),
+                op_text="未开始",
+            )]
+        return [RoundInfo(
+            term="2026-2027-2",
+            name="第一轮正选",
+            time_range=f"{format_datetime_str(open_at)}~{format_datetime_str(end_at)}",
+            round_type="1",
+            xkid="ABCDEF0123456789ABCDEF0123456789",
+            start_time=format_datetime_str(open_at),
+            end_time=format_datetime_str(end_at),
+            op_text="进入选课",
+        )]
+
+    mock_cli.fetch_rounds.side_effect = fake_fetch_rounds
+    mock_cli.enter_round.return_value = {"xkid": "ABCDEF0123456789ABCDEF0123456789", "captcha_required": False}
+    mock_cli.fetch_selected_course_codes.return_value = set()
+    mock_cli.search_courses.return_value = ([], 0)
+
+    eng = CourseGrabberEngine(mock_cli)
+    s_auto = GrabberSettings(
+        dry_run=True,
+        auto_follow_round_time=True,
+        pre_login_sec=15,
+        min_request_interval_sec=0.3,
+        poll_cycle_interval_sec=0.5,
+        round_wait_interval_sec=10.0,
+    )
+    ok, _ = eng.start("u", "p", s_auto, [GrabTarget(id="t1", course_code="CS101")])
+    assert ok is True
+    assert _wait_until(lambda: eng.get_snapshot()["state"] == "scheduled_wait", timeout=2.0)
+    assert eng.get_snapshot()["next_open_at"] != ""
+    assert _wait_until(lambda: mock_cli.enter_round.called, timeout=5.0)
+    eng.stop(wait_sec=2.0)
+
+    # 3. schedule_end 到达 -> window_ended 终态（留出整秒裕量，避免 strftime 截断毫秒导致已过期）
+    soon_end = datetime.now() + timedelta(seconds=2.5)
+    s_end = GrabberSettings(
+        dry_run=True,
+        schedule_enabled=True,
+        schedule_end=format_datetime_str(soon_end),
+        min_request_interval_sec=0.3,
+        poll_cycle_interval_sec=0.5,
+        round_wait_interval_sec=2.0,
+    )
+    mock_cli.fetch_rounds.side_effect = lambda ev=None: []
+    s_end.auto_follow_round_time = False
+    ok2, msg2 = eng.start("u", "p", s_end, [GrabTarget(id="t1", course_code="CS101")])
+    assert ok2 is True, msg2
+    assert _wait_until(lambda: eng.get_snapshot()["state"] == "window_ended", timeout=6.0)
+
+    # 4. daily_window_enabled 不在时段 -> outside_hours
+    far_start = (datetime.now() + timedelta(hours=2)).strftime("%H:%M")
+    far_end = (datetime.now() + timedelta(hours=3)).strftime("%H:%M")
+    s_daily = GrabberSettings(
+        dry_run=True,
+        daily_window_enabled=True,
+        daily_window_start=far_start,
+        daily_window_end=far_end,
+        pre_login_sec=15,
+    )
+    ok3, _ = eng.start("u", "p", s_daily, [GrabTarget(id="t1", course_code="CS101")])
+    assert ok3 is True
+    assert _wait_until(lambda: eng.get_snapshot()["state"] == "outside_hours", timeout=2.0)
+    eng.stop(wait_sec=2.0)
+
+    # 5. 已过期的 schedule_end 启动时直接拒绝
+    past_end = format_datetime_str(datetime.now() - timedelta(minutes=5))
+    ok4, msg4 = eng.start(
+        "u", "p",
+        GrabberSettings(schedule_enabled=True, schedule_end=past_end),
+        [GrabTarget(id="t1", course_code="CS101")],
+    )
+    assert ok4 is False and "已过" in msg4
+
+
+def test_ui_dialog_toast_calls_and_open_time_settings_smoke(tmp_path, monkeypatch):
+    """验证 ui_dialog 所有 show_toast 参数顺序正确（零 TypeError）及开放时间设置 UI 保存/重载/主题切换。"""
+    app = _app()
+    from src.plugin_manager import Api, Manager
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.ui_dialog import CourseGrabberDialog, TargetEditDialog
+
+    toast_calls = []
+
+    def spy_show_toast(kind, title, content, duration=3000, parent=None, logger=None):
+        assert kind in ("info", "success", "warning", "error"), kind
+        assert isinstance(title, str) and title
+        assert isinstance(content, str)
+        toast_calls.append((kind, title, content, parent))
+
+    monkeypatch.setattr(ui_mod, "show_toast", spy_show_toast)
+
+    mod, cls, recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "cg_toast.toml"
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        mgr = object.__new__(Manager)
+        api.pm = mgr
+        mgr.api = api
+        mgr._registry = {
+            "汕大助手": next(r for r in recs if r["id"] == "汕大助手"),
+            "汕大助手/course_grabber": next(r for r in recs if r["id"] == "汕大助手/course_grabber"),
+        }
+        mgr._parent_ids = {"汕大助手": "", "汕大助手/course_grabber": "汕大助手"}
+        mgr.plugins = []
+        plg = cls()
+        assert plg.start(api) is True
+
+        dlg = CourseGrabberDialog(plg)
+        try:
+            dlg.show()
+            app.processEvents()
+
+            # 依次触发所有高频 toast 路径
+            dlg._on_reset_states()
+            dlg._on_dry_run_toggled(False)
+            dlg._on_dry_run_toggled(True)
+            dlg._on_start_stop_clicked()  # 空目标 warning
+            dlg._on_fill_detected_round()  # 无检测轮次 warning
+
+            # 注入检测轮次并测试自动填入
+            dlg.plugin.engine._last_rounds = [{
+                "term": "2026-2027-2",
+                "name": "第一轮正选",
+                "time_range": "2026-12-30 12:30~2027-01-05 17:00",
+                "start_time": "2026-12-30 12:30:00",
+                "end_time": "2027-01-05 17:00:00",
+                "status": "not_started",
+                "status_label": "未开始",
+            }]
+            dlg._on_fill_detected_round()
+            assert dlg.swScheduleEnabled.isChecked() is True
+            assert dlg.editScheduleStart.text() == "2026-12-30 12:30:00"
+            assert dlg.editScheduleEnd.text() == "2027-01-05 17:00:00"
+
+            # 非法日期拦截
+            dlg.editScheduleStart.setText("not-a-date")
+            dlg._on_save_settings()
+            assert toast_calls[-1][0] == "warning"
+
+            # 合法保存并重载验证
+            dlg.editScheduleStart.setText("2026-12-30 12:30:00")
+            dlg.spnPreLoginSec.setValue(120)
+            dlg.swDailyWindow.setChecked(True)
+            dlg.editDailyStart.setText("07:30")
+            dlg.editDailyEnd.setText("23:30")
+            dlg._on_save_settings()
+            assert toast_calls[-1][0] == "success"
+
+            s_loaded, _ = plg.store.load()
+            assert s_loaded.schedule_enabled is True
+            assert s_loaded.schedule_start == "2026-12-30 12:30:00"
+            assert s_loaded.pre_login_sec == 120
+            assert s_loaded.daily_window_enabled is True
+            assert s_loaded.daily_window_start == "07:30"
+
+            # 模拟无凭据点击检测轮次
+            api.wifi.name = ""
+            api.wifi.password = ""
+            api.webvpn.name = ""
+            api.webvpn.password = ""
+            dlg._on_check_rounds()
+
+            # 目标编辑器校验失败 toast
+            ed = TargetEditDialog(plg)
+            try:
+                ed.spnStartSec.setValue(5)
+                ed.spnEndSec.setValue(2)
+                ed._on_save()
+                ed.spnStartSec.setValue(0)
+                ed.spnEndSec.setValue(0)
+                ed._on_save()
+            finally:
+                ed.close()
+
+            # 明暗主题切换冒烟
+            setTheme(Theme.LIGHT)
+            dlg._on_theme_changed()
+            setTheme(Theme.DARK)
+            dlg._on_theme_changed()
+            assert len(toast_calls) >= 10
+        finally:
+            dlg.close()
+
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
+def test_xsxk_client_clock_snapshot_and_reset_never_block_during_inflight_io():
+    """后台线程占用 client._lock 执行 I/O 时，时钟查询、get_snapshot、engine.start、reset_session 与 close 均须非阻塞返回。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    cli = XsxkClient(min_interval_sec=0.3)
+    entered = threading.Event()
+    release = threading.Event()
+    close_called = threading.Event()
+    cli.session.cookies.set("TGC", "TGT-INITIAL", domain="sso.stu.edu.cn")
+    orig_close = cli.session.close
+
+    def tracked_close():
+        close_called.set()
+        return orig_close()
+
+    def slow_req(method, url, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        r = MagicMock()
+        r.status_code = 200
+        r.url = "https://jw.stu.edu.cn/jsxsd/framework/xsMain.jsp"
+        r.content = b"<html>ok</html>"
+        r.text = "<html>ok</html>"
+        r.headers = {}
+        return r
+
+    cli.session.request = slow_req
+    cli.session.close = tracked_close
+
+    # 1. 后台线程进入耗时 login() 占用 client._lock
+    def bg_login():
+        try:
+            cli.login("24demo", "pwd")
+        except Exception:
+            pass
+
+    th = threading.Thread(target=bg_login, daemon=True)
+    th.start()
+    assert entered.wait(timeout=2.0)
+
+    try:
+        eng = CourseGrabberEngine(cli)
+
+        t0 = time.monotonic()
+        _ = cli.now_dt()
+        _ = cli.get_clock_offset_sec()
+        _ = cli.is_clock_synced()
+        snap = eng.get_snapshot()
+        assert isinstance(snap, dict)
+        elapsed_snap = time.monotonic() - t0
+        assert elapsed_snap < 0.2, f"快照/时钟查询被 client._lock 阻塞: {elapsed_snap:.3f}s"
+
+        # reset_session 在 I/O 期间必须立即返回且置 _reset_pending
+        t1 = time.monotonic()
+        cli.reset_session()
+        elapsed_reset = time.monotonic() - t1
+        assert elapsed_reset < 0.2, f"reset_session 被阻塞: {elapsed_reset:.3f}s"
+        assert cli._reset_pending is True
+        assert cli._logged_user == ""
+
+        # engine.start() 同样必须立即返回（含内部状态刷新）
+        t2 = time.monotonic()
+        ok, _ = eng.start(
+            "24demo",
+            "pwd",
+            GrabberSettings(dry_run=True, min_request_interval_sec=0.3),
+            [GrabTarget(id="t1", course_code="CS101")],
+        )
+        elapsed_start = time.monotonic() - t2
+        assert ok is True
+        assert elapsed_start < 0.2, f"engine.start 被阻塞: {elapsed_start:.3f}s"
+        eng.stop(wait_sec=0.0)
+
+        # 放行第一个 login() 后，延迟 reset 必须被落盘清理
+        release.set()
+        th.join(timeout=3.0)
+        eng.stop(wait_sec=1.0)
+        assert cli._reset_pending is False
+        assert cli.session.cookies.get("TGC") is None
+        assert cli._logged_user == ""
+
+        # 2. 验证 close() 在锁被占用时亦非阻塞，放行后自动关闭会话
+        entered.clear()
+        release.clear()
+        th2 = threading.Thread(target=bg_login, daemon=True)
+        th2.start()
+        assert entered.wait(timeout=3.0)
+
+        t3 = time.monotonic()
+        cli.close()
+        elapsed_close = time.monotonic() - t3
+        assert elapsed_close < 0.2, f"close 被阻塞: {elapsed_close:.3f}s"
+        assert cli._close_pending is True
+
+        release.set()
+        th2.join(timeout=3.0)
+        assert close_called.is_set() is True
+        assert cli._close_pending is False
+    finally:
+        release.set()
+        th.join(timeout=2.0)
+        eng.stop(wait_sec=1.0)
+        orig_close()
+
+

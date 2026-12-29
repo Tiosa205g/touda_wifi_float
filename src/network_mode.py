@@ -561,7 +561,9 @@ def resolve_sso_bypass_header(api, url: str) -> dict[str, str]:
         if callable(get_hdr):
             hdr = get_hdr(host)
             if isinstance(hdr, dict):
-                return {str(k): str(v) for k, v in hdr.items() if k and v}
+                cleaned = {str(k): str(v) for k, v in hdr.items() if k and v}
+                if cleaned:
+                    return cleaned
     except Exception:
         pass
 

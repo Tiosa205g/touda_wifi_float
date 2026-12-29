@@ -1715,6 +1715,25 @@ def test_sso_bypass_adapter_per_hop_isolation():
     assert resolve_sso_bypass_header(api2, "https://jw.stu.edu.cn/") == {}
 
 
+def test_sso_bypass_empty_dict_falls_back_to_proxy_plugin():
+    """get_sso_service().get_bypass_header() 返回空字典时，应继续回退读取 WebVPN代理 control_token。"""
+    from src.network_mode import SSO_BYPASS_HEADER_NAME, resolve_sso_bypass_header
+
+    svc = MagicMock()
+    svc.get_bypass_header.return_value = {}
+    proxy_plg = MagicMock()
+    proxy_plg.get_cached_status.return_value = {"sso": {"enabled": True, "host": "sso.stu.edu.cn"}}
+    proxy_plg.get_control_info.return_value = {"control_token": "proxy-fallback-tok"}
+    api = MagicMock()
+    api.get_sso_service.return_value = svc
+    api.get_plugin.return_value = proxy_plg
+
+    assert resolve_sso_bypass_header(api, "https://sso.stu.edu.cn/login") == {
+        SSO_BYPASS_HEADER_NAME: "proxy-fallback-tok"
+    }
+    assert resolve_sso_bypass_header(api, "https://jw.stu.edu.cn/") == {}
+
+
 def test_jw_client_clears_cookies_and_forces_renew_on_proxy_hijack():
     """JwClient._login_locked 始终清空残余 Cookie；遇外部代理静默登录时强制带 renew=true 重认证。"""
     sso_form_html = (

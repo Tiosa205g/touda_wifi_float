@@ -17,7 +17,12 @@ from .models import (
     WEEKDAY_LABELS,
     decode_b64,
     encode_b64,
+    format_datetime_str,
+    is_within_daily_window,
     norm_username,
+    parse_datetime_str,
+    parse_hm_str,
+    parse_time_range,
 )
 
 PLUGIN_NAME = "教务自动抢课"
@@ -45,4 +50,9 @@ __all__ = [
     "encode_b64",
     "decode_b64",
     "norm_username",
+    "parse_datetime_str",
+    "format_datetime_str",
+    "parse_time_range",
+    "parse_hm_str",
+    "is_within_daily_window",
 ]

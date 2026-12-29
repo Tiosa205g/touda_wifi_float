@@ -74,8 +74,34 @@ from .models import (
     decode_b64,
     encode_b64,
     norm_username,
+    parse_datetime_str,
+    parse_hm_str,
     split_list_tokens,
 )
+
+
+def _toast(
+    parent,
+    content: str,
+    *,
+    kind: str = "info",
+    title: str = "",
+    duration: int = 3000,
+):
+    """适配 ui.components.frameless_dialog.show_toast(kind, title, content, ...)。"""
+    k = kind if kind in ("info", "success", "warning", "error") else "info"
+    t = title or {"info": "提示", "success": "成功", "warning": "注意", "error": "错误"}.get(k, "提示")
+    show_toast(k, t, str(content or ""), duration=duration, parent=parent)
+
+
+def _format_countdown(seconds: int) -> str:
+    sec = max(0, int(seconds or 0))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}天 {hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
 def _setup_combo(combo: ComboBox):
@@ -833,7 +859,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
     def _on_edit_single(self):
         items = self._selected_rows_prefills()
         if not items:
-            show_toast(self, "请先选择一门课程", kind="warning")
+            _toast(self, "请先选择一门课程", kind="warning")
             return
         self._selected_prefills = [items[0]]
         self._selected_action = "edit_single"
@@ -842,7 +868,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
     def _on_batch_add(self):
         items = self._selected_rows_prefills()
         if not items:
-            show_toast(self, "请先至少选择一门课程", kind="warning")
+            _toast(self, "请先至少选择一门课程", kind="warning")
             return
         self._selected_prefills = items
         self._selected_action = "batch"
@@ -851,13 +877,13 @@ class ProgressCoursePickerDialog(FramelessDialog):
     def _on_refresh_progress(self):
         user, pwd = self._current_creds()
         if not user or not pwd:
-            show_toast(self, "未配置可用的教务账号或密码", kind="warning")
+            _toast(self, "未配置可用的教务账号或密码", kind="warning")
             return
         parent_plg = _get_parent_assistant_plugin(self.plugin, self.api)
         jw_client = getattr(parent_plg, "jw_client", None) if parent_plg is not None else None
         jw_store = getattr(parent_plg, "jw_store", None) if parent_plg is not None else None
         if jw_client is None or not callable(getattr(jw_client, "fetch_progress_bundle", None)):
-            show_toast(self, "请先启用主插件「汕大助手」后再在线刷新学业进度", kind="warning")
+            _toast(self, "请先启用主插件「汕大助手」后再在线刷新学业进度", kind="warning")
             return
 
         self.btnRefreshProgress.setEnabled(False)
@@ -875,7 +901,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
                 return
             if isinstance(res, Exception) or not _is_valid_progress_dict(res):
                 err = str(res) if isinstance(res, Exception) else "返回数据为空"
-                show_toast(self, f"刷新学业进度失败：{err}", kind="error")
+                _toast(self, f"刷新学业进度失败：{err}", kind="error")
                 self._load_and_render()
                 return
             if jw_store is not None and callable(getattr(jw_store, "save", None)):
@@ -883,7 +909,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
                     jw_store.save(user, "progress", res)
                 except Exception:
                     pass
-            show_toast(self, "学业进度已更新", kind="success")
+            _toast(self, "学业进度已更新", kind="success")
             self._load_and_render(res)
 
         run_bg(_job, "course_grabber_refresh_progress", _done, log_level=None)
@@ -1046,7 +1072,7 @@ class CatalogPickerDialog(FramelessDialog):
     def _on_confirm(self):
         row = self.table.currentRow()
         if row < 0 or row >= len(self._filtered):
-            show_toast(self, "请先选择一门课程", kind="warning")
+            _toast(self, "请先选择一门课程", kind="warning")
             return
         self._selected_data = infer_target_from_catalog_item(self._filtered[row])
         self.accept()
@@ -1402,11 +1428,11 @@ class TargetEditDialog(FramelessDialog):
         s_sec = int(self.spnStartSec.value())
         e_sec = int(self.spnEndSec.value())
         if s_sec > 0 and e_sec > 0 and s_sec > e_sec:
-            show_toast(self, "起始节次不能大于结束节次", kind="warning")
+            _toast(self, "起始节次不能大于结束节次", kind="warning")
             return
         t = self._build_target_from_ui()
         if t.course_type == "inplan" and not t.effective_keyword():
-            show_toast(self, "计划选课必须填写搜索关键词、课程编号或课程名称", kind="warning")
+            _toast(self, "计划选课必须填写搜索关键词、课程编号或课程名称", kind="warning")
             return
         self._result_target = t
         self.accept()
@@ -1750,6 +1776,100 @@ class CourseGrabberDialog(FramelessDialog):
         r_kw.addWidget(self.editRoundKeyword, 1)
         l_rate.addLayout(r_kw)
 
+        # 选课开放时间与定时开抢
+        c_open, l_open = _make_card(vbox, container, "选课开放时间与定时开抢", text_c, self._theme_hdrs)
+        self.swScheduleEnabled = _make_switch_row(
+            l_open, c_open,
+            "预约定时开抢",
+            "到达开始时间前自动休眠（零无效请求），临近开窗提前预登录热身并按教务服务器校时",
+            sec_c, self._theme_secs,
+        )
+        self.swScheduleEnabled.checkedChanged.connect(lambda _c: self._update_open_time_visibility())
+
+        self.scheduleWrap = QWidget(c_open)
+        self.scheduleWrap.setStyleSheet("background: transparent;")
+        swl = QVBoxLayout(self.scheduleWrap)
+        swl.setContentsMargins(0, 2, 0, 0)
+        swl.setSpacing(8)
+
+        rs_row = QHBoxLayout()
+        rs_row.setSpacing(8)
+        lb_rs = CaptionLabel("开始时间", self.scheduleWrap)
+        lb_rs.setFixedWidth(72)
+        self.editScheduleStart = LineEdit(self.scheduleWrap)
+        self.editScheduleStart.setPlaceholderText("YYYY-MM-DD HH:MM:SS，如 2026-12-30 12:30:00")
+        self.btnFillDetectedRound = PushButton(FIF.CALENDAR, "填入检测轮次", self.scheduleWrap)
+        self.btnFillDetectedRound.clicked.connect(self._on_fill_detected_round)
+        rs_row.addWidget(lb_rs)
+        rs_row.addWidget(self.editScheduleStart, 1)
+        rs_row.addWidget(self.btnFillDetectedRound)
+        swl.addLayout(rs_row)
+
+        re_row = QHBoxLayout()
+        re_row.setSpacing(8)
+        lb_re = CaptionLabel("结束时间", self.scheduleWrap)
+        lb_re.setFixedWidth(72)
+        self.editScheduleEnd = LineEdit(self.scheduleWrap)
+        self.editScheduleEnd.setPlaceholderText("可选，留空不自动结束，如 2027-01-05 17:00:00")
+        re_row.addWidget(lb_re)
+        re_row.addWidget(self.editScheduleEnd, 1)
+        swl.addLayout(re_row)
+
+        rp_row = QHBoxLayout()
+        rp_row.setSpacing(8)
+        lb_rp = CaptionLabel("提前预登录", self.scheduleWrap)
+        lb_rp.setFixedWidth(72)
+        self.spnPreLoginSec = SpinBox(self.scheduleWrap)
+        self.spnPreLoginSec.setRange(15, 600)
+        self.spnPreLoginSec.setSingleStep(15)
+        self.spnPreLoginSec.setSuffix(" 秒")
+        rp_row.addWidget(lb_rp)
+        rp_row.addWidget(self.spnPreLoginSec)
+        rp_row.addStretch(1)
+        swl.addLayout(rp_row)
+        l_open.addWidget(self.scheduleWrap)
+
+        self.swAutoFollowRoundTime = _make_switch_row(
+            l_open, c_open,
+            "自动识别选课列表开放时间",
+            "检测到 xklc_list 中的未开始/预告轮次时，自动倒计时并在开窗前预登录，无需手动填时间",
+            sec_c, self._theme_secs,
+        )
+
+        self.swDailyWindow = _make_switch_row(
+            l_open, c_open,
+            "限制每日开放时段",
+            "教务系统夜间关闭时自动休眠等待次日开窗（支持跨零点时段）",
+            sec_c, self._theme_secs,
+        )
+        self.swDailyWindow.checkedChanged.connect(lambda _c: self._update_open_time_visibility())
+
+        self.dailyWindowWrap = QWidget(c_open)
+        self.dailyWindowWrap.setStyleSheet("background: transparent;")
+        dwl = QHBoxLayout(self.dailyWindowWrap)
+        dwl.setContentsMargins(0, 2, 0, 0)
+        dwl.setSpacing(8)
+        lb_dw = CaptionLabel("每日时段", self.dailyWindowWrap)
+        lb_dw.setFixedWidth(72)
+        self.editDailyStart = LineEdit(self.dailyWindowWrap)
+        self.editDailyStart.setPlaceholderText("08:00")
+        self.editDailyStart.setMaximumWidth(110)
+        self.editDailyEnd = LineEdit(self.dailyWindowWrap)
+        self.editDailyEnd.setPlaceholderText("23:00")
+        self.editDailyEnd.setMaximumWidth(110)
+        dwl.addWidget(lb_dw)
+        dwl.addWidget(self.editDailyStart)
+        dwl.addWidget(CaptionLabel("至", self.dailyWindowWrap))
+        dwl.addWidget(self.editDailyEnd)
+        dwl.addStretch(1)
+        l_open.addWidget(self.dailyWindowWrap)
+
+        open_tip = CaptionLabel("提示：开窗前预登录会自动通过教务响应 Date 头校准本机时钟偏差，避免本机时间慢/快导致错过准点。", c_open)
+        open_tip.setWordWrap(True)
+        open_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        self._theme_secs.append(open_tip)
+        l_open.addWidget(open_tip)
+
         # 联动与保护
         c_sw, l_sw = _make_card(vbox, container, "安全保护与联动", text_c, self._theme_hdrs)
         self.swPauseParent = _make_switch_row(
@@ -1812,6 +1932,43 @@ class CourseGrabberDialog(FramelessDialog):
         src = self.cmbCredSource.currentData() or "shared"
         self.customCredWrap.setVisible(src == "custom")
 
+    def _update_open_time_visibility(self):
+        self.scheduleWrap.setVisible(self.swScheduleEnabled.isChecked())
+        self.dailyWindowWrap.setVisible(self.swDailyWindow.isChecked())
+
+    def _on_fill_detected_round(self):
+        rounds = self.plugin.engine.get_snapshot().get("last_rounds") or []
+        if not rounds:
+            _toast(self, "尚未检测到轮次，请先点击顶部「检测轮次」", kind="warning")
+            return
+        picked = None
+        for want_status in ("not_started", "open", "preview"):
+            for r in rounds:
+                if r.get("status") == want_status and (r.get("start_time") or r.get("end_time")):
+                    picked = r
+                    break
+            if picked is not None:
+                break
+        if picked is None:
+            for r in rounds:
+                if r.get("start_time") or r.get("end_time"):
+                    picked = r
+                    break
+        if picked is None:
+            _toast(self, "已检测到的轮次不包含可解析的具体起止时间", kind="warning")
+            return
+        if picked.get("start_time"):
+            self.editScheduleStart.setText(str(picked["start_time"]))
+        if picked.get("end_time"):
+            self.editScheduleEnd.setText(str(picked["end_time"]))
+        self.swScheduleEnabled.setChecked(True)
+        self._update_open_time_visibility()
+        _toast(
+            self,
+            f"已填入轮次「{picked.get('name') or picked.get('term') or '选课轮次'}」时间窗",
+            kind="success",
+        )
+
     def _set_combo_data(self, combo: ComboBox, val):
         for i in range(combo.count()):
             if combo.itemData(i) == val:
@@ -1838,6 +1995,16 @@ class CourseGrabberDialog(FramelessDialog):
         self.swPauseParent.setChecked(bool(s.pause_parent_jw_poll))
         self.swAutoSkip.setChecked(bool(s.auto_skip_already_selected))
         self.swNotify.setChecked(bool(s.notify_on_success))
+
+        self.swScheduleEnabled.setChecked(bool(s.schedule_enabled))
+        self.editScheduleStart.setText(str(s.schedule_start or ""))
+        self.editScheduleEnd.setText(str(s.schedule_end or ""))
+        self.spnPreLoginSec.setValue(int(s.pre_login_sec or 90))
+        self.swAutoFollowRoundTime.setChecked(bool(s.auto_follow_round_time))
+        self.swDailyWindow.setChecked(bool(s.daily_window_enabled))
+        self.editDailyStart.setText(str(s.daily_window_start or "08:00"))
+        self.editDailyEnd.setText(str(s.daily_window_end or "23:00"))
+        self._update_open_time_visibility()
         self._update_rate_warning()
 
     def _collect_settings_from_ui(self) -> GrabberSettings:
@@ -1855,18 +2022,42 @@ class CourseGrabberDialog(FramelessDialog):
             pause_parent_jw_poll=self.swPauseParent.isChecked(),
             notify_on_success=self.swNotify.isChecked(),
             auto_skip_already_selected=self.swAutoSkip.isChecked(),
+            schedule_enabled=self.swScheduleEnabled.isChecked(),
+            schedule_start=self.editScheduleStart.text().strip(),
+            schedule_end=self.editScheduleEnd.text().strip(),
+            pre_login_sec=int(self.spnPreLoginSec.value()),
+            auto_follow_round_time=self.swAutoFollowRoundTime.isChecked(),
+            daily_window_enabled=self.swDailyWindow.isChecked(),
+            daily_window_start=self.editDailyStart.text().strip() or "08:00",
+            daily_window_end=self.editDailyEnd.text().strip() or "23:00",
         )
 
     def _on_dry_run_toggled(self, checked: bool):
         self.plugin.settings.dry_run = bool(checked)
         self.plugin.save_settings(self.plugin.settings)
         tip = "已切为试运行模式（只检索匹配不提交）" if checked else "已切为正式抢课模式（命中目标后将自动提交）"
-        show_toast(self, tip, kind="info" if checked else "warning")
+        _toast(self, tip, kind="info" if checked else "warning")
 
     def _on_save_settings(self):
         new_s = self._collect_settings_from_ui()
+        if new_s.schedule_enabled:
+            sdt = parse_datetime_str(new_s.schedule_start) if new_s.schedule_start else None
+            edt = parse_datetime_str(new_s.schedule_end) if new_s.schedule_end else None
+            if new_s.schedule_start and sdt is None:
+                _toast(self, "预约开始时间格式无效，请使用 YYYY-MM-DD HH:MM:SS", kind="warning")
+                return
+            if new_s.schedule_end and edt is None:
+                _toast(self, "预约结束时间格式无效，请使用 YYYY-MM-DD HH:MM:SS", kind="warning")
+                return
+            if sdt is not None and edt is not None and edt <= sdt:
+                _toast(self, "预约结束时间必须晚于开始时间", kind="warning")
+                return
+        if new_s.daily_window_enabled:
+            if parse_hm_str(new_s.daily_window_start) is None or parse_hm_str(new_s.daily_window_end) is None:
+                _toast(self, "每日开放时段格式无效，请使用 HH:MM（如 08:00 与 23:00）", kind="warning")
+                return
         ok, msg = self.plugin.save_settings(new_s)
-        show_toast(self, msg if ok else f"保存失败：{msg}", kind="success" if ok else "error")
+        _toast(self, msg if ok else f"保存失败：{msg}", kind="success" if ok else "error")
 
     # ── 目标列表 CRUD ──
 
@@ -2001,7 +2192,7 @@ class CourseGrabberDialog(FramelessDialog):
                 self.plugin.targets.append(t)
             self.plugin.save_targets(self.plugin.targets)
             self._refresh_target_table()
-            show_toast(
+            _toast(
                 self,
                 f"已从学业进度加入 {len(prefills)} 门目标课程（双击可补充期望教师与上课时间）",
                 kind="success",
@@ -2016,7 +2207,7 @@ class CourseGrabberDialog(FramelessDialog):
                 self.plugin.targets.append(nt)
                 self.plugin.save_targets(self.plugin.targets)
                 self._refresh_target_table()
-                show_toast(self, f"已添加目标：{nt.display_course()}", kind="success")
+                _toast(self, f"已添加目标：{nt.display_course()}", kind="success")
 
     def _on_add_target(self):
         dlg = TargetEditDialog(self.plugin, parent=self)
@@ -2027,7 +2218,7 @@ class CourseGrabberDialog(FramelessDialog):
                 self.plugin.targets.append(t)
                 self.plugin.save_targets(self.plugin.targets)
                 self._refresh_target_table()
-                show_toast(self, f"已添加目标：{t.display_course()}", kind="success")
+                _toast(self, f"已添加目标：{t.display_course()}", kind="success")
 
     def _on_add_from_catalog(self):
         picker = CatalogPickerDialog(self.plugin.api, parent=self)
@@ -2043,12 +2234,12 @@ class CourseGrabberDialog(FramelessDialog):
                         self.plugin.targets.append(nt)
                         self.plugin.save_targets(self.plugin.targets)
                         self._refresh_target_table()
-                        show_toast(self, f"已导入目标：{nt.display_course()}", kind="success")
+                        _toast(self, f"已导入目标：{nt.display_course()}", kind="success")
 
     def _on_edit_target(self):
         row = self.tableTargets.currentRow()
         if row < 0 or row >= len(self.plugin.targets):
-            show_toast(self, "请先选择一条目标课程", kind="warning")
+            _toast(self, "请先选择一条目标课程", kind="warning")
             return
         cur = self.plugin.targets[row]
         dlg = TargetEditDialog(self.plugin, target=cur, parent=self)
@@ -2059,7 +2250,7 @@ class CourseGrabberDialog(FramelessDialog):
                 self.plugin.targets[row] = nt
                 self.plugin.save_targets(self.plugin.targets)
                 self._refresh_target_table()
-                show_toast(self, f"已更新目标：{nt.display_course()}", kind="success")
+                _toast(self, f"已更新目标：{nt.display_course()}", kind="success")
 
     def _on_move_target(self, delta: int):
         row = self.tableTargets.currentRow()
@@ -2085,19 +2276,19 @@ class CourseGrabberDialog(FramelessDialog):
             t.priority = idx
         self.plugin.save_targets(self.plugin.targets)
         self._refresh_target_table()
-        show_toast(self, f"已删除：{removed.display_course()}", kind="info")
+        _toast(self, f"已删除：{removed.display_course()}", kind="info")
 
     # ── 控制动作 ──
 
     def _on_start_stop_clicked(self):
         if self.plugin.engine.is_running():
             self.plugin.stop_grabber()
-            show_toast(self, "正在停止抢课任务…", kind="info")
+            _toast(self, "正在停止抢课任务…", kind="info")
             return
         # 启动前确保当前开关与模式一致
         self.plugin.settings.dry_run = self.swDryRun.isChecked()
         ok, msg = self.plugin.start_grabber()
-        show_toast(self, msg, kind="success" if ok else "warning")
+        _toast(self, msg, kind="success" if ok else "warning")
         self._refresh_from_snapshot()
 
     def _on_check_rounds(self):
@@ -2105,7 +2296,7 @@ class CourseGrabberDialog(FramelessDialog):
         user, pwd = self.plugin.resolve_credentials()
         if not user or not pwd:
             self.btnCheckRounds.setEnabled(True)
-            show_toast(self, "未配置可用的教务账号或密码", kind="warning")
+            _toast(self, "未配置可用的教务账号或密码", kind="warning")
             return
 
         def done(res):
@@ -2116,9 +2307,9 @@ class CourseGrabberDialog(FramelessDialog):
             except RuntimeError:
                 return
             if isinstance(res, Exception):
-                show_toast(self, f"检测失败：{res}", kind="error")
+                _toast(self, f"检测失败：{res}", kind="error")
             elif isinstance(res, dict):
-                show_toast(self, res.get("message") or "检测完成", kind="success" if res.get("ok") else "error")
+                _toast(self, res.get("message") or "检测完成", kind="success" if res.get("ok") else "error")
             self._refresh_from_snapshot()
 
         run_bg(lambda: self.plugin.engine.test_connection_and_rounds(user, pwd), "course_grabber_check_rounds", done, log_level=None)
@@ -2126,7 +2317,7 @@ class CourseGrabberDialog(FramelessDialog):
     def _on_reset_states(self):
         self.plugin.engine.reset_target_states()
         self._refresh_from_snapshot()
-        show_toast(self, "已重置所有目标状态与命中记录", kind="info")
+        _toast(self, "已重置所有目标状态与命中记录", kind="info")
 
     def _on_clear_logs(self):
         self.plugin.engine.clear_logs()
@@ -2136,17 +2327,17 @@ class CourseGrabberDialog(FramelessDialog):
     def _on_manual_enroll_row(self, cand: dict[str, Any]):
         user, pwd = self.plugin.resolve_credentials()
         if not user or not pwd:
-            show_toast(self, "未配置可用的教务账号或密码", kind="warning")
+            _toast(self, "未配置可用的教务账号或密码", kind="warning")
             return
 
         def done(res):
             if self._disposed:
                 return
             if isinstance(res, Exception):
-                show_toast(self, f"单次提交异常：{res}", kind="error")
+                _toast(self, f"单次提交异常：{res}", kind="error")
                 return
             ok, msg = res
-            show_toast(self, f"提交结果：{msg}", kind="success" if ok else "warning")
+            _toast(self, f"提交结果：{msg}", kind="success" if ok else "warning")
             self._refresh_from_snapshot()
 
         run_bg(
@@ -2171,8 +2362,11 @@ class CourseGrabberDialog(FramelessDialog):
 
         msg = str(snap.get("status_msg") or "")
         cd = int(snap.get("cooldown_remaining_sec") or 0)
+        open_cd = int(snap.get("open_countdown_sec") or 0)
         if state == "cooldown" and cd > 0:
             msg = f"{msg}（剩余 {cd}s）"
+        elif state in ("scheduled_wait", "outside_hours") and open_cd > 0:
+            msg = f"{msg} · 倒计时 {_format_countdown(open_cd)}"
         self.lblStatusMsg.setText(msg or st_label)
 
         user, _pwd = self.plugin.resolve_credentials()
@@ -2181,7 +2375,15 @@ class CourseGrabberDialog(FramelessDialog):
         if user:
             meta_parts.append(f"账号：{user}")
         if isinstance(rd, dict) and (rd.get("name") or rd.get("xkid")):
-            meta_parts.append(f"轮次：{rd.get('name') or rd.get('xkid', '')[:8]}")
+            r_label = str(rd.get("name") or rd.get("xkid", "")[:8])
+            tr = str(rd.get("time_range") or "").strip()
+            if tr:
+                r_label = f"{r_label}（{tr}）"
+            meta_parts.append(f"轮次：{r_label}")
+        if snap.get("clock_synced"):
+            off = float(snap.get("clock_offset_sec") or 0.0)
+            if abs(off) >= 1.5:
+                meta_parts.append(f"校时 {off:+.1f}s")
         self.lblMeta.setText(" · ".join(meta_parts))
 
         stats = snap.get("stats") or {}
@@ -2206,11 +2408,11 @@ class CourseGrabberDialog(FramelessDialog):
     def _on_manual_enroll_selected(self, row: Optional[int] = None):
         idx = self.tableMatched.currentRow() if row is None else int(row)
         if idx < 0 or idx >= len(self._matched_rows):
-            show_toast(self, "请先选择一个已命中的候选教学班", kind="warning")
+            _toast(self, "请先选择一个已命中的候选教学班", kind="warning")
             return
         cand = dict(self._matched_rows[idx])
         if str(cand.get("status") or "") == "已抢到":
-            show_toast(self, "该教学班已抢到，无需重复提交", kind="info")
+            _toast(self, "该教学班已抢到，无需重复提交", kind="info")
             return
         self._on_manual_enroll_row(cand)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 import json
 import re
 import threading
@@ -17,7 +19,14 @@ from src.network_mode import install_sso_bypass_adapter
 from src.touda import get_vpn_url
 
 from .matcher import clean_sksj_html
-from .models import CourseCandidate, GrabTarget, RoundInfo, norm_username, parse_remaining_int
+from .models import (
+    CourseCandidate,
+    GrabTarget,
+    RoundInfo,
+    norm_username,
+    parse_remaining_int,
+    parse_time_range,
+)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -156,16 +165,59 @@ def _norm_timeout(timeout: float | tuple[float, float]) -> tuple[float, float]:
     return (min(v, 5.0), v)
 
 
+_NOT_OPEN_TOKENS: tuple[str, ...] = (
+    "当前未开放选课",
+    "不在选课时间范围",
+    "不在选课时间内",
+    "非选课时间",
+    "选课尚未开始",
+    "选课已结束",
+    "未到选课时间",
+    "不在开放时间",
+    "My JSP 'test.htmlx'",
+    "系统功能暂未开放",
+    "暂未开放",
+    "未在规定时间",
+    "系统维护",
+    "当前时间不允许",
+)
+
+
+def _match_not_open_reason(text: str) -> str:
+    s = str(text or "")
+    for tok in _NOT_OPEN_TOKENS:
+        if tok in s:
+            return tok
+    return ""
+
+
+def _is_webvpn_error_resp(resp: requests.Response, text: str) -> bool:
+    hdrs = getattr(resp, "headers", None) or {}
+    if hdrs.get("X-STU-WebVPN-Error"):
+        return True
+    s = str(text or "")
+    if "TWFID" in s and "WebVPN" in s:
+        return True
+    return False
+
+
 def parse_rounds_html(html_text: str) -> list[RoundInfo]:
-    """解析 /jsxsd/xsxk/xklc_list HTML 页面中的可选轮次与 jx0502zbid。"""
+    """解析 /jsxsd/xsxk/xklc_list HTML 页面中的可选轮次、时间窗与 jx0502zbid（含尚无 ID 的预告行）。"""
     soup = BeautifulSoup(html_text or "", "lxml")
     rounds: list[RoundInfo] = []
     seen_ids: set[str] = set()
+    seen_upcoming: set[tuple[str, str, str]] = set()
 
     for tr in soup.find_all("tr"):
         tds = tr.find_all("td", recursive=False)
         if len(tds) < 3:
             continue
+        term = _clean_text(tds[0].get_text(" ", strip=True))
+        name = _clean_text(tds[1].get_text(" ", strip=True))
+        time_range = _clean_text(tds[2].get_text(" ", strip=True))
+        op_txt = _clean_text(" ".join(td.get_text(" ", strip=True) for td in tds[3:]))
+        start_time, end_time = parse_time_range(time_range)
+
         tr_html = str(tr)
         round_type = "1"
         xkid = ""
@@ -190,15 +242,37 @@ def parse_rounds_html(html_text: str) -> list[RoundInfo]:
                     if m_hex:
                         xkid = m_hex.group(1)
 
-        if not xkid or xkid in seen_ids:
+        if not xkid:
+            # 尚无 jx0502zbid 的预告轮次行：保留供倒计时与检测轮次展示
+            row_blob = f"{term} {name} {time_range} {op_txt}"
+            if (
+                not name
+                or "未查询到" in row_blob
+                or "暂无数据" in row_blob
+                or not (start_time or end_time)
+            ):
+                continue
+            key = (term, name, time_range)
+            if key in seen_upcoming:
+                continue
+            seen_upcoming.add(key)
+            rounds.append(RoundInfo(
+                term=term,
+                name=name,
+                time_range=time_range,
+                round_type="0",
+                xkid="",
+                start_time=start_time,
+                end_time=end_time,
+                op_text=op_txt,
+            ))
+            continue
+
+        if xkid in seen_ids:
             continue
         seen_ids.add(xkid)
 
-        term = _clean_text(tds[0].get_text(" ", strip=True))
-        name = _clean_text(tds[1].get_text(" ", strip=True))
-        time_range = _clean_text(tds[2].get_text(" ", strip=True))
         # 若操作列明确写有「进入选课」则确保为正式选课轮次
-        op_txt = _clean_text(" ".join(td.get_text(" ", strip=True) for td in tds[3:]))
         if "进入选课" in op_txt and "预览" not in op_txt:
             round_type = "1"
         elif "预览" in op_txt and "进入选课" not in op_txt:
@@ -210,6 +284,9 @@ def parse_rounds_html(html_text: str) -> list[RoundInfo]:
             time_range=time_range,
             round_type=round_type,
             xkid=xkid,
+            start_time=start_time,
+            end_time=end_time,
+            op_text=op_txt,
         ))
 
     # 兜底：页面结构异常但存在裸 32 位十六进制轮次 ID
@@ -226,12 +303,35 @@ def parse_rounds_html(html_text: str) -> list[RoundInfo]:
     return rounds
 
 
-def pick_round(rounds: list[RoundInfo], round_keyword: str = "") -> Optional[RoundInfo]:
-    """按优先级选择选课轮次：匹配关键词的正式轮次 > 任意正式轮次 > 匹配关键词的预览轮次。"""
+def pick_round(
+    rounds: list[RoundInfo],
+    round_keyword: str = "",
+    *,
+    now: Optional[datetime] = None,
+    allow_preview: bool = False,
+) -> Optional[RoundInfo]:
+    """按优先级选择当前可进入的选课轮次：匹配关键词的正式轮次 > 任意正式轮次 >（可选）匹配关键词的预览轮次。"""
     if not rounds:
         return None
     kw = str(round_keyword or "").strip().lower()
-    open_rounds = [r for r in rounds if r.round_type == "1"]
+    eligible: list[RoundInfo] = []
+    for r in rounds:
+        if not str(r.xkid or "").strip():
+            continue
+        if now is not None:
+            edt = r.end_dt()
+            if edt is not None and now > (edt + timedelta(seconds=60)):
+                continue
+            sdt = r.start_dt()
+            if sdt is not None and now < (sdt - timedelta(seconds=5)):
+                continue
+            if "已结束" in str(r.op_text or ""):
+                continue
+        eligible.append(r)
+
+    if not eligible:
+        return None
+    open_rounds = [r for r in eligible if r.round_type == "1"]
     if kw:
         for r in open_rounds:
             blob = f"{r.term} {r.name} {r.time_range}".lower()
@@ -239,12 +339,46 @@ def pick_round(rounds: list[RoundInfo], round_keyword: str = "") -> Optional[Rou
                 return r
     if open_rounds:
         return open_rounds[0]
-    if kw:
-        for r in rounds:
+    if allow_preview and kw:
+        for r in eligible:
             blob = f"{r.term} {r.name} {r.time_range}".lower()
             if kw in blob:
                 return r
     return None
+
+
+def pick_upcoming_round(
+    rounds: list[RoundInfo],
+    round_keyword: str = "",
+    *,
+    now: Optional[datetime] = None,
+) -> Optional[RoundInfo]:
+    """从轮次列表中筛选尚未开始且未结束的下一轮次（优先匹配关键词，否则取最早开放时间）。"""
+    if not rounds:
+        return None
+    cur = now if now is not None else datetime.now()
+    kw = str(round_keyword or "").strip().lower()
+    candidates: list[RoundInfo] = []
+    for r in rounds:
+        sdt = r.start_dt()
+        if sdt is None or sdt <= cur:
+            continue
+        edt = r.end_dt()
+        if edt is not None and cur > edt:
+            continue
+        if "已结束" in str(r.op_text or ""):
+            continue
+        candidates.append(r)
+
+    if not candidates:
+        return None
+    if kw:
+        matched = [r for r in candidates if kw in f"{r.term} {r.name} {r.time_range}".lower()]
+        if matched:
+            matched.sort(key=lambda x: x.start_dt() or cur)
+            return matched[0]
+    candidates.sort(key=lambda x: x.start_dt() or cur)
+    return candidates[0]
 
 
 def parse_captcha_enabled(shell_html: str) -> bool:
@@ -386,6 +520,10 @@ class XsxkClient:
         self.sso_login_url = sso_login_url
         self.limiter = SerialRateLimiter(min_interval_sec=min_interval_sec)
         self._lock = threading.RLock()
+        self._clock_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._reset_pending = False
+        self._close_pending = False
         self.session = requests.Session()
         self.session.trust_env = True
         self.session.verify = False
@@ -396,6 +534,75 @@ class XsxkClient:
         self._on_campus = True
         self._in_proxy_mode = False
         self._active_xkid = ""
+        self._server_time_offset_sec = 0.0
+        self._server_time_synced = False
+
+    def get_clock_offset_sec(self) -> float:
+        with self._clock_lock:
+            return float(self._server_time_offset_sec)
+
+    def is_clock_synced(self) -> bool:
+        with self._clock_lock:
+            return bool(self._server_time_synced)
+
+    def now_dt(self) -> datetime:
+        with self._clock_lock:
+            offset = float(self._server_time_offset_sec)
+        return datetime.fromtimestamp(time.time() + offset)
+
+    def _update_server_clock(self, resp: requests.Response):
+        hdrs = getattr(resp, "headers", None)
+        if not hdrs:
+            return
+        date_hdr = hdrs.get("Date") or hdrs.get("date")
+        if not date_hdr:
+            return
+        try:
+            dt = parsedate_to_datetime(str(date_hdr).strip())
+            if dt is None:
+                return
+            server_ts = dt.timestamp()
+            local_ts = time.time()
+            offset = server_ts - local_ts
+            # 忽略异常大偏移（> 1 天）以防伪造或错乱响应头污染时钟
+            if abs(offset) > 86400.0:
+                return
+            with self._clock_lock:
+                self._server_time_offset_sec = offset
+                self._server_time_synced = True
+        except Exception:
+            pass
+
+    def _flush_pending_reset_locked(self):
+        with self._state_lock:
+            pending = self._reset_pending
+            self._reset_pending = False
+        if pending:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._logged_user = ""
+            self._active_xkid = ""
+
+    def _finish_pending_state_locked(self):
+        with self._state_lock:
+            reset_pending = self._reset_pending
+            close_pending = self._close_pending
+            self._reset_pending = False
+            self._close_pending = False
+        if reset_pending:
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            self._logged_user = ""
+            self._active_xkid = ""
+        if close_pending:
+            try:
+                self.session.close()
+            except Exception:
+                pass
 
     def set_network_env(self, env: dict):
         if isinstance(env, dict):
@@ -406,20 +613,38 @@ class XsxkClient:
         self.limiter.set_interval(seconds)
 
     def reset_session(self):
-        with self._lock:
+        with self._state_lock:
+            self._reset_pending = True
+        self._logged_user = ""
+        self._active_xkid = ""
+        if self._lock.acquire(blocking=False):
             try:
-                self.session.cookies.clear()
-            except Exception:
-                pass
-            self._logged_user = ""
-            self._active_xkid = ""
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+                self._logged_user = ""
+                self._active_xkid = ""
+                with self._state_lock:
+                    self._reset_pending = False
+            finally:
+                self._lock.release()
 
     def close(self):
-        with self._lock:
+        with self._state_lock:
+            self._close_pending = True
+        self._logged_user = ""
+        self._active_xkid = ""
+        if self._lock.acquire(blocking=False):
             try:
-                self.session.close()
-            except Exception:
-                pass
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                with self._state_lock:
+                    self._close_pending = False
+            finally:
+                self._lock.release()
 
     def _request_proxies(self) -> Optional[dict]:
         api = self.api
@@ -488,13 +713,17 @@ class XsxkClient:
             if vpn_u:
                 target = vpn_u
         try:
-            return self.session.request(method, target, timeout=norm_t, **kwargs)
+            resp = self.session.request(method, target, timeout=norm_t, **kwargs)
+            self._update_server_clock(resp)
+            return resp
         except requests.RequestException:
             if not self._use_webvpn:
                 vpn_u = self._to_webvpn_url(url)
                 if vpn_u:
                     self._use_webvpn = True
-                    return self.session.request(method, vpn_u, timeout=norm_t, **kwargs)
+                    resp = self.session.request(method, vpn_u, timeout=norm_t, **kwargs)
+                    self._update_server_clock(resp)
+                    return resp
             raise
 
     @staticmethod
@@ -527,13 +756,18 @@ class XsxkClient:
 
     def _is_sso_page(self, resp: requests.Response, text: str) -> bool:
         url = str(getattr(resp, "url", "") or "").lower()
-        if "sso.stu.edu.cn/login" in url or "sso-stu-edu-cn" in url:
+        if "sso.stu.edu.cn" in url or "sso-stu-edu-cn" in url:
             return True
         if "logintoxk" in url or "login.jsp" in url:
             return True
         if 'id="fm1"' in text or "id='fm1'" in text:
             return True
         if self._extract_js_sso_redirect(text):
+            return True
+        lower_html = str(text or "").lower()
+        if len(lower_html) < 4096 and "<table" not in lower_html and ".href" in lower_html and any(
+            tok in lower_html for tok in ("sso.stu.edu.cn", "sso-stu-edu-cn", "logintoxk")
+        ):
             return True
         if "请先登录" in text or "登录已超时" in text or "用户没有登录" in text:
             return True
@@ -559,111 +793,148 @@ class XsxkClient:
             raise XsxkSessionExpiredError("接口返回了门户 HTML 页面，会话已过期")
 
         # 3. 轮次未开 / 暂未开放
-        if any(tok in text for tok in (
-            "当前未开放选课",
-            "不在选课时间范围",
-            "My JSP 'test.htmlx'",
-            "系统功能暂未开放",
-        )):
-            raise XsxkRoundNotOpenError("当前未开放选课或会话未进入有效轮次")
+        reason = _match_not_open_reason(text)
+        if reason:
+            raise XsxkRoundNotOpenError(f"当前未开放选课或会话未进入有效轮次（{reason}）")
 
     def login(self, username: str, password: str, stop_event: Optional[threading.Event] = None):
-        """执行 CAS SSO 登录并建立 jw.stu.edu.cn 会话。"""
+        """执行 CAS SSO 登录并建立 jw.stu.edu.cn 会话（同账号先探活复用，否则清空残余 Cookie 全新认证）。"""
         sso_user = norm_username(username)
         if not sso_user or not password:
             raise XsxkError("未配置可用的教务账号或密码")
 
         with self._lock:
-            need_fresh_auth = self._logged_user != sso_user
-            if need_fresh_auth:
+            self._flush_pending_reset_locked()
+            try:
+                # 1. 同账号快速复用探活：直接请求 blankPage.jsp，避免复用时因本会话已有 TGC 误判为代理接管
+                if self._logged_user == sso_user:
+                    r_ka = self._raw_req(
+                        "GET",
+                        f"{self.base_url}{EP_KEEPALIVE}",
+                        stop_event=stop_event,
+                        allow_redirects=True,
+                    )
+                    t_ka = self._decode_resp(r_ka)
+                    if any(tok in t_ka for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                        self.reset_session()
+                        raise XsxkRateLimitError("登录前检测触发高频注销")
+                    if (
+                        r_ka.status_code == 200
+                        and not self._is_sso_page(r_ka, t_ka)
+                        and not _match_not_open_reason(t_ka)
+                        and not _is_webvpn_error_resp(r_ka, t_ka)
+                    ):
+                        return
+
+                # 2. 全新干净 CAS 登录：无条件清空残余 TGC / JSESSIONID / _logged_user / _active_xkid
                 self.reset_session()
 
-            r = self._raw_req("GET", f"{self.base_url}/", stop_event=stop_event, allow_redirects=True)
-            text = self._decode_resp(r)
-            if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
-                self.reset_session()
-                raise XsxkRateLimitError("登录前检测触发高频注销")
-            if not self._is_sso_page(r, text) and not need_fresh_auth:
-                self._logged_user = sso_user
-                return
-
-            form = None
-            if self._is_sso_page(r, text):
-                js_sso = self._extract_js_sso_redirect(text)
-                if js_sso:
-                    r = self._raw_req("GET", js_sso, stop_event=stop_event, allow_redirects=True)
-                    text = self._decode_resp(r)
-
-                if self._is_sso_page(r, text):
-                    soup = BeautifulSoup(text, "lxml")
-                    form = soup.find("form", id="fm1")
-                if form is None:
-                    r = self._raw_req("GET", self.sso_login_url, stop_event=stop_event, allow_redirects=True)
-                    text = self._decode_resp(r)
-                    if self._is_sso_page(r, text):
-                        soup = BeautifulSoup(text, "lxml")
-                        form = soup.find("form", id="fm1")
-
-            if form is None and need_fresh_auth:
-                self.reset_session()
-                renew_url = f"{self.sso_login_url}{'&' if '?' in self.sso_login_url else '?'}renew=true"
-                r = self._raw_req("GET", renew_url, stop_event=stop_event, allow_redirects=True)
+                r = self._raw_req("GET", f"{self.base_url}/", stop_event=stop_event, allow_redirects=True)
                 text = self._decode_resp(r)
                 if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
                     self.reset_session()
                     raise XsxkRateLimitError("登录前检测触发高频注销")
+
+                form = None
                 if self._is_sso_page(r, text):
-                    soup = BeautifulSoup(text, "lxml")
-                    form = soup.find("form", id="fm1")
+                    js_sso = self._extract_js_sso_redirect(text)
+                    if js_sso:
+                        r = self._raw_req("GET", js_sso, stop_event=stop_event, allow_redirects=True)
+                        text = self._decode_resp(r)
+                        if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                            self.reset_session()
+                            raise XsxkRateLimitError("登录前检测触发高频注销")
 
-            if form is None:
-                if not self._is_sso_page(r, text):
-                    raise XsxkError(
-                        "检测到代理或统一认证会话自动接管了登录态，无法以当前所选账号登录选课系统，请检查 WebVPN 代理 SSO 同步设置后重试。"
-                    )
-                raise XsxkError("未找到 STU 统一认证登录表单，可能网络不可达")
+                    if self._is_sso_page(r, text):
+                        soup = BeautifulSoup(text, "lxml")
+                        form = soup.find("form", id="fm1")
+                    if form is None:
+                        r = self._raw_req("GET", self.sso_login_url, stop_event=stop_event, allow_redirects=True)
+                        text = self._decode_resp(r)
+                        if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                            self.reset_session()
+                            raise XsxkRateLimitError("登录前检测触发高频注销")
+                        if self._is_sso_page(r, text):
+                            soup = BeautifulSoup(text, "lxml")
+                            form = soup.find("form", id="fm1")
 
-            action = form.get("action") or r.url
-            login_url = urljoin(r.url or self.sso_login_url, action)
-            payload = {
-                inp["name"]: inp.get("value", "")
-                for inp in form.find_all("input")
-                if inp.get("name")
-            }
-            payload["username"] = sso_user
-            payload["password"] = password
+                if form is None:
+                    self.reset_session()
+                    renew_url = f"{self.sso_login_url}{'&' if '?' in self.sso_login_url else '?'}renew=true"
+                    r = self._raw_req("GET", renew_url, stop_event=stop_event, allow_redirects=True)
+                    text = self._decode_resp(r)
+                    if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                        self.reset_session()
+                        raise XsxkRateLimitError("登录前检测触发高频注销")
+                    if self._is_sso_page(r, text):
+                        soup = BeautifulSoup(text, "lxml")
+                        form = soup.find("form", id="fm1")
 
-            r2 = self._raw_req("POST", login_url, stop_event=stop_event, data=payload, allow_redirects=True)
-            text2 = self._decode_resp(r2)
-            if any(tok in text2 for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
-                self.reset_session()
-                raise XsxkRateLimitError("登录提交时触发高频注销")
-            if self._is_sso_page(r2, text2):
-                raise XsxkError("教务 SSO 登录未通过，请检查账号和密码是否正确")
-            if r2.status_code != 200:
-                raise XsxkError(f"教务 SSO 登录返回 HTTP {r2.status_code}")
-            self._logged_user = sso_user
+                if form is None:
+                    if _is_webvpn_error_resp(r, text):
+                        raise XsxkError("WebVPN 代理会话（TWFID）已过期或未就绪，请先刷新 WebVPN 登录态后重试")
+                    if r.status_code != 200:
+                        raise XsxkError(f"教务/统一认证页面返回异常状态码 HTTP {r.status_code}")
+                    not_open = _match_not_open_reason(text)
+                    if not_open:
+                        raise XsxkRoundNotOpenError(f"教务/选课系统当前未开放：{not_open}")
+                    if not self._is_sso_page(r, text):
+                        raise XsxkError(
+                            "检测到代理或统一认证会话自动接管了登录态，无法以当前所选账号登录选课系统，请检查 WebVPN 代理 SSO 同步设置后重试。"
+                        )
+                    raise XsxkError("未找到 STU 统一认证登录表单，可能网络不可达")
+
+                action = form.get("action") or r.url
+                login_url = urljoin(r.url or self.sso_login_url, action)
+                payload = {
+                    inp["name"]: inp.get("value", "")
+                    for inp in form.find_all("input")
+                    if inp.get("name")
+                }
+                payload["username"] = sso_user
+                payload["password"] = password
+
+                r2 = self._raw_req("POST", login_url, stop_event=stop_event, data=payload, allow_redirects=True)
+                text2 = self._decode_resp(r2)
+                if any(tok in text2 for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                    self.reset_session()
+                    raise XsxkRateLimitError("登录提交时触发高频注销")
+                if self._is_sso_page(r2, text2):
+                    raise XsxkError("教务 SSO 登录未通过，请检查账号和密码是否正确")
+                if r2.status_code != 200:
+                    raise XsxkError(f"教务 SSO 登录返回 HTTP {r2.status_code}")
+                self._logged_user = sso_user
+            finally:
+                self._finish_pending_state_locked()
 
     def keepalive(self, stop_event: Optional[threading.Event] = None) -> bool:
         with self._lock:
-            r = self._raw_req("GET", f"{self.base_url}{EP_KEEPALIVE}", stop_event=stop_event, allow_redirects=True)
-            text = self._decode_resp(r)
-            if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
-                self.reset_session()
-                raise XsxkRateLimitError("保活请求触发高频注销")
-            if self._is_sso_page(r, text):
-                self.reset_session()
-                return False
-            return r.status_code == 200
+            self._flush_pending_reset_locked()
+            try:
+                r = self._raw_req("GET", f"{self.base_url}{EP_KEEPALIVE}", stop_event=stop_event, allow_redirects=True)
+                text = self._decode_resp(r)
+                if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                    self.reset_session()
+                    raise XsxkRateLimitError("保活请求触发高频注销")
+                if self._is_sso_page(r, text):
+                    self.reset_session()
+                    return False
+                return r.status_code == 200
+            finally:
+                self._finish_pending_state_locked()
 
     def fetch_rounds(self, stop_event: Optional[threading.Event] = None) -> list[RoundInfo]:
         with self._lock:
-            r = self._raw_req("GET", f"{self.base_url}{EP_ROUND_LIST}", stop_event=stop_event, allow_redirects=True)
-            text = self._decode_resp(r)
-            self._inspect_response(r, text, expect_json=False)
-            if r.status_code != 200:
-                raise XsxkError(f"查询选课轮次失败（HTTP {r.status_code}）")
-            return parse_rounds_html(text)
+            self._flush_pending_reset_locked()
+            try:
+                r = self._raw_req("GET", f"{self.base_url}{EP_ROUND_LIST}", stop_event=stop_event, allow_redirects=True)
+                text = self._decode_resp(r)
+                self._inspect_response(r, text, expect_json=False)
+                if r.status_code != 200:
+                    raise XsxkError(f"查询选课轮次失败（HTTP {r.status_code}）")
+                return parse_rounds_html(text)
+            finally:
+                self._finish_pending_state_locked()
 
     def enter_round(
         self,
@@ -676,49 +947,53 @@ class XsxkClient:
         if not rid:
             raise XsxkRoundNotOpenError("选课轮次 ID 为空")
         with self._lock:
-            r1 = self._raw_req(
-                "GET",
-                f"{self.base_url}{EP_ENTER_WORKSPACE}",
-                stop_event=stop_event,
-                params={"jx0502zbid": rid},
-                allow_redirects=True,
-            )
-            t1 = self._decode_resp(r1)
-            self._inspect_response(r1, t1, expect_json=False)
-            if r1.status_code != 200:
-                raise XsxkError(f"进入选课工作区失败（HTTP {r1.status_code}）")
-
-            r2 = self._raw_req(
-                "GET",
-                f"{self.base_url}{EP_SELECT_BOTTOM}",
-                stop_event=stop_event,
-                params={"jx0502zbid": rid, "sfylxkstr": ""},
-                allow_redirects=True,
-            )
-            t2 = self._decode_resp(r2)
-            if r2.status_code != 404:
-                self._inspect_response(r2, t2, expect_json=False)
-
-            captcha_required = False
-            checked: set[str] = set()
-            for ct in check_shell_types or ():
-                if ct in checked or ct not in SHELL_ENDPOINTS:
-                    continue
-                checked.add(ct)
-                rs = self._raw_req(
+            self._flush_pending_reset_locked()
+            try:
+                r1 = self._raw_req(
                     "GET",
-                    f"{self.base_url}{SHELL_ENDPOINTS[ct]}",
+                    f"{self.base_url}{EP_ENTER_WORKSPACE}",
                     stop_event=stop_event,
+                    params={"jx0502zbid": rid},
                     allow_redirects=True,
                 )
-                ts = self._decode_resp(rs)
-                if rs.status_code == 200:
-                    self._inspect_response(rs, ts, expect_json=False)
-                    if parse_captcha_enabled(ts):
-                        captcha_required = True
+                t1 = self._decode_resp(r1)
+                self._inspect_response(r1, t1, expect_json=False)
+                if r1.status_code != 200:
+                    raise XsxkError(f"进入选课工作区失败（HTTP {r1.status_code}）")
 
-            self._active_xkid = rid
-            return {"xkid": rid, "captcha_required": captcha_required}
+                r2 = self._raw_req(
+                    "GET",
+                    f"{self.base_url}{EP_SELECT_BOTTOM}",
+                    stop_event=stop_event,
+                    params={"jx0502zbid": rid, "sfylxkstr": ""},
+                    allow_redirects=True,
+                )
+                t2 = self._decode_resp(r2)
+                if r2.status_code != 404:
+                    self._inspect_response(r2, t2, expect_json=False)
+
+                captcha_required = False
+                checked: set[str] = set()
+                for ct in check_shell_types or ():
+                    if ct in checked or ct not in SHELL_ENDPOINTS:
+                        continue
+                    checked.add(ct)
+                    rs = self._raw_req(
+                        "GET",
+                        f"{self.base_url}{SHELL_ENDPOINTS[ct]}",
+                        stop_event=stop_event,
+                        allow_redirects=True,
+                    )
+                    ts = self._decode_resp(rs)
+                    if rs.status_code == 200:
+                        self._inspect_response(rs, ts, expect_json=False)
+                        if parse_captcha_enabled(ts):
+                            captcha_required = True
+
+                self._active_xkid = rid
+                return {"xkid": rid, "captcha_required": captcha_required}
+            finally:
+                self._finish_pending_state_locked()
 
     def fetch_selected_course_codes(
         self,
@@ -728,23 +1003,27 @@ class XsxkClient:
         if not str(term or "").strip():
             return set()
         with self._lock:
-            r = self._raw_req(
-                "POST",
-                f"{self.base_url}{EP_SELECTED_LIST}",
-                stop_event=stop_event,
-                data={"xnxqid": str(term).strip()},
-                allow_redirects=True,
-            )
-            text = self._decode_resp(r)
-            if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
-                self.reset_session()
-                raise XsxkRateLimitError("查询已选课程触发高频注销")
-            if self._is_sso_page(r, text):
-                self.reset_session()
-                raise XsxkSessionExpiredError("查询已选课程时会话失效")
-            if r.status_code != 200:
-                return set()
-            return parse_selected_codes_html(text)
+            self._flush_pending_reset_locked()
+            try:
+                r = self._raw_req(
+                    "POST",
+                    f"{self.base_url}{EP_SELECTED_LIST}",
+                    stop_event=stop_event,
+                    data={"xnxqid": str(term).strip()},
+                    allow_redirects=True,
+                )
+                text = self._decode_resp(r)
+                if any(tok in text for tok in ("过于频繁", "已被注销登录", "sso.stu.edu.cn/logout")):
+                    self.reset_session()
+                    raise XsxkRateLimitError("查询已选课程触发高频注销")
+                if self._is_sso_page(r, text):
+                    self.reset_session()
+                    raise XsxkSessionExpiredError("查询已选课程时会话失效")
+                if r.status_code != 200:
+                    return set()
+                return parse_selected_codes_html(text)
+            finally:
+                self._finish_pending_state_locked()
 
     def search_courses(
         self,
@@ -769,61 +1048,65 @@ class XsxkClient:
             headers["Referer"] = f"{self.base_url}{EP_ENTER_WORKSPACE}?jx0502zbid={self._active_xkid}"
 
         with self._lock:
-            r = self._raw_req(
-                "POST",
-                f"{self.base_url}{ep}",
-                stop_event=stop_event,
-                params=params,
-                data=payload,
-                headers=headers,
-                allow_redirects=True,
-            )
-            text = self._decode_resp(r)
-            self._inspect_response(r, text, expect_json=True)
-            if r.status_code == 404:
-                raise XsxkRoundNotOpenError("选课列表接口返回 404，需重新进入轮次")
-            if r.status_code != 200:
-                raise XsxkError(f"检索课程失败（HTTP {r.status_code}）")
-
+            self._flush_pending_reset_locked()
             try:
-                data = json.loads(text)
-            except json.JSONDecodeError as e:
-                raise XsxkError(f"课程列表响应不是有效 JSON：{e}") from e
+                r = self._raw_req(
+                    "POST",
+                    f"{self.base_url}{ep}",
+                    stop_event=stop_event,
+                    params=params,
+                    data=payload,
+                    headers=headers,
+                    allow_redirects=True,
+                )
+                text = self._decode_resp(r)
+                self._inspect_response(r, text, expect_json=True)
+                if r.status_code == 404:
+                    raise XsxkRoundNotOpenError("选课列表接口返回 404，需重新进入轮次")
+                if r.status_code != 200:
+                    raise XsxkError(f"检索课程失败（HTTP {r.status_code}）")
 
-            rows = data.get("aaData") or []
-            total_raw = data.get("iTotalDisplayRecords") or data.get("iTotalRecords") or len(rows)
-            try:
-                total = int(float(str(total_raw)))
-            except (ValueError, TypeError):
-                total = len(rows)
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError as e:
+                    raise XsxkError(f"课程列表响应不是有效 JSON：{e}") from e
 
-            cands: list[CourseCandidate] = []
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                raw_time = _raw_str(row.get("sksj"))
-                rem_str = _raw_str(row.get("syrs"))
-                cands.append(CourseCandidate(
-                    lesson_id=_raw_str(row.get("jx0404id")).strip(),
-                    enroll_id=_raw_str(row.get("jx02id")).strip(),
-                    code=_raw_str(row.get("kch")).strip(),
-                    name=_raw_str(row.get("kcmc")).strip(),
-                    group_name=_raw_str(row.get("fzmc")).strip(),
-                    credit=_raw_str(row.get("xf")).strip(),
-                    teacher=_raw_str(row.get("skls")).strip(),
-                    time_text=clean_sksj_html(raw_time),
-                    raw_time=raw_time,
-                    location=clean_sksj_html(_raw_str(row.get("skdd"))),
-                    campus=_raw_str(row.get("xqmc")).strip(),
-                    enrolled=_raw_str(row.get("xkrs")).strip(),
-                    remaining=rem_str.strip(),
-                    teach_mode=_raw_str(row.get("skfsmc")).strip(),
-                    conflict_note=_raw_str(row.get("ctsm")).strip(),
-                    operation=_raw_str(row.get("czOper")).strip(),
-                    course_type=target.course_type,
-                    remaining_int=parse_remaining_int(rem_str),
-                ))
-            return cands, total
+                rows = data.get("aaData") or []
+                total_raw = data.get("iTotalDisplayRecords") or data.get("iTotalRecords") or len(rows)
+                try:
+                    total = int(float(str(total_raw)))
+                except (ValueError, TypeError):
+                    total = len(rows)
+
+                cands: list[CourseCandidate] = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    raw_time = _raw_str(row.get("sksj"))
+                    rem_str = _raw_str(row.get("syrs"))
+                    cands.append(CourseCandidate(
+                        lesson_id=_raw_str(row.get("jx0404id")).strip(),
+                        enroll_id=_raw_str(row.get("jx02id")).strip(),
+                        code=_raw_str(row.get("kch")).strip(),
+                        name=_raw_str(row.get("kcmc")).strip(),
+                        group_name=_raw_str(row.get("fzmc")).strip(),
+                        credit=_raw_str(row.get("xf")).strip(),
+                        teacher=_raw_str(row.get("skls")).strip(),
+                        time_text=clean_sksj_html(raw_time),
+                        raw_time=raw_time,
+                        location=clean_sksj_html(_raw_str(row.get("skdd"))),
+                        campus=_raw_str(row.get("xqmc")).strip(),
+                        enrolled=_raw_str(row.get("xkrs")).strip(),
+                        remaining=rem_str.strip(),
+                        teach_mode=_raw_str(row.get("skfsmc")).strip(),
+                        conflict_note=_raw_str(row.get("ctsm")).strip(),
+                        operation=_raw_str(row.get("czOper")).strip(),
+                        course_type=target.course_type,
+                        remaining_int=parse_remaining_int(rem_str),
+                    ))
+                return cands, total
+            finally:
+                self._finish_pending_state_locked()
 
     def enroll_course(
         self,
@@ -852,16 +1135,20 @@ class XsxkClient:
             headers["Referer"] = f"{self.base_url}{EP_ENTER_WORKSPACE}?jx0502zbid={self._active_xkid}"
 
         with self._lock:
-            r = self._raw_req(
-                "GET",
-                f"{self.base_url}{ep}",
-                stop_event=stop_event,
-                params=params,
-                headers=headers,
-                allow_redirects=True,
-            )
-            text = self._decode_resp(r)
-            self._inspect_response(r, text, expect_json=True)
-            if r.status_code != 200:
-                return False, f"HTTP {r.status_code}"
-            return parse_enroll_response(text)
+            self._flush_pending_reset_locked()
+            try:
+                r = self._raw_req(
+                    "GET",
+                    f"{self.base_url}{ep}",
+                    stop_event=stop_event,
+                    params=params,
+                    headers=headers,
+                    allow_redirects=True,
+                )
+                text = self._decode_resp(r)
+                self._inspect_response(r, text, expect_json=True)
+                if r.status_code != 200:
+                    return False, f"HTTP {r.status_code}"
+                return parse_enroll_response(text)
+            finally:
+                self._finish_pending_state_locked()
