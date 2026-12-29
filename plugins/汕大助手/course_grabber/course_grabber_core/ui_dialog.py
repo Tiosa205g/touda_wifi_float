@@ -64,6 +64,7 @@ from .models import (
     BIG_PERIOD_PRESETS,
     COURSE_TYPES,
     COURSE_TYPE_LABELS,
+    COURSE_TYPE_SHORT_LABELS,
     CRED_SOURCE_OPTIONS,
     GrabTarget,
     GrabberSettings,
@@ -1165,6 +1166,12 @@ class TargetEditDialog(FramelessDialog):
         r_type.addWidget(self.cmbType, 1)
         l1.addLayout(r_type)
 
+        self.lblTypeHint = CaptionLabel("", c1)
+        self.lblTypeHint.setWordWrap(True)
+        self.lblTypeHint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        self._theme_secs.append(self.lblTypeHint)
+        l1.addWidget(self.lblTypeHint)
+
         self.catRowWrap = QWidget(c1)
         self.catRowWrap.setStyleSheet("background: transparent;")
         r_cat = QHBoxLayout(self.catRowWrap)
@@ -1322,8 +1329,21 @@ class TargetEditDialog(FramelessDialog):
                 pass
 
     def _on_type_changed(self):
-        ctype = self.cmbType.currentData() or "inplan"
+        ctype = self.cmbType.currentData() or "auto"
         self.catRowWrap.setVisible(ctype == "public")
+        if hasattr(self, "lblTypeHint"):
+            if ctype == "auto":
+                self.lblTypeHint.setText(
+                    "不确定课程在哪个选课标签页时保持此项，将依次检索本学期计划、公选/通识、专业跨年级与方案外/跨专业，命中后自动锁定并按对应接口提交。"
+                )
+            elif ctype == "public":
+                self.lblTypeHint.setText(
+                    "已指定公选/通识选课；若开启「选课类型未命中时自动检索其他类型」且填写了关键词/编号，未命中时会自动放宽至全部素质类别及其他类型。"
+                )
+            else:
+                self.lblTypeHint.setText(
+                    "将优先检索所选类型；若开启「选课类型未命中时自动检索其他类型」且填写了关键词/编号，未命中时会自动尝试其余选课类型。"
+                )
         self._update_preview()
 
     def _set_section_preset(self, lo: int, hi: int):
@@ -1374,7 +1394,7 @@ class TargetEditDialog(FramelessDialog):
             id=self._orig.id,
             enabled=self.chkEnabled.isChecked(),
             priority=self._orig.priority,
-            course_type=str(self.cmbType.currentData() or "inplan"),
+            course_type=str(self.cmbType.currentData() or "auto"),
             public_category=int(self.cmbPublicCat.currentData() or 0),
             keyword=self.editKeyword.text().strip(),
             course_code=self.editCode.text().strip(),
@@ -1431,8 +1451,9 @@ class TargetEditDialog(FramelessDialog):
             _toast(self, "起始节次不能大于结束节次", kind="warning")
             return
         t = self._build_target_from_ui()
-        if t.course_type == "inplan" and not t.effective_keyword():
-            _toast(self, "计划选课必须填写搜索关键词、课程编号或课程名称", kind="warning")
+        if t.course_type in ("auto", "inplan") and not t.effective_keyword():
+            kind_lbl = "自动识别" if t.course_type == "auto" else "计划选课"
+            _toast(self, f"{kind_lbl}必须填写搜索关键词、课程编号或课程名称", kind="warning")
             return
         self._result_target = t
         self.accept()
@@ -1604,7 +1625,7 @@ class CourseGrabberDialog(FramelessDialog):
             flow.addWidget(b)
         lay.addWidget(bar_wrap)
 
-        hint = CaptionLabel("优先从学业进度（课程体系进度 / 通识与校外学分）选取待修课程；也可手动添加或从全校课程库补充。同互斥组任一门成功后自动跳过其余。", page)
+        hint = CaptionLabel("优先从学业进度（课程体系进度 / 通识与校外学分）选取待修课程；不确定课程所属选课类型时可选「自动识别」或开启跨类型自动检索。同互斥组任一门成功后自动跳过其余。", page)
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {sec_c}; background: transparent;")
         self._theme_secs.append(hint)
@@ -1884,6 +1905,12 @@ class CourseGrabberDialog(FramelessDialog):
             "进入轮次时查询一次已选结果，避免对已选课程重复发起选课请求",
             sec_c, self._theme_secs,
         )
+        self.swAutoFallbackType = _make_switch_row(
+            l_sw, c_sw,
+            "选课类型未命中时自动检索其他类型",
+            "目标指定的选课类型（或指定通识类别）未查到课程且填写了关键词/编号时，自动依次检索其余类型并锁定提交（选「自动识别」始终全类型检索）",
+            sec_c, self._theme_secs,
+        )
         self.swNotify = _make_switch_row(
             l_sw, c_sw,
             "桌面置顶通知（命中 / 成功 / 验证码暂停）",
@@ -1994,6 +2021,7 @@ class CourseGrabberDialog(FramelessDialog):
         self.editRoundKeyword.setText(s.round_keyword)
         self.swPauseParent.setChecked(bool(s.pause_parent_jw_poll))
         self.swAutoSkip.setChecked(bool(s.auto_skip_already_selected))
+        self.swAutoFallbackType.setChecked(bool(s.auto_fallback_course_type))
         self.swNotify.setChecked(bool(s.notify_on_success))
 
         self.swScheduleEnabled.setChecked(bool(s.schedule_enabled))
@@ -2022,6 +2050,7 @@ class CourseGrabberDialog(FramelessDialog):
             pause_parent_jw_poll=self.swPauseParent.isChecked(),
             notify_on_success=self.swNotify.isChecked(),
             auto_skip_already_selected=self.swAutoSkip.isChecked(),
+            auto_fallback_course_type=self.swAutoFallbackType.isChecked(),
             schedule_enabled=self.swScheduleEnabled.isChecked(),
             schedule_start=self.editScheduleStart.text().strip(),
             schedule_end=self.editScheduleEnd.text().strip(),
@@ -2082,6 +2111,7 @@ class CourseGrabberDialog(FramelessDialog):
                 t.summary_text(),
                 str((states.get(t.id) or {}).get("status") or "pending"),
                 str((states.get(t.id) or {}).get("detail") or "").strip(),
+                str((states.get(t.id) or {}).get("resolved_type") or ""),
             )
             for r_idx, t in enumerate(targets)
         )
@@ -2118,9 +2148,24 @@ class CourseGrabberDialog(FramelessDialog):
                 chk_item.setToolTip("勾选启用此目标")
                 self.tableTargets.setItem(r_idx, 0, chk_item)
 
-                t_lbl = COURSE_TYPE_LABELS.get(t.course_type, t.course_type)
+                st_rec = states.get(t.id) or {}
+                resolved_type = str(st_rec.get("resolved_type") or "").strip()
+
+                t_lbl = COURSE_TYPE_SHORT_LABELS.get(t.course_type, COURSE_TYPE_LABELS.get(t.course_type, t.course_type))
                 if t.course_type == "public" and t.public_category:
                     t_lbl = f"公选·{PUBLIC_CATEGORY_LABELS.get(t.public_category, str(t.public_category))[:4]}"
+                type_tip = ""
+                if resolved_type and resolved_type in COURSE_TYPE_SHORT_LABELS:
+                    res_short = COURSE_TYPE_SHORT_LABELS[resolved_type]
+                    res_full = COURSE_TYPE_LABELS.get(resolved_type, resolved_type)
+                    if t.course_type == "auto":
+                        t_lbl = f"自动→{res_short}"
+                        type_tip = f"已自动定位至：{res_full}"
+                    elif resolved_type != t.course_type:
+                        orig_full = COURSE_TYPE_LABELS.get(t.course_type, t.course_type)
+                        t_lbl = f"{t_lbl}→{res_short}"
+                        type_tip = f"原设定「{orig_full}」未命中，已自动定位至「{res_full}」"
+
                 teacher_txt = " / ".join(t.teachers) if t.teachers else "不限"
                 if t.exclude_teachers:
                     teacher_txt += f" (排:{'/'.join(t.exclude_teachers)})"
@@ -2131,7 +2176,6 @@ class CourseGrabberDialog(FramelessDialog):
                     cg_parts.append(f"组:{t.group_tag.strip()}")
                 cg_txt = " / ".join(cg_parts) if cg_parts else "—"
 
-                st_rec = states.get(t.id) or {}
                 st_code = str(st_rec.get("status") or "pending")
                 st_txt = TARGET_STATUS_LABELS.get(st_code, st_code)
                 detail = str(st_rec.get("detail") or "").strip()
@@ -2142,7 +2186,10 @@ class CourseGrabberDialog(FramelessDialog):
                 p_item = QTableWidgetItem(str(r_idx + 1))
                 p_item.setTextAlignment(Qt.AlignCenter)
                 self.tableTargets.setItem(r_idx, 1, p_item)
-                self.tableTargets.setItem(r_idx, 2, QTableWidgetItem(t_lbl))
+                type_item = QTableWidgetItem(t_lbl)
+                if type_tip:
+                    type_item.setToolTip(type_tip)
+                self.tableTargets.setItem(r_idx, 2, type_item)
                 course_item = QTableWidgetItem(t.display_course())
                 course_item.setToolTip(t.summary_text())
                 self.tableTargets.setItem(r_idx, 3, course_item)
@@ -2426,8 +2473,13 @@ class CourseGrabberDialog(FramelessDialog):
             self.tableMatched.setRowCount(0)
             self.tableMatched.setRowCount(len(self._matched_rows))
             for r_idx, c in enumerate(self._matched_rows):
+                ctype = str(c.get("course_type") or "").strip()
+                ctype_tip = f"所属选课类型：{COURSE_TYPE_LABELS.get(ctype, ctype)}" if ctype else ""
                 self.tableMatched.setItem(r_idx, 0, QTableWidgetItem(str(c.get("code") or "")))
-                self.tableMatched.setItem(r_idx, 1, QTableWidgetItem(str(c.get("name") or "")))
+                name_item = QTableWidgetItem(str(c.get("name") or ""))
+                if ctype_tip:
+                    name_item.setToolTip(ctype_tip)
+                self.tableMatched.setItem(r_idx, 1, name_item)
                 self.tableMatched.setItem(r_idx, 2, QTableWidgetItem(str(c.get("teacher") or "")))
                 self.tableMatched.setItem(r_idx, 3, QTableWidgetItem(str(c.get("time_text") or "")))
                 loc = " / ".join(x for x in (str(c.get("campus") or ""), str(c.get("location") or "")) if x)
@@ -2438,8 +2490,13 @@ class CourseGrabberDialog(FramelessDialog):
                 st_txt = str(c.get("status") or "")
                 st_item = QTableWidgetItem(st_txt)
                 st_item.setTextAlignment(Qt.AlignCenter)
+                tips = []
+                if ctype_tip:
+                    tips.append(ctype_tip)
                 if st_txt != "已抢到":
-                    st_item.setToolTip("双击该行或点击右上角「单次提交选中班」提交")
+                    tips.append("双击该行或点击右上角「单次提交选中班」提交")
+                if tips:
+                    st_item.setToolTip("\n".join(tips))
                 self.tableMatched.setItem(r_idx, 6, st_item)
             if 0 <= cur_row < len(self._matched_rows):
                 self.tableMatched.selectRow(cur_row)

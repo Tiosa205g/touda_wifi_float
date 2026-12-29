@@ -427,8 +427,14 @@ def parse_selected_codes_html(html_text: str) -> set[str]:
     return codes
 
 
-def build_search_query(target: GrabTarget) -> dict[str, str]:
+def build_search_query(
+    target: GrabTarget,
+    *,
+    course_type_override: Optional[str] = None,
+    public_category_override: Optional[int] = None,
+) -> dict[str, str]:
     """构造强智选课列表查询 URL 参数（skxq 留空，全部星期/节次/校区交由本地匹配）。"""
+    effective_type = str(course_type_override or target.course_type or "").strip().lower()
     teachers = [t for t in (target.teachers or ()) if str(t).strip()]
     skls = str(teachers[0]).strip() if len(teachers) == 1 else ""
     params: dict[str, str] = {
@@ -444,8 +450,12 @@ def build_search_query(target: GrabTarget) -> dict[str, str]:
         "kkdw": "",
         "kcxz": "",
     }
-    if target.course_type == "public":
-        cat = int(target.public_category or 0)
+    if effective_type == "public":
+        cat = (
+            int(target.public_category or 0)
+            if public_category_override is None
+            else int(public_category_override or 0)
+        )
         params["szjylb"] = str(cat) if cat > 0 else ""
     return params
 
@@ -973,11 +983,11 @@ class XsxkClient:
                     self._inspect_response(r2, t2, expect_json=False)
 
                 captcha_required = False
-                checked: set[str] = set()
+                shell_list = []
                 for ct in check_shell_types or ():
-                    if ct in checked or ct not in SHELL_ENDPOINTS:
-                        continue
-                    checked.add(ct)
+                    if ct in SHELL_ENDPOINTS and ct not in shell_list:
+                        shell_list.append(ct)
+                for ct in shell_list:
                     rs = self._raw_req(
                         "GET",
                         f"{self.base_url}{SHELL_ENDPOINTS[ct]}",
@@ -986,7 +996,12 @@ class XsxkClient:
                     )
                     ts = self._decode_resp(rs)
                     if rs.status_code == 200:
-                        self._inspect_response(rs, ts, expect_json=False)
+                        try:
+                            self._inspect_response(rs, ts, expect_json=False)
+                        except XsxkRoundNotOpenError:
+                            if len(shell_list) > 1:
+                                continue
+                            raise
                         if parse_captcha_enabled(ts):
                             captcha_required = True
 
@@ -1032,12 +1047,19 @@ class XsxkClient:
         *,
         start: int = 0,
         page_size: int = 20,
+        course_type_override: Optional[str] = None,
+        public_category_override: Optional[int] = None,
     ) -> tuple[list[CourseCandidate], int]:
-        ep = SEARCH_ENDPOINTS.get(target.course_type)
+        effective_type = str(course_type_override or target.course_type or "").strip().lower()
+        ep = SEARCH_ENDPOINTS.get(effective_type)
         if not ep:
-            raise XsxkError(f"不支持的选课类型：{target.course_type}")
+            raise XsxkError(f"不支持的选课类型：{effective_type}")
 
-        params = build_search_query(target)
+        params = build_search_query(
+            target,
+            course_type_override=effective_type,
+            public_category_override=public_category_override,
+        )
         payload = build_datatable_payload(start=start, page_size=page_size)
         headers = {
             "Origin": self.base_url,
@@ -1101,7 +1123,7 @@ class XsxkClient:
                         teach_mode=_raw_str(row.get("skfsmc")).strip(),
                         conflict_note=_raw_str(row.get("ctsm")).strip(),
                         operation=_raw_str(row.get("czOper")).strip(),
-                        course_type=target.course_type,
+                        course_type=effective_type,
                         remaining_int=parse_remaining_int(rem_str),
                     ))
                 return cands, total

@@ -4344,6 +4344,170 @@ def test_settings_window_fullscreen_hide_controls_and_layout(qapp):
                 qapp.processEvents()
 
 
+def test_context_menu_shrinks_after_fullscreen_wide_label(qapp):
+    from PySide6.QtCore import Qt, QTimer
+    from src.fullscreen_monitor import FULLSCREEN_HIDE_MODE_LIST, FullscreenWindowInfo
+    from src.tray import TrayMenu
+    from src.win_float_ball import MyRoundMenu
+    from qfluentwidgets import Action, FluentIcon as FIF
+
+    CfgParse.clear_cache()
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        cfg_path = tmp_path / "main.toml"
+        cfg_path.write_text(
+            '[main]\ncurrent_account = 0\n[ui]\nfullscreen_hide_mode = "list"\nfullscreen_hide_apps = []\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "links.toml").write_text("", encoding="utf-8")
+
+        long_fs = FullscreenWindowInfo(
+            hwnd=1234,
+            process_name="VeryLongFullscreenGameClientApplicationName.exe",
+            rule_key="verylongfullscreengameclientapplicationname.exe",
+            window_class="GameWindow",
+            title="VeryLongTitle",
+            monitor_rect=(0, 0, 1920, 1080),
+        )
+        short_fs = FullscreenWindowInfo(
+            hwnd=5678,
+            process_name="mpv.exe",
+            rule_key="mpv.exe",
+            window_class="mpv",
+            title="Video",
+            monitor_rect=(0, 0, 1920, 1080),
+        )
+
+        fb = FloatBall.__new__(FloatBall)
+        from PySide6.QtWidgets import QWidget
+
+        QWidget.__init__(fb)
+        fb.main_cfg = CfgParse(str(cfg_path))
+        fb.pm = MagicMock()
+        fb.pm.plugins = []
+        fb.ui = MagicMock()
+        fb.ui.waterBall = WaterBall(108)
+        fb.ui.waterBall.pause_animation()
+        fb._edge_snap_enabled = True
+        fb._edge_auto_hide = False
+        fb._docked_edge = None
+        fb._is_tucked = False
+        fb._pending_update = None
+        fb._traffic_display_mode = "off"
+        fb._fullscreen_hide_mode = FULLSCREEN_HIDE_MODE_LIST
+        fb._fullscreen_hide_apps = []
+        fb._manually_hidden = False
+        fb._fullscreen_hidden = False
+        fb._fullscreen_hidden_app = None
+        fb._fullscreen_temp_reveal_key = None
+        fb._menu_fullscreen_target = None
+        fb._act_fullscreen_hide = None
+        fb._cached_menu = None
+        fb._link_menu = None
+        fb._webvpn_menu = None
+        fb._account_menu = None
+        fb._plugin_menu = None
+        fb._appearance_menu = None
+        fb._dynamic_spec = None
+        fb._hide_timer = QTimer(fb)
+        fb._dock_watch_timer = QTimer(fb)
+        fb._fullscreen_timer = QTimer(fb)
+        fb._is_menu_open = lambda: False
+        fb.create_links_menu = lambda _m: None
+
+        try:
+            with patch("src.win_float_ball._cfg_dir", return_value=str(tmp_path)):
+                # 1. 普通窗口首次构建并 show（QSS 14px 字体生效后重算基线宽度，避免与初始 9pt 字体误差混淆）
+                menu = fb._build_menu()
+                fb._cached_menu = menu
+                assert isinstance(menu, MyRoundMenu)
+                menu.show()
+                qapp.processEvents()
+                menu._adjustItemText(fb._act_fullscreen_hide.property("item"), fb._act_fullscreen_hide)
+                menu.adjustSize()
+                qapp.processEvents()
+                normal_w = menu.width()
+                normal_vw = menu.view.width()
+                menu.close()
+                qapp.processEvents()
+
+                # 2. 在长进程名全屏窗口下更新文案 -> 菜单变宽
+                fb._menu_fullscreen_target = long_fs
+                fb._update_fullscreen_menu_action()
+                menu.exec(QPoint(100, 100), ani=False)
+                qapp.processEvents()
+                wide_w = menu.width()
+                wide_vw = menu.view.width()
+                assert wide_w > normal_w + 80
+                assert wide_vw > normal_vw + 80
+                menu.close()
+                qapp.processEvents()
+
+                # 3. 切回无全屏窗口 -> 菜单宽度、view、子菜单箭头控件与分隔线必须缩回基线
+                fb._menu_fullscreen_target = None
+                fb._update_fullscreen_menu_action()
+                menu.exec(QPoint(100, 100), ani=False)
+                qapp.processEvents()
+                assert menu.width() == normal_w
+                assert menu.view.width() == normal_vw
+                sub_w = menu.view.itemWidget(menu.view.item(0))
+                assert sub_w is not None and sub_w.width() <= normal_vw
+                for i in range(menu.view.count()):
+                    it = menu.view.item(i)
+                    if it is not None and it.data(Qt.DecorationRole) == "seperator":
+                        assert it.sizeHint().width() <= normal_vw
+                menu.close()
+                qapp.processEvents()
+
+                # 4. 短进程名全屏窗口下也明显窄于长进程名全屏窗口
+                fb._menu_fullscreen_target = short_fs
+                fb._update_fullscreen_menu_action()
+                menu.exec(QPoint(100, 100), ani=False)
+                qapp.processEvents()
+                assert menu.width() < wide_w - 60
+                menu.close()
+                qapp.processEvents()
+
+                # 5. 若菜单首次就是在长进程名全屏窗口下构建，切回非全屏后仍须收缩至 normal_w
+                menu_fs_first = fb._build_menu()
+                fb._menu_fullscreen_target = long_fs
+                fb._update_fullscreen_menu_action()
+                menu_fs_first.show()
+                qapp.processEvents()
+                assert menu_fs_first.width() > normal_w + 80
+                menu_fs_first.close()
+                qapp.processEvents()
+                fb._menu_fullscreen_target = None
+                fb._update_fullscreen_menu_action()
+                menu_fs_first.exec(QPoint(100, 100), ani=False)
+                qapp.processEvents()
+                assert menu_fs_first.width() == normal_w
+                menu_fs_first.close()
+                qapp.processEvents()
+
+            # 6. TrayMenu 动态文案从长变短后同样正常收缩
+            tray_menu = TrayMenu("touda_wifi")
+            act_toggle = Action(FIF.VIEW, "隐藏悬浮球")
+            tray_menu.addAction(act_toggle)
+            tray_menu.addSeparator()
+            tray_menu.addAction(Action(FIF.POWER_BUTTON, "退出程序"))
+            tray_menu.show()
+            qapp.processEvents()
+            tray_normal_w = tray_menu.width()
+            act_toggle.setText("显示悬浮球（全屏已隐藏）")
+            qapp.processEvents()
+            tray_wide_w = tray_menu.width()
+            assert tray_wide_w > tray_normal_w + 40
+            act_toggle.setText("隐藏悬浮球")
+            qapp.processEvents()
+            assert tray_menu.width() == tray_normal_w
+            tray_menu.close()
+            qapp.processEvents()
+        finally:
+            fb.ui.waterBall.stop_animation()
+            fb.close()
+
+
 
 
 

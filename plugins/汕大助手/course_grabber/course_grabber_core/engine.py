@@ -21,6 +21,9 @@ from .client import (
 )
 from .matcher import match_course
 from .models import (
+    CONCRETE_COURSE_TYPES,
+    COURSE_TYPE_LABELS,
+    COURSE_TYPE_SHORT_LABELS,
     CourseCandidate,
     GrabTarget,
     GrabberSettings,
@@ -100,6 +103,9 @@ class CourseGrabberEngine:
         self._notified_dry_hits: set[tuple[str, str]] = set()
         self._enrolled_groups: set[str] = set()
         self._blocked_pairs: set[tuple[str, str]] = set()
+        self._resolved_slots: dict[str, tuple[str, int]] = {}
+        self._resolved_empty_streaks: dict[str, int] = {}
+        self._unavailable_types: set[str] = set()
         self._logs: deque[dict[str, str]] = deque(maxlen=400)
 
     def _emit_changed(self):
@@ -143,6 +149,153 @@ class CourseGrabberEngine:
             cur["updated_at"] = datetime.now().strftime("%H:%M:%S")
             self._target_states[target_id] = cur
 
+    @staticmethod
+    def _cand_matches_target_identity(target: GrabTarget, cand: CourseCandidate) -> bool:
+        """判断候选是否匹配目标的教学班号或课程编号（即使教师/时间/余量暂未满足）。"""
+        want_lid = str(target.lesson_id or "").strip()
+        if want_lid and str(cand.lesson_id or "").strip() == want_lid:
+            return True
+        want_code = str(target.course_code or "").strip().upper()
+        if want_code:
+            cand_code = str(cand.code or "").strip().upper()
+            if cand_code and (cand_code == want_code or cand_code.startswith(want_code)):
+                return True
+        return False
+
+    def _build_probe_plan(self, target: GrabTarget, settings: GrabberSettings) -> list[tuple[str, int]]:
+        """生成本次目标的选课类型探测计划 [(course_type, public_category), ...]。"""
+        ct = target.course_type if target.course_type in COURSE_TYPE_LABELS else "auto"
+        if ct == "auto":
+            base: list[tuple[str, int]] = [(t, 0) for t in CONCRETE_COURSE_TYPES]
+        else:
+            first = (ct, int(target.public_category or 0) if ct == "public" else 0)
+            base = [first]
+            if settings.auto_fallback_course_type and target.effective_keyword():
+                if ct == "public" and first[1] != 0:
+                    base.append(("public", 0))
+                for other in CONCRETE_COURSE_TYPES:
+                    if other != ct:
+                        base.append((other, 0))
+
+        with self._lock:
+            unavail = set(self._unavailable_types)
+            pinned = self._resolved_slots.get(target.id)
+            streak = self._resolved_empty_streaks.get(target.id, 0)
+
+        plan = [s for s in base if s[0] not in unavail]
+        if not plan:
+            plan = list(base)
+        if pinned is not None and pinned in plan:
+            if streak < 5:
+                return [pinned]
+            return [pinned] + [s for s in plan if s != pinned]
+        return plan
+
+    def _pin_resolved_slot(self, target: GrabTarget, slot: tuple[str, int], *, from_match: bool):
+        slot_ct, slot_pcat = slot
+        orig_pcat = int(target.public_category or 0) if target.course_type == "public" else 0
+        orig_slot = (target.course_type, orig_pcat)
+        need_log = False
+        with self._lock:
+            prev_slot = self._resolved_slots.get(target.id)
+            self._resolved_slots[target.id] = slot
+            self._resolved_empty_streaks[target.id] = 0
+            cur = self._target_states.get(target.id) or {"status": "pending", "detail": "", "matched_count": 0}
+            cur["resolved_type"] = slot_ct
+            self._target_states[target.id] = cur
+            if prev_slot != slot and (target.course_type == "auto" or slot != orig_slot):
+                need_log = True
+        if need_log:
+            dst_lbl = COURSE_TYPE_LABELS.get(slot_ct, slot_ct)
+            if slot_ct == "public" and slot_pcat == 0 and target.course_type == "public" and orig_pcat != 0:
+                dst_lbl = f"{dst_lbl}（全部素质类别）"
+            reason = "命中目标" if from_match else "检测到目标课程"
+            self._log("INFO", f"[自动识别] 「{target.display_course()}」在「{dst_lbl}」中{reason}，后续将优先检索此类型")
+
+    def _scan_target_candidates(
+        self,
+        target: GrabTarget,
+        settings: GrabberSettings,
+        _cycle_no: int,
+    ) -> tuple[list[CourseCandidate], int, list[str], Optional[tuple[str, int]]]:
+        """按探测计划依次检索选课类型，自动兜底跨类型并缓存命中的类型槽位。"""
+        plan = self._build_probe_plan(target, settings)
+        with self._lock:
+            pinned = self._resolved_slots.get(target.id)
+
+        probed_types: list[str] = []
+        not_open_errors: list[tuple[str, XsxkRoundNotOpenError]] = []
+        any_success = False
+        total_raw_cands = 0
+        matched_cands: list[CourseCandidate] = []
+        matched_slot: Optional[tuple[str, int]] = None
+        identity_slots: list[tuple[str, int]] = []
+
+        for slot_ct, slot_pcat in plan:
+            if self._stop_event.is_set():
+                break
+            if slot_ct not in probed_types:
+                probed_types.append(slot_ct)
+            try:
+                cands, _total = self.client.search_courses(
+                    target,
+                    self._stop_event,
+                    start=0,
+                    page_size=20,
+                    course_type_override=slot_ct,
+                    public_category_override=slot_pcat,
+                )
+            except XsxkRoundNotOpenError as exc:
+                not_open_errors.append((slot_ct, exc))
+                continue
+
+            any_success = True
+            total_raw_cands += len(cands)
+            slot_matched: list[CourseCandidate] = []
+            slot_has_identity = False
+            for cand in cands:
+                ok_m, _reason = match_course(target, cand)
+                if ok_m:
+                    if not settings.dry_run and (target.id, cand.lesson_id) in self._blocked_pairs:
+                        continue
+                    slot_matched.append(cand)
+                elif self._cand_matches_target_identity(target, cand):
+                    slot_has_identity = True
+
+            if slot_matched:
+                matched_cands = slot_matched
+                matched_slot = (slot_ct, slot_pcat)
+                break
+            if slot_has_identity and (slot_ct, slot_pcat) not in identity_slots:
+                identity_slots.append((slot_ct, slot_pcat))
+
+        if not any_success and not_open_errors:
+            raise not_open_errors[0][1]
+
+        if any_success and not_open_errors:
+            newly_unavail: list[str] = []
+            with self._lock:
+                for bad_ct, _exc in not_open_errors:
+                    if bad_ct not in self._unavailable_types:
+                        self._unavailable_types.add(bad_ct)
+                        newly_unavail.append(bad_ct)
+            for bad_ct in newly_unavail:
+                lbl = COURSE_TYPE_SHORT_LABELS.get(bad_ct, bad_ct)
+                self._log("INFO", f"选课类型「{lbl}」在当前轮次暂未开放，本轮后续将自动跳过")
+
+        if matched_slot is not None:
+            self._pin_resolved_slot(target, matched_slot, from_match=True)
+        elif len(identity_slots) == 1 and (len(plan) > 1 or plan == [identity_slots[0]]):
+            self._pin_resolved_slot(target, identity_slots[0], from_match=False)
+        elif pinned is not None:
+            with self._lock:
+                if len(plan) == 1 and plan[0] == pinned:
+                    self._resolved_empty_streaks[target.id] = self._resolved_empty_streaks.get(target.id, 0) + 1
+                else:
+                    self._resolved_empty_streaks[target.id] = 0
+
+        return matched_cands, total_raw_cands, probed_types, matched_slot
+
     def is_running(self) -> bool:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
@@ -170,6 +323,9 @@ class CourseGrabberEngine:
             self._notified_dry_hits.clear()
             self._enrolled_groups.clear()
             self._blocked_pairs.clear()
+            self._resolved_slots.clear()
+            self._resolved_empty_streaks.clear()
+            self._unavailable_types.clear()
             self._stats["matched_count"] = 0
             self._stats["enrolled_count"] = 0
         self._emit_changed()
@@ -253,8 +409,9 @@ class CourseGrabberEngine:
             return False, "请至少添加并启用一条抢课目标课程"
 
         for t in enabled_targets:
-            if t.course_type == "inplan" and not t.effective_keyword():
-                return False, f"计划选课目标「{t.display_course()}」必须填写关键词、课程编号或课程名称"
+            if t.course_type in ("auto", "inplan") and not t.effective_keyword():
+                kind_lbl = "自动识别" if t.course_type == "auto" else "计划选课"
+                return False, f"{kind_lbl}目标「{t.display_course()}」必须填写关键词、课程编号或课程名称"
 
         self.client.set_min_interval(settings.min_request_interval_sec)
         self._stop_event.clear()
@@ -267,6 +424,9 @@ class CourseGrabberEngine:
             self._stats["rate_limit_count"] = 0
             self._stats["relogin_count"] = 0
             self._notified_dry_hits.clear()
+            self._resolved_slots.clear()
+            self._resolved_empty_streaks.clear()
+            self._unavailable_types.clear()
             for t in enabled_targets:
                 prev = self._target_states.get(t.id) or {}
                 if prev.get("status") not in ("enrolled", "skipped_already", "skipped_group"):
@@ -554,12 +714,18 @@ class CourseGrabberEngine:
 
                             with self._lock:
                                 self._active_round = chosen
+                                self._resolved_slots.clear()
+                                self._resolved_empty_streaks.clear()
+                                self._unavailable_types.clear()
                             self._set_state("entering_round", f"进入轮次：{chosen.name or chosen.xkid}")
-                            shell_types = sorted({t.course_type for t in targets if t.course_type in ("inplan", "public")})
+                            if any(t.course_type == "auto" for t in targets) or settings.auto_fallback_course_type:
+                                shell_types = ("inplan", "public")
+                            else:
+                                shell_types = sorted({t.course_type for t in targets if t.course_type in ("inplan", "public")}) or ("inplan",)
                             enter_info = self.client.enter_round(
                                 chosen.xkid,
                                 self._stop_event,
-                                check_shell_types=shell_types or ("inplan",),
+                                check_shell_types=shell_types,
                             )
                             self._log("INFO", f"已进入选课轮次：{chosen.term} {chosen.name}（{chosen.xkid[:8]}…）")
                             if enter_info.get("captcha_required"):
@@ -625,12 +791,11 @@ class CourseGrabberEngine:
                                 continue
 
                             pending_count += 1
-                            cands, _total = self.client.search_courses(target, self._stop_event, start=0, page_size=20)
-                            matched_cands: list[CourseCandidate] = []
-                            for cand in cands:
-                                ok_m, _reason = match_course(target, cand)
-                                if ok_m:
-                                    matched_cands.append(cand)
+                            matched_cands, total_raw_cands, probed_types, _matched_slot = self._scan_target_candidates(
+                                target,
+                                settings,
+                                cycle_no,
+                            )
 
                             with self._lock:
                                 cur = self._target_states.get(target.id) or {}
@@ -638,7 +803,12 @@ class CourseGrabberEngine:
                                 self._target_states[target.id] = cur
 
                             if not matched_cands:
-                                self._set_target_state(target.id, "pending", f"第 {cycle_no} 轮扫描：暂未命中（返回 {len(cands)} 条）")
+                                if len(probed_types) > 1:
+                                    probed_lbl = "/".join(COURSE_TYPE_SHORT_LABELS.get(ct, ct) for ct in probed_types)
+                                    detail_txt = f"第 {cycle_no} 轮扫描（{probed_lbl}）：暂未命中（返回 {total_raw_cands} 条）"
+                                else:
+                                    detail_txt = f"第 {cycle_no} 轮扫描：暂未命中（返回 {total_raw_cands} 条）"
+                                self._set_target_state(target.id, "pending", detail_txt)
                                 continue
 
                             if settings.dry_run:
@@ -652,9 +822,12 @@ class CourseGrabberEngine:
                                     hit_key = (target.id, cand.lesson_id)
                                     if hit_key not in self._notified_dry_hits:
                                         self._notified_dry_hits.add(hit_key)
+                                        type_tag = ""
+                                        if target.course_type == "auto" or cand.course_type != target.course_type:
+                                            type_tag = f"[{COURSE_TYPE_SHORT_LABELS.get(cand.course_type, cand.course_type)}] "
                                         self._log(
                                             "INFO",
-                                            f"[试运行命中] {cand.name} ({cand.code}) | {cand.teacher} | {cand.time_text} | 余:{cand.remaining}",
+                                            f"[试运行命中] {type_tag}{cand.name} ({cand.code}) | {cand.teacher} | {cand.time_text} | 余:{cand.remaining}",
                                         )
                                         if settings.notify_on_success:
                                             self._notify(
@@ -675,10 +848,15 @@ class CourseGrabberEngine:
                                 if not cand.lesson_id or not cand.enroll_id:
                                     last_fail_msg = "候选缺少 jx0404id 或 jx02id"
                                     continue
+                                enroll_type = (
+                                    cand.course_type
+                                    if cand.course_type in CONCRETE_COURSE_TYPES
+                                    else target.course_type
+                                )
                                 self._record_matched(target, cand, "正在提交")
                                 try:
                                     ok_e, msg_e = self.client.enroll_course(
-                                        target.course_type,
+                                        enroll_type,
                                         cand.lesson_id,
                                         cand.enroll_id,
                                         self._stop_event,
@@ -724,6 +902,13 @@ class CourseGrabberEngine:
                                     self._blocked_pairs.add(pair)
 
                             if not enrolled_this_target:
+                                if matched_cands and all(
+                                    (target.id, c.lesson_id) in self._blocked_pairs
+                                    for c in matched_cands
+                                ):
+                                    with self._lock:
+                                        self._resolved_slots.pop(target.id, None)
+                                        self._resolved_empty_streaks.pop(target.id, None)
                                 self._set_target_state(
                                     target.id,
                                     "failed" if last_fail_msg else "pending",

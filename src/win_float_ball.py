@@ -174,6 +174,29 @@ class MyRoundMenu(RoundMenu):
         # 缩短悬停展开延迟（默认 400ms 偏慢），滑动切换子菜单更跟手
         self.timer.setInterval(160)
 
+    def _sync_view_size(self):
+        """重置 view 最小尺寸与分隔线缓存宽度，使动态文案变短或重建后菜单能正常收缩。"""
+        separators = []
+        for i in range(self.view.count()):
+            it = self.view.item(i)
+            if it is not None and it.data(Qt.DecorationRole) == "seperator":
+                separators.append(it)
+                it.setSizeHint(QSize(1, it.sizeHint().height() or 9))
+        self.view.setMinimumSize(0, 0)
+        self.view.adjustSize()
+        m = self.view.viewportMargins()
+        sep_w = max(1, self.view.width() - m.left() - m.right())
+        for it in separators:
+            it.setSizeHint(QSize(sep_w, it.sizeHint().height() or 9))
+        self.view.updateGeometries()
+
+    def adjustSize(self):
+        self._sync_view_size()
+        super().adjustSize()
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+
     def sizeHint(self) -> QSize:
         # QMenu.sizeHint() 仅统计原生 QAction，对于仅含子菜单的菜单（如“插件”）会返回 (-1, -1)
         self.adjustSize()
@@ -2759,6 +2782,7 @@ class FloatBall(QWidget):
         # RoundMenu.clear() 只移除 action 与 submenu，不会清理 QListWidget 里的分隔线项，
         # 必须显式清空 view，否则每次重建都会在菜单顶部累积空白分割线。
         menu.view.clear()
+        menu.view.setMinimumSize(0, 0)
         menu.adjustSize()
         for sub in old_submenus:
             try:

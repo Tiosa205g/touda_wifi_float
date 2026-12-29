@@ -2,7 +2,7 @@ import ctypes
 import os
 import sys
 import weakref
-from PySide6.QtCore import QMargins, QPoint, QRect, Qt
+from PySide6.QtCore import QMargins, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon
 from PySide6.QtWidgets import QSystemTrayIcon
 from qfluentwidgets import Action, FluentIcon as FIF, SystemTrayMenu
@@ -23,6 +23,29 @@ class TrayMenu(SystemTrayMenu):
         self._tray_rect_provider = tray_rect_provider
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def _sync_view_size(self):
+        """重置 view 最小尺寸与分隔线缓存宽度，使动态文案变短后托盘菜单能正常收缩。"""
+        separators = []
+        for i in range(self.view.count()):
+            it = self.view.item(i)
+            if it is not None and it.data(Qt.DecorationRole) == "seperator":
+                separators.append(it)
+                it.setSizeHint(QSize(1, it.sizeHint().height() or 9))
+        self.view.setMinimumSize(0, 0)
+        self.view.adjustSize()
+        m = self.view.viewportMargins()
+        sep_w = max(1, self.view.width() - m.left() - m.right())
+        for it in separators:
+            it.setSizeHint(QSize(sep_w, it.sizeHint().height() or 9))
+        self.view.updateGeometries()
+
+    def adjustSize(self):
+        self._sync_view_size()
+        super().adjustSize()
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
 
     def _target_screen(self):
         geo = self.geometry()
@@ -239,13 +262,8 @@ class Tray(QSystemTrayIcon):
             item = self.menu.view.item(0)
             if item is not None:
                 item.setSizeHint(self.profile.size())
-            # RoundMenu.adjustSize() 不会重新计算 view 的固定高度，必须先调整 view 尺寸
-            self.menu.view.adjustSize()
-            self.menu.view.updateGeometries()
+            # RoundMenu.adjustSize() 不会重新计算 view 的固定高度，先通过 TrayMenu.adjustSize() 同步 view 与布局
             self.menu.adjustSize()
-            lay = self.menu.layout()
-            if lay is not None:
-                lay.activate()
             self.menu.updateGeometry()
             sb = self.menu.view.verticalScrollBar()
             if sb is not None:

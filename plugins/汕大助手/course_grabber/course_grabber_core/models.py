@@ -15,12 +15,21 @@ from typing import Any, Optional
 import tomlkit
 
 COURSE_TYPES: tuple[tuple[str, str], ...] = (
+    ("auto", "自动识别（依次检索各类型）"),
     ("inplan", "本学期计划选课"),
     ("public", "公选课 / 通识选修"),
     ("knj", "专业内跨年级选课"),
     ("faw", "方案外 / 跨专业选课"),
 )
+CONCRETE_COURSE_TYPES: tuple[str, ...] = ("inplan", "public", "knj", "faw")
 COURSE_TYPE_LABELS: dict[str, str] = dict(COURSE_TYPES)
+COURSE_TYPE_SHORT_LABELS: dict[str, str] = {
+    "auto": "自动识别",
+    "inplan": "本学期计划",
+    "public": "公选/通识",
+    "knj": "专业跨年级",
+    "faw": "方案外/跨专业",
+}
 
 PUBLIC_CATEGORIES: tuple[tuple[int, str], ...] = (
     (0, "全部课程"),
@@ -328,7 +337,7 @@ class GrabTarget:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     enabled: bool = True
     priority: int = 1
-    course_type: str = "inplan"
+    course_type: str = "auto"
     public_category: int = 0
     keyword: str = ""
     course_code: str = ""
@@ -428,7 +437,7 @@ class GrabTarget:
             "id": str(self.id or uuid.uuid4().hex[:10]),
             "enabled": bool(self.enabled),
             "priority": max(1, int(self.priority or 1)),
-            "course_type": self.course_type if self.course_type in COURSE_TYPE_LABELS else "inplan",
+            "course_type": self.course_type if self.course_type in COURSE_TYPE_LABELS else "auto",
             "public_category": max(0, min(7, int(self.public_category or 0))),
             "keyword": str(self.keyword or "").strip(),
             "course_code": str(self.course_code or "").strip(),
@@ -453,9 +462,9 @@ class GrabTarget:
     @classmethod
     def from_dict(cls, raw: dict[str, Any], default_priority: int = 1) -> "GrabTarget":
         d = raw if isinstance(raw, dict) else {}
-        ctype = str(d.get("course_type") or "inplan").strip().lower()
+        ctype = str(d.get("course_type") or "auto").strip().lower()
         if ctype not in COURSE_TYPE_LABELS:
-            ctype = "inplan"
+            ctype = "auto"
         tmode = str(d.get("time_match_mode") or "overlap").strip().lower()
         if tmode not in ("overlap", "contained"):
             tmode = "overlap"
@@ -507,6 +516,7 @@ class GrabberSettings:
     pause_parent_jw_poll: bool = True
     notify_on_success: bool = True
     auto_skip_already_selected: bool = True
+    auto_fallback_course_type: bool = True
     schedule_enabled: bool = False
     schedule_start: str = ""
     schedule_end: str = ""
@@ -532,6 +542,7 @@ class GrabberSettings:
             "pause_parent_jw_poll": bool(self.pause_parent_jw_poll),
             "notify_on_success": bool(self.notify_on_success),
             "auto_skip_already_selected": bool(self.auto_skip_already_selected),
+            "auto_fallback_course_type": bool(self.auto_fallback_course_type),
             "schedule_enabled": bool(self.schedule_enabled),
             "schedule_start": str(self.schedule_start or "").strip(),
             "schedule_end": str(self.schedule_end or "").strip(),
@@ -562,6 +573,7 @@ class GrabberSettings:
             pause_parent_jw_poll=_to_bool(d.get("pause_parent_jw_poll"), True),
             notify_on_success=_to_bool(d.get("notify_on_success"), True),
             auto_skip_already_selected=_to_bool(d.get("auto_skip_already_selected"), True),
+            auto_fallback_course_type=_to_bool(d.get("auto_fallback_course_type"), True),
             schedule_enabled=_to_bool(d.get("schedule_enabled"), False),
             schedule_start=str(d.get("schedule_start") or "").strip(),
             schedule_end=str(d.get("schedule_end") or "").strip(),
