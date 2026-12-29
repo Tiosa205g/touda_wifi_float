@@ -151,7 +151,7 @@ class PhysicsLabDialog(FramelessDialog):
         self.pivot.setCurrentItem("viewer")
         self.stack.setCurrentWidget(self._page_viewer)
 
-        self.fit_initial_size(760, 680, min_w=540, min_h=480, parent=parent)
+        self.fit_initial_size(760, 680, min_w=540, min_h=540, parent=parent)
         self.disable_auto_default()
 
     def _build_viewer_page(self, text_color: str, sec_color: str, border: str, palette: dict) -> QWidget:
@@ -218,7 +218,10 @@ class PhysicsLabDialog(FramelessDialog):
             f" border: 1px solid {border}; border-radius: 6px; padding: 10px;"
             f" selection-background-color: {palette['accent']}; }}"
         )
-        self.answerView.setMinimumHeight(120)
+        # 纵向采用 Ignored + 0 最小高度：正常尺寸下按 stretch=1 占满剩余空间，
+        # 窄窗下即使上方多行换行文案动态撑高，也能平滑让出高度而不越界裁切
+        self.answerView.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.answerView.setMinimumHeight(0)
         lay.addWidget(self.answerView, 1)
         return page
 

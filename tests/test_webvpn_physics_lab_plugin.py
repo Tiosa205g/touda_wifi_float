@@ -511,46 +511,72 @@ def test_dialog_layout_no_clipping_or_overflow(tmp_path):
     plg.get_latest_paper = lambda: paper
     plg.get_latest_score = lambda: score
 
+    def _assert_layout_clean(size, case_label=""):
+        prefix = f"{case_label} " if case_label else ""
+        dlg.resize(*size)
+        for tab in ("viewer", "settings"):
+            dlg._switch_tab(tab)
+            dlg.layout().activate()
+            app.processEvents()
+            app.processEvents()
+
+            for w in dlg.findChildren(QWidget):
+                if not w.isVisible():
+                    continue
+                cls_name = type(w).__name__
+                if cls_name == "Indicator":
+                    continue
+                p = w.parentWidget()
+                if p is None:
+                    continue
+                # 滚动区内容部件允许高度大于视口，但不允许横向溢出
+                if isinstance(p.parentWidget(), QScrollArea) and p.objectName() == "qt_scrollarea_viewport":
+                    g = w.geometry()
+                    assert g.right() <= p.width() + 2, f"{prefix}{tab} {size} scroll child horizontal overflow: {cls_name} {g} vs {p.size()}"
+                    continue
+                g = w.geometry()
+                assert g.right() <= p.width() + 2, f"{prefix}{tab} {size} horizontal overflow: {cls_name} {g} vs parent {p.size()}"
+                assert g.bottom() <= p.height() + 2, f"{prefix}{tab} {size} vertical overflow: {cls_name} {g} vs parent {p.size()}"
+
+                if isinstance(w, QLabel) and w.wordWrap() and w.text() and w is not dlg._title_accent:
+                    need_h = w.heightForWidth(max(w.width(), 1))
+                    if need_h > 0:
+                        assert w.height() >= need_h - 1, (
+                            f"{prefix}{tab} {size} wrapped label clipped: {w.text()!r} h={w.height()} need={need_h} w={w.width()}"
+                        )
+
+            if tab == "viewer":
+                av_bottom = dlg.answerView.mapTo(dlg, QPoint(0, dlg.answerView.height())).y()
+                close_top = dlg.btnClose.mapTo(dlg, QPoint(0, 0)).y()
+                assert av_bottom <= close_top + 1, f"{prefix}{size} answerView overlaps btnClose: {av_bottom} > {close_top}"
+
     dlg = PhysicsLabDialog(plg)
     dlg.show()
     try:
         for size in ((760, 680), (540, 480)):
-            dlg.resize(*size)
-            for tab in ("viewer", "settings"):
-                dlg._switch_tab(tab)
-                dlg.layout().activate()
-                app.processEvents()
-                app.processEvents()
+            _assert_layout_clean(size)
 
-                for w in dlg.findChildren(QWidget):
-                    if not w.isVisible():
-                        continue
-                    cls_name = type(w).__name__
-                    if cls_name == "Indicator":
-                        continue
-                    p = w.parentWidget()
-                    if p is None:
-                        continue
-                    # 滚动区内容部件允许高度大于视口，但不允许横向溢出
-                    if isinstance(p.parentWidget(), QScrollArea) and p.objectName() == "qt_scrollarea_viewport":
-                        g = w.geometry()
-                        assert g.right() <= p.width() + 2, f"{tab} {size} scroll child horizontal overflow: {cls_name} {g} vs {p.size()}"
-                        continue
-                    g = w.geometry()
-                    assert g.right() <= p.width() + 2, f"{tab} {size} horizontal overflow: {cls_name} {g} vs parent {p.size()}"
-                    assert g.bottom() <= p.height() + 2, f"{tab} {size} vertical overflow: {cls_name} {g} vs parent {p.size()}"
-
-                    if isinstance(w, QLabel) and w.wordWrap() and w.text() and w is not dlg._title_accent:
-                        need_h = w.heightForWidth(max(w.width(), 1))
-                        if need_h > 0:
-                            assert w.height() >= need_h - 1, (
-                                f"{tab} {size} wrapped label clipped: {w.text()!r} h={w.height()} need={need_h} w={w.width()}"
-                            )
-
-                if tab == "viewer":
-                    av_bottom = dlg.answerView.mapTo(dlg, QPoint(0, dlg.answerView.height())).y()
-                    close_top = dlg.btnClose.mapTo(dlg, QPoint(0, 0)).y()
-                    assert av_bottom <= close_top + 1, f"{size} answerView overlaps btnClose: {av_bottom} > {close_top}"
+        # 极端多行换行回归：4 个较长主机名 + 长元信息在窄窗下不得裁切或溢出
+        plg.target_hosts = [
+            "192.168.70.28",
+            "lab.stu.edu.cn",
+            "physics-lab-internal.stu.edu.cn",
+            "10.0.0.100",
+        ]
+        dlg._render_status(plg.get_status_snapshot())
+        dlg.lblScoreMeta.setText(
+            "捕获时间 16:46:00 · Msg=自动评分完成，实验数据完整，包含多项波形分析误差校验与原始记录核对详情说明"
+        )
+        dlg.lblPaperMeta.setText(
+            "大学物理实验示波器与李萨如图形综合测量预习测验试卷-第3套 · 显示 12/12 题 · 含 8 张图 · 16:45:00"
+        )
+        _assert_layout_clean((540, 480), case_label="extreme")
+        dlg._switch_tab("viewer")
+        dlg.layout().activate()
+        app.processEvents()
+        assert dlg.answerView.height() >= 40, (
+            f"extreme (540, 480) answerView too short: {dlg.answerView.height()}"
+        )
     finally:
         dlg.close()
         app.processEvents()
