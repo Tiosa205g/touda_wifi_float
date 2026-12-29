@@ -1113,9 +1113,23 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 tt = res.get("timetable")
                 ex = res.get("exams")
                 if isinstance(tt, dict) and (tt.get("term") or tt.get("courses")):
+                    res_term = str(tt.get("term") or "")
+                    if res_term:
+                        tt = jw_module.merge_timetable_snapshot(
+                            store.load(name, f"timetable_{res_term}"), tt
+                        )
+                    tt = jw_module.merge_timetable_snapshot(
+                        store.load(name, "timetable_current"), tt
+                    )
+                    res["timetable"] = tt
+                    res["summary"] = jw_module.build_jw_summary(
+                        tt,
+                        tt.get("calendar") or {},
+                        ex if isinstance(ex, dict) else None,
+                    )
                     store.save(name, "timetable_current", tt)
-                    if tt.get("term"):
-                        store.save(name, f"timetable_{tt['term']}", tt)
+                    if res_term:
+                        store.save(name, f"timetable_{res_term}", tt)
                 if isinstance(ex, dict) and (ex.get("term") or ex.get("exams") or ex.get("in_class_exams")):
                     store.save(name, "exams_current", ex)
                     if ex.get("term"):

@@ -2712,6 +2712,103 @@ def build_jw_summary(
     }
 
 
+def timetable_needs_selected_backfill(data: Any) -> bool:
+    """判断课表快照是否缺少本学期已选课程数据、需要补拉。"""
+    if not isinstance(data, dict) or not str(data.get("term") or "").strip():
+        return False
+    selected = data.get("selected_courses")
+    if isinstance(selected, list) and len(selected) > 0:
+        return False
+    if "selected_courses_loaded" in data:
+        return not bool(data.get("selected_courses_loaded"))
+    if "selected_courses" not in data:
+        return True
+    # 兼容旧版预热写坏的快照：含 "selected_courses": [] 但无 loaded 标记
+    return bool(data.get("courses") or data.get("lab_courses") or data.get("no_schedule_courses"))
+
+
+def merge_timetable_snapshot(
+    existing: Optional[dict[str, Any]],
+    incoming: dict[str, Any],
+) -> dict[str, Any]:
+    """合并同学期课表快照，防止轻量预热或单接口失败清空已缓存字段。"""
+    if not isinstance(incoming, dict):
+        return incoming
+    merged = dict(incoming)
+    if not isinstance(existing, dict):
+        return merged
+    inc_term = str(merged.get("term") or "").strip()
+    ex_term = str(existing.get("term") or "").strip()
+    if not inc_term or not ex_term or inc_term != ex_term:
+        return merged
+
+    inc_sel_loaded = merged.get("selected_courses_loaded")
+    if inc_sel_loaded is None:
+        inc_sel = merged.get("selected_courses")
+        inc_sel_loaded = isinstance(inc_sel, list) and len(inc_sel) > 0
+    if not inc_sel_loaded:
+        ex_sel = existing.get("selected_courses")
+        if isinstance(ex_sel, list) and len(ex_sel) > 0:
+            merged["selected_courses"] = list(ex_sel)
+            merged["selected_courses_loaded"] = True
+        elif existing.get("selected_courses_loaded") is True:
+            merged["selected_courses"] = list(ex_sel) if isinstance(ex_sel, list) else []
+            merged["selected_courses_loaded"] = True
+
+    if merged.get("lab_courses_loaded") is False:
+        ex_lab = existing.get("lab_courses")
+        if isinstance(ex_lab, list) and len(ex_lab) > 0:
+            merged["lab_courses"] = list(ex_lab)
+            merged["lab_courses_loaded"] = True
+        elif existing.get("lab_courses_loaded") is True:
+            merged["lab_courses"] = list(ex_lab) if isinstance(ex_lab, list) else []
+            merged["lab_courses_loaded"] = True
+
+    if merged.get("changes_loaded") is False:
+        ex_chg = existing.get("changes")
+        if isinstance(ex_chg, list) and len(ex_chg) > 0:
+            merged["changes"] = list(ex_chg)
+            merged["changes_loaded"] = True
+        elif existing.get("changes_loaded") is True:
+            merged["changes"] = list(ex_chg) if isinstance(ex_chg, list) else []
+            merged["changes_loaded"] = True
+
+    if merged.get("dashboard_extras_loaded") is False:
+        qr_by_key: dict[tuple[str, str], str] = {}
+        qr_by_name: dict[str, str] = {}
+        for ec in existing.get("courses") or []:
+            if not isinstance(ec, dict):
+                continue
+            qr = str(ec.get("qr_url") or "").strip()
+            if not qr:
+                continue
+            cn = str(ec.get("course_name") or "").strip()
+            cg = str(ec.get("class_group") or "").strip()
+            if cn:
+                qr_by_key[(cn, cg)] = qr
+                qr_by_name.setdefault(cn, qr)
+        if qr_by_name and isinstance(merged.get("courses"), list):
+            new_courses: list[Any] = []
+            filled = False
+            for mc in merged["courses"]:
+                if isinstance(mc, dict) and not str(mc.get("qr_url") or "").strip():
+                    cn = str(mc.get("course_name") or "").strip()
+                    cg = str(mc.get("class_group") or "").strip()
+                    qr = qr_by_key.get((cn, cg)) or qr_by_name.get(cn) or ""
+                    if qr:
+                        mc_copy = dict(mc)
+                        mc_copy["qr_url"] = qr
+                        new_courses.append(mc_copy)
+                        filled = True
+                        continue
+                new_courses.append(mc)
+            if filled:
+                merged["courses"] = new_courses
+                merged["dashboard_extras_loaded"] = True
+
+    return merged
+
+
 # =========================================================================
 # HTTP 客户端（CAS SSO 自动认证 + 校外代理/WebVPN 适配）
 # =========================================================================
@@ -3056,6 +3153,7 @@ class JwClient:
 
                 current_week = 0
                 week_monday = ""
+                dashboard_extras_loaded = False
                 if include_dashboard_extras:
                     try:
                         dash_html = self._request_authed_html_locked(
@@ -3083,8 +3181,9 @@ class JwClient:
                                 ex = extras.get(str(c.get("course_name") or ""))
                                 if ex and not c.get("qr_url"):
                                     c["qr_url"] = ex.get("qr_url") or ""
+                        dashboard_extras_loaded = True
                     except Exception:
-                        pass
+                        dashboard_extras_loaded = False
 
                 # 若教学周历匹配今天日期则优先采用精确周次
                 today_iso = date.today().isoformat()
@@ -3093,6 +3192,7 @@ class JwClient:
                     current_week = int(cal_hit["week"])
 
                 lab_courses: list[dict[str, Any]] = []
+                lab_courses_loaded = False
                 if include_lab and active_term:
                     try:
                         lab_html = self._request_authed_html_locked(
@@ -3103,10 +3203,13 @@ class JwClient:
                             params={"a": "1", "qsskz": "1", "zzskz": "20", "xnxq01id": active_term, "zc": ""},
                         )
                         lab_courses = parse_lab_timetable_page(lab_html)
+                        lab_courses_loaded = True
                     except Exception:
                         lab_courses = []
+                        lab_courses_loaded = False
 
                 changes: list[dict[str, str]] = []
+                changes_loaded = False
                 if include_changes and active_term:
                     try:
                         chg_html = self._request_authed_html_locked(
@@ -3117,10 +3220,13 @@ class JwClient:
                             data={"xnxqid": active_term},
                         )
                         changes = parse_schedule_changes_page(chg_html)
+                        changes_loaded = True
                     except Exception:
                         changes = []
+                        changes_loaded = False
 
                 selected_courses: list[dict[str, Any]] = []
+                selected_courses_loaded = False
                 if include_selected and active_term:
                     try:
                         sel_html = self._request_authed_html_locked(
@@ -3131,8 +3237,10 @@ class JwClient:
                             data={"xnxqid": active_term},
                         )
                         selected_courses = parse_selected_courses_list(sel_html)
+                        selected_courses_loaded = bool(selected_courses) or ("<table" in str(sel_html or "").lower())
                     except Exception:
                         selected_courses = []
+                        selected_courses_loaded = False
 
                 return {
                     "term": active_term,
@@ -3142,10 +3250,14 @@ class JwClient:
                     "current_week": current_week,
                     "courses": tt.get("courses") or [],
                     "lab_courses": lab_courses,
+                    "lab_courses_loaded": lab_courses_loaded,
                     "remarks": tt.get("remarks") or [],
                     "no_schedule_courses": tt.get("no_schedule_courses") or [],
                     "changes": changes,
+                    "changes_loaded": changes_loaded,
                     "selected_courses": selected_courses,
+                    "selected_courses_loaded": selected_courses_loaded,
+                    "dashboard_extras_loaded": dashboard_extras_loaded,
                     "calendar": calendar,
                     "cached_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
@@ -3165,7 +3277,10 @@ class JwClient:
                     data={"xnxqid": term},
                     timeout=20.0,
                 )
-                return parse_selected_courses_list(html)
+                items = parse_selected_courses_list(html)
+                if not items and "<table" not in str(html or "").lower():
+                    raise JwSystemError("未获取到有效选课结果表格")
+                return items
             finally:
                 self._finish_pending_state_locked(start_epoch)
 
@@ -3500,7 +3615,7 @@ class JwClient:
                 self._finish_pending_state_locked(start_epoch)
 
     def fetch_warmup_summary(self, username: str, password: str) -> dict[str, Any]:
-        """启动轻量预热：仅拉取当前课表 + 教学周历 + 考试安排（绝不请求耗时 10s 的培养方案）。"""
+        """启动轻量预热：拉取当前课表 + 教学周历 + 已选课程 + 考试安排（绝不请求耗时 10s 的培养方案）。"""
         tt = self.fetch_timetable_bundle(
             username,
             password,
@@ -3508,7 +3623,7 @@ class JwClient:
             include_lab=False,
             include_changes=False,
             include_dashboard_extras=False,
-            include_selected=False,
+            include_selected=True,
         )
         exams = self.fetch_exams_bundle(username, password, term=tt.get("term") or "")
         summary = build_jw_summary(tt, tt.get("calendar") or {}, exams)

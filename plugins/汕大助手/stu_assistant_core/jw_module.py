@@ -84,7 +84,9 @@ from .jw_client import (
     export_timetable_ics,
     match_timetable_course_code,
     matches_assess_filter,
+    merge_timetable_snapshot,
     resolve_course_info,
+    timetable_needs_selected_backfill,
 )
 
 __all__ = [
@@ -104,6 +106,8 @@ __all__ = [
     "resolve_course_info",
     "match_timetable_course_code",
     "matches_assess_filter",
+    "merge_timetable_snapshot",
+    "timetable_needs_selected_backfill",
     "calculate_gpa_stats",
     "diff_new_grades",
     "export_exams_ics",
@@ -1499,7 +1503,7 @@ class JwPageWidget(QWidget):
         self._tt_loaded = False
         self._tt_view_mode = "grid"
         self._selected_needs_backfill = False
-        self._selected_backfilling = False
+        self._selected_backfill_terms: set[str] = set()
         self._selected_displayed: list[dict[str, Any]] = []
         self._grades_data: Optional[dict[str, Any]] = None
         self._grades_loaded = False
@@ -1650,6 +1654,10 @@ class JwPageWidget(QWidget):
         self._apply_theme_styles()
 
     # ── 内部工具 ──
+
+    @property
+    def _selected_backfilling(self) -> bool:
+        return bool(self._selected_backfill_terms)
 
     def _current_creds(self) -> tuple[str, str]:
         getter = getattr(self.plugin, "get_current_account", None)
@@ -1957,7 +1965,21 @@ class JwPageWidget(QWidget):
 
         if not force and store is not None:
             cached = store.load(user, cache_key)
+            if not _is_valid_timetable_data(cached) and term:
+                cur_snap = store.load(user, "timetable_current")
+                if _is_valid_timetable_data(cur_snap) and str(cur_snap.get("term") or "") == term:
+                    cached = cur_snap
             if _is_valid_timetable_data(cached):
+                cached_term = str(cached.get("term") or term or "")
+                peer_key = (
+                    f"timetable_{cached_term}"
+                    if not term and cached_term
+                    else ("timetable_current" if term else "")
+                )
+                if peer_key and peer_key != cache_key:
+                    peer = store.load(user, peer_key)
+                    if _is_valid_timetable_data(peer):
+                        cached = merge_timetable_snapshot(peer, cached)
                 if not term and cached.get("term"):
                     self._tt_default_term = str(cached["term"])
                 self._tt_loaded = True
@@ -2004,6 +2026,9 @@ class JwPageWidget(QWidget):
                     res_term = str(res.get("term") or "")
                     if not term and res_term:
                         self._tt_default_term = res_term
+                    if res_term:
+                        res = merge_timetable_snapshot(store.load(user, f"timetable_{res_term}"), res)
+                    res = merge_timetable_snapshot(store.load(user, "timetable_current"), res)
                     if self._should_update_current_snapshot(
                         store, user, "timetable_current", term, res_term, self._tt_default_term
                     ):
@@ -2027,7 +2052,8 @@ class JwPageWidget(QWidget):
         if self._tt_view_mode == "selected":
             if self._tt_data is not None and self._selected_render_ver != self._course_data_ver:
                 self._render_selected_courses_table()
-            if self._selected_needs_backfill and not self._selected_backfilling:
+            cur_term = str((self._tt_data or {}).get("term") or "")
+            if self._selected_needs_backfill and cur_term and cur_term not in self._selected_backfill_terms:
                 self._backfill_selected_courses()
         elif self._tt_data is not None and self._tt_grid_render_ver != self._course_data_ver:
             self._render_timetable_grid()
@@ -2259,15 +2285,37 @@ class JwPageWidget(QWidget):
             self._on_progress_filter_changed()
 
     def _backfill_selected_courses(self):
-        if self._selected_backfilling or not isinstance(self._tt_data, dict):
+        if not isinstance(self._tt_data, dict):
             return
         user, pwd = self._current_creds()
         cli = self._jw_client()
         store = self._snapshot_store()
         term = str(self._tt_data.get("term") or "")
-        if not user or not pwd or cli is None or not term:
+        if not user or not term or term in self._selected_backfill_terms:
             return
-        self._selected_backfilling = True
+
+        if store is not None:
+            merged = dict(self._tt_data)
+            merged = merge_timetable_snapshot(store.load(user, f"timetable_{term}"), merged)
+            merged = merge_timetable_snapshot(store.load(user, "timetable_current"), merged)
+            if not timetable_needs_selected_backfill(merged):
+                self._tt_data = merged
+                self._selected_needs_backfill = False
+                sel_list = list(merged.get("selected_courses") or [])
+                self.btnTtSelected.setText(f"已选课程 ({len(sel_list)})")
+                _ensure_btn_min_width(self.btnTtSelected)
+                self._render_timetable_grid()
+                self._render_selected_courses_table()
+                self._sync_plugin_summary()
+                if sel_list:
+                    self._start_selected_catalog_enrichment(sel_list)
+                return
+
+        if not pwd or cli is None:
+            return
+        self._selected_backfill_terms.add(term)
+        self.btnTtSelected.setText("已选课程 (加载中…)")
+        _ensure_btn_min_width(self.btnTtSelected)
         self.lblSelectedMeta.setText("正在补充拉取本学期已选课程…")
         gen = self._account_gen
 
@@ -2275,7 +2323,7 @@ class JwPageWidget(QWidget):
             return cli.fetch_selected_courses(user, pwd, term)
 
         def _done(res):
-            self._selected_backfilling = False
+            self._selected_backfill_terms.discard(term)
             if (
                 self._disposed
                 or gen != self._account_gen
@@ -2283,26 +2331,49 @@ class JwPageWidget(QWidget):
             ):
                 return
             try:
+                cur_term = str((self._tt_data or {}).get("term") or "") if isinstance(self._tt_data, dict) else ""
                 if isinstance(res, Exception):
-                    self.lblSelectedMeta.setText("补充拉取已选课程失败，可点击右上角刷新")
+                    if cur_term == term:
+                        self.btnTtSelected.setText("已选课程")
+                        _ensure_btn_min_width(self.btnTtSelected)
+                        self.lblSelectedMeta.setText("补充拉取已选课程失败，可点击右上角刷新")
                     return
                 sel_list = list(res or [])
-                self._selected_needs_backfill = False
-                if isinstance(self._tt_data, dict):
+                if cur_term == term and isinstance(self._tt_data, dict):
+                    if not self._selected_needs_backfill:
+                        return
+                    self._selected_needs_backfill = False
                     self._tt_data["selected_courses"] = sel_list
+                    self._tt_data["selected_courses_loaded"] = True
                     if store is not None:
-                        tt_term = str(self._tt_data.get("term") or term)
                         if self._should_update_current_snapshot(
-                            store, user, "timetable_current", term, tt_term, self._tt_default_term
+                            store, user, "timetable_current", term, term, self._tt_default_term
                         ):
                             store.save(user, "timetable_current", self._tt_data)
-                        if tt_term:
-                            store.save(user, f"timetable_{tt_term}", self._tt_data)
-                self.btnTtSelected.setText(f"已选课程 ({len(sel_list)})")
-                _ensure_btn_min_width(self.btnTtSelected)
-                self._render_timetable_grid()
-                self._render_selected_courses_table()
-                self._start_selected_catalog_enrichment(sel_list)
+                        store.save(user, f"timetable_{term}", self._tt_data)
+                    self.btnTtSelected.setText(f"已选课程 ({len(sel_list)})")
+                    _ensure_btn_min_width(self.btnTtSelected)
+                    self._render_timetable_grid()
+                    self._render_selected_courses_table()
+                    self._sync_plugin_summary()
+                    self._start_selected_catalog_enrichment(sel_list)
+                elif store is not None:
+                    term_snap = store.load(user, f"timetable_{term}")
+                    if isinstance(term_snap, dict) and timetable_needs_selected_backfill(term_snap):
+                        updated_term = dict(term_snap)
+                        updated_term["selected_courses"] = sel_list
+                        updated_term["selected_courses_loaded"] = True
+                        store.save(user, f"timetable_{term}", updated_term)
+                    cur_snap = store.load(user, "timetable_current")
+                    if (
+                        isinstance(cur_snap, dict)
+                        and str(cur_snap.get("term") or "") == term
+                        and timetable_needs_selected_backfill(cur_snap)
+                    ):
+                        updated_cur = dict(cur_snap)
+                        updated_cur["selected_courses"] = sel_list
+                        updated_cur["selected_courses_loaded"] = True
+                        store.save(user, "timetable_current", updated_cur)
             except RuntimeError:
                 pass
 
@@ -2439,7 +2510,12 @@ class JwPageWidget(QWidget):
 
         self._selected_displayed = displayed
         self._selected_render_ver = self._course_data_ver
-        self.btnTtSelected.setText(f"已选课程 ({len(selected)})")
+        cur_term = str(data.get("term") or "")
+        is_backfilling = bool(cur_term and cur_term in self._selected_backfill_terms)
+        if self._selected_needs_backfill and not selected:
+            self.btnTtSelected.setText("已选课程 (加载中…)" if is_backfilling else "已选课程")
+        else:
+            self.btnTtSelected.setText(f"已选课程 ({len(selected)})")
         _ensure_btn_min_width(self.btnTtSelected)
 
         self.tableSelected.setUpdatesEnabled(False)
@@ -2493,18 +2569,17 @@ class JwPageWidget(QWidget):
             meta_parts.append(f"未知 {unknown_cnt}")
         if self._catalog_enriching:
             meta_parts.append("正在后台补齐课程信息…")
+        elif is_backfilling and not selected:
+            meta_parts.append("正在补充拉取本学期已选课程…")
         elif self._selected_needs_backfill and not selected:
-            meta_parts.append("旧缓存未含选课列表，切换后自动补拉")
+            meta_parts.append("缓存未含选课列表，切换后自动补拉")
         self.lblSelectedMeta.setText(" · ".join(meta_parts))
 
     def _apply_timetable_data(self, data: dict[str, Any], *, from_cache: bool):
         self._tt_data = data
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
 
-        if from_cache and "selected_courses" not in data:
-            self._selected_needs_backfill = True
-        else:
-            self._selected_needs_backfill = False
+        self._selected_needs_backfill = timetable_needs_selected_backfill(data)
 
         # 填充学期下拉
         terms = list(data.get("terms") or [])
@@ -2568,7 +2643,7 @@ class JwPageWidget(QWidget):
         self._render_selected_courses_table()
         if selected:
             self._start_selected_catalog_enrichment(selected)
-        elif self._tt_view_mode == "selected" and self._selected_needs_backfill:
+        elif self._selected_needs_backfill and from_cache:
             self._backfill_selected_courses()
 
     def _clear_timetable_grid(self):
@@ -4079,7 +4154,7 @@ class JwPageWidget(QWidget):
         self._catalog_enriching = False
         self._catalog_enrich_attempted.clear()
         self._selected_needs_backfill = False
-        self._selected_backfilling = False
+        self._selected_backfill_terms.clear()
         self.catalogSyncBar.setVisible(False)
         self._sync_account_header()
 

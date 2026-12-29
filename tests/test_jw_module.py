@@ -1907,3 +1907,477 @@ def test_jw_page_refresh_updates_current_and_guards_account_drift(qapp):
             finally:
                 page.dispose()
                 page.close()
+
+
+def test_timetable_bundle_selected_loaded_flags_warmup_and_merge():
+    """验证课表 bundle 的 *_loaded 标记、预热拉取已选课程、异常保护与快照合并语义。"""
+    kb_html = """
+    <html><body>
+      <select id="xnxq01id"><option value="2026-2027-1" selected>2026年秋季学期</option></select>
+      <table id="kbtable">
+        <tr><th>节次</th><th>一</th><th>二</th><th>三</th><th>四</th><th>五</th><th>六</th><th>日</th></tr>
+        <tr>
+          <td>第一大节</td>
+          <td><div class="kbcontent">结构力学I<br/><font title="老师">刘示例</font><br/><font title="周次(节次)">1-4(周)[01-02节]</font><br/><font title="教室">A101</font></div></td>
+          <td></td><td></td><td></td><td></td><td></td><td></td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    cal_html = """
+    <html><body>
+      <select id="xnxq01id"><option value="2026-2027-1" selected>2026年秋季学期</option></select>
+      <table id="kbtable"><tr><th>周</th><th>一</th></tr><tr><td>1</td><td>2026-09-07</td></tr></table>
+    </body></html>
+    """
+    sel_html = """
+    <table class="layui-table">
+      <tr><th>序号</th><th>课程名称</th><th>课程编号</th><th>上课教师</th><th>总学时</th><th>学分</th><th>课程属性</th><th>课程性质</th><th>分组名称</th></tr>
+      <tr><td>1</td><td>结构力学I</td><td>CIV2014A</td><td>刘示例</td><td>64</td><td>4</td><td>必修</td><td>专业必修课</td><td></td></tr>
+    </table>
+    """
+    empty_sel_table_html = """
+    <table class="layui-table">
+      <tr><th>序号</th><th>课程名称</th><th>课程编号</th><th>上课教师</th><th>总学时</th><th>学分</th><th>课程属性</th><th>课程性质</th><th>分组名称</th></tr>
+      <tr><td colspan="9">未查询到数据</td></tr>
+    </table>
+    """
+
+    cli = jw_client.JwClient()
+    try:
+        # 1. fetch_warmup_summary 传 include_selected=True 并返回 selected_courses 与 loaded=True
+        seen_calls = []
+        orig_bundle = cli.fetch_timetable_bundle
+
+        def _spy_bundle(*args, **kwargs):
+            seen_calls.append(dict(kwargs))
+            return orig_bundle(*args, **kwargs)
+
+        def _fake_authed_ok(method, url, user, pwd, **kw):
+            if url == jw_client.JW_TIMETABLE_URL:
+                return kb_html
+            if url == jw_client.JW_CALENDAR_URL:
+                return cal_html
+            if url == jw_client.JW_SELECTED_COURSES_LIST_URL:
+                return sel_html
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch.object(cli, "fetch_timetable_bundle", side_effect=_spy_bundle), \
+             patch.object(cli, "_request_authed_html_locked", side_effect=_fake_authed_ok), \
+             patch.object(cli, "fetch_exams_bundle", return_value={"term": "2026-2027-1", "exams": [], "in_class_exams": []}):
+            warmup = cli.fetch_warmup_summary("24demo", "pwd")
+        assert len(seen_calls) == 1
+        assert seen_calls[0]["include_selected"] is True
+        assert warmup["timetable"]["selected_courses_loaded"] is True
+        assert warmup["timetable"]["lab_courses_loaded"] is False
+        assert warmup["timetable"]["changes_loaded"] is False
+        assert warmup["timetable"]["dashboard_extras_loaded"] is False
+        assert len(warmup["timetable"]["selected_courses"]) == 1
+        assert warmup["timetable"]["selected_courses"][0]["course_code"] == "CIV2014A"
+
+        # 2. include_selected=False 时标记 selected_courses_loaded=False
+        with patch.object(cli, "_request_authed_html_locked", side_effect=_fake_authed_ok):
+            b_no_sel = cli.fetch_timetable_bundle(
+                "24demo", "pwd", include_lab=False, include_changes=False,
+                include_dashboard_extras=False, include_selected=False,
+            )
+        assert b_no_sel["selected_courses"] == []
+        assert b_no_sel["selected_courses_loaded"] is False
+
+        # 3. loadXsxkjgList 抛异常 / 返回非表格 HTML -> loaded=False
+        def _fake_sel_err(method, url, user, pwd, **kw):
+            if url == jw_client.JW_SELECTED_COURSES_LIST_URL:
+                raise RuntimeError("boom")
+            return _fake_authed_ok(method, url, user, pwd, **kw)
+
+        with patch.object(cli, "_request_authed_html_locked", side_effect=_fake_sel_err):
+            b_err = cli.fetch_timetable_bundle(
+                "24demo", "pwd", include_lab=False, include_changes=False,
+                include_dashboard_extras=False, include_selected=True,
+            )
+        assert b_err["selected_courses"] == []
+        assert b_err["selected_courses_loaded"] is False
+
+        def _fake_sel_non_table(method, url, user, pwd, **kw):
+            if url == jw_client.JW_SELECTED_COURSES_LIST_URL:
+                return "<html><body>error page</body></html>"
+            return _fake_authed_ok(method, url, user, pwd, **kw)
+
+        with patch.object(cli, "_request_authed_html_locked", side_effect=_fake_sel_non_table):
+            b_nontbl = cli.fetch_timetable_bundle(
+                "24demo", "pwd", include_lab=False, include_changes=False,
+                include_dashboard_extras=False, include_selected=True,
+            )
+        assert b_nontbl["selected_courses"] == []
+        assert b_nontbl["selected_courses_loaded"] is False
+
+        # 4. 有效空表格 -> loaded=True
+        def _fake_sel_empty_tbl(method, url, user, pwd, **kw):
+            if url == jw_client.JW_SELECTED_COURSES_LIST_URL:
+                return empty_sel_table_html
+            return _fake_authed_ok(method, url, user, pwd, **kw)
+
+        with patch.object(cli, "_request_authed_html_locked", side_effect=_fake_sel_empty_tbl):
+            b_empty = cli.fetch_timetable_bundle(
+                "24demo", "pwd", include_lab=False, include_changes=False,
+                include_dashboard_extras=False, include_selected=True,
+            )
+        assert b_empty["selected_courses"] == []
+        assert b_empty["selected_courses_loaded"] is True
+
+        # 5. fetch_selected_courses 收到非表格 HTML 抛 JwSystemError
+        with patch.object(cli, "_request_authed_html_locked", return_value="<html><body>bad</body></html>"):
+            with pytest.raises(jw_client.JwSystemError):
+                cli.fetch_selected_courses("24demo", "pwd", "2026-2027-1")
+    finally:
+        cli.close()
+
+    # 6. timetable_needs_selected_backfill 边界语义
+    assert jw_client.timetable_needs_selected_backfill(None) is False
+    assert jw_client.timetable_needs_selected_backfill({"term": "", "courses": []}) is False
+    assert jw_client.timetable_needs_selected_backfill({"term": "2026-2027-1", "courses": [{"course_name": "A"}]}) is True
+    assert jw_client.timetable_needs_selected_backfill({"term": "2026-2027-1", "courses": [{"course_name": "A"}], "selected_courses": []}) is True
+    assert jw_client.timetable_needs_selected_backfill({"term": "2026-2027-1", "courses": [], "selected_courses": []}) is False
+    assert jw_client.timetable_needs_selected_backfill({"term": "2026-2027-1", "courses": [{"course_name": "A"}], "selected_courses": [], "selected_courses_loaded": True}) is False
+    assert jw_client.timetable_needs_selected_backfill({"term": "2026-2027-1", "courses": [], "selected_courses": [], "selected_courses_loaded": False}) is True
+    assert jw_client.timetable_needs_selected_backfill({"term": "2026-2027-1", "selected_courses": [{"course_code": "C1"}], "selected_courses_loaded": False}) is False
+
+    # 7. merge_timetable_snapshot 同学期合并、跨学期隔离、权威空列表不被旧缓存覆盖
+    existing = {
+        "term": "2026-2027-1",
+        "courses": [{"course_name": "结构力学I", "class_group": "G1", "qr_url": "/jsxsd/jsxx/ewmck?id=1"}],
+        "lab_courses": [{"course_name": "力学实验"}],
+        "lab_courses_loaded": True,
+        "changes": [{"course_name": "结构力学I", "change_type": "调课"}],
+        "changes_loaded": True,
+        "selected_courses": [{"course_code": "CIV2014A", "course_name": "结构力学I"}],
+        "selected_courses_loaded": True,
+    }
+    incoming_partial = {
+        "term": "2026-2027-1",
+        "courses": [{"course_name": "结构力学I", "class_group": "G1", "qr_url": ""}],
+        "lab_courses": [],
+        "lab_courses_loaded": False,
+        "changes": [],
+        "changes_loaded": False,
+        "selected_courses": [],
+        "selected_courses_loaded": False,
+        "dashboard_extras_loaded": False,
+    }
+    merged = jw_client.merge_timetable_snapshot(existing, incoming_partial)
+    assert len(merged["selected_courses"]) == 1
+    assert merged["selected_courses_loaded"] is True
+    assert len(merged["lab_courses"]) == 1
+    assert merged["lab_courses_loaded"] is True
+    assert len(merged["changes"]) == 1
+    assert merged["changes_loaded"] is True
+    assert merged["courses"][0]["qr_url"] == "/jsxsd/jsxx/ewmck?id=1"
+    assert merged["dashboard_extras_loaded"] is True
+    assert incoming_partial["courses"][0]["qr_url"] == ""
+
+    # 跨学期严禁串用
+    other_term = jw_client.merge_timetable_snapshot(
+        existing,
+        {
+            "term": "2025-2026-2",
+            "courses": [{"course_name": "结构力学I", "class_group": "G1", "qr_url": ""}],
+            "lab_courses": [],
+            "lab_courses_loaded": False,
+            "changes": [],
+            "changes_loaded": False,
+            "selected_courses": [],
+            "selected_courses_loaded": False,
+            "dashboard_extras_loaded": False,
+        },
+    )
+    assert other_term["selected_courses"] == []
+    assert other_term["lab_courses"] == []
+    assert other_term["changes"] == []
+    assert other_term["courses"][0]["qr_url"] == ""
+
+    # 权威空结果（selected_courses_loaded=True, selected_courses=[]）不被旧缓存覆盖
+    auth_empty = jw_client.merge_timetable_snapshot(
+        existing,
+        {
+            "term": "2026-2027-1",
+            "courses": [],
+            "selected_courses": [],
+            "selected_courses_loaded": True,
+        },
+    )
+    assert auth_empty["selected_courses"] == []
+    assert auth_empty["selected_courses_loaded"] is True
+
+
+def test_plugin_warmup_jw_summary_preserves_cached_selected_courses():
+    """后台预热在部分字段未拉取时不得清空已有快照，有新已选课程时正常更新且保留实验/调停课/二维码。"""
+    with tempfile.TemporaryDirectory() as td:
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        base_tt = {
+            "term": "2026-2027-1",
+            "terms": [("2026-2027-1", "2026年秋季学期")],
+            "current_week": 1,
+            "courses": [{"course_name": "结构力学I", "class_group": "G1", "qr_url": "/qr?id=1"}],
+            "lab_courses": [{"course_name": "力学实验"}],
+            "lab_courses_loaded": True,
+            "changes": [{"course_name": "结构力学I", "change_type": "调课"}],
+            "changes_loaded": True,
+            "selected_courses": [
+                {"course_code": "CIV2014A", "course_name": "结构力学I"},
+                {"course_code": "GEN001", "course_name": "通识课"},
+            ],
+            "selected_courses_loaded": True,
+            "calendar": {"term": "2026-2027-1", "weeks": [], "date_to_week": {}},
+        }
+        store.save("24demo", "timetable_current", base_tt)
+        store.save("24demo", "timetable_2026-2027-1", base_tt)
+
+        plg = assistant_mod.Plugin()
+        plg.api = MagicMock()
+        plg.sdk = MagicMock()
+        plg.jw_store = store
+        plg.jw_client = MagicMock()
+        plg.get_current_account = lambda: {"name": "24demo", "pwd": "pwd"}
+        plg.get_course_grabber_plugin = lambda: None
+        plg._notify_host_changed = MagicMock()
+        plg._disabled = False
+        plg._jw_warming = False
+        plg._account_gen = 0
+
+        captured = []
+
+        def _capture_bg(fn, name, cb=None, log_level=None):
+            captured.append((name, fn, cb))
+
+        with patch.object(assistant_mod, "run_bg", _capture_bg):
+            # 1. 预热返回 selected_courses_loaded=False 的部分快照 -> 保留全部已有缓存字段
+            plg._warmup_jw_summary()
+            _nm, _fn, cb1 = captured.pop()
+            cb1({
+                "term": "2026-2027-1",
+                "timetable": {
+                    "term": "2026-2027-1",
+                    "terms": [("2026-2027-1", "2026年秋季学期")],
+                    "current_week": 1,
+                    "courses": [{"course_name": "结构力学I", "class_group": "G1", "qr_url": ""}],
+                    "lab_courses": [],
+                    "lab_courses_loaded": False,
+                    "changes": [],
+                    "changes_loaded": False,
+                    "selected_courses": [],
+                    "selected_courses_loaded": False,
+                    "dashboard_extras_loaded": False,
+                    "calendar": {"term": "2026-2027-1", "weeks": [], "date_to_week": {}},
+                },
+                "exams": {"term": "2026-2027-1", "exams": [], "in_class_exams": []},
+                "summary": {},
+            })
+            for key in ("timetable_current", "timetable_2026-2027-1"):
+                snap = store.load("24demo", key)
+                assert len(snap["selected_courses"]) == 2
+                assert snap["selected_courses_loaded"] is True
+                assert len(snap["lab_courses"]) == 1
+                assert len(snap["changes"]) == 1
+                assert snap["courses"][0]["qr_url"] == "/qr?id=1"
+            assert len(plg._jw_cache["timetable"]["selected_courses"]) == 2
+            assert plg._jw_cache["timetable"]["courses"][0]["qr_url"] == "/qr?id=1"
+
+            # 2. 预热返回最新 3 门已选课程 -> 覆盖为 3 门，同时仍保留实验课/调停课/二维码
+            plg._warmup_jw_summary()
+            _nm, _fn, cb2 = captured.pop()
+            cb2({
+                "term": "2026-2027-1",
+                "timetable": {
+                    "term": "2026-2027-1",
+                    "terms": [("2026-2027-1", "2026年秋季学期")],
+                    "current_week": 1,
+                    "courses": [{"course_name": "结构力学I", "class_group": "G1", "qr_url": ""}],
+                    "lab_courses": [],
+                    "lab_courses_loaded": False,
+                    "changes": [],
+                    "changes_loaded": False,
+                    "selected_courses": [
+                        {"course_code": "CIV2014A", "course_name": "结构力学I"},
+                        {"course_code": "GEN001", "course_name": "通识课"},
+                        {"course_code": "NEW001", "course_name": "新选课"},
+                    ],
+                    "selected_courses_loaded": True,
+                    "dashboard_extras_loaded": False,
+                    "calendar": {"term": "2026-2027-1", "weeks": [], "date_to_week": {}},
+                },
+                "exams": {"term": "2026-2027-1", "exams": [], "in_class_exams": []},
+                "summary": {},
+            })
+            for key in ("timetable_current", "timetable_2026-2027-1"):
+                snap = store.load("24demo", key)
+                assert len(snap["selected_courses"]) == 3
+                assert snap["selected_courses_loaded"] is True
+                assert len(snap["lab_courses"]) == 1
+                assert len(snap["changes"]) == 1
+                assert snap["courses"][0]["qr_url"] == "/qr?id=1"
+            assert len(plg._jw_cache["timetable"]["selected_courses"]) == 3
+
+
+def test_jw_page_widget_heals_poisoned_selected_cache_and_term_switch_isolation(qapp):
+    """旧版写坏的空 selected_courses 缓存自动补拉修复；权威空学期不重复补拉；切学期在途补拉不串 UI。"""
+    def _course(name: str) -> dict:
+        return {
+            "kind": "theory",
+            "course_name": name,
+            "teacher": "刘示例",
+            "room": "A101",
+            "weekday": 1,
+            "big_period": 0,
+            "weeks": [1],
+            "sections": [1, 2],
+            "section_label": "01-02节",
+            "start_time": "08:00",
+            "end_time": "09:40",
+            "time_range": "08:00-09:40",
+            "week_sec_raw": "1(周)[01-02节]",
+            "online_info": "",
+            "qr_url": "",
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+
+        poisoned = {
+            "term": "2026-2027-1",
+            "terms": [("2026-2027-1", "2026年秋季学期"), ("2025-2026-2", "2026年春季学期")],
+            "current_week": 1,
+            "courses": [_course("结构力学I")],
+            "lab_courses": [],
+            "selected_courses": [],  # 模拟旧版预热写入的空列表（无 selected_courses_loaded）
+            "remarks": [],
+            "no_schedule_courses": [],
+            "changes": [],
+            "calendar": {"term": "2026-2027-1", "weeks": [], "date_to_week": {}},
+        }
+        store.save("24demo", "timetable_current", poisoned)
+        store.save("24demo", "timetable_2026-2027-1", poisoned)
+
+        fake_plugin = MagicMock()
+        fake_plugin.api = MagicMock()
+        fake_plugin.api.logger = MagicMock()
+        fake_plugin.sdk = MagicMock()
+        fake_plugin.jw_store = store
+        fake_plugin.jw_client = MagicMock()
+        fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+
+        captured = []
+
+        def _capture_bg(fn, name, cb=None, log_level=None):
+            captured.append((name, fn, cb))
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", _capture_bg):
+            # 1. 打开被写坏缓存 -> 自动识别并静默触发 jw_selected_backfill，按钮不显示误导性的 (0)
+            page = jw_module.JwPageWidget(fake_plugin)
+            try:
+                page.on_activated()
+                assert page._selected_needs_backfill is True
+                assert "(0)" not in page.btnTtSelected.text()
+                assert "加载中" in page.btnTtSelected.text()
+                assert [c[0] for c in captured] == ["jw_selected_backfill"]
+
+                _nm, _fn, cb = captured.pop()
+                cb([
+                    {"course_code": "CIV2014A", "course_name": "结构力学I", "teacher": "刘示例", "hours": "64", "credit": "4"},
+                    {"course_code": "GEN001", "course_name": "通识课", "teacher": "李示例", "hours": "32", "credit": "2"},
+                ])
+                assert page._selected_needs_backfill is False
+                assert page.btnTtSelected.text() == "已选课程 (2)"
+                assert page.tableSelected.rowCount() == 2
+                for key in ("timetable_current", "timetable_2026-2027-1"):
+                    snap = store.load("24demo", key)
+                    assert snap["selected_courses_loaded"] is True
+                    assert len(snap["selected_courses"]) == 2
+            finally:
+                page.dispose()
+                page.close()
+
+            # 2. 新建 JwPageWidget 打开已修复缓存 -> 零 jw_selected_backfill 补拉直接显示 2 门
+            captured.clear()
+            page2 = jw_module.JwPageWidget(fake_plugin)
+            try:
+                page2.on_activated()
+                assert "jw_selected_backfill" not in [c[0] for c in captured]
+                assert page2.btnTtSelected.text() == "已选课程 (2)"
+                assert page2.tableSelected.rowCount() == 2
+            finally:
+                page2.dispose()
+                page2.close()
+
+            # 3. 权威空学期（selected_courses_loaded=True, selected_courses=[]）不重复触发补拉
+            store.save("24demo", "timetable_current", {
+                **poisoned,
+                "selected_courses": [],
+                "selected_courses_loaded": True,
+            })
+            store.save("24demo", "timetable_2026-2027-1", {
+                **poisoned,
+                "selected_courses": [],
+                "selected_courses_loaded": True,
+            })
+            captured.clear()
+            page3 = jw_module.JwPageWidget(fake_plugin)
+            try:
+                page3.on_activated()
+                assert page3._selected_needs_backfill is False
+                assert [c[0] for c in captured] == []
+                assert page3.btnTtSelected.text() == "已选课程 (0)"
+            finally:
+                page3.dispose()
+                page3.close()
+
+            # 4. 补拉在途切换学期 -> 旧学期回调不污染新学期 UI，同时正确落盘到旧学期缓存
+            store.save("24demo", "timetable_current", poisoned)
+            store.save("24demo", "timetable_2026-2027-1", poisoned)
+            store.save("24demo", "timetable_2025-2026-2", {
+                "term": "2025-2026-2",
+                "terms": [("2026-2027-1", "2026年秋季学期"), ("2025-2026-2", "2026年春季学期")],
+                "current_week": 1,
+                "courses": [_course("旧学期课程")],
+                "lab_courses": [],
+                "selected_courses": [{"course_code": "OLD101", "course_name": "旧学期课程", "teacher": "王示例", "hours": "32", "credit": "2"}],
+                "selected_courses_loaded": True,
+                "remarks": [],
+                "no_schedule_courses": [],
+                "changes": [],
+                "calendar": {"term": "2025-2026-2", "weeks": [], "date_to_week": {}},
+            })
+            captured.clear()
+            page4 = jw_module.JwPageWidget(fake_plugin)
+            try:
+                page4.on_activated()
+                assert len(captured) == 1 and captured[0][0] == "jw_selected_backfill"
+                _nm, _fn, cb_old = captured.pop()
+
+                # 切换到已有 1 门已选课程的 2025-2026-2
+                page4._load_timetable(term="2025-2026-2", force=False)
+                assert page4._tt_data["term"] == "2025-2026-2"
+                assert page4.btnTtSelected.text() == "已选课程 (1)"
+                assert page4.tableSelected.rowCount() == 1
+                assert page4.tableSelected.item(0, 0).text() == "OLD101"
+
+                # 2026-2027-1 补拉迟到完成：不污染当前 UI，但落盘到 2026-2027-1 与 timetable_current
+                cb_old([
+                    {"course_code": "CIV2014A", "course_name": "结构力学I", "teacher": "刘示例", "hours": "64", "credit": "4"},
+                    {"course_code": "GEN001", "course_name": "通识课", "teacher": "李示例", "hours": "32", "credit": "2"},
+                ])
+                assert page4._tt_data["term"] == "2025-2026-2"
+                assert page4.btnTtSelected.text() == "已选课程 (1)"
+                assert page4.tableSelected.rowCount() == 1
+                assert page4.tableSelected.item(0, 0).text() == "OLD101"
+                for key in ("timetable_current", "timetable_2026-2027-1"):
+                    snap = store.load("24demo", key)
+                    assert snap["term"] == "2026-2027-1"
+                    assert snap["selected_courses_loaded"] is True
+                    assert len(snap["selected_courses"]) == 2
+                assert store.load("24demo", "timetable_2025-2026-2")["selected_courses"][0]["course_code"] == "OLD101"
+            finally:
+                page4.dispose()
+                page4.close()
