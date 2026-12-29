@@ -257,8 +257,11 @@ def _get_win_size(key: str, default_w: int, default_h: int,
 def _save_win_size(key: str, w: int, h: int):
     try:
         if w >= 400 and h >= 320:
-            _set_cfg('window', f'{key}_w', int(w))
-            _set_cfg('window', f'{key}_h', int(h))
+            _cfg_obj().write_many(
+                {'window': {f'{key}_w': int(w), f'{key}_h': int(h)}},
+                reload_first=False,
+                fsync=False,
+            )
     except Exception:
         pass
 
@@ -272,7 +275,7 @@ def _get_notified() -> int:
 
 
 def _set_notified(v: int):
-    _set_cfg('oa', 'notified_docid', int(v))
+    _set_cfg('oa', 'notified_docid', int(v), fsync=False)
 
 
 def _load_notify_log() -> list:

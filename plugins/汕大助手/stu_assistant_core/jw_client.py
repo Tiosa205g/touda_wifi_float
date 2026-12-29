@@ -257,8 +257,19 @@ def _append_notify_log(entries: list[dict], cfg_path: Path | None = None):
 # 按账号哈希隔离的离线 JSON 快照存储
 # =========================================================================
 
+def _file_stat_sig(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
 class JwSnapshotStore:
-    """将教务系统只读快照原子持久化到 config/stu_assistant_cache/jw/<hash>/。"""
+    """将教务系统只读快照原子持久化到 config/stu_assistant_cache/jw/<hash>/。
+
+    采用内存缓存 + 分离 I/O 锁 + 合并式后台写入线程，避免主线程与后台课程库同步互锁阻塞。
+    """
 
     def __init__(self, api=None, base_dir: Path | None = None):
         if base_dir is not None:
@@ -269,7 +280,98 @@ class JwSnapshotStore:
                 self.base_dir = Path(cfg_dir) / "stu_assistant_cache" / "jw"
             else:
                 self.base_dir = PLUGIN_PATH / ".cache" / "jw"
-        self._lock = threading.Lock()
+        self._mem_lock = threading.RLock()
+        self._snap_io_lock = threading.Lock()
+        self._catalog_io_lock = threading.Lock()
+        self._catalog_merge_lock = threading.Lock()
+        self._lock = self._snap_io_lock  # 兼容旧引用
+
+        self._snap_cache: dict[tuple[str, str], tuple[Optional[tuple[int, int]], dict[str, Any]]] = {}
+        self._snap_tokens: dict[tuple[str, str], int] = {}
+        self._catalog_cache: Optional[tuple[Optional[tuple[int, int]], dict[str, Any]]] = None
+        self._catalog_ver: int = 0
+        self._catalog_indices_cache: Optional[tuple[int, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = None
+
+        self._write_seq = 0
+        self._writer_cond = threading.Condition(self._mem_lock)
+        self._pending_snaps: dict[tuple[str, str], tuple[Path, dict[str, Any], int]] = {}
+        self._pending_catalog: Optional[tuple[dict[str, Any], int]] = None
+        self._writer_thread: Optional[threading.Thread] = None
+        self._writer_busy = False
+
+    def _ensure_writer_started(self):
+        with self._writer_cond:
+            t = self._writer_thread
+            if t is not None and t.is_alive():
+                return
+            t = threading.Thread(target=self._writer_loop, name="jw_snapshot_writer", daemon=True)
+            self._writer_thread = t
+            t.start()
+
+    def _writer_loop(self):
+        while True:
+            with self._writer_cond:
+                while not self._pending_snaps and self._pending_catalog is None:
+                    self._writer_busy = False
+                    self._writer_cond.notify_all()
+                    if not self._writer_cond.wait(timeout=5.0):
+                        if not self._pending_snaps and self._pending_catalog is None:
+                            self._writer_thread = None
+                            return
+                self._writer_busy = True
+                snaps_batch = list(self._pending_snaps.items())
+                self._pending_snaps.clear()
+                cat_job = self._pending_catalog
+                self._pending_catalog = None
+
+            for ck, (target, data, tok) in snaps_batch:
+                sig = self._write_json_atomic(target, data, self._snap_io_lock)
+                if sig is not None:
+                    with self._mem_lock:
+                        if self._snap_tokens.get(ck) == tok:
+                            cur = self._snap_cache.get(ck)
+                            if cur is not None:
+                                self._snap_cache[ck] = (sig, cur[1])
+
+            if cat_job is not None:
+                payload, ver = cat_job
+                sig = self._write_json_atomic(self._catalog_path(), payload, self._catalog_io_lock)
+                if sig is not None:
+                    with self._mem_lock:
+                        if self._catalog_ver == ver and self._catalog_cache is not None:
+                            self._catalog_cache = (sig, self._catalog_cache[1])
+
+    @staticmethod
+    def _write_json_atomic(target: Path, data: dict[str, Any], io_lock: threading.Lock) -> Optional[tuple[int, int]]:
+        tmp = target.with_suffix(".json.tmp")
+        with io_lock:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, target)
+                return _file_stat_sig(target)
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+                return None
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """等待当前待落盘的异步快照写入全部完成（用于关闭/测试清理）。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._writer_cond:
+            while self._pending_snaps or self._pending_catalog is not None or self._writer_busy:
+                if (self._pending_snaps or self._pending_catalog is not None) and (
+                    self._writer_thread is None or not self._writer_thread.is_alive()
+                ):
+                    self._ensure_writer_started()
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return False
+                self._writer_cond.wait(timeout=remain)
+            return True
 
     @staticmethod
     def _sanitize_key(key: str) -> str:
@@ -282,61 +384,111 @@ class JwSnapshotStore:
     def _file_path(self, account: str, key: str) -> Path:
         return self._account_dir(account) / f"{self._sanitize_key(key)}.json"
 
-    def save(self, account: str, key: str, payload: dict[str, Any]) -> bool:
+    def _cache_key(self, account: str, key: str) -> tuple[str, str]:
+        return (_account_hash(account), self._sanitize_key(key))
+
+    def save(self, account: str, key: str, payload: dict[str, Any], *, async_write: bool = False) -> bool:
         if not account or not isinstance(payload, dict):
             return False
         data = dict(payload)
         data["account"] = _norm_user(account)
         data.setdefault("cached_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         target = self._file_path(account, key)
-        tmp = target.with_suffix(".json.tmp")
-        with self._lock:
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                os.replace(tmp, target)
-                return True
-            except Exception:
-                try:
-                    if tmp.exists():
-                        tmp.unlink()
-                except Exception:
-                    pass
-                return False
+        ck = self._cache_key(account, key)
+
+        if async_write:
+            with self._writer_cond:
+                self._write_seq += 1
+                tok = self._write_seq
+                self._snap_tokens[ck] = tok
+                self._snap_cache[ck] = (None, data)
+                self._pending_snaps[ck] = (target, data, tok)
+                self._ensure_writer_started()
+                self._writer_cond.notify_all()
+            return True
+
+        with self._mem_lock:
+            self._write_seq += 1
+            tok = self._write_seq
+            self._snap_tokens[ck] = tok
+            self._pending_snaps.pop(ck, None)
+        sig = self._write_json_atomic(target, data, self._snap_io_lock)
+        if sig is None:
+            return False
+        with self._mem_lock:
+            if self._snap_tokens.get(ck) == tok:
+                self._snap_cache[ck] = (sig, data)
+        return True
 
     def load(self, account: str, key: str) -> Optional[dict[str, Any]]:
         if not account:
             return None
         target = self._file_path(account, key)
-        with self._lock:
+        ck = self._cache_key(account, key)
+        norm_acc = _norm_user(account)
+
+        with self._mem_lock:
+            entry = self._snap_cache.get(ck)
+            cur_tok = self._snap_tokens.get(ck, 0)
+        if entry is not None:
+            sig, cached_data = entry
+            if sig is None or _file_stat_sig(target) == sig:
+                acct_tag = str(cached_data.get("account") or "").strip()
+                if acct_tag and _norm_user(acct_tag) != norm_acc:
+                    return None
+                return dict(cached_data)
+
+        with self._snap_io_lock:
             if not target.is_file():
+                with self._mem_lock:
+                    if self._snap_tokens.get(ck, 0) == cur_tok and ck in self._snap_cache:
+                        if self._snap_cache[ck][0] is not None:
+                            self._snap_cache.pop(ck, None)
                 return None
+            sig_disk = _file_stat_sig(target)
             try:
                 raw = json.loads(target.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
-                    return None
-                acct_tag = str(raw.get("account") or "").strip()
-                if acct_tag and _norm_user(acct_tag) != _norm_user(account):
-                    return None
-                return raw
             except Exception:
                 return None
+        if not isinstance(raw, dict):
+            return None
+        acct_tag = str(raw.get("account") or "").strip()
+        if acct_tag and _norm_user(acct_tag) != norm_acc:
+            return None
+        with self._mem_lock:
+            if self._snap_tokens.get(ck, 0) == cur_tok:
+                self._snap_cache[ck] = (sig_disk, raw)
+        return dict(raw)
 
     def list_keys(self, account: str) -> list[str]:
         if not account:
             return []
         acc_dir = self._account_dir(account)
-        with self._lock:
-            if not acc_dir.is_dir():
-                return []
-            return sorted(p.stem for p in acc_dir.glob("*.json") if p.is_file())
+        with self._snap_io_lock:
+            disk_keys = (
+                {p.stem for p in acc_dir.glob("*.json") if p.is_file()}
+                if acc_dir.is_dir()
+                else set()
+            )
+        acct_h = _account_hash(account)
+        with self._mem_lock:
+            mem_keys = {k for (h, k) in self._pending_snaps.keys() if h == acct_h}
+        return sorted(disk_keys | mem_keys)
 
     def clear_account(self, account: str) -> int:
         if not account:
             return 0
+        acct_h = _account_hash(account)
+        with self._mem_lock:
+            for ck in [k for k in self._snap_cache if k[0] == acct_h]:
+                self._snap_cache.pop(ck, None)
+                self._write_seq += 1
+                self._snap_tokens[ck] = self._write_seq
+            for ck in [k for k in self._pending_snaps if k[0] == acct_h]:
+                self._pending_snaps.pop(ck, None)
         acc_dir = self._account_dir(account)
         removed = 0
-        with self._lock:
+        with self._snap_io_lock:
             if not acc_dir.is_dir():
                 return 0
             for p in list(acc_dir.glob("*.json*")):
@@ -369,15 +521,28 @@ class JwSnapshotStore:
     def _catalog_path(self) -> Path:
         return self.base_dir / "course_catalog.json"
 
-    def _load_course_catalog_unlocked(self) -> dict[str, Any]:
-        default = self._empty_course_catalog()
-        target = self._catalog_path()
-        if not target.is_file():
-            return default
+    def has_cached_catalog(self) -> bool:
+        with self._mem_lock:
+            return self._catalog_cache is not None
+
+    def catalog_file_size(self) -> int:
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-        except Exception:
-            return default
+            target = self._catalog_path()
+            return int(target.stat().st_size) if target.is_file() else 0
+        except OSError:
+            return 0
+
+    @staticmethod
+    def _catalog_view(data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "courses": data["courses"],
+            "sync_state": dict(data["sync_state"]),
+            "updated_at": data["updated_at"],
+        }
+
+    @staticmethod
+    def _normalize_catalog_raw(raw: Any) -> dict[str, Any]:
+        default = JwSnapshotStore._empty_course_catalog()
         if not isinstance(raw, dict):
             return default
         courses_raw = raw.get("courses")
@@ -401,62 +566,141 @@ class JwSnapshotStore:
             "updated_at": str(raw.get("updated_at") or ""),
         }
 
-    def _save_course_catalog_unlocked(self, payload: dict[str, Any]) -> bool:
+    def _load_course_catalog_unlocked(self) -> tuple[Optional[tuple[int, int]], dict[str, Any]]:
+        default = self._empty_course_catalog()
         target = self._catalog_path()
-        tmp = target.with_suffix(".json.tmp")
+        if not target.is_file():
+            return None, default
+        sig = _file_stat_sig(target)
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, target)
-            return True
+            raw = json.loads(target.read_text(encoding="utf-8"))
         except Exception:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
+            return None, default
+        return sig, self._normalize_catalog_raw(raw)
+
+    def _ensure_catalog_loaded(self) -> tuple[dict[str, Any], int]:
+        target = self._catalog_path()
+        with self._mem_lock:
+            entry = self._catalog_cache
+            ver = self._catalog_ver
+        if entry is not None:
+            sig, cached = entry
+            if sig is None or _file_stat_sig(target) == sig:
+                return cached, ver
+
+        with self._catalog_io_lock:
+            with self._mem_lock:
+                entry = self._catalog_cache
+                ver = self._catalog_ver
+            if entry is not None:
+                sig, cached = entry
+                if sig is None or _file_stat_sig(target) == sig:
+                    return cached, ver
+            sig_disk, loaded = self._load_course_catalog_unlocked()
+            with self._mem_lock:
+                if self._catalog_ver == ver:
+                    self._catalog_ver += 1
+                    new_ver = self._catalog_ver
+                    self._catalog_cache = (sig_disk, loaded)
+                    self._catalog_indices_cache = None
+                    return loaded, new_ver
+                cur_entry = self._catalog_cache
+                if cur_entry is not None:
+                    return cur_entry[1], self._catalog_ver
+                self._catalog_ver += 1
+                self._catalog_cache = (sig_disk, loaded)
+                self._catalog_indices_cache = None
+                return loaded, self._catalog_ver
+
+    def _commit_catalog(
+        self,
+        data: dict[str, Any],
+        *,
+        new_indices: Optional[tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = None,
+        async_write: bool = False,
+    ) -> bool:
+        if async_write:
+            with self._writer_cond:
+                self._catalog_ver += 1
+                ver = self._catalog_ver
+                self._catalog_cache = (None, data)
+                self._catalog_indices_cache = (ver, new_indices[0], new_indices[1]) if new_indices is not None else None
+                self._pending_catalog = (data, ver)
+                self._ensure_writer_started()
+                self._writer_cond.notify_all()
+            return True
+
+        with self._mem_lock:
+            self._catalog_ver += 1
+            ver = self._catalog_ver
+            self._catalog_cache = (None, data)
+            self._catalog_indices_cache = (ver, new_indices[0], new_indices[1]) if new_indices is not None else None
+            self._pending_catalog = None
+        sig = self._write_json_atomic(self._catalog_path(), data, self._catalog_io_lock)
+        if sig is None:
             return False
+        with self._mem_lock:
+            if self._catalog_ver == ver and self._catalog_cache is not None:
+                self._catalog_cache = (sig, self._catalog_cache[1])
+        return True
 
     def load_course_catalog(self) -> dict[str, Any]:
-        """读取跨账号共享的全校课程信息库（不受 clear_account 影响）。"""
-        with self._lock:
-            return self._load_course_catalog_unlocked()
+        """读取跨账号共享的全校课程信息库（不受 clear_account 影响，命中内存零读盘）。"""
+        data, _ver = self._ensure_catalog_loaded()
+        return self._catalog_view(data)
 
-    def save_course_catalog(self, payload: dict[str, Any]) -> bool:
+    def get_catalog_indices(self) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """返回缓存的全校课程库索引 (cat_by_code, cat_by_name)，避免重复规范化 5,900+ 门课。"""
+        data, ver = self._ensure_catalog_loaded()
+        with self._mem_lock:
+            cached = self._catalog_indices_cache
+            if cached is not None and cached[0] == ver:
+                return cached[1], cached[2]
+        cat_by_code: dict[str, dict[str, Any]] = {}
+        cat_by_name: dict[str, dict[str, Any]] = {}
+        for k, row in (data.get("courses") or {}).items():
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("code") or k or "").strip().upper()
+            if code:
+                cat_by_code[code] = row
+            nname = normalize_course_name(str(row.get("name") or ""))
+            if nname and nname not in cat_by_name:
+                cat_by_name[nname] = row
+        with self._mem_lock:
+            if self._catalog_ver == ver:
+                self._catalog_indices_cache = (ver, cat_by_code, cat_by_name)
+        return cat_by_code, cat_by_name
+
+    def save_course_catalog(self, payload: dict[str, Any], *, async_write: bool = False) -> bool:
         """原子保存跨账号共享的全校课程信息库。"""
         if not isinstance(payload, dict):
             return False
         now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        normalized = self._empty_course_catalog()
-        courses_raw = payload.get("courses")
-        if isinstance(courses_raw, dict):
-            for k, v in courses_raw.items():
-                ck = str(k or "").strip().upper()
-                if ck and isinstance(v, dict):
-                    normalized["courses"][ck] = dict(v)
-        ss_raw = payload.get("sync_state") if isinstance(payload.get("sync_state"), dict) else {}
-        normalized["sync_state"] = {
-            "next_page": max(1, _safe_int(ss_raw.get("next_page"), 1)),
-            "total_pages": max(0, _safe_int(ss_raw.get("total_pages"), 0)),
-            "total_count": max(0, _safe_int(ss_raw.get("total_count"), 0)),
-            "complete": bool(ss_raw.get("complete", False)),
-            "updated_at": str(ss_raw.get("updated_at") or ""),
-        }
+        normalized = self._normalize_catalog_raw(payload)
         normalized["updated_at"] = str(payload.get("updated_at") or now_ts)
-        with self._lock:
-            return self._save_course_catalog_unlocked(normalized)
+        return self._commit_catalog(normalized, new_indices=None, async_write=async_write)
 
     def merge_course_catalog_items(
         self,
         items: Iterable[dict[str, Any]],
         *,
         sync_state: Optional[dict[str, Any]] = None,
+        async_write: bool = False,
     ) -> dict[str, Any]:
         """按课程编号（大写）增量合并课程目录记录，并保留已有 detail/syllabi。"""
         now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with self._lock:
-            data = self._load_course_catalog_unlocked()
-            courses = data["courses"]
+        with self._catalog_merge_lock:
+            base, base_ver = self._ensure_catalog_loaded()
+            with self._mem_lock:
+                prev_idx = self._catalog_indices_cache if (
+                    self._catalog_indices_cache is not None and self._catalog_indices_cache[0] == base_ver
+                ) else None
+            courses = dict(base["courses"])
+            ss = dict(base["sync_state"])
+            new_by_code = dict(prev_idx[1]) if prev_idx is not None else None
+            new_by_name = dict(prev_idx[2]) if prev_idx is not None else None
+
             for raw in items or ():
                 if not isinstance(raw, dict):
                     continue
@@ -482,8 +726,15 @@ class JwSnapshotStore:
                 elif isinstance(raw.get("syllabi"), list):
                     merged["syllabi"] = list(raw["syllabi"])
                 courses[code] = merged
+                if new_by_code is not None and new_by_name is not None:
+                    new_by_code[code] = merged
+                    nname = normalize_course_name(str(merged.get("name") or ""))
+                    if nname:
+                        old_n = new_by_name.get(nname)
+                        if old_n is None or str(old_n.get("code") or "").strip().upper() == code:
+                            new_by_name[nname] = merged
+
             if isinstance(sync_state, dict):
-                ss = dict(data["sync_state"])
                 if "next_page" in sync_state:
                     ss["next_page"] = max(1, _safe_int(sync_state.get("next_page"), 1))
                 if "total_pages" in sync_state:
@@ -493,10 +744,14 @@ class JwSnapshotStore:
                 if "complete" in sync_state:
                     ss["complete"] = bool(sync_state.get("complete"))
                 ss["updated_at"] = str(sync_state.get("updated_at") or now_ts)
-                data["sync_state"] = ss
-            data["updated_at"] = now_ts
-            self._save_course_catalog_unlocked(data)
-            return data
+            data = {
+                "courses": courses,
+                "sync_state": ss,
+                "updated_at": now_ts,
+            }
+            new_indices = (new_by_code, new_by_name) if (new_by_code is not None and new_by_name is not None) else None
+            self._commit_catalog(data, new_indices=new_indices, async_write=async_write)
+            return self._catalog_view(data)
 
     def update_course_catalog_extra(
         self,
@@ -504,22 +759,44 @@ class JwSnapshotStore:
         *,
         detail: Optional[dict[str, Any]] = None,
         syllabi: Optional[list[dict[str, str]]] = None,
+        async_write: bool = False,
     ) -> dict[str, Any]:
         """将单门课的查看详情（detail）或教学大纲（syllabi）合并写入共享课程库。"""
         ck = str(code or "").strip().upper()
         now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with self._lock:
-            data = self._load_course_catalog_unlocked()
-            if ck:
-                rec = dict(data["courses"].get(ck) or {"code": ck})
-                if isinstance(detail, dict):
-                    rec["detail"] = dict(detail)
-                if syllabi is not None:
-                    rec["syllabi"] = [dict(s) for s in syllabi if isinstance(s, dict)]
-                data["courses"][ck] = rec
-                data["updated_at"] = now_ts
-                self._save_course_catalog_unlocked(data)
-            return data
+        with self._catalog_merge_lock:
+            base, base_ver = self._ensure_catalog_loaded()
+            if not ck:
+                return self._catalog_view(base)
+            with self._mem_lock:
+                prev_idx = self._catalog_indices_cache if (
+                    self._catalog_indices_cache is not None and self._catalog_indices_cache[0] == base_ver
+                ) else None
+            courses = dict(base["courses"])
+            rec = dict(courses.get(ck) or {"code": ck})
+            if isinstance(detail, dict):
+                rec["detail"] = dict(detail)
+            if syllabi is not None:
+                rec["syllabi"] = [dict(s) for s in syllabi if isinstance(s, dict)]
+            courses[ck] = rec
+            data = {
+                "courses": courses,
+                "sync_state": dict(base["sync_state"]),
+                "updated_at": now_ts,
+            }
+            new_indices = None
+            if prev_idx is not None:
+                new_by_code = dict(prev_idx[1])
+                new_by_name = dict(prev_idx[2])
+                new_by_code[ck] = rec
+                nname = normalize_course_name(str(rec.get("name") or ""))
+                if nname:
+                    old_n = new_by_name.get(nname)
+                    if old_n is None or str(old_n.get("code") or "").strip().upper() == ck:
+                        new_by_name[nname] = rec
+                new_indices = (new_by_code, new_by_name)
+            self._commit_catalog(data, new_indices=new_indices, async_write=async_write)
+            return self._catalog_view(data)
 
 
 # =========================================================================
@@ -2199,6 +2476,7 @@ def build_course_lookup_indices(
     grades_rows: Optional[Iterable[dict[str, Any]]] = None,
     plan_rows: Optional[Iterable[dict[str, Any]]] = None,
     catalog_courses: Optional[dict[str, dict[str, Any]]] = None,
+    prebuilt_cat_indices: Optional[tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
     """构建 O(1) 多源课程查询索引（成绩 / 执行计划 / 全校课程库）。"""
     grades_by_code: dict[str, dict[str, Any]] = {}
@@ -2235,18 +2513,21 @@ def build_course_lookup_indices(
             if prev is None or (assess and not _clean_text(prev.get("assess"))):
                 plan_by_name[nname] = row
 
-    cat_by_code: dict[str, dict[str, Any]] = {}
-    cat_by_name: dict[str, dict[str, Any]] = {}
-    if isinstance(catalog_courses, dict):
-        for k, row in catalog_courses.items():
-            if not isinstance(row, dict):
-                continue
-            code = str(row.get("code") or k or "").strip().upper()
-            if code:
-                cat_by_code[code] = row
-            nname = normalize_course_name(str(row.get("name") or ""))
-            if nname and nname not in cat_by_name:
-                cat_by_name[nname] = row
+    if prebuilt_cat_indices is not None and len(prebuilt_cat_indices) == 2:
+        cat_by_code, cat_by_name = prebuilt_cat_indices
+    else:
+        cat_by_code = {}
+        cat_by_name = {}
+        if isinstance(catalog_courses, dict):
+            for k, row in catalog_courses.items():
+                if not isinstance(row, dict):
+                    continue
+                code = str(row.get("code") or k or "").strip().upper()
+                if code:
+                    cat_by_code[code] = row
+                nname = normalize_course_name(str(row.get("name") or ""))
+                if nname and nname not in cat_by_name:
+                    cat_by_name[nname] = row
 
     return {
         "grades_by_code": grades_by_code,

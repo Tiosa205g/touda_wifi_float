@@ -683,3 +683,46 @@ def test_wechat_service_client_bypasses_unauth_proxy_and_reports_http_errors():
     ok_b2, msg_b2 = cli_err.bind_account("22test", "pwd")
     assert ok_b2 is False and "HTTP 500" in msg_b2 and "检查账号或密码" not in msg_b2
 
+
+def test_service_tables_no_resize_to_contents_and_fast_tx_fill(qapp, monkeypatch):
+    """验证服务号 tblTx / tblMac 均不使用 ResizeToContents 且 500 笔交易填充快速。"""
+    import time
+    from PySide6.QtWidgets import QHeaderView, QTableWidgetItem
+
+    monkeypatch.setattr(wechat_mod, "run_bg", lambda *a, **kw: None)
+    plg = MagicMock()
+    plg.api = MagicMock()
+    plg.api.logger = MagicMock()
+    plg.service_client = MagicMock()
+    plg._service_login_cache = {"name": "24demo", "ok": True, "ts": 9e18}
+    plg.get_current_account = lambda: {"name": "24demo", "pwd": "pwd"}
+
+    page = wechat_mod.ServicePageWidget(plg, initial_tab="smartcard")
+    page.resize(980, 680)
+    page.show()
+    try:
+        for tbl in (page.tblTx, page.tblMac):
+            hh = tbl.horizontalHeader()
+            for col in range(tbl.columnCount()):
+                assert hh.sectionResizeMode(col) != QHeaderView.ResizeToContents
+        t0 = time.perf_counter()
+        page.tblTx.setUpdatesEnabled(False)
+        try:
+            page.tblTx.setRowCount(500)
+            for r in range(500):
+                page.tblTx.setItem(r, 0, QTableWidgetItem(f"2026-10-{(r % 28) + 1:02d} 12:00"))
+                page.tblTx.setItem(r, 1, QTableWidgetItem("-12.50"))
+                page.tblTx.setItem(r, 2, QTableWidgetItem("消费"))
+                page.tblTx.setItem(r, 3, QTableWidgetItem(f"窗口{r % 10}"))
+                page.tblTx.setItem(r, 4, QTableWidgetItem("刷卡"))
+        finally:
+            page.tblTx.setUpdatesEnabled(True)
+        qapp.processEvents()
+        assert page.tblTx.rowCount() == 500
+        assert (time.perf_counter() - t0) < 0.8
+    finally:
+        page.dispose()
+        page.close()
+        qapp.processEvents()
+
+

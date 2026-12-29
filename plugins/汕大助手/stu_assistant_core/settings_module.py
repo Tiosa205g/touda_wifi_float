@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -93,6 +94,8 @@ class AssistantSettingsPage(QWidget):
         super().__init__(parent)
         self.plugin = plugin
         self._saved_state: tuple[str, int, int, int, int, int, int, int, str] | None = None
+        self._loaded_cfg_revs: tuple | None = None
+        self._last_logs_sig: tuple | None = None
         self._mystu_download_dir = ""
         self._cards: list[ThemedCardWidget] = []
         self._dividers: list[QFrame] = []
@@ -728,8 +731,25 @@ class AssistantSettingsPage(QWidget):
                 cmb.blockSignals(False)
 
         self._saved_state = self._current_state()
+        self._loaded_cfg_revs = self._cfg_revisions()
         self.pillDirty.setVisible(False)
         self._refresh_logs()
+
+    def _cfg_revisions(self) -> tuple:
+        paths = (
+            self._resolve_panel_cfg_path(),
+            oa_module.PLUGIN_CFG,
+            mail_module.PLUGIN_CFG,
+            self._resolve_jw_cfg_path(),
+            self._resolve_mystu_cfg_path(),
+        )
+        revs = []
+        for p in paths:
+            try:
+                revs.append(config_store.cfg_obj(p).get_revision())
+            except Exception:
+                revs.append(-1)
+        return tuple(revs)
 
     @staticmethod
     def _clear_layout(layout: QVBoxLayout):
@@ -748,8 +768,8 @@ class AssistantSettingsPage(QWidget):
         parent = self._log_scroll.widget()
 
         if not items:
-            lbl = CaptionLabel(empty_text, parent)
-            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            lbl = QLabel(empty_text, parent)
+            lbl.setStyleSheet(f"color: {sec_c}; font-size: 12px; background: transparent;")
             self._log_time_labels.append(lbl)
             layout.addWidget(lbl)
             return
@@ -763,17 +783,17 @@ class AssistantSettingsPage(QWidget):
 
             ts = str(it.get("time") or "").strip()
             ts_short = ts[5:16] if len(ts) >= 16 and ts[4] == "-" else ts
-            lbl_ts = CaptionLabel(ts_short or "--", row)
+            lbl_ts = QLabel(ts_short or "--", row)
             lbl_ts.setFixedWidth(74)
-            lbl_ts.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            lbl_ts.setStyleSheet(f"color: {sec_c}; font-size: 12px; background: transparent;")
             self._log_time_labels.append(lbl_ts)
             rl.addWidget(lbl_ts, 0, Qt.AlignTop)
 
             title = str(it.get("title") or "(无标题)").strip()
-            lbl_title = CaptionLabel(title, row)
+            lbl_title = QLabel(title, row)
             lbl_title.setWordWrap(True)
             lbl_title.setToolTip(f"[{ts}] {title}" if ts else title)
-            lbl_title.setStyleSheet(f"color: {text_c}; background: transparent;")
+            lbl_title.setStyleSheet(f"color: {text_c}; font-size: 12px; background: transparent;")
             self._log_title_labels.append(lbl_title)
             rl.addWidget(lbl_title, 1)
             layout.addWidget(row)
@@ -785,6 +805,14 @@ class AssistantSettingsPage(QWidget):
         jw_logs = jw_module._load_notify_log(cfg_path=jw_cfg)[-_LOG_DISPLAY_LIMIT:]
         ms_cfg = self._resolve_mystu_cfg_path()
         ms_logs = mystu_module._load_notify_log(cfg_path=ms_cfg)[-_LOG_DISPLAY_LIMIT:]
+
+        logs_sig = tuple(
+            tuple((str(it.get("time") or ""), str(it.get("title") or "")) for it in group)
+            for group in (oa_logs, mail_logs, jw_logs, ms_logs)
+        )
+        if logs_sig == self._last_logs_sig:
+            return
+        self._last_logs_sig = logs_sig
 
         self._log_time_labels.clear()
         self._log_title_labels.clear()
@@ -881,6 +909,7 @@ class AssistantSettingsPage(QWidget):
             config_store.set_cfg_many({"mystu": ms_updates}, cfg_path=ms_cfg)
 
         self._saved_state = (default_mod, oa_poll, oa_ps, oa_scope, mail_poll, mail_ps, jw_poll, ms_poll, ms_dir)
+        self._loaded_cfg_revs = self._cfg_revisions()
         self.pillDirty.setVisible(False)
         self.plugin.apply_settings()
         logger = getattr(getattr(self.plugin, "api", None), "logger", None)
@@ -904,11 +933,14 @@ class AssistantSettingsPage(QWidget):
         for lbl in self._secondary_labels:
             lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
         for lbl in self._log_time_labels:
-            lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            lbl.setStyleSheet(f"color: {sec_c}; font-size: 12px; background: transparent;")
         for lbl in self._log_title_labels:
-            lbl.setStyleSheet(f"color: {text_c}; background: transparent;")
+            lbl.setStyleSheet(f"color: {text_c}; font-size: 12px; background: transparent;")
 
     def on_activated(self):
+        if self._loaded_cfg_revs is not None and self._loaded_cfg_revs == self._cfg_revisions():
+            self._refresh_logs()
+            return
         self.load_from_config()
 
     def dispose(self):

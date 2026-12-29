@@ -91,10 +91,23 @@ class StuAssistantWindow(FramelessDialog):
         ("mystu", FIF.BOOK_SHELF, "MYSTU"),
     )
 
-    def __init__(self, plugin, initial_module: str | None = None, parent=None):
+    def __init__(
+        self,
+        plugin,
+        initial_module: str | None = None,
+        parent=None,
+        *,
+        open_uid: Optional[str] = None,
+        service_tab: Optional[str] = None,
+        jw_tab: Optional[str] = None,
+        mystu_tab: Optional[str] = None,
+        mystu_course: Optional[str] = None,
+        defer_initial_activate: bool = False,
+    ):
         super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin = plugin
         self._closed = False
+        self._pending_initial_activation: Optional[tuple[str, dict]] = None
         init_key = initial_module if initial_module is not None else config_store.resolve_startup_module()
         self._current_key = init_key if init_key in (*config_store.VALID_MODULES, "settings") else config_store.DEFAULT_MODULE
         self._last_content_module: str | None = (
@@ -168,7 +181,43 @@ class StuAssistantWindow(FramelessDialog):
 
         self.refresh_account_display()
         self.refresh_badges()
-        self.switch_to_module(self._current_key)
+        init_kwargs = {
+            "open_uid": open_uid,
+            "service_tab": service_tab,
+            "jw_tab": jw_tab,
+            "mystu_tab": mystu_tab,
+            "mystu_course": mystu_course,
+        }
+        if defer_initial_activate:
+            for k, btn in self._nav_buttons.items():
+                btn.setChecked(k == self._current_key)
+            self._refresh_nav_icons()
+            page = self._ensure_page(self._current_key, open_uid=open_uid, service_tab=service_tab)
+            self.stack.setCurrentWidget(page)
+            self._pending_initial_activation = (self._current_key, init_kwargs)
+            QTimer.singleShot(0, self._run_pending_initial_activation)
+        else:
+            self.switch_to_module(self._current_key, **init_kwargs)
+
+    def _run_pending_initial_activation(self):
+        pending = self._pending_initial_activation
+        self._pending_initial_activation = None
+        if self._closed or pending is None:
+            return
+        key, kw = pending
+        page = self._pages.get(key)
+        # Mail/Service 的 showEvent 已在 show() 时完成首轮加载，避免带参打开时二次触发请求
+        if key == "mail" and kw.get("open_uid") and page is not None and getattr(page, "_initial_loaded", False):
+            return
+        if (
+            key == "service"
+            and kw.get("service_tab")
+            and page is not None
+            and getattr(page, "_initialized", False)
+            and getattr(page, "_current_tab", None) == kw.get("service_tab")
+        ):
+            return
+        self.switch_to_module(key, **kw)
 
     def _apply_nav_theme(self):
         p = get_palette()
@@ -228,15 +277,21 @@ class StuAssistantWindow(FramelessDialog):
                 except RuntimeError:
                     pass
 
-    def _ensure_page(self, key: str) -> QWidget:
+    def _ensure_page(
+        self,
+        key: str,
+        *,
+        open_uid: Optional[str] = None,
+        service_tab: Optional[str] = None,
+    ) -> QWidget:
         if key in self._pages:
             return self._pages[key]
         if key == "oa":
             page = OAPageWidget(self.plugin, parent=self.stack)
         elif key == "mail":
-            page = MailPageWidget(self.plugin, parent=self.stack)
+            page = MailPageWidget(self.plugin, open_uid=open_uid, parent=self.stack)
         elif key == "service":
-            page = ServicePageWidget(self.plugin, parent=self.stack)
+            page = ServicePageWidget(self.plugin, initial_tab=service_tab or "smartcard", parent=self.stack)
         elif key == "power":
             page = PowerPageWidget(self.plugin, parent=self.stack)
         elif key == "jw":
@@ -259,6 +314,7 @@ class StuAssistantWindow(FramelessDialog):
         mystu_tab: Optional[str] = None,
         mystu_course: Optional[str] = None,
     ):
+        self._pending_initial_activation = None
         if key not in self._nav_buttons:
             key = config_store.DEFAULT_MODULE
         self._current_key = key
@@ -268,7 +324,7 @@ class StuAssistantWindow(FramelessDialog):
             btn.setChecked(k == key)
         self._refresh_nav_icons()
 
-        page = self._ensure_page(key)
+        page = self._ensure_page(key, open_uid=open_uid, service_tab=service_tab)
         self.stack.setCurrentWidget(page)
 
         if key == "mail" and open_uid and hasattr(page, "focus_and_open"):
@@ -491,6 +547,7 @@ class StuAssistantWindow(FramelessDialog):
         if self._closed:
             return
         self._closed = True
+        self._pending_initial_activation = None
         self._persist_geometry()
         try:
             if self._last_content_module in config_store.VALID_MODULES:

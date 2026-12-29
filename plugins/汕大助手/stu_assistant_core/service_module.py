@@ -76,6 +76,7 @@ def _norm_timeout(timeout, *, connect_cap: float = 5.0) -> tuple[float, float]:
     return (min(val, connect_cap), val)
 
 from . import PLUGIN_AUTHOR, PLUGIN_NAME, PLUGIN_PATH, PLUGIN_VERSION
+from .table_utils import configure_table_columns
 
 WECHAT_BASE = 'http://wechat.stu.edu.cn'
 MAC_BASE = 'http://202.192.149.48'
@@ -2175,12 +2176,7 @@ class ServicePageWidget(QWidget):
         self.tblTx.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tblTx.setBorderVisible(True)
         self.tblTx.setBorderRadius(8)
-        hdr = self.tblTx.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        configure_table_columns(self.tblTx, 4, {0: 148, 1: 86, 2: 96, 3: 150})
         install_row_hover(self.tblTx)
         tl.addWidget(self.tblTx, 1)
 
@@ -2641,13 +2637,7 @@ class ServicePageWidget(QWidget):
         self.tblMac.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tblMac.setBorderVisible(True)
         self.tblMac.setBorderRadius(8)
-        hdr = self.tblMac.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.Fixed)
-        self.tblMac.setColumnWidth(4, 84)
+        configure_table_columns(self.tblMac, 1, {0: 148, 2: 112, 3: 148, 4: 84})
         install_row_hover(self.tblMac)
         lay.addWidget(self.tblMac, 1)
         return page

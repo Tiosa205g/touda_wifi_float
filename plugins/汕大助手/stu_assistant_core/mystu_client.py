@@ -314,8 +314,19 @@ def _append_notify_log(entries: list[dict], cfg_path: Path | None = None):
 # 按账号哈希隔离的离线 JSON 快照存储
 # =========================================================================
 
+def _file_stat_sig(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
 class MystuSnapshotStore:
-    """将 MYSTU 只读快照原子持久化到 config/stu_assistant_cache/mystu/<hash>/。"""
+    """将 MYSTU 只读快照原子持久化到 config/stu_assistant_cache/mystu/<hash>/。
+
+    采用内存缓存 + 分离锁 + 合并式后台写入线程，消除 UI 线程同步落盘与锁竞争。
+    """
 
     def __init__(self, api=None, base_dir: Path | None = None):
         if base_dir is not None:
@@ -326,7 +337,79 @@ class MystuSnapshotStore:
                 self.base_dir = Path(cfg_dir) / "stu_assistant_cache" / "mystu"
             else:
                 self.base_dir = PLUGIN_PATH / ".cache" / "mystu"
-        self._lock = threading.Lock()
+        self._mem_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._lock = self._io_lock  # 兼容旧引用
+        self._snap_cache: dict[tuple[str, str], tuple[Optional[tuple[int, int]], dict[str, Any]]] = {}
+        self._snap_tokens: dict[tuple[str, str], int] = {}
+        self._write_seq = 0
+        self._writer_cond = threading.Condition(self._mem_lock)
+        self._pending_snaps: dict[tuple[str, str], tuple[Path, dict[str, Any], int]] = {}
+        self._writer_thread: Optional[threading.Thread] = None
+        self._writer_busy = False
+
+    def _ensure_writer_started(self):
+        with self._writer_cond:
+            t = self._writer_thread
+            if t is not None and t.is_alive():
+                return
+            t = threading.Thread(target=self._writer_loop, name="mystu_snapshot_writer", daemon=True)
+            self._writer_thread = t
+            t.start()
+
+    def _writer_loop(self):
+        while True:
+            with self._writer_cond:
+                while not self._pending_snaps:
+                    self._writer_busy = False
+                    self._writer_cond.notify_all()
+                    if not self._writer_cond.wait(timeout=5.0):
+                        if not self._pending_snaps:
+                            self._writer_thread = None
+                            return
+                self._writer_busy = True
+                snaps_batch = list(self._pending_snaps.items())
+                self._pending_snaps.clear()
+
+            for ck, (target, data, tok) in snaps_batch:
+                sig = self._write_json_atomic(target, data)
+                if sig is not None:
+                    with self._mem_lock:
+                        if self._snap_tokens.get(ck) == tok:
+                            cur = self._snap_cache.get(ck)
+                            if cur is not None:
+                                self._snap_cache[ck] = (sig, cur[1])
+
+    def _write_json_atomic(self, target: Path, data: dict[str, Any]) -> Optional[tuple[int, int]]:
+        tmp = target.with_suffix(".json.tmp")
+        with self._io_lock:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, target)
+                return _file_stat_sig(target)
+            except Exception:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+                return None
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """等待当前待落盘的异步快照写入全部完成（用于关闭/测试清理）。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._writer_cond:
+            while self._pending_snaps or self._writer_busy:
+                if self._pending_snaps and (
+                    self._writer_thread is None or not self._writer_thread.is_alive()
+                ):
+                    self._ensure_writer_started()
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return False
+                self._writer_cond.wait(timeout=remain)
+            return True
 
     @staticmethod
     def _sanitize_key(key: str) -> str:
@@ -339,55 +422,102 @@ class MystuSnapshotStore:
     def _file_path(self, account: str, key: str) -> Path:
         return self._account_dir(account) / f"{self._sanitize_key(key)}.json"
 
-    def save(self, account: str, key: str, payload: dict[str, Any]) -> bool:
+    def _cache_key(self, account: str, key: str) -> tuple[str, str]:
+        return (_account_hash(account), self._sanitize_key(key))
+
+    def save(self, account: str, key: str, payload: dict[str, Any], *, async_write: bool = False) -> bool:
         if not account or not isinstance(payload, dict):
             return False
         data = dict(payload)
         data.setdefault("cached_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         target = self._file_path(account, key)
-        tmp = target.with_suffix(".json.tmp")
-        with self._lock:
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-                os.replace(tmp, target)
-                return True
-            except Exception:
-                try:
-                    if tmp.exists():
-                        tmp.unlink()
-                except Exception:
-                    pass
-                return False
+        ck = self._cache_key(account, key)
+
+        if async_write:
+            with self._writer_cond:
+                self._write_seq += 1
+                tok = self._write_seq
+                self._snap_tokens[ck] = tok
+                self._snap_cache[ck] = (None, data)
+                self._pending_snaps[ck] = (target, data, tok)
+                self._ensure_writer_started()
+                self._writer_cond.notify_all()
+            return True
+
+        with self._mem_lock:
+            self._write_seq += 1
+            tok = self._write_seq
+            self._snap_tokens[ck] = tok
+            self._pending_snaps.pop(ck, None)
+        sig = self._write_json_atomic(target, data)
+        if sig is None:
+            return False
+        with self._mem_lock:
+            if self._snap_tokens.get(ck) == tok:
+                self._snap_cache[ck] = (sig, data)
+        return True
 
     def load(self, account: str, key: str) -> Optional[dict[str, Any]]:
         if not account:
             return None
         target = self._file_path(account, key)
-        with self._lock:
+        ck = self._cache_key(account, key)
+        with self._mem_lock:
+            entry = self._snap_cache.get(ck)
+            cur_tok = self._snap_tokens.get(ck, 0)
+        if entry is not None:
+            sig, cached_data = entry
+            if sig is None or _file_stat_sig(target) == sig:
+                return dict(cached_data)
+
+        with self._io_lock:
             if not target.is_file():
+                with self._mem_lock:
+                    if self._snap_tokens.get(ck, 0) == cur_tok and ck in self._snap_cache:
+                        if self._snap_cache[ck][0] is not None:
+                            self._snap_cache.pop(ck, None)
                 return None
+            sig_disk = _file_stat_sig(target)
             try:
                 raw = json.loads(target.read_text(encoding="utf-8"))
-                return raw if isinstance(raw, dict) else None
             except Exception:
                 return None
+        if not isinstance(raw, dict):
+            return None
+        with self._mem_lock:
+            if self._snap_tokens.get(ck, 0) == cur_tok:
+                self._snap_cache[ck] = (sig_disk, raw)
+        return dict(raw)
 
     def list_keys(self, account: str) -> list[str]:
         if not account:
             return []
         acc_dir = self._account_dir(account)
-        with self._lock:
-            if not acc_dir.is_dir():
-                return []
-            return sorted(p.stem for p in acc_dir.glob("*.json") if p.is_file())
+        with self._io_lock:
+            disk_keys = (
+                {p.stem for p in acc_dir.glob("*.json") if p.is_file()}
+                if acc_dir.is_dir()
+                else set()
+            )
+        acct_h = _account_hash(account)
+        with self._mem_lock:
+            mem_keys = {k for (h, k) in self._pending_snaps.keys() if h == acct_h}
+        return sorted(disk_keys | mem_keys)
 
     def clear_account(self, account: str) -> int:
         if not account:
             return 0
+        acct_h = _account_hash(account)
+        with self._mem_lock:
+            for ck in [k for k in self._snap_cache if k[0] == acct_h]:
+                self._snap_cache.pop(ck, None)
+                self._write_seq += 1
+                self._snap_tokens[ck] = self._write_seq
+            for ck in [k for k in self._pending_snaps if k[0] == acct_h]:
+                self._pending_snaps.pop(ck, None)
         acc_dir = self._account_dir(account)
         removed = 0
-        with self._lock:
+        with self._io_lock:
             if not acc_dir.is_dir():
                 return 0
             for p in acc_dir.glob("*.json"):

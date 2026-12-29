@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Optional
 import webbrowser
 
 import requests
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -56,6 +58,7 @@ from ui.components.frameless_dialog import FramelessDialog, show_toast
 from ui.components.settings_cards import StatusPill, theme_palette
 
 from . import mystu_client
+from .table_utils import configure_table_columns
 from .mystu_client import (
     DEFAULT_POLL_MINUTES,
     MYSTU_BASE_URL,
@@ -555,12 +558,24 @@ class MystuPageWidget(QWidget):
         self._files_data: Optional[dict[str, Any]] = None
         self._files_loaded = False
         self._files_filtered: list[dict[str, Any]] = []
+        self._local_file_map: dict[tuple[str, str, str, str], Optional[Path]] = {}
+        self._local_scan_gen = 0
 
         self._posts_data: Optional[dict[str, Any]] = None
         self._posts_loaded = False
         self._posts_filtered: list[dict[str, Any]] = []
         self._posts_page_no = 1
         self._posts_total_page = 1
+
+        self._files_search_timer = QTimer(self)
+        self._files_search_timer.setSingleShot(True)
+        self._files_search_timer.setInterval(150)
+        self._files_search_timer.timeout.connect(self._render_files_table)
+
+        self._posts_search_timer = QTimer(self)
+        self._posts_search_timer.setSingleShot(True)
+        self._posts_search_timer.setInterval(150)
+        self._posts_search_timer.timeout.connect(self._render_posts_table)
 
         # 批量同步任务状态
         self._syncing = False
@@ -793,14 +808,8 @@ class MystuPageWidget(QWidget):
         self.tblAssignments.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tblAssignments.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tblAssignments.verticalHeader().setVisible(False)
-        ah = self.tblAssignments.horizontalHeader()
-        ah.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        ah.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        ah.setSectionResizeMode(2, QHeaderView.Stretch)
-        ah.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        ah.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        ah.setSectionResizeMode(5, QHeaderView.Fixed)
-        self.tblAssignments.setColumnWidth(5, 132)
+        configure_table_columns(self.tblAssignments, 2, {0: 84, 1: 150, 3: 168, 4: 88, 5: 112})
+        self.tblAssignments.cellClicked.connect(self._on_assignment_cell_clicked)
         self.tblAssignments.cellDoubleClicked.connect(self._on_assignment_double_clicked)
         self.assignStack.addWidget(self.tblAssignments)
 
@@ -810,14 +819,7 @@ class MystuPageWidget(QWidget):
         self.tblGrades.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tblGrades.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tblGrades.verticalHeader().setVisible(False)
-        gh = self.tblGrades.horizontalHeader()
-        gh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        gh.setSectionResizeMode(1, QHeaderView.Stretch)
-        gh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        gh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        gh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        gh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        gh.setSectionResizeMode(6, QHeaderView.Stretch)
+        configure_table_columns(self.tblGrades, 1, {0: 140, 2: 64, 3: 76, 4: 84, 5: 76, 6: 160})
         self.assignStack.addWidget(self.tblGrades)
 
         lay.addWidget(self.assignStack, 1)
@@ -949,13 +951,28 @@ class MystuPageWidget(QWidget):
         else:
             self._render_assignments_table()
 
+    @staticmethod
+    def _is_right_half_click(table: TableWidget, row: int, col: int) -> bool:
+        try:
+            vp = table.viewport()
+            if vp is None:
+                return False
+            pos = vp.mapFromGlobal(QCursor.pos())
+            rect = table.visualRect(table.model().index(row, col))
+            if rect.isValid() and rect.contains(pos):
+                return pos.x() >= rect.center().x()
+        except Exception:
+            pass
+        return False
+
     def _render_assignments_table(self):
         all_a = list((self._assign_data or {}).get("assignments") or [])
         course_f = str(self.cmbAssignCourse.currentData() or "").strip()
         status_f = str(self.cmbAssignStatus.currentData() or "all")
+        now = datetime.now()
         rows: list[dict[str, Any]] = []
         for raw in all_a:
-            a = normalize_assignment_status(raw)
+            a = normalize_assignment_status(raw, now=now)
             if course_f and str(a.get("course_name") or "") != course_f:
                 continue
             if status_f == "active" and not a.get("is_active_pending"):
@@ -969,62 +986,80 @@ class MystuPageWidget(QWidget):
             rows.append(a)
 
         self._assign_filtered = rows
-        self.tblAssignments.setRowCount(len(rows))
-        for r, a in enumerate(rows):
-            self.tblAssignments.setRowHeight(r, 40)
-            st_item = QTableWidgetItem(str(a.get("status_label") or ""))
-            st_code = str(a.get("status_code") or "")
-            if st_code == "graded":
-                st_item.setForeground(QColor("#107c10"))
-            elif st_code == "overdue":
-                st_item.setForeground(QColor("#c42b1c"))
-            elif st_code in ("unsubmitted", "draft"):
-                st_item.setForeground(QColor("#d97706"))
-            self.tblAssignments.setItem(r, 0, st_item)
-            self.tblAssignments.setItem(r, 1, QTableWidgetItem(str(a.get("course_name") or "")))
-            self.tblAssignments.setItem(r, 2, QTableWidgetItem(str(a.get("title") or "")))
-            due_str = " · ".join(x for x in (a.get("due_text"), a.get("countdown_text")) if x) or "未注明"
-            self.tblAssignments.setItem(r, 3, QTableWidgetItem(due_str))
-            self.tblAssignments.setItem(r, 4, QTableWidgetItem(_mask_score(a.get("grade"), self._privacy_hidden)))
+        p = theme_palette()
+        accent_c = QColor(str(p["accent"]))
+        ok_c = QColor(str(p["success_fg"]))
+        err_c = QColor(str(p["error_fg"]))
+        warn_c = QColor(str(p["warning_fg"]))
 
-            act_w = QWidget(self.tblAssignments)
-            act_w.setStyleSheet("background: transparent;")
-            al = QHBoxLayout(act_w)
-            al.setContentsMargins(4, 2, 4, 2)
-            al.setSpacing(4)
-            btn_det = TransparentPushButton("详情", act_w)
-            btn_det.clicked.connect(lambda _c=False, item=a: self._open_assignment_detail(item))
-            btn_web = TransparentPushButton("网页", act_w)
-            btn_web.clicked.connect(lambda _c=False, u=str(a.get("url") or ""): self._open_web(u))
-            al.addWidget(btn_det)
-            al.addWidget(btn_web)
-            self.tblAssignments.setCellWidget(r, 5, act_w)
+        self.tblAssignments.setUpdatesEnabled(False)
+        try:
+            self.tblAssignments.setRowCount(0)
+            self.tblAssignments.setRowCount(len(rows))
+            for r, a in enumerate(rows):
+                st_item = QTableWidgetItem(str(a.get("status_label") or ""))
+                st_code = str(a.get("status_code") or "")
+                if st_code == "graded":
+                    st_item.setForeground(ok_c)
+                elif st_code == "overdue":
+                    st_item.setForeground(err_c)
+                elif st_code in ("unsubmitted", "draft"):
+                    st_item.setForeground(warn_c)
+                self.tblAssignments.setItem(r, 0, st_item)
+                self.tblAssignments.setItem(r, 1, QTableWidgetItem(str(a.get("course_name") or "")))
+                self.tblAssignments.setItem(r, 2, QTableWidgetItem(str(a.get("title") or "")))
+                due_str = " · ".join(x for x in (a.get("due_text"), a.get("countdown_text")) if x) or "未注明"
+                self.tblAssignments.setItem(r, 3, QTableWidgetItem(due_str))
+                self.tblAssignments.setItem(r, 4, QTableWidgetItem(_mask_score(a.get("grade"), self._privacy_hidden)))
+
+                act_item = QTableWidgetItem("详情  |  网页")
+                act_item.setTextAlignment(Qt.AlignCenter)
+                act_item.setForeground(accent_c)
+                act_item.setToolTip("点击左侧打开详情，点击右侧打开网页")
+                self.tblAssignments.setItem(r, 5, act_item)
+        finally:
+            self.tblAssignments.setUpdatesEnabled(True)
+
+    def _on_assignment_cell_clicked(self, row: int, col: int):
+        if col != 5 or not (0 <= row < len(self._assign_filtered)):
+            return
+        item = self._assign_filtered[row]
+        if self._is_right_half_click(self.tblAssignments, row, col):
+            url = str(item.get("url") or "")
+            if url:
+                self._open_web(url)
+                return
+        self._open_assignment_detail(item)
 
     def _render_grades_table(self):
         all_g = list((self._assign_data or {}).get("grades") or [])
         course_f = str(self.cmbAssignCourse.currentData() or "").strip()
         rows = [g for g in all_g if not course_f or str(g.get("course_name") or "") == course_f]
         self._grades_filtered = rows
-        self.tblGrades.setRowCount(len(rows))
-        for r, g in enumerate(rows):
-            self.tblGrades.setRowHeight(r, 34)
-            is_total = bool(g.get("is_total"))
-            vals = [
-                str(g.get("course_name") or ""),
-                str(g.get("item_name") or ""),
-                str(g.get("weight") or "—"),
-                _mask_score(g.get("grade"), self._privacy_hidden),
-                str(g.get("range") or "—"),
-                _mask_score(g.get("percentage"), self._privacy_hidden),
-                str(g.get("feedback") or ""),
-            ]
-            for c_idx, txt in enumerate(vals):
-                it = QTableWidgetItem(txt)
-                if is_total:
-                    f = it.font()
-                    f.setBold(True)
-                    it.setFont(f)
-                self.tblGrades.setItem(r, c_idx, it)
+        self.tblGrades.setUpdatesEnabled(False)
+        try:
+            self.tblGrades.setRowCount(0)
+            self.tblGrades.setRowCount(len(rows))
+            for r, g in enumerate(rows):
+                is_total = bool(g.get("is_total"))
+                vals = [
+                    str(g.get("course_name") or ""),
+                    str(g.get("item_name") or ""),
+                    str(g.get("weight") or "—"),
+                    _mask_score(g.get("grade"), self._privacy_hidden),
+                    str(g.get("range") or "—"),
+                    _mask_score(g.get("percentage"), self._privacy_hidden),
+                    str(g.get("feedback") or ""),
+                ]
+                for c_idx, txt in enumerate(vals):
+                    it = QTableWidgetItem(txt)
+                    if is_total:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                    self.tblGrades.setItem(r, c_idx, it)
+        finally:
+            self.tblGrades.setUpdatesEnabled(True)
 
     def _on_assignment_double_clicked(self, row: int, _col: int):
         if 0 <= row < len(self._assign_filtered):
@@ -1085,9 +1120,9 @@ class MystuPageWidget(QWidget):
             if store is not None:
                 tk = str(res.get("term_key") or "")
                 if tk:
-                    store.save(user, f"assignments_{tk}", res)
+                    store.save(user, f"assignments_{tk}", res, async_write=True)
                 if not target_term or tk == (res.get("terms") or [{}])[0].get("key"):
-                    store.save(user, "assignments_current", res)
+                    store.save(user, "assignments_current", res, async_write=True)
             self._apply_assignments_data(res, from_cache=False)
             if hasattr(self.plugin, "update_mystu_cache") and (
                 not target_term or str(res.get("term_key") or "") == (res.get("terms") or [{}])[0].get("key")
@@ -1124,7 +1159,7 @@ class MystuPageWidget(QWidget):
         self.editFilesKeyword = LineEdit(page)
         self.editFilesKeyword.setPlaceholderText("搜索文件名 / 章节 / 课程…")
         self.editFilesKeyword.setClearButtonEnabled(True)
-        self.editFilesKeyword.textChanged.connect(lambda *_: self._render_files_table())
+        self.editFilesKeyword.textChanged.connect(lambda *_: self._files_search_timer.start())
 
         self.lblDownloadDir = CaptionLabel("", page)
         self._sub_labels.append(self.lblDownloadDir)
@@ -1198,15 +1233,9 @@ class MystuPageWidget(QWidget):
         self.tblFiles.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tblFiles.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tblFiles.verticalHeader().setVisible(False)
-        fh = self.tblFiles.horizontalHeader()
-        fh.setSectionResizeMode(0, QHeaderView.Fixed)
-        self.tblFiles.setColumnWidth(0, 38)
-        fh.setSectionResizeMode(1, QHeaderView.Stretch)
-        fh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        fh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        fh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        fh.setSectionResizeMode(5, QHeaderView.Fixed)
-        self.tblFiles.setColumnWidth(5, 86)
+        configure_table_columns(self.tblFiles, 1, {0: 38, 2: 92, 3: 130, 4: 74, 5: 74})
+        self.tblFiles.cellClicked.connect(self._on_file_cell_clicked)
+        self.tblFiles.cellDoubleClicked.connect(self._on_file_double_clicked)
         rl.addWidget(self.tblFiles, 1)
 
         splitter.addWidget(right_w)
@@ -1226,9 +1255,11 @@ class MystuPageWidget(QWidget):
         if not picked:
             return
         self._download_dir = picked
+        self._local_file_map.clear()
         _set_download_dir(picked, cfg_path=self._cfg_path())
         self._refresh_dir_label()
         self._render_files_table()
+        self._schedule_local_files_scan()
 
     def _open_download_dir(self):
         p = Path(self._download_dir)
@@ -1249,6 +1280,122 @@ class MystuPageWidget(QWidget):
         self._selected_file_course = str(current.data(Qt.UserRole) or "__all__")
         self._render_files_table()
 
+    @staticmethod
+    def _file_local_key(f: dict[str, Any], default_term_lbl: str) -> tuple[str, str, str, str]:
+        return (
+            str(f.get("term_label") or default_term_lbl or "默认学期"),
+            str(f.get("course_name") or "未分类课程"),
+            str(f.get("subpath") or ""),
+            str(f.get("filename") or f.get("title") or "download"),
+        )
+
+    def _schedule_local_files_scan(self):
+        all_files = list((self._files_data or {}).get("files") or [])
+        self._local_scan_gen += 1
+        scan_gen = self._local_scan_gen
+        root_dir = self._download_dir
+        default_term_lbl = str((self._files_data or {}).get("term_label") or "默认学期")
+        if not all_files:
+            self._local_file_map = {}
+            return
+        keys = list({self._file_local_key(f, default_term_lbl) for f in all_files})
+
+        def _job():
+            results: dict[tuple[str, str, str, str], Optional[Path]] = {}
+            try:
+                root = Path(root_dir).expanduser().resolve()
+            except Exception:
+                return results
+            dir_cache: dict[str, tuple[dict[str, Path], dict[str, Path]]] = {}
+
+            def _scan_dir(parent: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+                p_key = os.path.normcase(str(parent))
+                cached = dir_cache.get(p_key)
+                if cached is not None:
+                    return cached
+                by_name: dict[str, Path] = {}
+                by_stem: dict[str, Path] = {}
+                try:
+                    with os.scandir(parent) as it:
+                        for entry in it:
+                            try:
+                                if not entry.is_file():
+                                    continue
+                                if entry.stat().st_size <= 0:
+                                    continue
+                            except OSError:
+                                continue
+                            ep = Path(entry.path)
+                            by_name[entry.name.lower()] = ep
+                            suf = ep.suffix
+                            if suf and suf.lower() != ".part":
+                                by_stem.setdefault(ep.stem.lower(), ep)
+                except OSError:
+                    pass
+                pair = (by_name, by_stem)
+                dir_cache[p_key] = pair
+                return pair
+
+            for key in keys:
+                term_lbl, cname, subpath, fname = key
+                parts = [
+                    sanitize_filename(term_lbl or "默认学期", "默认学期"),
+                    sanitize_filename(cname or "未分类课程", "未分类课程"),
+                ]
+                if subpath:
+                    for seg in re.split(r"[\\/]+", str(subpath)):
+                        seg_c = seg.strip()
+                        if seg_c and seg_c not in (".", ".."):
+                            parts.append(sanitize_filename(seg_c, "folder"))
+                safe_name = sanitize_filename(fname or "download", "download")
+                target = Path(os.path.normpath(str(root.joinpath(*parts) / safe_name)))
+                try:
+                    target.relative_to(root)
+                except ValueError:
+                    target = Path(os.path.normpath(str(root / safe_name)))
+                by_name, by_stem = _scan_dir(target.parent)
+                hit = by_name.get(target.name.lower())
+                if hit is None and not target.suffix:
+                    hit = by_stem.get(target.name.lower())
+                results[key] = hit
+            return results
+
+        def _done(res):
+            if self._disposed or scan_gen != self._local_scan_gen or root_dir != self._download_dir:
+                return
+            if isinstance(res, dict):
+                self._local_file_map = res
+                self._refresh_files_local_status_cells()
+
+        run_bg(_job, "mystu_scan_local_files", _done, log_level=None)
+
+    def _refresh_files_local_status_cells(self):
+        if not self._files_filtered:
+            return
+        default_term_lbl = str((self._files_data or {}).get("term_label") or "默认学期")
+        p = theme_palette()
+        ok_c = QColor(str(p["success_fg"]))
+        sec_c = QColor(str(p["subtext"]))
+        accent_c = QColor(str(p["accent"]))
+        row_cnt = min(self.tblFiles.rowCount(), len(self._files_filtered))
+        self.tblFiles.setUpdatesEnabled(False)
+        try:
+            for r in range(row_cnt):
+                f = self._files_filtered[r]
+                local_hit = self._local_file_map.get(self._file_local_key(f, default_term_lbl))
+                st_item = self.tblFiles.item(r, 4)
+                if st_item is not None:
+                    st_item.setText("已下载" if local_hit else "未下载")
+                    st_item.setForeground(ok_c if local_hit else sec_c)
+                act_item = self.tblFiles.item(r, 5)
+                if act_item is not None:
+                    act_item.setText("打开" if local_hit else "下载")
+                    act_item.setForeground(ok_c if local_hit else accent_c)
+                    act_item.setData(Qt.UserRole, str(local_hit) if local_hit else "")
+                    act_item.setToolTip("点击打开本地文件" if local_hit else "点击下载到本地目录")
+        finally:
+            self.tblFiles.setUpdatesEnabled(True)
+
     def _apply_files_data(self, data: dict[str, Any], *, from_cache: bool = False):
         self._files_data = dict(data or {})
         self._files_loaded = True
@@ -1258,6 +1405,7 @@ class MystuPageWidget(QWidget):
         self._populate_term_combos(list(self._files_data.get("terms") or []), tk)
         self._populate_file_courses_list()
         self._render_files_table()
+        self._schedule_local_files_scan()
         self._set_cached_pill(self._files_data, from_cache=from_cache)
         self._try_apply_pending_focus()
 
@@ -1289,6 +1437,7 @@ class MystuPageWidget(QWidget):
 
     def _render_files_table(self):
         all_files = list((self._files_data or {}).get("files") or [])
+        default_term_lbl = str((self._files_data or {}).get("term_label") or "默认学期")
         kw = self.editFilesKeyword.text().strip().lower()
         cf = self._selected_file_course
         rows: list[dict[str, Any]] = []
@@ -1302,36 +1451,57 @@ class MystuPageWidget(QWidget):
             rows.append(f)
 
         self._files_filtered = rows
-        self.tblFiles.setRowCount(len(rows))
-        for r, f in enumerate(rows):
-            self.tblFiles.setRowHeight(r, 38)
-            chk_it = QTableWidgetItem()
-            chk_it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            chk_it.setCheckState(Qt.Unchecked)
-            self.tblFiles.setItem(r, 0, chk_it)
+        p = theme_palette()
+        ok_c = QColor(str(p["success_fg"]))
+        sec_c = QColor(str(p["subtext"]))
+        accent_c = QColor(str(p["accent"]))
 
-            self.tblFiles.setItem(r, 1, QTableWidgetItem(str(f.get("filename") or f.get("title") or "")))
-            self.tblFiles.setItem(r, 2, QTableWidgetItem(str(f.get("source_label") or "")))
-            self.tblFiles.setItem(r, 3, QTableWidgetItem(str(f.get("section") or f.get("subpath") or "")))
+        self.tblFiles.setUpdatesEnabled(False)
+        try:
+            self.tblFiles.setRowCount(0)
+            self.tblFiles.setRowCount(len(rows))
+            for r, f in enumerate(rows):
+                chk_it = QTableWidgetItem()
+                chk_it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk_it.setCheckState(Qt.Unchecked)
+                self.tblFiles.setItem(r, 0, chk_it)
 
-            local_hit = check_local_file_exists(
-                self._download_dir,
-                str(f.get("term_label") or (self._files_data or {}).get("term_label") or "默认学期"),
-                str(f.get("course_name") or "未分类课程"),
-                str(f.get("subpath") or ""),
-                str(f.get("filename") or f.get("title") or "download"),
-            )
-            st_item = QTableWidgetItem("已下载" if local_hit else "未下载")
-            st_item.setForeground(QColor("#107c10") if local_hit else QColor("#737373"))
-            self.tblFiles.setItem(r, 4, st_item)
+                self.tblFiles.setItem(r, 1, QTableWidgetItem(str(f.get("filename") or f.get("title") or "")))
+                self.tblFiles.setItem(r, 2, QTableWidgetItem(str(f.get("source_label") or "")))
+                self.tblFiles.setItem(r, 3, QTableWidgetItem(str(f.get("section") or f.get("subpath") or "")))
 
-            if local_hit:
-                btn_act = TransparentPushButton("打开", self.tblFiles)
-                btn_act.clicked.connect(lambda _c=False, lp=local_hit: _open_local_path(lp))
-            else:
-                btn_act = TransparentPushButton("下载", self.tblFiles)
-                btn_act.clicked.connect(lambda _c=False, item=f: self._download_single_file(item))
-            self.tblFiles.setCellWidget(r, 5, btn_act)
+                local_hit = self._local_file_map.get(self._file_local_key(f, default_term_lbl))
+                st_item = QTableWidgetItem("已下载" if local_hit else "未下载")
+                st_item.setTextAlignment(Qt.AlignCenter)
+                st_item.setForeground(ok_c if local_hit else sec_c)
+                self.tblFiles.setItem(r, 4, st_item)
+
+                act_item = QTableWidgetItem("打开" if local_hit else "下载")
+                act_item.setTextAlignment(Qt.AlignCenter)
+                act_item.setForeground(ok_c if local_hit else accent_c)
+                act_item.setData(Qt.UserRole, str(local_hit) if local_hit else "")
+                act_item.setToolTip("点击打开本地文件" if local_hit else "点击下载到本地目录")
+                self.tblFiles.setItem(r, 5, act_item)
+        finally:
+            self.tblFiles.setUpdatesEnabled(True)
+
+    def _trigger_file_row_action(self, row: int):
+        if not (0 <= row < len(self._files_filtered)):
+            return
+        act_item = self.tblFiles.item(row, 5)
+        local_path = str(act_item.data(Qt.UserRole) or "") if act_item is not None else ""
+        if local_path:
+            _open_local_path(local_path)
+        else:
+            self._download_single_file(self._files_filtered[row])
+
+    def _on_file_cell_clicked(self, row: int, col: int):
+        if col == 5:
+            self._trigger_file_row_action(row)
+
+    def _on_file_double_clicked(self, row: int, col: int):
+        if col != 0:
+            self._trigger_file_row_action(row)
 
     def _toggle_select_all_files(self):
         n = self.tblFiles.rowCount()
@@ -1506,7 +1676,7 @@ class MystuPageWidget(QWidget):
                 msg = f"网络异常已提前中止剩余文件（{msg}）"
             self.lblSyncStatus.setText(msg)
             self._toast("warning" if (failed or cancelled or aborted_by_network) else "success", "课件同步完成", msg)
-            self._render_files_table()
+            self._schedule_local_files_scan()
 
         run_bg(_job, "mystu_sync_files", _done, log_level=None)
 
@@ -1552,9 +1722,9 @@ class MystuPageWidget(QWidget):
             if store is not None:
                 tk = str(res.get("term_key") or "")
                 if tk:
-                    store.save(user, f"files_{tk}", res)
+                    store.save(user, f"files_{tk}", res, async_write=True)
                 if not target_term or tk == (res.get("terms") or [{}])[0].get("key"):
-                    store.save(user, "files_current", res)
+                    store.save(user, "files_current", res, async_write=True)
             self._apply_files_data(res, from_cache=False)
 
         run_bg(_job, "mystu_load_files", _done, log_level=None)
@@ -1584,7 +1754,7 @@ class MystuPageWidget(QWidget):
         self.editPostsKeyword = LineEdit(page)
         self.editPostsKeyword.setPlaceholderText("搜索动态内容 / 发布者 / 附件名…")
         self.editPostsKeyword.setClearButtonEnabled(True)
-        self.editPostsKeyword.textChanged.connect(lambda *_: self._render_posts_table())
+        self.editPostsKeyword.textChanged.connect(lambda *_: self._posts_search_timer.start())
 
         self.chkPostsHasFile = CheckBox("仅看含附件", page)
         self.chkPostsHasFile.stateChanged.connect(lambda *_: self._render_posts_table())
@@ -1606,14 +1776,8 @@ class MystuPageWidget(QWidget):
         self.tblPosts.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tblPosts.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tblPosts.verticalHeader().setVisible(False)
-        ph = self.tblPosts.horizontalHeader()
-        ph.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        ph.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        ph.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        ph.setSectionResizeMode(3, QHeaderView.Stretch)
-        ph.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        ph.setSectionResizeMode(5, QHeaderView.Fixed)
-        self.tblPosts.setColumnWidth(5, 132)
+        configure_table_columns(self.tblPosts, 3, {0: 122, 1: 140, 2: 84, 4: 86, 5: 112})
+        self.tblPosts.cellClicked.connect(self._on_post_cell_clicked)
         self.tblPosts.cellDoubleClicked.connect(self._on_post_double_clicked)
         lay.addWidget(self.tblPosts, 1)
         return page
@@ -1671,41 +1835,51 @@ class MystuPageWidget(QWidget):
             rows.append(post)
 
         self._posts_filtered = rows
-        self.tblPosts.setRowCount(len(rows))
-        for r, post in enumerate(rows):
-            self.tblPosts.setRowHeight(r, 40)
-            self.tblPosts.setItem(r, 0, QTableWidgetItem(str(post.get("create_time") or "")))
-            self.tblPosts.setItem(r, 1, QTableWidgetItem(str(post.get("course_name") or "")))
-            self.tblPosts.setItem(r, 2, QTableWidgetItem(str(post.get("author") or "")))
-            summary = str(post.get("content_text") or "").replace("\n", " ").strip()
-            if not summary and post.get("files"):
-                summary = f"[附件] {post['files'][0].get('filename', '')}"
-            if len(summary) > 72:
-                summary = summary[:72] + "…"
-            if post.get("sticky"):
-                summary = f"[置顶] {summary}"
-            self.tblPosts.setItem(r, 3, QTableWidgetItem(summary))
-            fc = len(post.get("files") or [])
-            cc = int(post.get("comments_count") or len(post.get("comments") or []))
-            badge_parts = []
-            if fc:
-                badge_parts.append(f"{fc}附件")
-            if cc:
-                badge_parts.append(f"{cc}评")
-            self.tblPosts.setItem(r, 4, QTableWidgetItem(" · ".join(badge_parts) or "—"))
+        p = theme_palette()
+        accent_c = QColor(str(p["accent"]))
+        self.tblPosts.setUpdatesEnabled(False)
+        try:
+            self.tblPosts.setRowCount(0)
+            self.tblPosts.setRowCount(len(rows))
+            for r, post in enumerate(rows):
+                self.tblPosts.setItem(r, 0, QTableWidgetItem(str(post.get("create_time") or "")))
+                self.tblPosts.setItem(r, 1, QTableWidgetItem(str(post.get("course_name") or "")))
+                self.tblPosts.setItem(r, 2, QTableWidgetItem(str(post.get("author") or "")))
+                summary = str(post.get("content_text") or "").replace("\n", " ").strip()
+                if not summary and post.get("files"):
+                    summary = f"[附件] {post['files'][0].get('filename', '')}"
+                if len(summary) > 72:
+                    summary = summary[:72] + "…"
+                if post.get("sticky"):
+                    summary = f"[置顶] {summary}"
+                self.tblPosts.setItem(r, 3, QTableWidgetItem(summary))
+                fc = len(post.get("files") or [])
+                cc = int(post.get("comments_count") or len(post.get("comments") or []))
+                badge_parts = []
+                if fc:
+                    badge_parts.append(f"{fc}附件")
+                if cc:
+                    badge_parts.append(f"{cc}评")
+                self.tblPosts.setItem(r, 4, QTableWidgetItem(" · ".join(badge_parts) or "—"))
 
-            act_w = QWidget(self.tblPosts)
-            act_w.setStyleSheet("background: transparent;")
-            al = QHBoxLayout(act_w)
-            al.setContentsMargins(4, 2, 4, 2)
-            al.setSpacing(4)
-            btn_det = TransparentPushButton("详情", act_w)
-            btn_det.clicked.connect(lambda _c=False, item=post: self._open_post_detail(item))
-            btn_web = TransparentPushButton("网页", act_w)
-            btn_web.clicked.connect(lambda _c=False, u=str(post.get("web_url") or ""): self._open_web(u))
-            al.addWidget(btn_det)
-            al.addWidget(btn_web)
-            self.tblPosts.setCellWidget(r, 5, act_w)
+                act_item = QTableWidgetItem("详情  |  网页")
+                act_item.setTextAlignment(Qt.AlignCenter)
+                act_item.setForeground(accent_c)
+                act_item.setToolTip("点击左侧打开详情，点击右侧打开网页")
+                self.tblPosts.setItem(r, 5, act_item)
+        finally:
+            self.tblPosts.setUpdatesEnabled(True)
+
+    def _on_post_cell_clicked(self, row: int, col: int):
+        if col != 5 or not (0 <= row < len(self._posts_filtered)):
+            return
+        post = self._posts_filtered[row]
+        if self._is_right_half_click(self.tblPosts, row, col):
+            url = str(post.get("web_url") or "")
+            if url:
+                self._open_web(url)
+                return
+        self._open_post_detail(post)
 
     def _on_post_double_clicked(self, row: int, _col: int):
         if 0 <= row < len(self._posts_filtered):
@@ -1768,7 +1942,7 @@ class MystuPageWidget(QWidget):
                         old_list.append(p)
                 merged["posts"] = old_list
             if store is not None and not append:
-                store.save(user, "posts_latest", merged)
+                store.save(user, "posts_latest", merged, async_write=True)
             self._apply_posts_data(merged, from_cache=False)
 
         run_bg(_job, "mystu_load_posts", _done, log_level=None)
@@ -1856,6 +2030,10 @@ class MystuPageWidget(QWidget):
 
     def on_account_changed(self, is_active: bool = False, defer_load: bool = False):
         self._account_gen += 1
+        self._local_scan_gen += 1
+        self._files_search_timer.stop()
+        self._posts_search_timer.stop()
+        self._local_file_map.clear()
         self._inflight_loads.clear()
         self._load_gens.clear()
         self._cancel_sync()
@@ -1888,6 +2066,7 @@ class MystuPageWidget(QWidget):
         border_c = str(p["dialog_border"])
         surf_c = str(p["surface_alt"])
         text_c = str(p["text"])
+        accent_c = QColor(str(p["accent"]))
         for lbl in self._sub_labels:
             lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
         for lv in self._kpi_vals:
@@ -1897,10 +2076,40 @@ class MystuPageWidget(QWidget):
             f"QListWidget::item {{ padding: 6px 8px; border-radius: 5px; }}"
         )
         self.pillStatus.refresh_theme()
+        if self._current_sub == "assignments" and self._assign_data is not None and self._assign_view_mode == "assignments":
+            self.tblAssignments.setUpdatesEnabled(False)
+            try:
+                for r in range(self.tblAssignments.rowCount()):
+                    it = self.tblAssignments.item(r, 5)
+                    if it is not None:
+                        it.setForeground(accent_c)
+            finally:
+                self.tblAssignments.setUpdatesEnabled(True)
+        elif self._current_sub == "files" and self._files_data is not None:
+            self._refresh_files_local_status_cells()
+        elif self._current_sub == "posts" and self._posts_data is not None:
+            self.tblPosts.setUpdatesEnabled(False)
+            try:
+                for r in range(self.tblPosts.rowCount()):
+                    it = self.tblPosts.item(r, 5)
+                    if it is not None:
+                        it.setForeground(accent_c)
+            finally:
+                self.tblPosts.setUpdatesEnabled(True)
 
     def dispose(self):
         self._disposed = True
+        self._local_scan_gen += 1
+        self._files_search_timer.stop()
+        self._posts_search_timer.stop()
         self._cancel_sync()
+        store = self._snapshot_store()
+        flush_fn = getattr(store, "flush", None) if store is not None else None
+        if callable(flush_fn):
+            try:
+                flush_fn(timeout=1.5)
+            except Exception:
+                pass
         for dlg in list(self._child_dlgs):
             try:
                 dlg.close()

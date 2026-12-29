@@ -790,6 +790,7 @@ def test_jw_page_widget_tabs_privacy_cache_and_theme(qapp):
                 page.switch_to_tab("progress")
                 assert page.tableProgCats.rowCount() == 1
                 assert page.progTotalBar.value() == 50
+                page._set_progress_mode("plan")
                 assert page.tablePlan.rowCount() == 1
 
                 # 明暗主题渲染
@@ -2582,3 +2583,127 @@ def test_catalog_sync_refresh_breakpoint_and_early_cancel(qapp):
             finally:
                 page.dispose()
                 page.close()
+
+
+def test_snapshot_store_split_locks_async_write_and_index_cache():
+    """验证分锁隔离（目录 I/O 持锁不阻塞已缓存读取）、异步落盘 + flush 以及课程库索引缓存。"""
+    import threading
+    import time
+
+    with tempfile.TemporaryDirectory() as td:
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        assert store.save("24demo", "timetable_current", {"term": "2026-2027-1", "courses": []}, async_write=True) is True
+        # 未等待落盘前立即可从内存读取
+        assert store.load("24demo", "timetable_current")["term"] == "2026-2027-1"
+        assert store.flush(timeout=2.0) is True
+        assert store._file_path("24demo", "timetable_current").is_file()
+
+        store.merge_course_catalog_items([
+            {"code": "CIV2014A", "name": "结构力学I", "assess": "考试"},
+            {"code": "GEN001", "name": "通识课", "assess": "考查"},
+        ], async_write=True)
+        by_code, by_name = store.get_catalog_indices()
+        assert "CIV2014A" in by_code and "结构力学I" in by_name
+        assert store.flush(timeout=2.0) is True
+
+        # 模拟后台线程长期持有 _catalog_io_lock，主线程已缓存读必须立即返回
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def _hold_lock():
+            with store._catalog_io_lock:
+                acquired.set()
+                release.wait(timeout=3.0)
+
+        t = threading.Thread(target=_hold_lock, daemon=True)
+        t.start()
+        assert acquired.wait(timeout=1.0)
+        try:
+            t0 = time.perf_counter()
+            assert store.load("24demo", "timetable_current")["term"] == "2026-2027-1"
+            cat = store.load_course_catalog()
+            assert len(cat["courses"]) == 2
+            idx2 = store.get_catalog_indices()
+            assert idx2[0] is by_code
+            assert (time.perf_counter() - t0) < 0.2
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+
+def test_jw_page_lazy_subpages_and_deferred_progress_tables(qapp):
+    """验证教务页子页按需懒构建、_apply_progress_data 不渲染隐藏 tablePlan 及补齐节流。"""
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("[jw]\npoll_minutes = 0\nprivacy_hidden = false\n", encoding="utf-8")
+        store = jw_client.JwSnapshotStore(base_dir=Path(td) / "cache")
+        store.save("24demo", "progress", {
+            "source": "topyfajd",
+            "title": "培养方案学业进度",
+            "required_total": 100.0,
+            "earned_total": 50.0,
+            "in_progress_total": 10.0,
+            "remaining_total": 40.0,
+            "categories": [{
+                "name": "专业必修",
+                "status": "未完成",
+                "required": 10.0,
+                "earned": 4.0,
+                "in_progress": 0.0,
+                "remaining": 6.0,
+                "courses": [{"code": "C1", "name": "课程1", "credit": 2.0, "status": "未修读"}],
+            }],
+            "general_edu": [{"name": "通识", "required": 2.0, "earned": 0.0, "in_progress": 0.0, "remaining": 2.0, "courses": [{"code": "G1", "name": "通识1", "credit": 2.0, "status": "未修读"}]}],
+            "outside_college": {"required": 0, "earned": 0, "in_progress": 0, "remaining": 0, "courses": []},
+            "plan": [{"term": "2026秋", "code": "P1", "name": "计划1", "dept": "工学院", "credit": "2", "hours": "32"}],
+        })
+
+        fake_plugin = MagicMock()
+        fake_plugin.api = MagicMock()
+        fake_plugin.api.logger = MagicMock()
+        fake_plugin.sdk = MagicMock()
+        fake_plugin.jw_store = store
+        fake_plugin.jw_client = MagicMock()
+        fake_plugin.get_current_account.return_value = {"name": "24demo", "pwd": "pwd"}
+
+        with patch.object(jw_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.jw_module.run_bg", lambda *a, **kw: None):
+            page = jw_module.JwPageWidget(fake_plugin)
+            try:
+                assert page._built_subs == {"timetable"}
+                assert "grades" not in page._built_subs
+                assert "exams" not in page._built_subs
+                assert "progress" not in page._built_subs
+
+                # 切入学业进度后仅构建 progress，且仅渲染当前可见的课程体系子表（不提前渲染隐藏 plan/general）
+                page.switch_to_tab("progress")
+                assert "progress" in page._built_subs
+                assert "grades" not in page._built_subs
+                assert "exams" not in page._built_subs
+                assert page.tableProgCourses.rowCount() == 1
+                assert page.tableProgGenCourses.rowCount() == 0
+                assert page.tablePlan.rowCount() == 0
+
+                # 切到通识与执行计划时按需渲染
+                page._set_progress_mode("general")
+                assert page.tableProgGenCourses.rowCount() == 1
+                assert page.tablePlan.rowCount() == 0
+                page._set_progress_mode("plan")
+                assert page.tablePlan.rowCount() == 1
+
+                # 验证 _on_catalog_enrich_tick 节流合并：多次 emit 仅触发 1 次 _flush_catalog_enrich_ui
+                with patch.object(page, "_flush_catalog_enrich_ui") as m_flush:
+                    page._enrich_refresh_timer.setInterval(20)
+                    for _ in range(5):
+                        page._on_catalog_enrich_tick()
+                    assert m_flush.call_count == 0
+                    import time
+                    deadline = time.monotonic() + 0.5
+                    while time.monotonic() < deadline and m_flush.call_count == 0:
+                        qapp.processEvents()
+                        time.sleep(0.01)
+                    assert m_flush.call_count == 1
+            finally:
+                page.dispose()
+                page.close()
+

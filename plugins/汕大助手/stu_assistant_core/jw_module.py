@@ -11,7 +11,7 @@ import threading
 from typing import Any, Optional
 import webbrowser
 
-from PySide6.QtCore import QEvent, QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 import shiboken6
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
@@ -58,6 +58,11 @@ from ui.components.frameless_dialog import FramelessDialog, _theme_colors, show_
 from ui.components.settings_cards import StatusPill, theme_palette
 
 from . import jw_client
+from .table_utils import (
+    _InteractiveTableColumnController,
+    _distribute_widths,
+    configure_table_columns as _configure_table_columns,
+)
 from .jw_client import (
     BIG_PERIOD_META,
     JW_BASE_URL,
@@ -179,180 +184,6 @@ def _fmt_credit(val: Any) -> str:
 
 def _ensure_btn_min_width(btn):
     btn.setMinimumWidth(max(btn.sizeHint().width(), btn.minimumSizeHint().width()))
-
-
-def _distribute_widths(targets: list[int], avail: int, min_w: int, anchor_col: int) -> list[int]:
-    """按权重将可用总宽精确分配至各列，保证总和等于 avail 且每列不低于 min_w。"""
-    n = len(targets)
-    if n == 0:
-        return []
-    if avail <= n * min_w:
-        return [min_w] * n
-    free = avail - n * min_w
-    weights = [max(0, int(w) - min_w) for w in targets]
-    w_sum = sum(weights)
-    if w_sum <= 0:
-        q, r = divmod(free, n)
-        res = [min_w + q] * n
-        order = (
-            [anchor_col] + [c for c in range(n) if c != anchor_col]
-            if 0 <= anchor_col < n
-            else list(range(n))
-        )
-        for idx in order[:r]:
-            res[idx] += 1
-        return res
-    res = [min_w + (free * wt) // w_sum for wt in weights]
-    rem = avail - sum(res)
-    if rem > 0:
-        order = sorted(
-            range(n),
-            key=lambda c: (-((free * weights[c]) % w_sum), 0 if c == anchor_col else 1, c),
-        )
-        for idx in order[:rem]:
-            res[idx] += 1
-    return res
-
-
-class _InteractiveTableColumnController(QObject):
-    """固定总宽相邻列拖动控制器：总宽度锁定视口，拖动分隔线仅等量调整左右相邻两列。"""
-
-    MIN_COL_WIDTH = 36
-
-    def __init__(
-        self,
-        table: TableWidget,
-        primary_col: int,
-        col_widths: dict[int, int],
-        primary_min_width: int = 160,
-    ):
-        super().__init__(table)
-        self._table = table
-        self._primary_col = int(primary_col)
-        self._col_widths = {int(k): max(self.MIN_COL_WIDTH, int(v)) for k, v in col_widths.items()}
-        self._primary_min_width = max(self.MIN_COL_WIDTH, int(primary_min_width))
-        self._user_resized = False
-        self._saved_widths: list[int] | None = None
-        self._syncing = False
-
-    def _default_targets(self, col_cnt: int) -> list[int]:
-        return [
-            self._primary_min_width if c == self._primary_col else self._col_widths.get(c, 80)
-            for c in range(col_cnt)
-        ]
-
-    def _apply_widths(self, widths: list[int]):
-        self._syncing = True
-        try:
-            for col, width in enumerate(widths):
-                if self._table.columnWidth(col) != width:
-                    self._table.setColumnWidth(col, width)
-        finally:
-            self._syncing = False
-
-    def apply_initial(self):
-        hh = self._table.horizontalHeader()
-        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        hh.setStretchLastSection(False)
-        hh.setCascadingSectionResizes(False)
-        hh.setMinimumSectionSize(self.MIN_COL_WIDTH)
-        col_cnt = self._table.columnCount()
-        for col in range(col_cnt):
-            mode = QHeaderView.Interactive if col < col_cnt - 1 else QHeaderView.Fixed
-            hh.setSectionResizeMode(col, mode)
-        self._apply_widths(self._default_targets(col_cnt))
-        hh.sectionResized.connect(self._on_section_resized)
-        self._table.viewport().installEventFilter(self)
-        self.fit_to_viewport()
-
-    def fit_to_viewport(self):
-        if self._table is None or not shiboken6.isValid(self._table):
-            return
-        vp = self._table.viewport()
-        if vp is None or not shiboken6.isValid(vp):
-            return
-        avail = vp.width()
-        col_cnt = self._table.columnCount()
-        if avail <= 0 or col_cnt <= 0:
-            return
-        if self._user_resized and self._saved_widths and len(self._saved_widths) == col_cnt:
-            target_widths = _distribute_widths(
-                self._saved_widths, avail, self.MIN_COL_WIDTH, self._primary_col
-            )
-            self._apply_widths(target_widths)
-            return
-        defaults = self._default_targets(col_cnt)
-        other_sum = sum(defaults[c] for c in range(col_cnt) if c != self._primary_col)
-        if 0 <= self._primary_col < col_cnt and avail >= other_sum + self._primary_min_width:
-            target_widths = list(defaults)
-            target_widths[self._primary_col] = avail - other_sum
-        else:
-            target_widths = _distribute_widths(
-                defaults, avail, self.MIN_COL_WIDTH, self._primary_col
-            )
-        self._apply_widths(target_widths)
-
-    def _on_section_resized(self, logical_index: int, old_size: int, new_size: int):
-        if self._syncing or new_size == old_size:
-            return
-        if self._table is None or not shiboken6.isValid(self._table):
-            return
-        hh = self._table.horizontalHeader()
-        col_cnt = self._table.columnCount()
-        if logical_index < 0 or logical_index >= col_cnt - 1:
-            self._syncing = True
-            try:
-                hh.resizeSection(logical_index, old_size)
-            finally:
-                self._syncing = False
-            return
-        next_idx = logical_index + 1
-        next_w = hh.sectionSize(next_idx)
-        pair_total = old_size + next_w
-        min_w = self.MIN_COL_WIDTH
-        if pair_total <= 2 * min_w:
-            clamped_i = old_size
-            clamped_next = next_w
-        else:
-            clamped_i = max(min_w, min(pair_total - min_w, new_size))
-            clamped_next = pair_total - clamped_i
-        self._syncing = True
-        try:
-            if clamped_i != new_size:
-                hh.resizeSection(logical_index, clamped_i)
-            if clamped_next != next_w:
-                hh.resizeSection(next_idx, clamped_next)
-        finally:
-            self._syncing = False
-        self._user_resized = True
-        self._saved_widths = [self._table.columnWidth(c) for c in range(col_cnt)]
-
-    def eventFilter(self, obj, event):
-        try:
-            table = self._table
-            if table is None or not shiboken6.isValid(table) or not shiboken6.isValid(self):
-                return False
-            vp = table.viewport()
-            if vp is not None and shiboken6.isValid(vp) and obj is vp and event.type() in (QEvent.Resize, QEvent.Show):
-                self.fit_to_viewport()
-            return super().eventFilter(obj, event)
-        except RuntimeError:
-            return False
-
-
-def _configure_table_columns(
-    table: TableWidget,
-    stretch_col: int,
-    col_widths: dict[int, int],
-    *,
-    primary_min_width: int = 160,
-):
-    """配置总宽锁定视口且相邻列成对拖动调整的列宽模式，兼顾常规体验与避免 ResizeToContents 卡死。"""
-    ctrl = _InteractiveTableColumnController(
-        table, stretch_col, col_widths, primary_min_width=primary_min_width
-    )
-    table._col_controller = ctrl
-    ctrl.apply_initial()
 
 
 def _is_valid_timetable_data(data: Any) -> bool:
@@ -1482,8 +1313,62 @@ class JwPageWidget(QWidget):
     """汕头大学教务系统原生 Fluent 工作页（课表与已选课程 / 成绩 / 考试 / 学业进度）。"""
 
     _SUB_KEYS = ("timetable", "grades", "exams", "progress")
+    _LAZY_SUB_ATTRS: dict[str, str] = {
+        # grades
+        "lblGpaVal": "grades",
+        "lblGpaSub": "grades",
+        "lblCreditsVal": "grades",
+        "lblCreditsSub": "grades",
+        "lblAvgScoreVal": "grades",
+        "lblAvgScoreSub": "grades",
+        "cmbGradeTerm": "grades",
+        "cmbGradeAttr": "grades",
+        "cmbGradeNature": "grades",
+        "editGradeKw": "grades",
+        "btnPrivacy": "grades",
+        "btnGradesCourses": "grades",
+        "btnGradesLevel": "grades",
+        "lblGradesTip": "grades",
+        "gradesStack": "grades",
+        "tableGrades": "grades",
+        "tableLevelExams": "grades",
+        # exams
+        "examBanner": "exams",
+        "lblExamCountdown": "exams",
+        "lblExamNextDetail": "exams",
+        "btnExamExport": "exams",
+        "cmbExamTerm": "exams",
+        "chkExamUpcoming": "exams",
+        "btnExamsUnified": "exams",
+        "btnExamsInClass": "exams",
+        "tableExams": "exams",
+        # progress
+        "lblProgTitle": "progress",
+        "lblProgCredits": "progress",
+        "progTotalBar": "progress",
+        "btnProgCat": "progress",
+        "btnProgGen": "progress",
+        "btnProgPlan": "progress",
+        "cmbProgAssess": "progress",
+        "editPlanKw": "progress",
+        "progStack": "progress",
+        "tableProgCats": "progress",
+        "lblProgCatDetail": "progress",
+        "tableProgCourses": "progress",
+        "tableProgGen": "progress",
+        "tableProgGenCourses": "progress",
+        "tablePlan": "progress",
+    }
     _catalog_sync_progress = Signal(int, int, int, int, int)  # page, total_pages, total_count, synced_count, cached_count
     _catalog_enrich_tick = Signal()
+
+    def __getattr__(self, name: str):
+        sub = self._LAZY_SUB_ATTRS.get(name)
+        if sub is not None and "_sub_hosts" in self.__dict__:
+            self._ensure_sub_built(sub)
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __init__(self, plugin, parent=None):
         super().__init__(parent)
@@ -1551,6 +1436,11 @@ class JwPageWidget(QWidget):
         self._course_cards: list[_CourseCard] = []
         self._grid_headers: list[QLabel] = []
         self._grid_cells: list[QFrame] = []
+
+        self._enrich_refresh_timer = QTimer(self)
+        self._enrich_refresh_timer.setSingleShot(True)
+        self._enrich_refresh_timer.setInterval(400)
+        self._enrich_refresh_timer.timeout.connect(self._flush_catalog_enrich_ui)
 
         self._catalog_sync_progress.connect(self._on_catalog_sync_progress)
         self._catalog_enrich_tick.connect(self._on_catalog_enrich_tick)
@@ -1638,14 +1528,19 @@ class JwPageWidget(QWidget):
 
         self.stack = QStackedWidget(self)
         self.stack.setStyleSheet("background: transparent;")
+        self._built_subs: set[str] = {"timetable"}
+        self._sub_hosts: dict[str, tuple[QWidget, QVBoxLayout]] = {}
         self._page_timetable = self._build_timetable_page()
-        self._page_grades = self._build_grades_page()
-        self._page_exams = self._build_exams_page()
-        self._page_progress = self._build_progress_page()
         self.stack.addWidget(self._page_timetable)
-        self.stack.addWidget(self._page_grades)
-        self.stack.addWidget(self._page_exams)
-        self.stack.addWidget(self._page_progress)
+        for sub_key in ("grades", "exams", "progress"):
+            host = QWidget(self.stack)
+            host.setStyleSheet("background: transparent;")
+            hlay = QVBoxLayout(host)
+            hlay.setContentsMargins(0, 0, 0, 0)
+            hlay.setSpacing(0)
+            self._sub_hosts[sub_key] = (host, hlay)
+            setattr(self, f"_page_{sub_key}", host)
+            self.stack.addWidget(host)
         root.addWidget(self.stack, 1)
 
         self.pivot.setCurrentItem("timetable")
@@ -1655,6 +1550,31 @@ class JwPageWidget(QWidget):
         self._update_catalog_sync_button()
         self.refresh_grabber_entry()
         self._apply_theme_styles()
+
+    def _ensure_sub_built(self, tab_key: str):
+        if tab_key in self._built_subs:
+            return
+        pair = self._sub_hosts.get(tab_key)
+        if pair is None:
+            return
+        host, hlay = pair
+        self._built_subs.add(tab_key)
+        before_labels = len(self._sub_labels)
+        if tab_key == "grades":
+            real_page = self._build_grades_page()
+        elif tab_key == "exams":
+            real_page = self._build_exams_page()
+        elif tab_key == "progress":
+            real_page = self._build_progress_page()
+        else:
+            return
+        hlay.addWidget(real_page, 1)
+        sec_c = str(theme_palette()["subtext"])
+        for lbl in self._sub_labels[before_labels:]:
+            try:
+                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            except RuntimeError:
+                pass
 
     # ── 内部工具 ──
 
@@ -2035,9 +1955,9 @@ class JwPageWidget(QWidget):
                     if self._should_update_current_snapshot(
                         store, user, "timetable_current", term, res_term, self._tt_default_term
                     ):
-                        store.save(user, "timetable_current", res)
+                        store.save(user, "timetable_current", res, async_write=True)
                     if res_term:
-                        store.save(user, f"timetable_{res_term}", res)
+                        store.save(user, f"timetable_{res_term}", res, async_write=True)
                 self._apply_timetable_data(res, from_cache=False)
                 self._sync_plugin_summary()
             except RuntimeError:
@@ -2063,25 +1983,77 @@ class JwPageWidget(QWidget):
 
     def _hydrate_local_course_sources(self):
         store = self._snapshot_store()
-        if store is not None:
+        if store is None:
+            self._passive_grades_rows = []
+            self._passive_plan_rows = []
+            self._rebuild_course_indices()
+            return
+
+        has_cat_fn = getattr(store, "has_cached_catalog", None)
+        cat_size_fn = getattr(store, "catalog_file_size", None)
+        is_cold_large = False
+        try:
+            if callable(has_cat_fn) and callable(cat_size_fn):
+                is_cold_large = (not has_cat_fn()) and (cat_size_fn() >= 256 * 1024)
+        except Exception:
+            is_cold_large = False
+
+        user, _pwd = self._current_creds()
+        if is_cold_large:
+            self._passive_grades_rows = []
+            self._passive_plan_rows = []
+            self._rebuild_course_indices()
+            gen = self._account_gen
+
+            def _job():
+                cat = store.load_course_catalog()
+                idx_fn = getattr(store, "get_catalog_indices", None)
+                if callable(idx_fn):
+                    idx_fn()
+                g_rows: list[dict[str, Any]] = []
+                p_rows: list[dict[str, Any]] = []
+                if user:
+                    try:
+                        g_snap = store.load(user, "grades")
+                        g_rows = list((g_snap or {}).get("grades") or [])
+                    except Exception:
+                        g_rows = []
+                    try:
+                        p_snap = store.load(user, "progress")
+                        p_rows = list((p_snap or {}).get("plan") or [])
+                    except Exception:
+                        p_rows = []
+                return (cat, g_rows, p_rows)
+
+            def _done(res):
+                if self._disposed or gen != self._account_gen or isinstance(res, Exception) or not isinstance(res, tuple):
+                    return
+                cat, g_rows, p_rows = res
+                if isinstance(cat, dict):
+                    self._catalog_data = cat
+                self._passive_grades_rows = g_rows
+                self._passive_plan_rows = p_rows
+                self._rebuild_course_indices()
+                self._update_catalog_sync_button()
+                self._refresh_all_course_views()
+
+            run_bg(_job, "jw_hydrate_local_sources", _done, log_level=None)
+            return
+
+        try:
+            self._catalog_data = store.load_course_catalog()
+        except Exception:
+            pass
+        if user:
             try:
-                self._catalog_data = store.load_course_catalog()
+                g_snap = store.load(user, "grades")
+                self._passive_grades_rows = list((g_snap or {}).get("grades") or [])
             except Exception:
-                pass
-            user, _pwd = self._current_creds()
-            if user:
-                try:
-                    g_snap = store.load(user, "grades")
-                    self._passive_grades_rows = list((g_snap or {}).get("grades") or [])
-                except Exception:
-                    self._passive_grades_rows = []
-                try:
-                    p_snap = store.load(user, "progress")
-                    self._passive_plan_rows = list((p_snap or {}).get("plan") or [])
-                except Exception:
-                    self._passive_plan_rows = []
-            else:
                 self._passive_grades_rows = []
+            try:
+                p_snap = store.load(user, "progress")
+                self._passive_plan_rows = list((p_snap or {}).get("plan") or [])
+            except Exception:
                 self._passive_plan_rows = []
         else:
             self._passive_grades_rows = []
@@ -2106,10 +2078,25 @@ class JwPageWidget(QWidget):
             else self._passive_plan_rows
         )
         catalog_courses = (self._catalog_data or {}).get("courses") or {}
+        prebuilt_cat = None
+        store = self._snapshot_store()
+        if (
+            store is not None
+            and callable(getattr(store, "has_cached_catalog", None))
+            and store.has_cached_catalog()
+            and callable(getattr(store, "get_catalog_indices", None))
+        ):
+            try:
+                cached_view = store.load_course_catalog()
+                if cached_view.get("courses") is catalog_courses:
+                    prebuilt_cat = store.get_catalog_indices()
+            except Exception:
+                prebuilt_cat = None
         self._course_indices = build_course_lookup_indices(
             grades_rows=grades_rows,
             plan_rows=plan_rows,
-            catalog_courses=catalog_courses,
+            catalog_courses=None if prebuilt_cat is not None else catalog_courses,
+            prebuilt_cat_indices=prebuilt_cat,
         )
         self._invalidate_course_render_cache()
 
@@ -2252,54 +2239,92 @@ class JwPageWidget(QWidget):
 
         def _job():
             try:
-                return cli.sync_course_catalog_pages(
-                    user,
-                    pwd,
-                    start_page=start_page,
-                    on_page=_on_page,
-                    cancel_event=cancel_ev,
+                summary = dict(
+                    cli.sync_course_catalog_pages(
+                        user,
+                        pwd,
+                        start_page=start_page,
+                        on_page=_on_page,
+                        cancel_event=cancel_ev,
+                    )
+                    or {}
                 )
-            finally:
-                if pending_items and store is not None:
-                    pass
+            except Exception:
+                if store is not None and pending_items:
+                    merged_err = store.merge_course_catalog_items(pending_items)
+                    pending_items.clear()
+                    with self._catalog_checkpoint_lock:
+                        self._catalog_checkpoint_snapshot = merged_err
+                raise
+            final_catalog = None
+            if store is not None:
+                pages_done = int(summary.get("pages_done") or 0)
+                is_complete = bool(summary.get("complete"))
+                if pages_done > 0 or is_complete:
+                    final_catalog = store.merge_course_catalog_items(
+                        pending_items,
+                        sync_state={
+                            "next_page": int(summary.get("next_page") or 1),
+                            "total_pages": int(summary.get("total_pages") or prev_total_pages),
+                            "total_count": int(summary.get("total_count") or prev_total_count),
+                            "complete": is_complete,
+                        },
+                    )
+                    pending_items.clear()
+                elif pending_items:
+                    final_catalog = store.merge_course_catalog_items(pending_items)
+                    pending_items.clear()
+                else:
+                    final_catalog = store.load_course_catalog()
+            return {"_jw_sync_result": True, "summary": summary, "catalog": final_catalog}
 
         def _done(res):
             self._catalog_syncing = False
             self._catalog_sync_is_refresh = False
             self._catalog_sync_cancel = None
             with self._catalog_checkpoint_lock:
+                snap = self._catalog_checkpoint_snapshot
                 self._catalog_checkpoint_snapshot = None
             if self._disposed:
                 return
             try:
                 if isinstance(res, Exception):
-                    if store is not None and pending_items:
+                    if snap is not None:
+                        self._catalog_data = snap
+                    elif store is not None and pending_items:
                         self._catalog_data = store.merge_course_catalog_items(pending_items)
                         pending_items.clear()
                     self.catalogSyncBar.setVisible(False)
                     self._update_catalog_sync_button()
                     self._toast("error", "课程库同步失败", str(res))
                     return
-                summary = dict(res or {})
+                if isinstance(res, dict) and res.get("_jw_sync_result"):
+                    summary = dict(res.get("summary") or {})
+                    if isinstance(res.get("catalog"), dict):
+                        self._catalog_data = res["catalog"]
+                else:
+                    summary = dict(res or {})
+                    if store is not None:
+                        pages_done_fb = int(summary.get("pages_done") or 0)
+                        is_complete_fb = bool(summary.get("complete"))
+                        if pages_done_fb > 0 or is_complete_fb:
+                            self._catalog_data = store.merge_course_catalog_items(
+                                pending_items,
+                                sync_state={
+                                    "next_page": int(summary.get("next_page") or 1),
+                                    "total_pages": int(summary.get("total_pages") or prev_total_pages),
+                                    "total_count": int(summary.get("total_count") or prev_total_count),
+                                    "complete": is_complete_fb,
+                                },
+                            )
+                        elif pending_items:
+                            self._catalog_data = store.merge_course_catalog_items(pending_items)
+                        else:
+                            self._catalog_data = store.load_course_catalog()
+                        pending_items.clear()
                 pages_done = int(summary.get("pages_done") or 0)
                 is_complete = bool(summary.get("complete"))
                 is_cancelled = bool(summary.get("cancelled"))
-                if store is not None:
-                    if pages_done > 0 or is_complete:
-                        self._catalog_data = store.merge_course_catalog_items(
-                            pending_items,
-                            sync_state={
-                                "next_page": int(summary.get("next_page") or 1),
-                                "total_pages": int(summary.get("total_pages") or prev_total_pages),
-                                "total_count": int(summary.get("total_count") or prev_total_count),
-                                "complete": is_complete,
-                            },
-                        )
-                    elif pending_items:
-                        self._catalog_data = store.merge_course_catalog_items(pending_items)
-                    else:
-                        self._catalog_data = store.load_course_catalog()
-                    pending_items.clear()
                 self._rebuild_course_indices()
                 self._refresh_all_course_views()
                 self.catalogSyncBar.setVisible(False)
@@ -2362,6 +2387,12 @@ class JwPageWidget(QWidget):
                 )
 
     def _on_catalog_enrich_tick(self):
+        if self._disposed:
+            return
+        if not self._enrich_refresh_timer.isActive():
+            self._enrich_refresh_timer.start()
+
+    def _flush_catalog_enrich_ui(self):
         if self._disposed:
             return
         store = self._snapshot_store()
@@ -2445,8 +2476,8 @@ class JwPageWidget(QWidget):
                         if self._should_update_current_snapshot(
                             store, user, "timetable_current", term, term, self._tt_default_term
                         ):
-                            store.save(user, "timetable_current", self._tt_data)
-                        store.save(user, f"timetable_{term}", self._tt_data)
+                            store.save(user, "timetable_current", self._tt_data, async_write=True)
+                        store.save(user, f"timetable_{term}", self._tt_data, async_write=True)
                     self.btnTtSelected.setText(f"已选课程 ({len(sel_list)})")
                     _ensure_btn_min_width(self.btnTtSelected)
                     self._render_timetable_grid()
@@ -2459,7 +2490,7 @@ class JwPageWidget(QWidget):
                         updated_term = dict(term_snap)
                         updated_term["selected_courses"] = sel_list
                         updated_term["selected_courses_loaded"] = True
-                        store.save(user, f"timetable_{term}", updated_term)
+                        store.save(user, f"timetable_{term}", updated_term, async_write=True)
                     cur_snap = store.load(user, "timetable_current")
                     if (
                         isinstance(cur_snap, dict)
@@ -2469,7 +2500,7 @@ class JwPageWidget(QWidget):
                         updated_cur = dict(cur_snap)
                         updated_cur["selected_courses"] = sel_list
                         updated_cur["selected_courses_loaded"] = True
-                        store.save(user, "timetable_current", updated_cur)
+                        store.save(user, "timetable_current", updated_cur, async_write=True)
             except RuntimeError:
                 pass
 
@@ -2503,7 +2534,7 @@ class JwPageWidget(QWidget):
 
         def _on_item(_code: str, _matched, page_items: list[dict[str, Any]]):
             if page_items:
-                store.merge_course_catalog_items(page_items)
+                store.merge_course_catalog_items(page_items, async_write=True)
             if not self._disposed:
                 self._catalog_enrich_tick.emit()
 
@@ -2519,13 +2550,12 @@ class JwPageWidget(QWidget):
         def _done(_res):
             self._catalog_enriching = False
             self._catalog_enrich_cancel = None
+            if self._enrich_refresh_timer.isActive():
+                self._enrich_refresh_timer.stop()
             if self._disposed or gen != self._account_gen:
                 return
             try:
-                self._catalog_data = store.load_course_catalog()
-                self._rebuild_course_indices()
-                self._refresh_all_course_views()
-                self._update_catalog_sync_button()
+                self._flush_catalog_enrich_ui()
             except RuntimeError:
                 pass
 
@@ -2755,6 +2785,16 @@ class JwPageWidget(QWidget):
                 w.deleteLater()
 
     def _render_timetable_grid(self):
+        if not isinstance(self._tt_data, dict):
+            self._clear_timetable_grid()
+            return
+        self._tt_grid_host.setUpdatesEnabled(False)
+        try:
+            self._render_timetable_grid_inner()
+        finally:
+            self._tt_grid_host.setUpdatesEnabled(True)
+
+    def _render_timetable_grid_inner(self):
         self._clear_timetable_grid()
         if not isinstance(self._tt_data, dict):
             return
@@ -2975,7 +3015,7 @@ class JwPageWidget(QWidget):
     # =========================================================================
 
     def _build_grades_page(self) -> QWidget:
-        page = QWidget(self.stack)
+        page = QWidget(self._sub_hosts["grades"][0])
         page.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -3104,6 +3144,7 @@ class JwPageWidget(QWidget):
         self.gradesStack.setCurrentWidget(self.tableGrades if mode == "courses" else self.tableLevelExams)
 
     def _load_grades(self, *, force: bool = False):
+        self._ensure_sub_built("grades")
         user, pwd = self._current_creds()
         if not user:
             self.pillStatus.set_state("未配置账号", "warning")
@@ -3152,7 +3193,7 @@ class JwPageWidget(QWidget):
                     return
                 self._grades_loaded = True
                 if store is not None and _is_valid_grades_data(res):
-                    store.save(user, "grades", res)
+                    store.save(user, "grades", res, async_write=True)
                 self._apply_grades_data(res, from_cache=False)
             except RuntimeError:
                 pass
@@ -3160,6 +3201,7 @@ class JwPageWidget(QWidget):
         run_bg(_job, "jw_grades", _done)
 
     def _apply_grades_data(self, data: dict[str, Any], *, from_cache: bool):
+        self._ensure_sub_built("grades")
         self._grades_data = data
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
 
@@ -3292,7 +3334,7 @@ class JwPageWidget(QWidget):
     # =========================================================================
 
     def _build_exams_page(self) -> QWidget:
-        page = QWidget(self.stack)
+        page = QWidget(self._sub_hosts["exams"][0])
         page.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -3370,6 +3412,7 @@ class JwPageWidget(QWidget):
         self._load_exams(term=term, force=False)
 
     def _load_exams(self, *, term: str = "", force: bool = False):
+        self._ensure_sub_built("exams")
         user, pwd = self._current_creds()
         if not user:
             self.pillStatus.set_state("未配置账号", "warning")
@@ -3427,9 +3470,9 @@ class JwPageWidget(QWidget):
                     if self._should_update_current_snapshot(
                         store, user, "exams_current", term, res_term, self._exam_default_term
                     ):
-                        store.save(user, "exams_current", res)
+                        store.save(user, "exams_current", res, async_write=True)
                     if res_term:
-                        store.save(user, f"exams_{res_term}", res)
+                        store.save(user, f"exams_{res_term}", res, async_write=True)
                 self._apply_exams_data(res, from_cache=False)
                 self._sync_plugin_summary()
             except RuntimeError:
@@ -3438,6 +3481,7 @@ class JwPageWidget(QWidget):
         run_bg(_job, "jw_exams", _done)
 
     def _apply_exams_data(self, data: dict[str, Any], *, from_cache: bool):
+        self._ensure_sub_built("exams")
         self._exams_data = data
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
 
@@ -3580,7 +3624,7 @@ class JwPageWidget(QWidget):
     # =========================================================================
 
     def _build_progress_page(self) -> QWidget:
-        page = QWidget(self.stack)
+        page = QWidget(self._sub_hosts["progress"][0])
         page.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -3720,6 +3764,7 @@ class JwPageWidget(QWidget):
         return page
 
     def _set_progress_mode(self, mode: str):
+        self._ensure_sub_built("progress")
         self._progress_view_mode = mode
         self.btnProgCat.setChecked(mode == "categories")
         self.btnProgGen.setChecked(mode == "general")
@@ -3739,6 +3784,7 @@ class JwPageWidget(QWidget):
             self._render_plan_table()
 
     def _load_progress(self, *, force: bool = False):
+        self._ensure_sub_built("progress")
         user, pwd = self._current_creds()
         if not user:
             self.pillStatus.set_state("未配置账号", "warning")
@@ -3789,7 +3835,7 @@ class JwPageWidget(QWidget):
                     return
                 self._progress_loaded = True
                 if store is not None and _is_valid_progress_data(res):
-                    store.save(user, "progress", res)
+                    store.save(user, "progress", res, async_write=True)
                 self._apply_progress_data(res, from_cache=False)
             except RuntimeError:
                 pass
@@ -3797,13 +3843,16 @@ class JwPageWidget(QWidget):
         run_bg(_job, "jw_progress", _done)
 
     def _apply_progress_data(self, data: dict[str, Any], *, from_cache: bool):
+        self._ensure_sub_built("progress")
         self._progress_data = data
         self._progress_from_cache = bool(from_cache)
         self._passive_plan_rows = list(data.get("plan") or [])
         self._rebuild_course_indices()
-        if self._tt_data is not None:
-            self._render_timetable_grid()
-            self._render_selected_courses_table()
+        if self._current_sub == "timetable" and self._tt_data is not None:
+            if self._tt_view_mode == "selected":
+                self._render_selected_courses_table()
+            else:
+                self._render_timetable_grid()
         self._set_cached_pill(str(data.get("cached_at") or ""), from_cache=from_cache)
 
         req = float(data.get("required_total") or 0.0)
@@ -3823,31 +3872,34 @@ class JwPageWidget(QWidget):
         warn_brush = QBrush(QColor(str(p["warning_fg"])))
 
         cats = list(data.get("categories") or [])
-        self.tableProgCats.setRowCount(len(cats))
-        for r, cat in enumerate(cats):
-            vals = [
-                cat.get("name", ""),
-                cat.get("status", ""),
-                _fmt_credit(cat.get("required", 0)),
-                _fmt_credit(cat.get("earned", 0)),
-                _fmt_credit(cat.get("in_progress", 0)),
-                _fmt_credit(cat.get("remaining", 0)),
-            ]
-            for c, txt in enumerate(vals):
-                item = QTableWidgetItem(str(txt))
-                if c >= 1:
-                    item.setTextAlignment(Qt.AlignCenter)
-                if c == 1:
-                    if "已完成" in txt:
-                        item.setForeground(ok_brush)
-                    elif "未完成" in txt:
-                        item.setForeground(warn_brush)
-                self.tableProgCats.setItem(r, c, item)
-        if cats:
-            self.tableProgCats.selectRow(0)
-            self._render_prog_courses(cats[0])
-        else:
-            self.tableProgCourses.setRowCount(0)
+        self.tableProgCats.setUpdatesEnabled(False)
+        self.tableProgCats.blockSignals(True)
+        try:
+            self.tableProgCats.setRowCount(len(cats))
+            for r, cat in enumerate(cats):
+                vals = [
+                    cat.get("name", ""),
+                    cat.get("status", ""),
+                    _fmt_credit(cat.get("required", 0)),
+                    _fmt_credit(cat.get("earned", 0)),
+                    _fmt_credit(cat.get("in_progress", 0)),
+                    _fmt_credit(cat.get("remaining", 0)),
+                ]
+                for c, txt in enumerate(vals):
+                    item = QTableWidgetItem(str(txt))
+                    if c >= 1:
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if c == 1:
+                        if "已完成" in txt:
+                            item.setForeground(ok_brush)
+                        elif "未完成" in txt:
+                            item.setForeground(warn_brush)
+                    self.tableProgCats.setItem(r, c, item)
+            if cats:
+                self.tableProgCats.selectRow(0)
+        finally:
+            self.tableProgCats.blockSignals(False)
+            self.tableProgCats.setUpdatesEnabled(True)
 
         # 通识与院外
         gen_rows = list(data.get("general_edu") or [])
@@ -3862,27 +3914,42 @@ class JwPageWidget(QWidget):
                 "courses": outside.get("courses") or [],
             }]
         self._gen_display_rows = gen_rows
-        self.tableProgGen.setRowCount(len(gen_rows))
-        for r, gr in enumerate(gen_rows):
-            vals = [
-                gr.get("name", ""),
-                _fmt_credit(gr.get("required", 0)),
-                _fmt_credit(gr.get("earned", 0)),
-                _fmt_credit(gr.get("in_progress", 0)),
-                _fmt_credit(gr.get("remaining", 0)),
-            ]
-            for c, txt in enumerate(vals):
-                item = QTableWidgetItem(str(txt))
-                if c >= 1:
-                    item.setTextAlignment(Qt.AlignCenter)
-                self.tableProgGen.setItem(r, c, item)
-        if gen_rows:
-            self.tableProgGen.selectRow(0)
-            self._render_gen_courses(gen_rows[0])
-        else:
-            self.tableProgGenCourses.setRowCount(0)
+        self.tableProgGen.setUpdatesEnabled(False)
+        self.tableProgGen.blockSignals(True)
+        try:
+            self.tableProgGen.setRowCount(len(gen_rows))
+            for r, gr in enumerate(gen_rows):
+                vals = [
+                    gr.get("name", ""),
+                    _fmt_credit(gr.get("required", 0)),
+                    _fmt_credit(gr.get("earned", 0)),
+                    _fmt_credit(gr.get("in_progress", 0)),
+                    _fmt_credit(gr.get("remaining", 0)),
+                ]
+                for c, txt in enumerate(vals):
+                    item = QTableWidgetItem(str(txt))
+                    if c >= 1:
+                        item.setTextAlignment(Qt.AlignCenter)
+                    self.tableProgGen.setItem(r, c, item)
+            if gen_rows:
+                self.tableProgGen.selectRow(0)
+        finally:
+            self.tableProgGen.blockSignals(False)
+            self.tableProgGen.setUpdatesEnabled(True)
 
-        self._render_plan_table()
+        # 仅渲染当前可见子视图，隐藏视图留待切入时按版本脏标记按需渲染
+        if self._progress_view_mode == "categories":
+            if cats:
+                self._render_prog_courses(cats[0])
+            else:
+                self.tableProgCourses.setRowCount(0)
+        elif self._progress_view_mode == "general":
+            if gen_rows:
+                self._render_gen_courses(gen_rows[0])
+            else:
+                self.tableProgGenCourses.setRowCount(0)
+        else:
+            self._render_plan_table()
 
     def _on_prog_cat_selected(self):
         cats = list((self._progress_data or {}).get("categories") or [])
@@ -4163,6 +4230,7 @@ class JwPageWidget(QWidget):
         if tab_key not in self._SUB_KEYS:
             tab_key = "timetable"
         self._current_sub = tab_key
+        self._ensure_sub_built(tab_key)
         page_map = {
             "timetable": self._page_timetable,
             "grades": self._page_grades,
@@ -4247,6 +4315,7 @@ class JwPageWidget(QWidget):
         if self._catalog_sync_cancel is not None:
             self._catalog_sync_cancel.set()
             self._catalog_sync_cancel = None
+        self._enrich_refresh_timer.stop()
         self._catalog_sync_is_refresh = False
         with self._catalog_checkpoint_lock:
             self._catalog_checkpoint_snapshot = None
@@ -4257,14 +4326,19 @@ class JwPageWidget(QWidget):
         self.catalogSyncBar.setVisible(False)
         self._sync_account_header()
 
-        for cmb, default_label in (
+        clear_combos: list[tuple[ComboBox, Optional[str]]] = [
             (self.cmbTtTerm, None),
             (self.cmbTtWeek, None),
-            (self.cmbExamTerm, None),
-            (self.cmbGradeTerm, "全部学期"),
-            (self.cmbGradeAttr, "全部属性"),
-            (self.cmbGradeNature, "全部性质"),
-        ):
+        ]
+        if "exams" in self._built_subs:
+            clear_combos.append((self.cmbExamTerm, None))
+        if "grades" in self._built_subs:
+            clear_combos.extend([
+                (self.cmbGradeTerm, "全部学期"),
+                (self.cmbGradeAttr, "全部属性"),
+                (self.cmbGradeNature, "全部性质"),
+            ])
+        for cmb, default_label in clear_combos:
             cmb.blockSignals(True)
             try:
                 cmb.clear()
@@ -4307,23 +4381,26 @@ class JwPageWidget(QWidget):
         self.lblTtRemarks.setText("")
         self.btnTtExtras.setText("备注 / 无课表 / 调停课 (0)")
 
-        self.tableGrades.setRowCount(0)
-        self.tableLevelExams.setRowCount(0)
-        self.lblGpaVal.setText("—")
-        self.lblCreditsVal.setText("—")
-        self.lblAvgScoreVal.setText("—")
+        if "grades" in self._built_subs:
+            self.tableGrades.setRowCount(0)
+            self.tableLevelExams.setRowCount(0)
+            self.lblGpaVal.setText("—")
+            self.lblCreditsVal.setText("—")
+            self.lblAvgScoreVal.setText("—")
 
-        self.tableExams.setRowCount(0)
-        self.lblExamCountdown.setText("暂无待考安排")
-        self.lblExamNextDetail.setText("点击右上角刷新获取最新考场与座位号")
+        if "exams" in self._built_subs:
+            self.tableExams.setRowCount(0)
+            self.lblExamCountdown.setText("暂无待考安排")
+            self.lblExamNextDetail.setText("点击右上角刷新获取最新考场与座位号")
 
-        self.tableProgCats.setRowCount(0)
-        self.tableProgCourses.setRowCount(0)
-        self.tableProgGen.setRowCount(0)
-        self.tableProgGenCourses.setRowCount(0)
-        self.tablePlan.setRowCount(0)
-        self.progTotalBar.setValue(0)
-        self.lblProgCredits.setText("打开本页或点击刷新后按需加载（首次约 5~10 秒）")
+        if "progress" in self._built_subs:
+            self.tableProgCats.setRowCount(0)
+            self.tableProgCourses.setRowCount(0)
+            self.tableProgGen.setRowCount(0)
+            self.tableProgGenCourses.setRowCount(0)
+            self.tablePlan.setRowCount(0)
+            self.progTotalBar.setValue(0)
+            self.lblProgCredits.setText("打开本页或点击刷新后按需加载（首次约 5~10 秒）")
 
         if is_active and not defer_load:
             self._ensure_current_loaded(force=False)
@@ -4348,19 +4425,27 @@ class JwPageWidget(QWidget):
         if self._tt_data is not None:
             self._render_timetable_grid()
             self._render_selected_courses_table()
-        if self._grades_data is not None:
+        if "grades" in self._built_subs and self._grades_data is not None:
             self._render_grades_view()
-        if self._exams_data is not None:
+        if "exams" in self._built_subs and self._exams_data is not None:
             self._render_exams_table()
-        if self._progress_data is not None:
+        if "progress" in self._built_subs and self._progress_data is not None:
             self._apply_progress_data(self._progress_data, from_cache=self._progress_from_cache)
 
     def dispose(self):
         self._disposed = True
+        self._enrich_refresh_timer.stop()
         if self._catalog_sync_cancel is not None:
             self._catalog_sync_cancel.set()
         if self._catalog_enrich_cancel is not None:
             self._catalog_enrich_cancel.set()
+        store = self._snapshot_store()
+        flush_fn = getattr(store, "flush", None) if store is not None else None
+        if callable(flush_fn):
+            try:
+                flush_fn(timeout=1.5)
+            except Exception:
+                pass
         try:
             self.progressBar.stop()
         except Exception:

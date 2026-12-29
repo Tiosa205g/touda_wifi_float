@@ -48,6 +48,7 @@ from qfluentwidgets import (
 
 from plugin_sdk import install_row_hover
 from src.touda import get_vpn_url, run_bg
+from .table_utils import configure_table_columns
 from ui.components.frameless_dialog import _theme_colors, show_toast
 from ui.components.settings_cards import StatusPill, theme_palette
 
@@ -851,9 +852,12 @@ class PowerPageWidget(QWidget):
 
         self._sync_account_header()
 
-        # 若插件启动预热已有缓存，先秒展示
+        # 若插件启动预热已有当前账号缓存，先秒展示并标记已加载避免 on_activated 重复渲染
         cached = getattr(self.plugin, "_power_cache", None)
-        if isinstance(cached, dict) and cached.get("summary"):
+        cache_gen = getattr(self.plugin, "_power_cache_gen", None)
+        cur_gen = getattr(self.plugin, "_account_gen", 0)
+        if isinstance(cached, dict) and cached.get("summary") and (cache_gen is None or cache_gen == cur_gen):
+            self._loaded = True
             self._apply_data(cached)
 
     def _make_metric_card(self, title: str) -> tuple[CardWidget, SubtitleLabel, CaptionLabel]:
@@ -914,9 +918,11 @@ class PowerPageWidget(QWidget):
         self.tableMeters.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableMeters.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableMeters.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.tableMeters.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (0, 2, 3, 4, 5, 6, 7, 8):
-            self.tableMeters.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        configure_table_columns(
+            self.tableMeters,
+            1,
+            {0: 66, 2: 66, 3: 76, 4: 76, 5: 68, 6: 58, 7: 78, 8: 136},
+        )
         install_row_hover(self.tableMeters)
         pl.addWidget(self.tableMeters, 1)
 
@@ -939,9 +945,11 @@ class PowerPageWidget(QWidget):
         self.tableSelfPay.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableSelfPay.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableSelfPay.setFixedHeight(130)
-        self.tableSelfPay.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for col in (0, 1, 3):
-            self.tableSelfPay.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        configure_table_columns(
+            self.tableSelfPay,
+            2,
+            {0: 92, 1: 140, 3: 92},
+        )
         install_row_hover(self.tableSelfPay)
         spl.addWidget(self.tableSelfPay)
         pl.addWidget(self.selfPayBox)
@@ -992,9 +1000,11 @@ class PowerPageWidget(QWidget):
         self.tableHistory.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableHistory.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableHistory.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.tableHistory.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (0, 2, 3, 4, 5, 6):
-            self.tableHistory.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        configure_table_columns(
+            self.tableHistory,
+            1,
+            {0: 148, 2: 90, 3: 74, 4: 136, 5: 92, 6: 76},
+        )
         install_row_hover(self.tableHistory)
         lay.addWidget(self.tableHistory, 1)
         return page

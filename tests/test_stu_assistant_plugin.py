@@ -963,3 +963,119 @@ def test_settings_clear_jw_cache_resets_client_and_open_page(qapp):
     finally:
         page.close()
         qapp.processEvents()
+
+
+def test_show_panel_deep_link_single_activate_and_power_settings_dedup(qapp):
+    """验证带深链首次打开不双重激活子页、水电预热缓存不双渲染、设置页无冗余重建。"""
+    from PySide6.QtWidgets import QHeaderView
+    from stu_assistant_core import mail_module, oa_module, settings_module
+
+    # 1. show_panel("jw", jw_tab="grades") 仅激活 grades，不加载 timetable
+    plg = assistant_mod.Plugin()
+    plg.api = MagicMock()
+    plg.api.parent = MagicMock()
+    plg.api.pm = MagicMock()
+    plg.sdk = MagicMock()
+    plg.oa_client = MagicMock()
+    plg.service_client = MagicMock()
+    plg.power_client = MagicMock()
+    plg.jw_client = MagicMock()
+    plg.jw_store = None
+    plg.mystu_client = MagicMock()
+    plg.mystu_store = None
+    plg._oa_new_count = 0
+    plg._mail_unread = 0
+    plg._service_login_cache = {"name": "24demo", "ok": True, "ts": 9e18}
+    plg._power_cache = None
+    plg._jw_cache = None
+    plg._mystu_cache = None
+    plg._panel_win = None
+    plg._compose_dlgs = []
+    plg._disabled = False
+    plg._account_gen = 0
+    plg._power_cache_gen = 0
+    plg.get_current_account = lambda: {"name": "24demo", "pwd": "pwd"}
+
+    captured_jw = []
+    captured_svc = []
+
+    with patch("stu_assistant_core.oa_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.mail_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.service_module.run_bg", lambda fn, name, *a, **kw: captured_svc.append(name)), \
+         patch("stu_assistant_core.power_module.run_bg", lambda *a, **kw: None), \
+         patch("stu_assistant_core.jw_module.run_bg", lambda fn, name, *a, **kw: captured_jw.append(name)), \
+         patch("stu_assistant_core.mystu_module.run_bg", lambda *a, **kw: None):
+        plg.show_panel("jw", jw_tab="grades")
+        win = plg._panel_win
+        try:
+            qapp.processEvents()
+            qapp.processEvents()
+            assert win.current_module() == "jw"
+            jw_page = win.get_page("jw")
+            assert jw_page._current_sub == "grades"
+            assert captured_jw == ["jw_grades"]
+        finally:
+            win.close()
+            qapp.processEvents()
+
+        # 服务号带 service_tab="vpn" 打开不重复触发 smartcard 请求
+        plg.show_panel("service", service_tab="vpn")
+        win_svc = plg._panel_win
+        try:
+            qapp.processEvents()
+            qapp.processEvents()
+            svc_page = win_svc.get_page("service")
+            assert svc_page._current_tab == "vpn"
+            assert "查询一卡通余额" not in captured_svc
+            assert "查询 WebVPN 状态" in captured_svc
+            assert captured_svc.count("查询 WebVPN 状态") == 1
+        finally:
+            win_svc.close()
+            qapp.processEvents()
+
+    # 2. PowerPageWidget 命中预热缓存时 __init__ + on_activated 只调用一次 _apply_data，且无 ResizeToContents
+    sample = {
+        "head": {"check_rows": [], "check_groups": [], "pay_rows": [], "pay_groups": []},
+        "self_pay": [],
+        "history": [],
+    }
+    sample["summary"] = power_module.build_power_summary(sample["head"], sample["self_pay"], sample["history"])
+    plg._power_cache = sample
+    plg._power_cache_gen = 0
+    with patch.object(power_module.PowerPageWidget, "_apply_data", autospec=True) as m_apply:
+        pw = power_module.PowerPageWidget(plg)
+        try:
+            pw.on_activated()
+            assert m_apply.call_count == 1
+            for tbl in (pw.tableMeters, pw.tableSelfPay, pw.tableHistory):
+                hh = tbl.horizontalHeader()
+                for col in range(tbl.columnCount()):
+                    assert hh.sectionResizeMode(col) != QHeaderView.ResizeToContents
+        finally:
+            pw.dispose()
+            pw.close()
+
+    # 3. AssistantSettingsPage 配置修订号未变更时 on_activated 不重复执行 load_from_config / 重建日志
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        cfg_path.write_text("", encoding="utf-8")
+        with patch.object(config_store, "PLUGIN_CFG", cfg_path), \
+             patch.object(oa_module, "PLUGIN_CFG", cfg_path), \
+             patch.object(mail_module, "PLUGIN_CFG", cfg_path), \
+             patch.object(settings_module.jw_module.jw_client, "PLUGIN_CFG", cfg_path), \
+             patch.object(settings_module.mystu_module.mystu_client, "PLUGIN_CFG", cfg_path):
+            sp = settings_module.AssistantSettingsPage(plg)
+            try:
+                with patch.object(sp, "load_from_config", wraps=sp.load_from_config) as m_load, \
+                     patch.object(sp, "_populate_log_column", wraps=sp._populate_log_column) as m_pop:
+                    sp.on_activated()
+                    assert m_load.call_count == 0
+                    assert m_pop.call_count == 0
+                    # 新增一条日志后仍能正常增量刷新
+                    oa_module._append_notify_log([{"time": "2026-12-29 18:00:00", "title": "新通知"}])
+                    sp.on_activated()
+                    assert m_pop.call_count == 4
+            finally:
+                sp.close()
+                qapp.processEvents()
+

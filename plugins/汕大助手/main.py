@@ -120,8 +120,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._account_reload_timer.timeout.connect(self._run_account_reload)
 
         self.apply_settings()
-        self._hydrate_jw_cache_from_store()
-        self._hydrate_mystu_cache_from_store()
+        QTimer.singleShot(200, self._warmup_local_stores_async)
 
         if oa_module._get_poll_minutes() > 0:
             QTimer.singleShot(3000, self._oa_poll_tick)
@@ -170,6 +169,14 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                 except Exception:
                     pass
         self._close_open_windows()
+        for store_attr in ("jw_store", "mystu_store"):
+            st = getattr(self, store_attr, None)
+            flush_fn = getattr(st, "flush", None) if st is not None else None
+            if callable(flush_fn):
+                try:
+                    flush_fn(timeout=1.5)
+                except Exception:
+                    pass
         for attr in ("oa_client", "service_client", "power_client", "jw_client", "mystu_client"):
             cli = getattr(self, attr, None)
             if cli is not None:
@@ -395,7 +402,16 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
                     self._panel_win = None
 
             target = module_key or config_store.resolve_startup_module()
-            win = StuAssistantWindow(self, initial_module=target)
+            win = StuAssistantWindow(
+                self,
+                initial_module=target,
+                open_uid=open_uid,
+                service_tab=service_tab,
+                jw_tab=jw_tab,
+                mystu_tab=mystu_tab,
+                mystu_course=mystu_course,
+                defer_initial_activate=True,
+            )
             self._panel_win = win
             weak_self = weakref.ref(self)
 
@@ -406,15 +422,6 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
 
             win.finished.connect(_clear_ref)
             win.destroyed.connect(_clear_ref)
-            if open_uid or service_tab or jw_tab or mystu_tab or mystu_course:
-                win.switch_to_module(
-                    target,
-                    open_uid=open_uid,
-                    service_tab=service_tab,
-                    jw_tab=jw_tab,
-                    mystu_tab=mystu_tab,
-                    mystu_course=mystu_course,
-                )
             win.show()
             win.raise_()
             win.activateWindow()
@@ -570,8 +577,7 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._power_cache = None
         self._jw_cache = None
         self._mystu_cache = None
-        self._hydrate_jw_cache_from_store()
-        self._hydrate_mystu_cache_from_store()
+        self._warmup_local_stores_async()
 
         self._notify_host_changed()
         win = getattr(self, "_panel_win", None)
@@ -1005,6 +1011,90 @@ class Plugin:  # 类名固定为 Plugin，不能变动，否则无法识别
         self._jw_cache = payload
         self._jw_cache_gen = getattr(self, "_account_gen", 0)
         self._notify_host_changed()
+
+    def _warmup_local_stores_async(self):
+        """在后台线程预热教务课程库索引与当前账号本地快照至内存缓存，避免主线程初加载读盘卡顿。"""
+        if getattr(self, "_disabled", False):
+            return
+        jw_store = getattr(self, "jw_store", None)
+        mystu_store = getattr(self, "mystu_store", None)
+        if jw_store is None and mystu_store is None:
+            return
+        acc = self.get_current_account()
+        name = str((acc or {}).get("name") or "").strip()
+        gen = getattr(self, "_account_gen", 0)
+
+        def job():
+            jw_cache_val = None
+            ms_cache_val = None
+            if jw_store is not None:
+                try:
+                    jw_store.load_course_catalog()
+                    idx_fn = getattr(jw_store, "get_catalog_indices", None)
+                    if callable(idx_fn):
+                        idx_fn()
+                except Exception:
+                    pass
+                if name:
+                    try:
+                        tt = jw_store.load(name, "timetable_current")
+                        exams = jw_store.load(name, "exams_current")
+                        jw_store.load(name, "grades")
+                        jw_store.load(name, "progress")
+                        if isinstance(tt, dict) or isinstance(exams, dict):
+                            summary = jw_module.build_jw_summary(
+                                tt,
+                                (tt or {}).get("calendar") if isinstance(tt, dict) else {},
+                                exams,
+                            )
+                            jw_cache_val = {
+                                "account": jw_module.jw_client._norm_user(name),
+                                "term": (tt or {}).get("term") or (exams or {}).get("term") or "",
+                                "timetable": tt,
+                                "exams": exams,
+                                "summary": summary,
+                            }
+                    except Exception:
+                        pass
+            if mystu_store is not None and name:
+                try:
+                    assign_data = mystu_store.load(name, "assignments_current")
+                    mystu_store.load(name, "files_current")
+                    posts_data = mystu_store.load(name, "posts_latest")
+                    if isinstance(assign_data, dict) or isinstance(posts_data, dict):
+                        assignments = list((assign_data or {}).get("assignments") or [])
+                        posts = list((posts_data or {}).get("posts") or [])
+                        ms_cache_val = {
+                            "term_key": (assign_data or {}).get("term_key") or "",
+                            "assignments": assignments,
+                            "grades": list((assign_data or {}).get("grades") or []),
+                            "courses": list((assign_data or {}).get("courses") or []),
+                            "posts": posts,
+                            "summary": mystu_module.build_mystu_summary(assignments, posts),
+                        }
+                except Exception:
+                    pass
+            return (jw_cache_val, ms_cache_val)
+
+        def done(res):
+            if getattr(self, "_disabled", False) or gen != getattr(self, "_account_gen", 0):
+                return
+            if isinstance(res, Exception) or not isinstance(res, tuple):
+                return
+            jw_cache_val, ms_cache_val = res
+            changed = False
+            if jw_cache_val is not None and self._jw_cache is None:
+                self._jw_cache = jw_cache_val
+                self._jw_cache_gen = gen
+                changed = True
+            if ms_cache_val is not None and self._mystu_cache is None:
+                self._mystu_cache = ms_cache_val
+                self._mystu_cache_gen = gen
+                changed = True
+            if changed:
+                self._notify_host_changed()
+
+        run_bg(job, "stu_assistant_local_cache_warmup", done, log_level=None)
 
     def _hydrate_jw_cache_from_store(self):
         store = getattr(self, "jw_store", None)

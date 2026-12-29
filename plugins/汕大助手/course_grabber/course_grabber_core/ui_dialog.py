@@ -180,8 +180,22 @@ def _make_switch_row(
     return sw
 
 
-def _load_local_course_catalog(api) -> list[dict[str, Any]]:
-    """零网络开销读取汕大助手共享课程库 course_catalog.json。"""
+def _load_local_course_catalog(plugin_or_api) -> list[dict[str, Any]]:
+    """零网络开销读取汕大助手共享课程库（优先复用父插件内存缓存，避免重复解析 3MB+ JSON）。"""
+    plugin, api = _resolve_plugin_and_api(plugin_or_api)
+    parent_plg = _get_parent_assistant_plugin(plugin, api)
+    jw_store = getattr(parent_plg, "jw_store", None) if parent_plg is not None else None
+    if jw_store is not None and callable(getattr(jw_store, "load_course_catalog", None)):
+        try:
+            raw = jw_store.load_course_catalog()
+            courses = raw.get("courses") if isinstance(raw, dict) else None
+            if isinstance(courses, dict) and courses:
+                out = [dict(v) for v in courses.values() if isinstance(v, dict)]
+                out.sort(key=lambda x: str(x.get("code") or ""))
+                return out
+        except Exception:
+            pass
+
     candidates: list[Path] = []
     cfg_dir = getattr(api, "CFG_DIR", "") if api is not None else ""
     if str(cfg_dir or "").strip():
@@ -261,9 +275,19 @@ def _is_valid_progress_dict(data: Any) -> bool:
     return any(k in data for k in ("categories", "general_edu", "outside_college"))
 
 
-def _load_local_course_catalog_map(api) -> dict[str, dict[str, Any]]:
+def _load_local_course_catalog_map(plugin_or_api) -> dict[str, dict[str, Any]]:
+    plugin, api = _resolve_plugin_and_api(plugin_or_api)
+    parent_plg = _get_parent_assistant_plugin(plugin, api)
+    jw_store = getattr(parent_plg, "jw_store", None) if parent_plg is not None else None
+    if jw_store is not None and callable(getattr(jw_store, "get_catalog_indices", None)):
+        try:
+            by_code, _by_name = jw_store.get_catalog_indices()
+            if isinstance(by_code, dict) and by_code:
+                return dict(by_code)
+        except Exception:
+            pass
     out: dict[str, dict[str, Any]] = {}
-    for item in _load_local_course_catalog(api):
+    for item in _load_local_course_catalog(plugin_or_api):
         code = str(item.get("code") or "").strip().upper()
         if code:
             out[code] = item
@@ -347,7 +371,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self._disposed = False
         self._current_view = "categories"
         self._progress_data: Optional[dict[str, Any]] = None
-        self._catalog_map: dict[str, dict[str, Any]] = _load_local_course_catalog_map(self.api)
+        self._catalog_map: dict[str, dict[str, Any]] = _load_local_course_catalog_map(self.plugin or self.api)
         self._cat_groups: list[dict[str, Any]] = []
         self._gen_groups: list[dict[str, Any]] = []
         self._cat_courses_displayed: list[tuple[dict[str, Any], dict[str, Any], str]] = []
@@ -645,8 +669,10 @@ class ProgressCoursePickerDialog(FramelessDialog):
             self.tableCategories.selectRow(0)
         if self._gen_groups:
             self.tableGeneral.selectRow(0)
-        self._render_cat_courses()
-        self._render_gen_courses()
+        if self._current_view == "categories":
+            self._render_cat_courses()
+        else:
+            self._render_gen_courses()
         self._update_action_buttons()
 
     def _render_group_tables(self):

@@ -169,8 +169,10 @@ def _get_win_size(key: str, default_w: int, default_h: int,
 def _save_win_size(key: str, w: int, h: int):
     try:
         if w >= 460 and h >= 360:
-            _set_cfg('window', f'{key}_w', int(w))
-            _set_cfg('window', f'{key}_h', int(h))
+            _set_cfg_many(
+                {'window': {f'{key}_w': int(w), f'{key}_h': int(h)}},
+                fsync=False,
+            )
     except Exception:
         pass
 
@@ -205,7 +207,7 @@ def _get_last_account() -> str:
 
 
 def _set_last_account(account: str):
-    _set_cfg('mail', 'last_account', (account or '').strip().lower())
+    _set_cfg('mail', 'last_account', (account or '').strip().lower(), fsync=False)
 
 
 # 已提醒（含首次基线）的邮件标识：ge 秒级过滤会重复取到水位同秒的旧邮件，
@@ -397,7 +399,7 @@ def _invalidate_token(cache_key: str, account: str, clear_refresh: bool = False)
         _TOKEN_CACHE.pop((cache_key, acct_low), None)
     if clear_refresh and acct_low:
         try:
-            _set_cfg('mail', _refresh_cfg_key(cache_key, acct_low), '')
+            _set_cfg('mail', _refresh_cfg_key(cache_key, acct_low), '', fsync=False)
         except Exception:
             pass
 
@@ -411,7 +413,7 @@ def _cache_token(cache_key: str, account: str, token_resp: dict):
     rt = token_resp.get('refresh_token')
     if rt and acct_low:
         try:
-            _set_cfg('mail', _refresh_cfg_key(cache_key, acct_low), rt)
+            _set_cfg('mail', _refresh_cfg_key(cache_key, acct_low), rt, fsync=False)
         except Exception:
             pass
 

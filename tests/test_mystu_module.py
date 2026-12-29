@@ -620,3 +620,141 @@ def test_mystu_ui_tabs_privacy_dialogs_and_jw_cross_jump(qapp):
                 page.close()
                 setTheme(prev_theme)
                 qapp.processEvents()
+
+
+def test_mystu_large_tables_no_cell_widget_async_scan_and_actions(qapp):
+    """回归测试：4 张表禁用 ResizeToContents 与逐行 setCellWidget，课件本地状态改为后台批量扫描。"""
+    import time
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QHeaderView
+
+    fake_plugin = MagicMock()
+    fake_plugin.api = MagicMock()
+    fake_plugin.api.logger = MagicMock()
+    fake_plugin.get_current_account = lambda: {"name": "demo@stu.edu.cn", "pwd": "pwd"}
+    fake_plugin.mystu_store = mystu_client.MystuSnapshotStore(base_dir=Path(tempfile.mkdtemp()) / "ms")
+    fake_plugin.mystu_client = MagicMock()
+    fake_plugin.mystu_client.resolve_web_url = lambda u: u
+
+    captured_bg = []
+
+    def _capture_bg(fn, name, cb=None, log_level=None):
+        captured_bg.append((name, fn, cb))
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "assistant.toml"
+        dl_dir = Path(td) / "downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(f'[mystu]\ndownload_dir = "{dl_dir.as_posix()}"\n', encoding="utf-8")
+
+        # 预置一个已下载文件
+        existing_file = dl_dir / "2026秋" / "课程1" / "第1周" / "第0章_课件资料_0.pdf"
+        existing_file.parent.mkdir(parents=True, exist_ok=True)
+        existing_file.write_bytes(b"pdf-content")
+
+        with patch.object(mystu_client, "PLUGIN_CFG", cfg_path), \
+             patch("stu_assistant_core.mystu_module.run_bg", _capture_bg), \
+             patch("stu_assistant_core.mystu_module.check_local_file_exists", side_effect=AssertionError("render must not call sync disk check")):
+            page = mystu_module.MystuPageWidget(fake_plugin)
+            page.resize(1120, 720)
+            page.show()
+            try:
+                for tbl in (page.tblAssignments, page.tblGrades, page.tblFiles, page.tblPosts):
+                    hh = tbl.horizontalHeader()
+                    for col in range(tbl.columnCount()):
+                        assert hh.sectionResizeMode(col) != QHeaderView.ResizeToContents
+
+                # 1. 150 条作业渲染
+                assigns = [
+                    {
+                        "key": f"a{i}",
+                        "course_name": f"课程{(i % 6) + 1}",
+                        "title": f"第{i}次作业",
+                        "due_text": "2026年12月31日 23:59",
+                        "due_iso": "2026-12-31T23:59",
+                        "submission_status": "还未提交",
+                        "grading_status": "未评分",
+                        "grade": "",
+                        "url": f"https://my.stu.edu.cn/a/{i}",
+                    }
+                    for i in range(150)
+                ]
+                t0 = time.perf_counter()
+                page._apply_assignments_data({"term_key": "2026-1", "term_label": "2026秋", "assignments": assigns, "grades": [], "courses": []})
+                qapp.processEvents()
+                assert page.tblAssignments.rowCount() == 150
+                assert page.tblAssignments.cellWidget(0, 5) is None
+
+                # 2. 300 条课件渲染（不触发同步磁盘扫描，且后台扫描后原地刷新状态与操作）
+                files = [
+                    {
+                        "filename": f"第{i}章_课件资料_{i}.pdf",
+                        "course_name": f"课程{(i % 6) + 1}",
+                        "source_label": "Moodle 资源",
+                        "section": f"第{(i % 10) + 1}周",
+                        "subpath": f"第{(i % 10) + 1}周",
+                        "term_label": "2026秋",
+                        "url": f"https://my.stu.edu.cn/f/{i}",
+                    }
+                    for i in range(300)
+                ]
+                page.switch_to_tab("files")
+                page._apply_files_data({"term_key": "2026-1", "term_label": "2026秋", "files": files, "courses": []})
+                qapp.processEvents()
+                assert page.tblFiles.rowCount() == 300
+                assert page.tblFiles.cellWidget(0, 5) is None
+                # 触发后台本地文件扫描任务
+                scan_jobs = [j for j in captured_bg if j[0] == "mystu_scan_local_files"]
+                assert len(scan_jobs) == 1
+                _nm, scan_fn, scan_cb = scan_jobs[0]
+                page.tblFiles.item(1, 0).setCheckState(Qt.Checked)
+                scan_cb(scan_fn())
+                assert page.tblFiles.item(0, 4).text() == "已下载"
+                assert page.tblFiles.item(0, 5).text() == "打开"
+                assert page.tblFiles.item(1, 4).text() == "未下载"
+                assert page.tblFiles.item(1, 5).text() == "下载"
+                assert page.tblFiles.item(1, 0).checkState() == Qt.Checked  # 原地刷新保留勾选
+
+                # 3. 200 条动态渲染
+                posts = [
+                    {
+                        "id": str(i),
+                        "create_time": "2026-10-01 12:00",
+                        "course_name": f"课程{(i % 6) + 1}",
+                        "author": "张老师",
+                        "content_text": f"课程动态内容 {i}",
+                        "files": [],
+                        "comments_count": 0,
+                        "web_url": f"https://my.stu.edu.cn/p/{i}",
+                    }
+                    for i in range(200)
+                ]
+                page.switch_to_tab("posts")
+                page._apply_posts_data({"posts": posts, "page_no": 1, "total_page": 2})
+                qapp.processEvents()
+                assert page.tblPosts.rowCount() == 200
+                assert page.tblPosts.cellWidget(0, 5) is None
+
+                elapsed = time.perf_counter() - t0
+                assert elapsed < 0.8, f"MYSTU 大表渲染耗时过长: {elapsed:.3f}s"
+
+                # 验证第 5 列点击动作（作业详情、动态详情、打开/下载文件）
+                with patch.object(page, "_open_assignment_detail") as m_adet, \
+                     patch.object(page, "_open_post_detail") as m_pdet, \
+                     patch("stu_assistant_core.mystu_module._open_local_path") as m_open, \
+                     patch.object(page, "_download_single_file") as m_dl:
+                    page._on_assignment_cell_clicked(0, 5)
+                    m_adet.assert_called_once()
+                    page._on_post_cell_clicked(0, 5)
+                    m_pdet.assert_called_once()
+                    page._on_file_cell_clicked(0, 5)
+                    m_open.assert_called_once()
+                    page._on_file_cell_clicked(1, 5)
+                    m_dl.assert_called_once()
+            finally:
+                page.dispose()
+                page.close()
+                fake_plugin.mystu_store.flush(timeout=1.5)
+                import shutil
+                shutil.rmtree(fake_plugin.mystu_store.base_dir.parent, ignore_errors=True)
+
