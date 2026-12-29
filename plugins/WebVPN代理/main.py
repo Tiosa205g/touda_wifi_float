@@ -459,6 +459,7 @@ class WebVPNProxyDialog(FramelessDialog):
             getattr(self, 'lblTrafficState', None),
             getattr(self, 'lblAuthState', None),
             getattr(self, 'lblSsoState', None),
+            getattr(self, 'lblPhysicsState', None),
             getattr(self, 'lblCaState', None),
         ):
             if lbl is not None:
@@ -503,6 +504,8 @@ class WebVPNProxyDialog(FramelessDialog):
         self.lblAuthState.setStyleSheet(f'color: {sec_color}; background: transparent;')
         self.lblSsoState = self._configure_wrap_label(CaptionLabel('SSO 登录态同步: -', card))
         self.lblSsoState.setStyleSheet(f'color: {sec_color}; background: transparent;')
+        self.lblPhysicsState = self._configure_wrap_label(CaptionLabel('大物实验助手: -', card))
+        self.lblPhysicsState.setStyleSheet(f'color: {sec_color}; background: transparent;')
         self.lblCaState = self._configure_wrap_label(CaptionLabel('本地 HTTPS 根证书: -', card))
         self.lblCaState.setStyleSheet(f'color: {sec_color}; background: transparent;')
 
@@ -510,6 +513,7 @@ class WebVPNProxyDialog(FramelessDialog):
         lay.addWidget(self.lblTrafficState)
         lay.addWidget(self.lblAuthState)
         lay.addWidget(self.lblSsoState)
+        lay.addWidget(self.lblPhysicsState)
         lay.addWidget(self.lblCaState)
 
         self.btnDaemon = PushButton(FIF.POWER_BUTTON, '启动内核', card)
@@ -518,13 +522,15 @@ class WebVPNProxyDialog(FramelessDialog):
         self.btnRelogin.clicked.connect(self._trigger_relogin)
         self.btnSsoSetting = PushButton(FIF.SETTING, 'SSO 同步设置', card)
         self.btnSsoSetting.clicked.connect(self._open_sso_settings)
+        self.btnPhysicsLab = PushButton(FIF.DOCUMENT, '大物实验助手', card)
+        self.btnPhysicsLab.clicked.connect(self._open_physics_lab)
         self.btnInstallCA = PushButton(FIF.CERTIFICATE, '安装根证书', card)
         self.btnInstallCA.clicked.connect(lambda: self._cert_action('install'))
         self.btnUninstallCA = PushButton(FIF.DELETE, '卸载证书', card)
         self.btnUninstallCA.clicked.connect(lambda: self._cert_action('uninstall'))
         lay.addWidget(self._make_flow_button_row(
             card, self.btnDaemon, self.btnRelogin, self.btnSsoSetting,
-            self.btnInstallCA, self.btnUninstallCA,
+            self.btnPhysicsLab, self.btnInstallCA, self.btnUninstallCA,
         ))
 
         self.swPollLog = self._make_switch_row(
@@ -660,7 +666,13 @@ class WebVPNProxyDialog(FramelessDialog):
                 and callable(getattr(pm, 'get_plugin_object', None))
                 and pm.get_plugin_object('WebVPN代理/sso_sync') is not None
             )
+            physics_enabled = (
+                pm is not None
+                and callable(getattr(pm, 'get_plugin_object', None))
+                and pm.get_plugin_object('WebVPN代理/physics_lab') is not None
+            )
             self.btnSsoSetting.setEnabled(sso_enabled)
+            self.btnPhysicsLab.setEnabled(physics_enabled)
             if not st:
                 exe_ok = PROXY_EXE.exists()
                 self.lblServiceState.setText(
@@ -677,6 +689,11 @@ class WebVPNProxyDialog(FramelessDialog):
                     'SSO 登录态同步: 等待代理内核启动'
                     if sso_enabled
                     else 'SSO 登录态同步: 未启用（可在「设置 → 插件管理」启用）'
+                )
+                self.lblPhysicsState.setText(
+                    '大物实验助手: 等待代理内核启动'
+                    if physics_enabled
+                    else '大物实验助手: 未启用（可在「设置 → 插件管理」启用）'
                 )
                 self.lblCaState.setText('本地 HTTPS 根证书: 内核未运行')
                 for w in (self.cmbMode, self.swProxy, self.swSysProxy, self.swTun,
@@ -752,6 +769,20 @@ class WebVPNProxyDialog(FramelessDialog):
             else:
                 self.lblSsoState.setText('SSO 登录态同步: 等待向内核推送')
 
+            tap_obj = st.get('tap') if isinstance(st.get('tap'), dict) else {}
+            tap_subs = tap_obj.get('subscribers') if isinstance(tap_obj.get('subscribers'), list) else []
+            phys_sub = next(
+                (item for item in tap_subs if isinstance(item, dict) and item.get('id') == 'physics_lab'),
+                None,
+            )
+            if not physics_enabled:
+                self.lblPhysicsState.setText('大物实验助手: 未启用（可在「设置 → 插件管理」启用）')
+            elif isinstance(phys_sub, dict) and phys_sub.get('enabled'):
+                ev_cnt = int(phys_sub.get('event_count') or 0)
+                self.lblPhysicsState.setText(f'大物实验助手: 监听中（已捕获 {ev_cnt} 次）')
+            else:
+                self.lblPhysicsState.setText('大物实验助手: 等待注册监听')
+
             ca_installed = bool(ca.get('installed'))
             self.lblCaState.setText(
                 f"本地根证书: {'系统已信任' if ca_installed else '未安装（HTTPS 需安装后无警告）'} · "
@@ -824,6 +855,15 @@ class WebVPNProxyDialog(FramelessDialog):
                 _toast('warning', '无法打开 SSO 同步设置', msg or '附属插件未启用', parent=self, logger=self.plugin.api.logger)
         else:
             _toast('warning', '无法打开 SSO 同步设置', '插件管理器不可用', parent=self, logger=self.plugin.api.logger)
+
+    def _open_physics_lab(self):
+        pm = getattr(getattr(self.plugin, 'api', None), 'pm', None)
+        if pm is not None and callable(getattr(pm, 'open_plg_setting_by_id', None)):
+            ok, msg = pm.open_plg_setting_by_id('WebVPN代理/physics_lab')
+            if not ok:
+                _toast('warning', '无法打开大物实验助手', msg or '附属插件未启用', parent=self, logger=self.plugin.api.logger)
+        else:
+            _toast('warning', '无法打开大物实验助手', '插件管理器不可用', parent=self, logger=self.plugin.api.logger)
 
     def _cert_action(self, act: str):
         label = '安装根证书' if act == 'install' else '卸载根证书'

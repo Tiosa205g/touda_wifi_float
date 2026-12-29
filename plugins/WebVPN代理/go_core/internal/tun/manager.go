@@ -878,10 +878,14 @@ func (m *Manager) processTCPConn(clientConn net.Conn, dstIP netip.Addr, dstPort 
 		_ = prefixed.Close()
 		return
 	case router.RouteBypass:
+		if (isTLS || isHTTP) && !rt.IsEssentialDirect(targetHost) && m.proxySrv != nil && m.proxySrv.ShouldInterceptDirectTap(targetHost, dstPort, true) {
+			m.proxySrv.HandleTUNConn(prefixed, targetHost, dstPort, isTLS, isHTTP)
+			return
+		}
 		m.passthroughTUNDirect(prefixed, targetHost, dstIP, dstPort, "规则直连")
 		return
 	case router.RouteDirect:
-		if (isTLS || isHTTP) && m.proxySrv != nil && m.proxySrv.ShouldInterceptDirectSSO(targetHost) {
+		if (isTLS || isHTTP) && m.proxySrv != nil && m.proxySrv.ShouldInterceptDirect(targetHost, dstPort, true) {
 			m.proxySrv.HandleTUNConn(prefixed, targetHost, dstPort, isTLS, isHTTP)
 			return
 		}
@@ -1038,8 +1042,8 @@ func (m *Manager) handleUDP(r *udp.ForwarderRequest) bool {
 	cfg := m.store.Get()
 	rt := router.New(cfg)
 
-	// 5. QUIC (UDP 443) 命中 WebVPN 目标或直连定向 SSO 且未被自动旁路时主动丢弃，迫使浏览器回退到 TCP 443
-	if dstPort == 443 && (rt.ShouldProxy(targetHost) || (m.proxySrv != nil && m.proxySrv.ShouldInterceptDirectSSO(targetHost))) {
+	// 5. QUIC (UDP 443) 命中 WebVPN 目标、直连定向 SSO 或被动 HTTP Tap 时主动丢弃，迫使浏览器回退到 TCP 443
+	if dstPort == 443 && (rt.ShouldProxy(targetHost) || (m.proxySrv != nil && m.proxySrv.ShouldInterceptDirect(targetHost, int(dstPort), true))) {
 		bypassed := false
 		if m.proxySrv != nil {
 			_, bypassed = m.proxySrv.IsAutoBypassed(targetHost)

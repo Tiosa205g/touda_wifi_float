@@ -30,6 +30,7 @@ import (
 	"stu-webvpn4all/internal/rewriter"
 	"stu-webvpn4all/internal/router"
 	"stu-webvpn4all/internal/sso"
+	"stu-webvpn4all/internal/tap"
 	"stu-webvpn4all/internal/traffic"
 )
 
@@ -64,6 +65,7 @@ type Server struct {
 	tracker *traffic.Tracker
 	logHub  *logbuf.Hub
 	ssoMgr  *sso.Manager
+	tapMgr  *tap.Manager
 
 	mu           sync.Mutex
 	ln           net.Listener
@@ -192,11 +194,41 @@ func (s *Server) getSSOManager() *sso.Manager {
 	return m
 }
 
+// SetTapManager injects the passive HTTP traffic tap manager.
+func (s *Server) SetTapManager(m *tap.Manager) {
+	s.dialMu.Lock()
+	s.tapMgr = m
+	s.dialMu.Unlock()
+}
+
+func (s *Server) getTapManager() *tap.Manager {
+	s.dialMu.RLock()
+	m := s.tapMgr
+	s.dialMu.RUnlock()
+	return m
+}
+
 // ShouldInterceptDirectSSO reports whether TUN should MITM host in direct mode
 // for local SSO cookie injection.
 func (s *Server) ShouldInterceptDirectSSO(host string) bool {
 	m := s.getSSOManager()
 	return m != nil && m.ShouldInterceptDirect(host, true)
+}
+
+// ShouldInterceptDirectTap reports whether direct-mode / local-bypass traffic
+// to host:port should be sniffed and forwarded through the HTTP handler for passive tapping.
+func (s *Server) ShouldInterceptDirectTap(host string, port int, isLocal bool) bool {
+	m := s.getTapManager()
+	return m != nil && m.ShouldInterceptDirect(host, port, isLocal)
+}
+
+// ShouldInterceptDirect reports whether host:port should be intercepted in direct mode
+// for either SSO injection or passive HTTP tapping.
+func (s *Server) ShouldInterceptDirect(host string, port int, isLocal bool) bool {
+	if isLocal && s.ShouldInterceptDirectSSO(host) {
+		return true
+	}
+	return s.ShouldInterceptDirectTap(host, port, isLocal)
 }
 
 func isLoopbackRemoteAddr(addr string) bool {
@@ -703,14 +735,16 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 // routeTunnelConn 统一处理来自 HTTP CONNECT 与 SOCKS5 CONNECT 的 TCP 隧道分流与协议嗅探。
 func (s *Server) routeTunnelConn(clientConn net.Conn, origHost string, origPort int, cfg config.Config, decision router.RouteDecision, protoLabel string, isLocal bool) {
 	// 1. 非 WebVPN 流量或已自动识别为不兼容 MITM / 网关失败的主机：按直连规则处理
-	//    若开启了直连模式 SSO 定向同步且命中目标 SSO 主机，则继续做轻量定向 MITM。
+	//    若开启了直连模式 SSO 定向同步或被动 HTTP Tap 定向监听且命中目标主机，则继续嗅探进入 HTTP 管线。
 	if decision == router.RouteBypass {
-		s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
-		return
+		rt := router.New(cfg)
+		if rt.IsEssentialDirect(origHost) || !s.ShouldInterceptDirectTap(origHost, origPort, isLocal) {
+			s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
+			return
+		}
 	}
 	if decision == router.RouteDirect {
-		ssoMgr := s.getSSOManager()
-		if ssoMgr == nil || !ssoMgr.ShouldInterceptDirect(origHost, isLocal) {
+		if !s.ShouldInterceptDirect(origHost, origPort, isLocal) {
 			s.passthroughRawTCP(clientConn, origHost, origPort, "直连透传")
 			return
 		}
@@ -1168,7 +1202,7 @@ func (s *Server) prepareSSORequest(r *http.Request, origHost string, isLocal boo
 	return true, checkLogin, ssoMgr
 }
 
-func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHostPort, twfid string, ssoMgr *sso.Manager, ssoInject bool, ssoCheckLogin bool) (*http.Request, error) {
+func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHostPort, twfid string, ssoMgr *sso.Manager, ssoInject bool, ssoCheckLogin bool, tapMatched bool) (*http.Request, error) {
 	// TCP 连接目标固定为 webvpn.stu.edu.cn:8118，真正泛域名放在 req.Host 头，
 	// 彻底消灭 >63 字符 DNS 标签崩溃并跳过泛域名 DNS 查询！
 	outURL := &url.URL{
@@ -1215,13 +1249,91 @@ func (s *Server) buildWebVPNRequest(r *http.Request, cfg config.Config, webvpnHo
 	} else {
 		outReq.Header.Set("Cookie", rewriter.InjectTWFIDCookie(cookieHeaders, twfid))
 	}
-	// 避免上游返回 br/zstd 导致 HTML/JS 无法解压修复或无法检测 CAS 登录表单（保留 gzip/deflate）
+	// 避免上游返回 br/zstd 导致 HTML/JS 无法解压修复、无法检测 CAS 登录表单或无法解压 Tap 响应（保留 gzip/deflate）
 	if ae := outReq.Header.Get("Accept-Encoding"); ae != "" {
 		outReq.Header.Set("Accept-Encoding", filterAcceptEncoding(ae))
-	} else if ssoCheckLogin {
+	} else if ssoCheckLogin || tapMatched {
 		outReq.Header.Set("Accept-Encoding", "gzip, deflate")
 	}
 	return outReq, nil
+}
+
+// tapCaptureBuffer records streamed response bytes up to limit without
+// blocking forwarding or growing unbounded under large downloads.
+type tapCaptureBuffer struct {
+	buf      bytes.Buffer
+	limit    int64
+	overflow bool
+}
+
+func newTapCaptureBuffer(limit int64) *tapCaptureBuffer {
+	if limit <= 0 {
+		return nil
+	}
+	return &tapCaptureBuffer{limit: limit}
+}
+
+func (b *tapCaptureBuffer) WriteBytes(p []byte) {
+	if b == nil || b.overflow || len(p) == 0 {
+		return
+	}
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		b.overflow = true
+		b.buf.Reset()
+		return
+	}
+	_, _ = b.buf.Write(p)
+}
+
+func (b *tapCaptureBuffer) Bytes() ([]byte, bool) {
+	if b == nil || b.overflow || b.buf.Len() == 0 {
+		return nil, false
+	}
+	return b.buf.Bytes(), true
+}
+
+func (s *Server) matchTapRequest(host string, port int, method, urlPath string, isLocal bool) []tap.MatchedRule {
+	m := s.getTapManager()
+	if m == nil {
+		return nil
+	}
+	return m.MatchRequest(host, port, method, urlPath, isLocal)
+}
+
+func (s *Server) filterTapResponse(matches []tap.MatchedRule, statusCode int, contentType string) ([]tap.MatchedRule, int64) {
+	m := s.getTapManager()
+	if m == nil || len(matches) == 0 {
+		return nil, 0
+	}
+	return m.FilterResponseRules(matches, statusCode, contentType)
+}
+
+func (s *Server) dispatchTap(r *http.Request, scheme, host string, port int, resp *http.Response, rules []tap.MatchedRule, capBuf *tapCaptureBuffer) {
+	m := s.getTapManager()
+	if m == nil || len(rules) == 0 || capBuf == nil {
+		return
+	}
+	raw, ok := capBuf.Bytes()
+	if !ok {
+		return
+	}
+	hostPort := host
+	if !rewriter.IsDefaultPort(scheme, port) {
+		hostPort = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	meta := tap.EventMeta{
+		Method:      r.Method,
+		Scheme:      scheme,
+		Host:        host,
+		Port:        port,
+		Path:        r.URL.Path,
+		Query:       r.URL.RawQuery,
+		URL:         scheme + "://" + hostPort + r.URL.RequestURI(),
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+	}
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	m.DispatchAsync(meta, raw, enc, rules, maybeDecompress)
 }
 
 const maxReplayBodyBytes = 256 * 1024
@@ -1289,6 +1401,7 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 	}
 
 	ssoActive, ssoCheckLogin, ssoMgr := s.prepareSSORequest(r, origHost, isLocal)
+	tapReqMatches := s.matchTapRequest(origHost, origPort, r.Method, r.URL.Path, isLocal)
 
 	campusCfg := cfg
 	campusCfg.Mode = config.ModeCampus
@@ -1304,7 +1417,7 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 	webvpnHost := rewriter.EncodeHost(origHost, origScheme, origPort, cfg.BaseDomain)
 	webvpnHostPort := fmt.Sprintf("%s:%d", webvpnHost, cfg.WebVPNPort)
 
-	outReq, err := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid, ssoMgr, ssoActive, ssoCheckLogin)
+	outReq, err := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid, ssoMgr, ssoActive, ssoCheckLogin, len(tapReqMatches) > 0)
 	if err != nil {
 		http.Error(w, "Build upstream request failed: "+err.Error(), http.StatusBadGateway)
 		return
@@ -1365,7 +1478,7 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 		canRetry := r.Method == http.MethodGet || r.Method == http.MethodHead || r.ContentLength == 0
 		if newTWFID, ok := s.authMgr.TriggerAutoReloginAndWait(6 * time.Second); ok && newTWFID != "" && canRetry {
 			twfid = newTWFID
-			if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, newTWFID, ssoMgr, ssoActive, ssoCheckLogin); rerr == nil {
+			if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, newTWFID, ssoMgr, ssoActive, ssoCheckLogin, len(tapReqMatches) > 0); rerr == nil {
 				if retryResp, rerr2 := tr.RoundTrip(retryReq); rerr2 == nil {
 					resp.Body.Close()
 					resp = retryResp
@@ -1416,7 +1529,7 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 						s.emitLog("SSO", "warn", "%s << 命中 CAS 登录表单，尝试静默重登并重试", dispURL)
 						ssoMgr.MarkExpired()
 						if ssoMgr.TriggerReloginAndWait(6 * time.Second) {
-							if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid, ssoMgr, true, true); rerr == nil {
+							if retryReq, rerr := s.buildWebVPNRequest(r, cfg, webvpnHostPort, twfid, ssoMgr, true, true, len(tapReqMatches) > 0); rerr == nil {
 								if retryResp, rerr2 := tr.RoundTrip(retryReq); rerr2 == nil {
 									_ = resp.Body.Close()
 									resp = retryResp
@@ -1447,6 +1560,11 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 	}
 
 	// 3. 判断是否需要对 HTML / CSS / JS 做内容清理与还原
+	tapRespRules, tapMaxBytes := s.filterTapResponse(tapReqMatches, resp.StatusCode, resp.Header.Get("Content-Type"))
+	var tapBuf *tapCaptureBuffer
+	if len(tapRespRules) > 0 {
+		tapBuf = newTapCaptureBuffer(tapMaxBytes)
+	}
 	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
 	isHTML := strings.Contains(ctype, "text/html") || strings.Contains(ctype, "application/xhtml")
 	isJS := strings.Contains(ctype, "javascript") || strings.Contains(ctype, "ecmascript")
@@ -1460,13 +1578,15 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 
 	if !needsBodyRewrite {
 		if prefetchedRaw != nil {
+			tapBuf.WriteBytes(prefetchedRaw)
 			s.tracker.AddProxyDown(int64(len(prefetchedRaw)))
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(prefetchedRaw)
 			more := int64(0)
 			if prefetchedHitLimit {
-				more = s.streamBody(w, resp.Body, false, s.tracker.AddProxyDown)
+				more = s.streamBody(w, resp.Body, false, s.tracker.AddProxyDown, tapBuf.WriteBytes)
 			}
+			s.dispatchTap(r, origScheme, origHost, origPort, resp, tapRespRules, tapBuf)
 			s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
 				r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(prefetchedRaw))+more), time.Since(startedAt).Milliseconds())
 			return
@@ -1474,9 +1594,11 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 		// 对 4xx/5xx 的极小 JSON 响应（<=512B）抓取错误摘要输出到日志窗，便于快速排障，不影响大流量流式转发
 		if resp.StatusCode >= 400 && strings.Contains(ctype, "json") && resp.ContentLength >= 0 && resp.ContentLength <= 512 {
 			errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			tapBuf.WriteBytes(errRaw)
 			s.tracker.AddProxyDown(int64(len(errRaw)))
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(errRaw)
+			s.dispatchTap(r, origScheme, origHost, origPort, resp, tapRespRules, tapBuf)
 			snippet := errRaw
 			if dec, ok := maybeDecompress(errRaw, strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))); ok {
 				snippet = dec
@@ -1495,7 +1617,8 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 			resp.ContentLength < 0 ||
 			strings.Contains(ctype, "video/x-flv") ||
 			strings.Contains(ctype, "octet-stream")
-		nBytes := s.streamBody(w, resp.Body, flushStream, s.tracker.AddProxyDown)
+		nBytes := s.streamBody(w, resp.Body, flushStream, s.tracker.AddProxyDown, tapBuf.WriteBytes)
+		s.dispatchTap(r, origScheme, origHost, origPort, resp, tapRespRules, tapBuf)
 		s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
 			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(nBytes), time.Since(startedAt).Milliseconds())
 		return
@@ -1514,14 +1637,17 @@ func (s *Server) forwardViaWebVPNWithClient(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.tracker.AddProxyDown(int64(len(rawBytes)))
+	tapBuf.WriteBytes(rawBytes)
 	if len(rawBytes) > maxRewriteBodyBytes {
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(rawBytes)
-		more := s.streamBody(w, resp.Body, false, s.tracker.AddProxyDown)
+		more := s.streamBody(w, resp.Body, false, s.tracker.AddProxyDown, tapBuf.WriteBytes)
+		s.dispatchTap(r, origScheme, origHost, origPort, resp, tapRespRules, tapBuf)
 		s.emitLog("WEBVPN", statusLevel(resp.StatusCode), "%s %s << %d (%s, %dms)",
 			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(rawBytes))+more), time.Since(startedAt).Milliseconds())
 		return
 	}
+	s.dispatchTap(r, origScheme, origHost, origPort, resp, tapRespRules, tapBuf)
 
 	// 按需解压 gzip/deflate 进行轻量级检测与清理
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
@@ -1696,7 +1822,7 @@ func (s *Server) forwardDirect(w http.ResponseWriter, r *http.Request, scheme, h
 	s.forwardDirectWithClient(w, r, scheme, host, port, true)
 }
 
-func (s *Server) buildDirectRequest(r *http.Request, scheme, host string, port int, ssoMgr *sso.Manager, ssoInject bool, ssoCheckLogin bool) (*http.Request, error) {
+func (s *Server) buildDirectRequest(r *http.Request, scheme, host string, port int, ssoMgr *sso.Manager, ssoInject bool, ssoCheckLogin bool, tapMatched bool) (*http.Request, error) {
 	u := *r.URL
 	u.Scheme = scheme
 	if rewriter.IsDefaultPort(scheme, port) {
@@ -1721,7 +1847,7 @@ func (s *Server) buildDirectRequest(r *http.Request, scheme, host string, port i
 	} else if len(cookies) > 0 {
 		outReq.Header.Set("Cookie", strings.Join(cookies, "; "))
 	}
-	if ssoCheckLogin {
+	if ssoCheckLogin || tapMatched {
 		if ae := outReq.Header.Get("Accept-Encoding"); ae != "" {
 			outReq.Header.Set("Accept-Encoding", filterAcceptEncoding(ae))
 		} else {
@@ -1735,8 +1861,9 @@ func (s *Server) forwardDirectWithClient(w http.ResponseWriter, r *http.Request,
 	startedAt := time.Now()
 	dispURL := shortDisplayURL(scheme, host, port, r.URL)
 	ssoActive, ssoCheckLogin, ssoMgr := s.prepareSSORequest(r, host, isLocal)
+	tapReqMatches := s.matchTapRequest(host, port, r.Method, r.URL.Path, isLocal)
 
-	outReq, err := s.buildDirectRequest(r, scheme, host, port, ssoMgr, ssoActive, ssoCheckLogin)
+	outReq, err := s.buildDirectRequest(r, scheme, host, port, ssoMgr, ssoActive, ssoCheckLogin, len(tapReqMatches) > 0)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -1771,7 +1898,7 @@ func (s *Server) forwardDirectWithClient(w http.ResponseWriter, r *http.Request,
 						s.emitLog("SSO", "warn", "%s << 命中 CAS 登录表单，尝试静默重登并重试", dispURL)
 						ssoMgr.MarkExpired()
 						if ssoMgr.TriggerReloginAndWait(6 * time.Second) {
-							if retryReq, rerr := s.buildDirectRequest(r, scheme, host, port, ssoMgr, true, true); rerr == nil {
+							if retryReq, rerr := s.buildDirectRequest(r, scheme, host, port, ssoMgr, true, true, len(tapReqMatches) > 0); rerr == nil {
 								if retryResp, rerr2 := s.directTransport.RoundTrip(retryReq); rerr2 == nil {
 									_ = resp.Body.Close()
 									resp = retryResp
@@ -1806,20 +1933,28 @@ func (s *Server) forwardDirectWithClient(w http.ResponseWriter, r *http.Request,
 	if ssoActive && ssoMgr != nil {
 		ssoMgr.FilterResponseSetCookies(w.Header())
 	}
+	tapRespRules, tapMaxBytes := s.filterTapResponse(tapReqMatches, resp.StatusCode, resp.Header.Get("Content-Type"))
+	var tapBuf *tapCaptureBuffer
+	if len(tapRespRules) > 0 {
+		tapBuf = newTapCaptureBuffer(tapMaxBytes)
+	}
 	if prefetchedRaw != nil {
+		tapBuf.WriteBytes(prefetchedRaw)
 		s.tracker.AddDirectDown(int64(len(prefetchedRaw)))
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(prefetchedRaw)
 		more := int64(0)
 		if prefetchedHitLimit {
-			more = s.streamBody(w, resp.Body, false, s.tracker.AddDirectDown)
+			more = s.streamBody(w, resp.Body, false, s.tracker.AddDirectDown, tapBuf.WriteBytes)
 		}
+		s.dispatchTap(r, scheme, host, port, resp, tapRespRules, tapBuf)
 		s.emitLog("DIRECT", "info", "%s %s << %d (%s, %dms)",
 			r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(int64(len(prefetchedRaw))+more), time.Since(startedAt).Milliseconds())
 		return
 	}
 	w.WriteHeader(resp.StatusCode)
-	nBytes := s.streamBody(w, resp.Body, strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream"), s.tracker.AddDirectDown)
+	nBytes := s.streamBody(w, resp.Body, strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream"), s.tracker.AddDirectDown, tapBuf.WriteBytes)
+	s.dispatchTap(r, scheme, host, port, resp, tapRespRules, tapBuf)
 	s.emitLog("DIRECT", "info", "%s %s << %d (%s, %dms)",
 		r.Method, dispURL, resp.StatusCode, traffic.FormatBytes(nBytes), time.Since(startedAt).Milliseconds())
 }
@@ -1935,11 +2070,15 @@ var (
 	}
 )
 
-func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChunk bool, onDown func(int64)) int64 {
+func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChunk bool, onDown func(int64), onChunk ...func([]byte)) int64 {
 	flusher, canFlush := w.(http.Flusher)
 	bp := proxyStreamBufPool.Get().(*[]byte)
 	defer proxyStreamBufPool.Put(bp)
 	buf := *bp
+	var chunkHook func([]byte)
+	if len(onChunk) > 0 {
+		chunkHook = onChunk[0]
+	}
 	var total int64
 	for {
 		n, err := body.Read(buf)
@@ -1947,6 +2086,9 @@ func (s *Server) streamBody(w http.ResponseWriter, body io.Reader, flushEveryChu
 			total += int64(n)
 			if onDown != nil {
 				onDown(int64(n))
+			}
+			if chunkHook != nil {
+				chunkHook(buf[:n])
 			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return total

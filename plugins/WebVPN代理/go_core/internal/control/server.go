@@ -21,6 +21,7 @@ import (
 	"stu-webvpn4all/internal/proxy"
 	"stu-webvpn4all/internal/router"
 	"stu-webvpn4all/internal/sso"
+	"stu-webvpn4all/internal/tap"
 	"stu-webvpn4all/internal/traffic"
 )
 
@@ -72,6 +73,7 @@ type Server struct {
 	tracker  *traffic.Tracker
 	logHub   *logbuf.Hub
 	ssoMgr   *sso.Manager
+	tapMgr   *tap.Manager
 	hooks    Hooks
 
 	authMu     sync.Mutex
@@ -110,6 +112,19 @@ func (s *Server) SetSSOManager(m *sso.Manager) {
 func (s *Server) getSSOManager() *sso.Manager {
 	s.mu.Lock()
 	m := s.ssoMgr
+	s.mu.Unlock()
+	return m
+}
+
+func (s *Server) SetTapManager(m *tap.Manager) {
+	s.mu.Lock()
+	s.tapMgr = m
+	s.mu.Unlock()
+}
+
+func (s *Server) getTapManager() *tap.Manager {
+	s.mu.Lock()
+	m := s.tapMgr
 	s.mu.Unlock()
 	return m
 }
@@ -158,6 +173,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/twfid", s.handleTWFID)
 	mux.HandleFunc("/sso/sync", s.handleSSOSync)
 	mux.HandleFunc("/sso/clear", s.handleSSOClear)
+	mux.HandleFunc("/tap/register", s.handleTapRegister)
+	mux.HandleFunc("/tap/unregister", s.handleTapUnregister)
 	mux.HandleFunc("/keepalive", s.handleKeepalive)
 	mux.HandleFunc("/login", s.handleLogin)
 	mux.HandleFunc("/shutdown", s.handleShutdown)
@@ -410,6 +427,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if ssoMgr := s.getSSOManager(); ssoMgr != nil {
 		payload["sso"] = ssoMgr.Snapshot()
+	}
+	if tapMgr := s.getTapManager(); tapMgr != nil {
+		payload["tap"] = tapMgr.Snapshot()
 	}
 	writeJSON(w, http.StatusOK, payload)
 }
@@ -677,6 +697,60 @@ func (s *Server) handleSSOClear(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sso": ssoMgr.Snapshot()})
 }
 
+func (s *Server) handleTapRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalControlToken(w, r) {
+		return
+	}
+	tapMgr := s.getTapManager()
+	if tapMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Tap 管理器未启用"})
+		return
+	}
+	var req tap.Registration
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效请求体"})
+		return
+	}
+	routeChanged, err := tapMgr.Register(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if routeChanged && s.hooks.OnRuleChanged != nil {
+		s.hooks.OnRuleChanged()
+	}
+	if s.hooks.OnStateChanged != nil {
+		s.hooks.OnStateChanged()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tap": tapMgr.Snapshot()})
+}
+
+func (s *Server) handleTapUnregister(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalControlToken(w, r) {
+		return
+	}
+	tapMgr := s.getTapManager()
+	if tapMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Tap 管理器未启用"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效请求体"})
+		return
+	}
+	routeChanged := tapMgr.Unregister(req.ID)
+	if routeChanged && s.hooks.OnRuleChanged != nil {
+		s.hooks.OnRuleChanged()
+	}
+	if s.hooks.OnStateChanged != nil {
+		s.hooks.OnStateChanged()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tap": tapMgr.Snapshot()})
+}
+
 func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	if !s.requireLocalPost(w, r) {
 		return
@@ -919,13 +993,27 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 		proxyHost = "127.0.0.1"
 	}
 	rt := router.New(s.store.Get())
-	var extraSSO []string
-	if ssoMgr := s.getSSOManager(); ssoMgr != nil && ssoMgr.ShouldInterceptDirect(ssoMgr.Host(), isLoopbackRequest(r)) {
-		extraSSO = []string{ssoMgr.Host()}
+	isLocal := isLoopbackRequest(r)
+	seen := make(map[string]bool)
+	var extraHosts []string
+	addExtra := func(h string) {
+		k := strings.ToLower(strings.TrimSpace(h))
+		if k != "" && !seen[k] {
+			seen[k] = true
+			extraHosts = append(extraHosts, k)
+		}
+	}
+	if ssoMgr := s.getSSOManager(); ssoMgr != nil && ssoMgr.ShouldInterceptDirect(ssoMgr.Host(), isLocal) {
+		addExtra(ssoMgr.Host())
+	}
+	if tapMgr := s.getTapManager(); tapMgr != nil {
+		for _, h := range tapMgr.DirectInterceptHosts(isLocal) {
+			addExtra(h)
+		}
 	}
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(rt.GeneratePACWithSSO(proxyHost, extraSSO)))
+	_, _ = w.Write([]byte(rt.GeneratePACWithSSO(proxyHost, extraHosts)))
 }
 
 func (s *Server) handleClashScript(w http.ResponseWriter, r *http.Request) {

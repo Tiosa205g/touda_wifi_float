@@ -24,6 +24,7 @@ import (
 	"stu-webvpn4all/internal/logbuf"
 	"stu-webvpn4all/internal/proxy"
 	"stu-webvpn4all/internal/sso"
+	"stu-webvpn4all/internal/tap"
 	"stu-webvpn4all/internal/traffic"
 	"stu-webvpn4all/internal/tun"
 	"stu-webvpn4all/internal/winui"
@@ -50,6 +51,7 @@ type app struct {
 	sysProxy   *winui.SysProxyManager
 	authMgr    *auth.Manager
 	ssoMgr     *sso.Manager
+	tapMgr     *tap.Manager
 	proxySrv   *proxy.Server
 	tunMgr     *tun.Manager
 	controlSrv *control.Server
@@ -385,6 +387,9 @@ func (a *app) shutdown() {
 		if a.authMgr != nil {
 			a.authMgr.Stop()
 		}
+		if a.tapMgr != nil {
+			a.tapMgr.Close()
+		}
 		if a.controlSrv != nil {
 			a.controlSrv.Stop()
 		}
@@ -534,8 +539,10 @@ func main() {
 		a.authMgr.SetReloginCallback(a.authCallbackURL, a.controlToken)
 	}
 	a.ssoMgr = sso.NewManager(a.controlToken)
+	a.tapMgr = tap.NewManager()
 	a.proxySrv = proxy.NewServer(store, caMgr, a.authMgr, a.tracker)
 	a.proxySrv.SetSSOManager(a.ssoMgr)
+	a.proxySrv.SetTapManager(a.tapMgr)
 	a.proxySrv.SetLogHub(logHub)
 	a.tunMgr = tun.NewManager(store, a.proxySrv, a.tracker, logHub, func() {
 		a.syncClashBridge()
@@ -568,6 +575,7 @@ func main() {
 		Version:               version,
 	})
 	a.controlSrv.SetSSOManager(a.ssoMgr)
+	a.controlSrv.SetTapManager(a.tapMgr)
 	a.controlSrv.SetLogHub(logHub)
 
 	cfg := store.Get()
