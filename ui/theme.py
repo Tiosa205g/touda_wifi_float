@@ -16,7 +16,7 @@ import sys
 from typing import Callable, Optional
 import weakref
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
@@ -676,6 +676,7 @@ _current_scheme_id: str = DEFAULT_COLOR_SCHEME
 _current_accent_mode: str = DEFAULT_ACCENT_MODE
 _current_custom_accent: str = DEFAULT_CUSTOM_ACCENT
 _menu_hook_installed: bool = False
+_fluent_hooks_installed: bool = False
 
 
 def normalize_theme_mode(value: Optional[str]) -> str:
@@ -1062,24 +1063,431 @@ MenuActionListWidget::item:selected:active {{
 """
 
 
-def install_menu_theme_hook() -> None:
-    """幂等挂接 qfluentwidgets 菜单样式与分隔线绘制，使全部 RoundMenu/TrayMenu/ComboBoxMenu 实时同步主题色。"""
-    global _menu_hook_installed
-    if _menu_hook_installed:
+def build_infobar_stylesheet(
+    dark: Optional[bool] = None,
+    scheme_id: Optional[str] = None,
+    accent_mode: Optional[str] = None,
+    custom_accent: Optional[str] = None,
+) -> str:
+    """生成全软件统一的 InfoBar (Toast) 主题样式表（100% 不透明语义底色，跟随 8 套配色与强调色）。"""
+    p = get_palette(
+        dark=dark,
+        scheme_id=scheme_id,
+        accent_mode=accent_mode,
+        custom_accent=custom_accent,
+    )
+    is_dark = bool(p["dark"])
+    dialog_bg = str(p["dialog_bg"])
+    dialog_border = str(p["dialog_border"])
+    text = str(p["text"])
+    content_fg = _blend_hex(text, str(p["subtext"]), 0.22)
+    accent = str(p["accent"])
+    success_fg = str(p["success_fg"])
+    warning_fg = str(p["warning_fg"])
+    warning_fill = warning_fg if is_dark else "#d97706"
+    error_fg = str(p["error_fg"])
+
+    info_bg = _blend_hex(dialog_bg, accent, 0.14 if is_dark else 0.08)
+    info_border = _blend_hex(dialog_border, accent, 0.45 if is_dark else 0.38)
+    success_bg = _blend_hex(dialog_bg, success_fg, 0.15 if is_dark else 0.09)
+    success_border = _blend_hex(dialog_border, success_fg, 0.42 if is_dark else 0.36)
+    warning_bg = _blend_hex(dialog_bg, warning_fill, 0.15 if is_dark else 0.11)
+    warning_border = _blend_hex(dialog_border, warning_fg, 0.42 if is_dark else 0.38)
+    error_bg = _blend_hex(dialog_bg, error_fg, 0.17 if is_dark else 0.09)
+    error_border = _blend_hex(dialog_border, error_fg, 0.46 if is_dark else 0.38)
+
+    close_hover = str(p["close_hover"])
+    close_pressed = _rgba(text, 0.14 if is_dark else 0.10)
+
+    return f"""
+InfoBar {{
+    border: 1px solid {info_border};
+    border-radius: 10px;
+    background-color: {info_bg};
+}}
+
+#titleLabel {{
+    font: 13px --FontFamilies;
+    font-weight: 600;
+    color: {text};
+    background-color: transparent;
+}}
+
+#contentLabel {{
+    font: 13px --FontFamilies;
+    color: {content_fg};
+    background-color: transparent;
+}}
+
+InfoBar[type="Info"] {{
+    background-color: {info_bg};
+    border: 1px solid {info_border};
+}}
+
+InfoBar[type="Success"] {{
+    background-color: {success_bg};
+    border: 1px solid {success_border};
+}}
+
+InfoBar[type="Warning"] {{
+    background-color: {warning_bg};
+    border: 1px solid {warning_border};
+}}
+
+InfoBar[type="Error"] {{
+    background-color: {error_bg};
+    border: 1px solid {error_border};
+}}
+
+InfoBarCloseButton,
+InfoBar > TransparentToolButton {{
+    background-color: transparent;
+    border-radius: 6px;
+}}
+
+InfoBarCloseButton:hover,
+InfoBar > TransparentToolButton:hover {{
+    background-color: {close_hover};
+}}
+
+InfoBarCloseButton:pressed,
+InfoBar > TransparentToolButton:pressed {{
+    background-color: {close_pressed};
+}}
+"""
+
+
+def build_dialog_stylesheet(
+    dark: Optional[bool] = None,
+    scheme_id: Optional[str] = None,
+    accent_mode: Optional[str] = None,
+    custom_accent: Optional[str] = None,
+) -> str:
+    """生成全软件统一的 MessageBox / MessageBoxBase / Dialog 主题样式表。"""
+    p = get_palette(
+        dark=dark,
+        scheme_id=scheme_id,
+        accent_mode=accent_mode,
+        custom_accent=custom_accent,
+    )
+    is_dark = bool(p["dark"])
+    dialog_bg = str(p["dialog_bg"])
+    dialog_border = str(p["dialog_border"])
+    btn_group_bg = str(p["titlebar_solid"])
+    text = str(p["text"])
+    subtext = str(p["subtext"])
+    muted_fg = str(p["muted_fg"])
+    accent = str(p["accent"])
+    accent_fg_on = str(p["accent_fg_on"])
+
+    cancel_bg = _blend_hex(dialog_bg, "#ffffff", 0.06) if is_dark else "#ffffff"
+    cancel_hover = _blend_hex(cancel_bg, accent, 0.10 if is_dark else 0.06)
+    cancel_pressed = _blend_hex(cancel_bg, accent, 0.16 if is_dark else 0.11)
+    cancel_border_bottom = _blend_hex(
+        dialog_border, "#ffffff" if is_dark else "#0f172a", 0.08 if is_dark else 0.18
+    )
+    cancel_disabled_bg = _blend_hex(dialog_bg, "#ffffff" if is_dark else "#000000", 0.025)
+
+    return f"""
+QDialog {{
+    background-color: {dialog_bg};
+}}
+
+#buttonGroup {{
+    background-color: {btn_group_bg};
+    border-top: 1px solid {dialog_border};
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+}}
+
+MessageBoxBase #buttonGroup,
+MessageBox #buttonGroup {{
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+}}
+
+#centerWidget {{
+    border: 1px solid {dialog_border};
+    border-radius: 12px;
+    background-color: {dialog_bg};
+}}
+
+QLabel {{
+    color: {text};
+    background-color: transparent;
+    border: none;
+}}
+
+QLabel#titleLabel {{
+    font: 18px --FontFamilies;
+    font-weight: 600;
+    color: {text};
+    padding: 0;
+}}
+
+#contentLabel {{
+    padding: 0;
+    font: 13px --FontFamilies;
+    color: {_blend_hex(text, subtext, 0.18)};
+    border: none;
+    selection-background-color: {accent};
+    selection-color: {accent_fg_on};
+}}
+
+QLabel#windowTitleLabel {{
+    font: 12px --FontFamilies;
+    color: {text};
+    padding: 6px 6px;
+    background-color: {btn_group_bg};
+}}
+
+#cancelButton {{
+    color: {text};
+    background: {cancel_bg};
+    border: 1px solid {dialog_border};
+    border-bottom: 1px solid {cancel_border_bottom};
+    border-radius: 6px;
+    font: 14px --FontFamilies;
+    padding: 5px 9px 6px 9px;
+    outline: none;
+}}
+
+#cancelButton:hover {{
+    background: {cancel_hover};
+}}
+
+#cancelButton:pressed {{
+    color: {subtext};
+    background: {cancel_pressed};
+    border-bottom: 1px solid {dialog_border};
+}}
+
+#cancelButton:disabled {{
+    color: {muted_fg};
+    background: {cancel_disabled_bg};
+    border: 1px solid {dialog_border};
+}}
+"""
+
+
+def build_message_dialog_stylesheet(
+    dark: Optional[bool] = None,
+    scheme_id: Optional[str] = None,
+    accent_mode: Optional[str] = None,
+    custom_accent: Optional[str] = None,
+) -> str:
+    """生成全软件统一的 MessageDialog 主题样式表。"""
+    p = get_palette(
+        dark=dark,
+        scheme_id=scheme_id,
+        accent_mode=accent_mode,
+        custom_accent=custom_accent,
+    )
+    is_dark = bool(p["dark"])
+    dialog_bg = str(p["dialog_bg"])
+    dialog_border = str(p["dialog_border"])
+    text = str(p["text"])
+    muted_fg = str(p["muted_fg"])
+    hover_bg = str(p["hover_bg"])
+    pressed_bg = str(p["menu_sel"])
+    mask_rgba = "rgba(0, 0, 0, 0.56)" if is_dark else "rgba(15, 23, 42, 0.28)"
+
+    return f"""
+QWidget {{
+    background-color: {dialog_bg};
+    border: 1px solid {dialog_border};
+}}
+
+QWidget#windowMask {{
+    background-color: {mask_rgba};
+    border: none;
+}}
+
+QLabel {{
+    background-color: transparent;
+    color: {text};
+    font-family: --FontFamilies;
+    border: none;
+}}
+
+QLabel#titleLabel {{
+    font-size: 18px;
+    font-weight: 600;
+}}
+
+QLabel#contentLabel {{
+    font-size: 14px;
+}}
+
+QPushButton {{
+    background-color: {p['surface']};
+    color: {text};
+    font: 14px --FontFamilies;
+    border: 1px solid {dialog_border};
+    border-radius: 6px;
+}}
+
+QPushButton:hover {{
+    background-color: {hover_bg};
+}}
+
+QPushButton:pressed:hover {{
+    background-color: {pressed_bg};
+}}
+
+QPushButton:disabled {{
+    background-color: {p['muted_bg']};
+    color: {muted_fg};
+}}
+"""
+
+
+def build_tooltip_stylesheet(
+    dark: Optional[bool] = None,
+    scheme_id: Optional[str] = None,
+    accent_mode: Optional[str] = None,
+    custom_accent: Optional[str] = None,
+) -> str:
+    """生成全软件统一的 ToolTip 主题样式表。"""
+    p = get_palette(
+        dark=dark,
+        scheme_id=scheme_id,
+        accent_mode=accent_mode,
+        custom_accent=custom_accent,
+    )
+    return f"""
+ToolTip {{
+    border-radius: 6px;
+}}
+
+ToolTip > #container {{
+    border: 1px solid {p['dialog_border']};
+    background-color: {p['dialog_bg']};
+    border-radius: 6px;
+}}
+
+ToolTip > #container[transparent=true] {{
+    background-color: transparent;
+    border: 1px solid {p['dialog_border']};
+}}
+
+QLabel {{
+    background-color: transparent;
+    font: 12px --FontFamilies;
+    border: none;
+    color: {p['text']};
+}}
+"""
+
+
+def build_teaching_tip_stylesheet(
+    dark: Optional[bool] = None,
+    scheme_id: Optional[str] = None,
+    accent_mode: Optional[str] = None,
+    custom_accent: Optional[str] = None,
+) -> str:
+    """生成全软件统一的 TeachingTip / PopupTeachingTip 主题样式表。"""
+    p = get_palette(
+        dark=dark,
+        scheme_id=scheme_id,
+        accent_mode=accent_mode,
+        custom_accent=custom_accent,
+    )
+    text = str(p["text"])
+    content_fg = _blend_hex(text, str(p["subtext"]), 0.22)
+    return f"""
+#titleLabel {{
+    font: 14px --FontFamilies;
+    font-weight: 600;
+    color: {text};
+    background-color: transparent;
+}}
+
+#contentLabel {{
+    font: 13px --FontFamilies;
+    color: {content_fg};
+    background-color: transparent;
+}}
+"""
+
+
+def _infobar_safe_insets(parent: Optional[QWidget], default_margin: int = 24) -> tuple[int, int, int]:
+    """计算 InfoBar 在宿主窗口内避开阴影留白与标题栏按钮的安全边距 (top, left, right)。"""
+    if not isinstance(parent, QWidget):
+        return (default_margin, 12, default_margin)
+    outer = getattr(parent, "_outer", None)
+    tbar = getattr(parent, "_title_bar", None)
+    if outer is not None and tbar is not None and not tbar.isHidden():
+        lay = parent.layout()
+        m = lay.contentsMargins() if lay is not None else None
+        mt = m.top() if m is not None else 0
+        ml = m.left() if m is not None else 0
+        mr = m.right() if m is not None else 0
+        th = tbar.height() or tbar.sizeHint().height() or 44
+        return (mt + th + 10, ml + 12, mr + 14)
+    fluent_tbar = getattr(parent, "titleBar", None)
+    if isinstance(fluent_tbar, QWidget) and not fluent_tbar.isHidden():
+        th = fluent_tbar.height() or fluent_tbar.sizeHint().height() or 48
+        return (max(default_margin, th + 8), 12, default_margin)
+    return (default_margin, 12, default_margin)
+
+
+def _sync_mask_geometry(mask_dlg) -> int:
+    """将 MaskDialogBase 的遮罩贴合宿主 _outer 圆角区域，返回遮罩圆角半径。"""
+    parent = mask_dlg.parent()
+    if isinstance(parent, QWidget):
+        outer = getattr(parent, "_outer", None)
+        if isinstance(outer, QWidget) and not outer.isHidden():
+            mask_dlg.windowMask.setGeometry(outer.geometry())
+            return 0 if getattr(parent, "_is_maximized", False) else 12
+    mask_dlg.windowMask.setGeometry(mask_dlg.rect())
+    return 0
+
+
+def _apply_mask_style(mask_dlg, color: QColor) -> None:
+    radius = _sync_mask_geometry(mask_dlg)
+    alpha = max(0.0, min(1.0, color.alpha() / 255.0))
+    mask_dlg.windowMask.setStyleSheet(
+        f"background: rgba({color.red()}, {color.green()}, {color.blue()}, {alpha:.3g});"
+        f" border-radius: {radius}px;"
+    )
+
+
+def install_fluent_theme_hooks() -> None:
+    """幂等挂接 qfluentwidgets 全局样式与绘制钩子，使菜单、Toast、弹窗与气泡统一跟随主题配色。"""
+    global _menu_hook_installed, _fluent_hooks_installed
+    if _fluent_hooks_installed:
         return
     try:
+        from PySide6.QtCore import QPoint
         from qfluentwidgets.common.style_sheet import FluentStyleSheet, Theme
+        from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
+        from qfluentwidgets.components.widgets.info_bar import (
+            InfoBarIcon,
+            InfoIconWidget,
+            TopInfoBarManager,
+            TopRightInfoBarManager,
+        )
         from qfluentwidgets.components.widgets.menu import MenuItemDelegate
+        from qfluentwidgets.components.widgets.teaching_tip import TeachTipBubble
 
         orig_content = FluentStyleSheet.content
 
         def _themed_content(self, theme=Theme.AUTO):
+            dark = is_dark_theme() if theme == Theme.AUTO else (theme == Theme.DARK)
             if self is FluentStyleSheet.MENU:
-                if theme == Theme.AUTO:
-                    dark = is_dark_theme()
-                else:
-                    dark = theme == Theme.DARK
                 return build_menu_stylesheet(dark=dark)
+            if self is FluentStyleSheet.INFO_BAR:
+                return build_infobar_stylesheet(dark=dark)
+            if self is FluentStyleSheet.DIALOG:
+                return build_dialog_stylesheet(dark=dark)
+            if self is FluentStyleSheet.MESSAGE_DIALOG:
+                return build_message_dialog_stylesheet(dark=dark)
+            if self is FluentStyleSheet.TOOL_TIP:
+                return build_tooltip_stylesheet(dark=dark)
+            if self is FluentStyleSheet.TEACHING_TIP:
+                return build_teaching_tip_stylesheet(dark=dark)
             return orig_content(self, theme)
 
         FluentStyleSheet.content = _themed_content  # type: ignore[method-assign]
@@ -1101,9 +1509,176 @@ def install_menu_theme_hook() -> None:
             painter.restore()
 
         MenuItemDelegate.paint = _themed_sep_paint  # type: ignore[method-assign]
+
+        orig_icon_paint = InfoIconWidget.paintEvent
+
+        def _themed_info_icon_paint(self, e):
+            if not isinstance(self.icon, InfoBarIcon):
+                return orig_icon_paint(self, e)
+            pal = get_palette()
+            is_dark = bool(pal["dark"])
+            if self.icon == InfoBarIcon.INFORMATION:
+                bg_hex = str(pal["accent"])
+                fg_hex = str(pal["accent_fg_on"])
+            elif self.icon == InfoBarIcon.SUCCESS:
+                bg_hex = str(pal["success_fg"])
+                fg_hex = _contrast_fg_for(bg_hex)
+            elif self.icon == InfoBarIcon.WARNING:
+                bg_hex = str(pal["warning_fg"]) if is_dark else "#d97706"
+                fg_hex = _contrast_fg_for(bg_hex)
+            else:
+                bg_hex = str(pal["error_fg"])
+                fg_hex = _contrast_fg_for(bg_hex)
+
+            painter = QPainter(self)
+            painter.setRenderHints(
+                QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+            )
+            rect = QRectF(10.0, 10.0, 16.0, 16.0)
+            cx, cy = rect.center().x(), rect.center().y()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(parse_css_color(bg_hex))
+            painter.drawEllipse(rect)
+
+            fg_c = parse_css_color(fg_hex)
+            pen = QPen(fg_c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            if self.icon == InfoBarIcon.INFORMATION:
+                painter.setBrush(fg_c)
+                painter.drawEllipse(QRectF(cx - 1.05, cy - 4.75, 2.1, 2.1))
+                painter.setPen(pen)
+                painter.drawLine(QPointF(cx, cy - 1.0), QPointF(cx, cy + 4.0))
+            elif self.icon == InfoBarIcon.SUCCESS:
+                from PySide6.QtGui import QPainterPath
+
+                path = QPainterPath()
+                path.moveTo(cx - 3.6, cy + 0.1)
+                path.lineTo(cx - 1.0, cy + 2.7)
+                path.lineTo(cx + 3.8, cy - 2.4)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(pen)
+                painter.drawPath(path)
+            elif self.icon == InfoBarIcon.WARNING:
+                painter.setPen(pen)
+                painter.drawLine(QPointF(cx, cy - 4.1), QPointF(cx, cy + 0.6))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fg_c)
+                painter.drawEllipse(QRectF(cx - 1.05, cy + 2.5, 2.1, 2.1))
+            else:
+                painter.setPen(pen)
+                painter.drawLine(QPointF(cx - 2.9, cy - 2.9), QPointF(cx + 2.9, cy + 2.9))
+                painter.drawLine(QPointF(cx + 2.9, cy - 2.9), QPointF(cx - 2.9, cy + 2.9))
+            painter.end()
+
+        InfoIconWidget.paintEvent = _themed_info_icon_paint  # type: ignore[method-assign]
+
+        orig_top_right_pos = TopRightInfoBarManager._pos
+
+        def _safe_top_right_pos(self, infoBar, parentSize=None):
+            try:
+                p = infoBar.parent()
+                if p is None or p not in self.infoBars or infoBar not in self.infoBars[p]:
+                    return orig_top_right_pos(self, infoBar, parentSize)
+                ps = parentSize or p.size()
+                top, left, right = _infobar_safe_insets(p, self.margin)
+                x = max(left, ps.width() - infoBar.width() - right)
+                y = top
+                idx = self.infoBars[p].index(infoBar)
+                for bar in self.infoBars[p][:idx]:
+                    y += bar.height() + self.spacing
+                return QPoint(int(x), int(y))
+            except Exception:
+                return orig_top_right_pos(self, infoBar, parentSize)
+
+        TopRightInfoBarManager._pos = _safe_top_right_pos  # type: ignore[method-assign]
+
+        orig_top_pos = TopInfoBarManager._pos
+
+        def _safe_top_pos(self, infoBar, parentSize=None):
+            try:
+                p = infoBar.parent()
+                if p is None or p not in self.infoBars or infoBar not in self.infoBars[p]:
+                    return orig_top_pos(self, infoBar, parentSize)
+                ps = parentSize or p.size()
+                top, left, _right = _infobar_safe_insets(p, self.margin)
+                x = max(left, (ps.width() - infoBar.width()) // 2)
+                y = top
+                idx = self.infoBars[p].index(infoBar)
+                for bar in self.infoBars[p][:idx]:
+                    y += bar.height() + self.spacing
+                return QPoint(int(x), int(y))
+            except Exception:
+                return orig_top_pos(self, infoBar, parentSize)
+
+        TopInfoBarManager._pos = _safe_top_pos  # type: ignore[method-assign]
+
+        def _themed_tip_bubble_paint(self, e):
+            painter = QPainter(self)
+            painter.setRenderHints(QPainter.RenderHint.Antialiasing)
+            pal = get_palette()
+            painter.setBrush(parse_css_color(str(pal["dialog_bg"]), "#f8f8f8"))
+            painter.setPen(parse_css_color(str(pal["dialog_border"]), "#d4e1f0"))
+            self.manager.draw(self, painter)
+
+        TeachTipBubble.paintEvent = _themed_tip_bubble_paint  # type: ignore[method-assign]
+
+        orig_set_mask_color = MaskDialogBase.setMaskColor
+
+        def _themed_set_mask_color(self, color: QColor):
+            c = QColor(color) if not isinstance(color, QColor) else QColor(color)
+            if not c.isValid():
+                return orig_set_mask_color(self, color)
+            self._last_mask_color = c
+            try:
+                _apply_mask_style(self, c)
+            except Exception:
+                orig_set_mask_color(self, color)
+
+        MaskDialogBase.setMaskColor = _themed_set_mask_color  # type: ignore[method-assign]
+
+        orig_mask_resize = MaskDialogBase.resizeEvent
+
+        def _themed_mask_resize(self, e):
+            orig_mask_resize(self, e)
+            try:
+                c = getattr(self, "_last_mask_color", None)
+                if isinstance(c, QColor) and c.isValid():
+                    _apply_mask_style(self, c)
+                else:
+                    _sync_mask_geometry(self)
+            except Exception:
+                pass
+
+        MaskDialogBase.resizeEvent = _themed_mask_resize  # type: ignore[method-assign]
+
         _menu_hook_installed = True
+        _fluent_hooks_installed = True
     except Exception:
         pass
+
+
+def install_menu_theme_hook() -> None:
+    """兼容入口：安装包含菜单、Toast、弹窗与气泡在内的全部 Fluent 主题钩子。"""
+    install_fluent_theme_hooks()
+
+
+def set_themed_label_style(widget: QWidget, color: str, *, extra_qss: str = "") -> None:
+    """安全设置标签主题色，同步 FluentLabelBase lightColor/darkColor 并防止被 themeChanged/updateStyleSheet 覆盖。"""
+    extra = f" {extra_qss.strip()}" if extra_qss and extra_qss.strip() else ""
+    try:
+        from qfluentwidgets import setCustomStyleSheet
+        from qfluentwidgets.common.style_sheet import styleSheetManager
+
+        c = parse_css_color(color, fallback="#1a1f2c")
+        if hasattr(widget, "_lightColor") and hasattr(widget, "_darkColor"):
+            widget._lightColor = c
+            widget._darkColor = c
+        if widget in styleSheetManager.widgets:
+            qss = f"FluentLabelBase {{ color: {color}; background: transparent;{extra} }}"
+            setCustomStyleSheet(widget, qss, qss)
+            return
+    except Exception:
+        pass
+    widget.setStyleSheet(f"color: {color}; background: transparent;{extra}")
 
 
 def make_color_dot_icon(
@@ -1221,7 +1796,7 @@ def apply_app_theme(
     """统一应用全局明暗主题、配色方案与强调色覆盖（同时变化时尽量单次 QSS 刷新）。"""
     global _current_theme_mode, _current_scheme_id, _current_accent_mode, _current_custom_accent
 
-    install_menu_theme_hook()
+    install_fluent_theme_hooks()
 
     mode_changed = theme_mode is not None
     scheme_changed = color_scheme is not None

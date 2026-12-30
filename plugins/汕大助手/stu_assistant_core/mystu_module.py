@@ -55,7 +55,7 @@ from qfluentwidgets import (
 
 from src.touda import run_bg
 from ui.components.frameless_dialog import FramelessDialog, show_toast
-from ui.components.settings_cards import StatusPill, theme_palette
+from ui.components.settings_cards import StatusPill, ThemedCardWidget, theme_palette
 
 from . import mystu_client
 from .table_utils import configure_table_columns
@@ -195,7 +195,10 @@ class AssignmentDetailDialog(FramelessDialog):
         hdr.addWidget(lbl_t, 1)
         st_code = str(self.assignment.get("status_code") or "unsubmitted")
         st_lbl = str(self.assignment.get("status_label") or "待提交")
-        hdr.addWidget(StatusPill(st_lbl, _STATUS_PILL_TONE.get(st_code, "muted"), root), 0, Qt.AlignTop)
+        self._theme_sec_lbls: list[QLabel] = []
+        self._theme_text_lbls: list[QLabel] = []
+        self._status_pill = StatusPill(st_lbl, _STATUS_PILL_TONE.get(st_code, "muted"), root)
+        hdr.addWidget(self._status_pill, 0, Qt.AlignTop)
         lay.addLayout(hdr)
 
         scroll = ScrollArea(root)
@@ -210,7 +213,7 @@ class AssignmentDetailDialog(FramelessDialog):
         blay.setSpacing(10)
 
         # 元信息卡片
-        meta_card = CardWidget(body)
+        meta_card = ThemedCardWidget(body)
         ml = QGridLayout(meta_card)
         ml.setContentsMargins(14, 12, 14, 12)
         ml.setHorizontalSpacing(14)
@@ -236,10 +239,12 @@ class AssignmentDetailDialog(FramelessDialog):
         for idx, (k, v) in enumerate(rows):
             lk = CaptionLabel(k, meta_card)
             lk.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self._theme_sec_lbls.append(lk)
             lv = BodyLabel(v, meta_card)
             lv.setWordWrap(True)
             lv.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lv.setStyleSheet(f"color: {text_c}; background: transparent;")
+            self._theme_text_lbls.append(lv)
             ml.addWidget(lk, idx, 0, Qt.AlignTop)
             ml.addWidget(lv, idx, 1)
         ml.setColumnStretch(1, 1)
@@ -248,7 +253,7 @@ class AssignmentDetailDialog(FramelessDialog):
         # 作业要求
         desc = str(self.assignment.get("description") or "").strip()
         if desc:
-            d_card = CardWidget(body)
+            d_card = ThemedCardWidget(body)
             dl = QVBoxLayout(d_card)
             dl.setContentsMargins(14, 10, 14, 10)
             dl.setSpacing(6)
@@ -257,6 +262,7 @@ class AssignmentDetailDialog(FramelessDialog):
             lbl_d.setWordWrap(True)
             lbl_d.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lbl_d.setStyleSheet(f"color: {text_c}; background: transparent;")
+            self._theme_text_lbls.append(lbl_d)
             dl.addWidget(lbl_d)
             blay.addWidget(d_card)
 
@@ -269,7 +275,7 @@ class AssignmentDetailDialog(FramelessDialog):
             files = list(self.assignment.get(field) or [])
             if not files:
                 continue
-            f_card = CardWidget(body)
+            f_card = ThemedCardWidget(body)
             fl = QVBoxLayout(f_card)
             fl.setContentsMargins(14, 10, 14, 10)
             fl.setSpacing(6)
@@ -288,7 +294,7 @@ class AssignmentDetailDialog(FramelessDialog):
 
         fb = str(self.assignment.get("feedback_text") or "").strip()
         if fb:
-            fb_card = CardWidget(body)
+            fb_card = ThemedCardWidget(body)
             fbl = QVBoxLayout(fb_card)
             fbl.setContentsMargins(14, 10, 14, 10)
             fbl.setSpacing(6)
@@ -297,6 +303,7 @@ class AssignmentDetailDialog(FramelessDialog):
             lbl_fb.setWordWrap(True)
             lbl_fb.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lbl_fb.setStyleSheet(f"color: {text_c}; background: transparent;")
+            self._theme_text_lbls.append(lbl_fb)
             fbl.addWidget(lbl_fb)
             blay.addWidget(fb_card)
 
@@ -321,6 +328,33 @@ class AssignmentDetailDialog(FramelessDialog):
         self.add_content(root, 1)
         self.fit_initial_size(580, 520, min_w=440, min_h=340, parent=parent)
         self.disable_auto_default()
+
+    def _on_theme_changed(self):
+        from ui.theme import set_themed_label_style
+
+        p = theme_palette()
+        sec_c = str(p["subtext"])
+        text_c = str(p["text"])
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, "_status_pill", None) is not None:
+            try:
+                self._status_pill.refresh_theme()
+            except RuntimeError:
+                pass
+        for lbl in getattr(self, "_theme_sec_lbls", ()):
+            try:
+                set_themed_label_style(lbl, sec_c)
+            except RuntimeError:
+                pass
+        for lbl in getattr(self, "_theme_text_lbls", ()):
+            try:
+                set_themed_label_style(lbl, text_c)
+            except RuntimeError:
+                pass
 
     def _trigger_download(self, file_info: dict[str, Any]):
         if callable(self._on_download):
@@ -383,13 +417,21 @@ class PostDetailDialog(FramelessDialog):
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(10)
 
+        self._pills: list[StatusPill] = []
+        self._theme_sec_lbls: list[QLabel] = []
+        self._theme_text_lbls: list[QLabel] = []
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
-        hdr.addWidget(StatusPill(cname, "accent", root))
+        c_pill = StatusPill(cname, "accent", root)
+        self._pills.append(c_pill)
+        hdr.addWidget(c_pill)
         if self.post.get("sticky"):
-            hdr.addWidget(StatusPill("置顶", "warning", root))
+            s_pill = StatusPill("置顶", "warning", root)
+            self._pills.append(s_pill)
+            hdr.addWidget(s_pill)
         meta = CaptionLabel(f"{self.post.get('author') or '未知用户'} · {self.post.get('create_time') or ''}", root)
         meta.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        self._theme_sec_lbls.append(meta)
         hdr.addWidget(meta, 1)
         lay.addLayout(hdr)
 
@@ -405,19 +447,20 @@ class PostDetailDialog(FramelessDialog):
         blay.setSpacing(10)
 
         txt = str(self.post.get("content_text") or "").strip() or "（无正文内容，请查看附件或网页端）"
-        c_card = CardWidget(body)
+        c_card = ThemedCardWidget(body)
         cl = QVBoxLayout(c_card)
         cl.setContentsMargins(14, 12, 14, 12)
         lbl_txt = BodyLabel(txt, c_card)
         lbl_txt.setWordWrap(True)
         lbl_txt.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lbl_txt.setStyleSheet(f"color: {text_c}; background: transparent;")
+        self._theme_text_lbls.append(lbl_txt)
         cl.addWidget(lbl_txt)
         blay.addWidget(c_card)
 
         files = list(self.post.get("files") or [])
         if files:
-            f_card = CardWidget(body)
+            f_card = ThemedCardWidget(body)
             fl = QVBoxLayout(f_card)
             fl.setContentsMargins(14, 10, 14, 10)
             fl.setSpacing(6)
@@ -436,7 +479,7 @@ class PostDetailDialog(FramelessDialog):
 
         polls = list(self.post.get("polls") or [])
         if polls:
-            p_card = CardWidget(body)
+            p_card = ThemedCardWidget(body)
             pl = QVBoxLayout(p_card)
             pl.setContentsMargins(14, 10, 14, 10)
             pl.setSpacing(4)
@@ -447,7 +490,7 @@ class PostDetailDialog(FramelessDialog):
 
         comments = list(self.post.get("comments") or [])
         cm_cnt = int(self.post.get("comments_count") or len(comments))
-        cm_card = CardWidget(body)
+        cm_card = ThemedCardWidget(body)
         cml = QVBoxLayout(cm_card)
         cml.setContentsMargins(14, 10, 14, 10)
         cml.setSpacing(6)
@@ -455,15 +498,18 @@ class PostDetailDialog(FramelessDialog):
         if not comments:
             empty = CaptionLabel("暂无评论", cm_card)
             empty.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self._theme_sec_lbls.append(empty)
             cml.addWidget(empty)
         else:
             for cm in comments:
                 cm_hdr = CaptionLabel(f"{cm.get('author') or '用户'} · {cm.get('create_time') or ''}", cm_card)
                 cm_hdr.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                self._theme_sec_lbls.append(cm_hdr)
                 cm_body = BodyLabel(str(cm.get("content") or ""), cm_card)
                 cm_body.setWordWrap(True)
                 cm_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
                 cm_body.setStyleSheet(f"color: {text_c}; background: transparent;")
+                self._theme_text_lbls.append(cm_body)
                 cml.addWidget(cm_hdr)
                 cml.addWidget(cm_body)
         blay.addWidget(cm_card)
@@ -489,6 +535,33 @@ class PostDetailDialog(FramelessDialog):
         self.add_content(root, 1)
         self.fit_initial_size(580, 520, min_w=440, min_h=340, parent=parent)
         self.disable_auto_default()
+
+    def _on_theme_changed(self):
+        from ui.theme import set_themed_label_style
+
+        p = theme_palette()
+        sec_c = str(p["subtext"])
+        text_c = str(p["text"])
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        for pill in getattr(self, "_pills", ()):
+            try:
+                pill.refresh_theme()
+            except RuntimeError:
+                pass
+        for lbl in getattr(self, "_theme_sec_lbls", ()):
+            try:
+                set_themed_label_style(lbl, sec_c)
+            except RuntimeError:
+                pass
+        for lbl in getattr(self, "_theme_text_lbls", ()):
+            try:
+                set_themed_label_style(lbl, text_c)
+            except RuntimeError:
+                pass
 
     def _trigger_download(self, att: dict[str, Any]):
         if callable(self._on_download):

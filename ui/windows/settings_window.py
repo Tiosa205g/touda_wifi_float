@@ -1654,7 +1654,7 @@ class AccountsInterface(_BaseInterface):
         if not path:
             return
         base = os.path.basename(path)
-        if FramelessDialog.show_confirm("确认删除", f"确定删除 {base} ?", self.window()):
+        if FramelessDialog.show_confirm("确认删除", f"确定删除 {base} ?", self.window(), ok_text="删除", tone="danger"):
             try:
                 os.remove(path)
                 CfgParse.invalidate(path)
@@ -1923,7 +1923,7 @@ class LinksInterface(_BaseInterface):
         data = self._load_all()
         if not t or t not in data or n not in data[t]:
             return
-        if FramelessDialog.show_confirm("确认删除", f"删除 [{t}]/{n} ?", self.window()):
+        if FramelessDialog.show_confirm("确认删除", f"删除 [{t}]/{n} ?", self.window(), ok_text="删除", tone="danger"):
             del data[t][n]
             if not data[t]:
                 del data[t]

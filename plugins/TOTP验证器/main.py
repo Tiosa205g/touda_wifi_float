@@ -655,6 +655,10 @@ class _EntryEditDialog(FramelessDialog):
         self.disable_auto_default()
         self.result_data: Optional[dict] = None
 
+    def _on_theme_changed(self):
+        for row in self.findChildren(FormFieldRow):
+            row.refresh_theme()
+
     def _on_ok(self):
         name = self.ed_name.text().strip()
         secret = self.ed_secret.text().strip()
@@ -771,6 +775,10 @@ class _PassphraseDialog(FramelessDialog):
         self.add_buttons(btn_cancel, btn_ok)
         self.fit_initial_size(420, 240 if confirm_mode else 200, min_w=380, min_h=180, parent=parent)
         self.disable_auto_default()
+
+    def _on_theme_changed(self):
+        for row in self.findChildren(FormFieldRow):
+            row.refresh_theme()
 
     def _on_ok(self):
         pwd = self.ed_pwd.text()
@@ -1312,7 +1320,7 @@ class TotpManagerDialog(FramelessDialog):
         if not entry:
             return
         extra = "\n（该条目与主程序 WebVPN 联动，删除后仅解除插件内条目，不会清空主程序原有 WebVPN 配置）" if entry.get("is_webvpn_link") else ""
-        if not FramelessDialog.show_confirm("删除令牌", f"确定删除「{entry['name']}」？{extra}", self):
+        if not FramelessDialog.show_confirm("删除令牌", f"确定删除「{entry['name']}」？{extra}", self, ok_text="删除", tone="danger"):
             return
         self.plugin.vault.delete_entry(entry_id)
         self.plugin.notify_menu_changed()

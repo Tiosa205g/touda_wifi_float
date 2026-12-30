@@ -4508,6 +4508,285 @@ def test_context_menu_shrinks_after_fullscreen_wide_label(qapp):
             fb.close()
 
 
+def test_infobar_toast_theme_icon_and_safe_position(qapp):
+    """验证 InfoBar (Toast) 全配色样式、深色 Info 图标对比度、标题栏避让与 MessageBox 遮罩裁切。"""
+    from PySide6.QtCore import Qt
+    from qfluentwidgets import InfoBar, InfoBarIcon, MessageBox, Theme
+    from qfluentwidgets.common.config import qconfig
+    from qfluentwidgets.common.style_sheet import FluentStyleSheet
+    from ui.components.frameless_dialog import FramelessDialog
+    from ui.theme import (
+        _blend_hex,
+        apply_app_theme,
+        build_dialog_stylesheet,
+        build_infobar_stylesheet,
+        build_message_dialog_stylesheet,
+        build_teaching_tip_stylesheet,
+        build_tooltip_stylesheet,
+        get_current_accent_mode,
+        get_current_color_scheme_id,
+        get_current_custom_accent,
+        get_palette,
+        install_fluent_theme_hooks,
+    )
+
+    install_fluent_theme_hooks()
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+
+    old_hardcoded = ("rgb(57, 61, 27)", "rgb(67, 53, 25)", "rgb(68, 39, 38)", "rgb(39, 39, 39)")
+    try:
+        for mode, scheme, acc_mode, custom_hex in (
+            ("light", "ocean", "scheme", "#0067c0"),
+            ("light", "amber", "scheme", "#0067c0"),
+            ("dark", "emerald", "scheme", "#0067c0"),
+            ("dark", "rose", "custom", "#e11d48"),
+        ):
+            apply_app_theme(
+                theme_mode=mode,
+                color_scheme=scheme,
+                accent_mode=acc_mode,
+                custom_accent=custom_hex,
+            )
+            qapp.processEvents()
+            pal = get_palette()
+            is_dark = bool(pal["dark"])
+            ib_qss = FluentStyleSheet.INFO_BAR.content(Theme.AUTO)
+            assert ib_qss == build_infobar_stylesheet(dark=is_dark)
+            for bad in old_hardcoded:
+                assert bad not in ib_qss
+            exp_info_bg = _blend_hex(str(pal["dialog_bg"]), str(pal["accent"]), 0.14 if is_dark else 0.08)
+            assert exp_info_bg in ib_qss
+
+            dlg_qss = FluentStyleSheet.DIALOG.content(Theme.AUTO)
+            assert dlg_qss == build_dialog_stylesheet(dark=is_dark)
+            assert str(pal["dialog_bg"]) in dlg_qss
+            assert str(pal["dialog_border"]) in dlg_qss
+            assert FluentStyleSheet.MESSAGE_DIALOG.content(Theme.AUTO) == build_message_dialog_stylesheet(dark=is_dark)
+            assert FluentStyleSheet.TOOL_TIP.content(Theme.AUTO) == build_tooltip_stylesheet(dark=is_dark)
+            assert FluentStyleSheet.TEACHING_TIP.content(Theme.AUTO) == build_teaching_tip_stylesheet(dark=is_dark)
+
+        # 实测挂载到 FramelessDialog 上的 InfoBar 位置、深色 Info 图标渲染、实时换肤与 MessageBox 遮罩贴合
+        apply_app_theme(theme_mode="dark", color_scheme="ocean", accent_mode="scheme")
+        qapp.processEvents()
+        dlg = FramelessDialog()
+        dlg.resize(640, 420)
+        dlg.show()
+        qapp.processEvents()
+
+        bars = []
+        mbox = None
+        try:
+            for kind in ("info", "success", "warning", "error"):
+                bar = getattr(InfoBar, kind)(
+                    title=f"{kind}-标题",
+                    content=f"{kind}-正文内容",
+                    duration=-1,
+                    parent=dlg,
+                )
+                bars.append(bar)
+            qapp.processEvents()
+
+            outer_geo = dlg._outer.geometry()
+            tbar_bottom = outer_geo.top() + dlg._title_bar.height()
+            for bar in bars:
+                assert bar.y() >= tbar_bottom, f"InfoBar 遮挡标题栏: bar.y={bar.y()} < {tbar_bottom}"
+                assert bar.x() >= outer_geo.left(), f"InfoBar 越出左边界: bar.x={bar.x()} < {outer_geo.left()}"
+                img = QImage(bar.size(), QImage.Format_ARGB32)
+                img.fill(Qt.transparent)
+                bar.render(img)
+
+            # 深色 Info 图标必须同时包含圆底强调色与高对比度前景像素
+            info_bar = bars[0]
+            assert info_bar.iconWidget.icon == InfoBarIcon.INFORMATION
+            icon_img = QImage(info_bar.iconWidget.size(), QImage.Format_ARGB32)
+            icon_img.fill(Qt.transparent)
+            info_bar.iconWidget.render(icon_img)
+            pal_dark_ocean = get_palette()
+            bg_c = QColor(str(pal_dark_ocean["accent"]))
+            fg_c = QColor(str(pal_dark_ocean["accent_fg_on"]))
+            # 采样圆底环点与 'i' 竖线中心点，确认并非黑字叠暗底
+            has_bg = False
+            has_fg = False
+            for px in range(10, 26):
+                for py in range(10, 26):
+                    c = icon_img.pixelColor(px, py)
+                    if c.alpha() < 200:
+                        continue
+                    if abs(c.red() - bg_c.red()) < 24 and abs(c.green() - bg_c.green()) < 24 and abs(c.blue() - bg_c.blue()) < 24:
+                        has_bg = True
+                    if abs(c.red() - fg_c.red()) < 45 and abs(c.green() - fg_c.green()) < 45 and abs(c.blue() - fg_c.blue()) < 45:
+                        has_fg = True
+            assert has_bg and has_fg
+
+            # 实时切换主题与配色后，存活的 InfoBar 样式同步更新
+            apply_app_theme(theme_mode="light", color_scheme="rose", accent_mode="scheme")
+            qapp.processEvents()
+            rose_pal = get_palette()
+            rose_info_bg = _blend_hex(str(rose_pal["dialog_bg"]), str(rose_pal["accent"]), 0.08)
+            assert rose_info_bg in info_bar.styleSheet()
+
+            # MessageBox 遮罩必须贴合宿主 FramelessDialog._outer 而非覆盖四周透明阴影区
+            mbox = MessageBox("确认", "测试遮罩几何", dlg)
+            mbox.show()
+            qapp.processEvents()
+            assert mbox.windowMask.geometry() == dlg._outer.geometry()
+            assert "border-radius: 12px" in mbox.windowMask.styleSheet()
+        finally:
+            if mbox is not None:
+                mbox.reject()
+                mbox.close()
+            for bar in bars:
+                bar.close()
+            dlg.close()
+            qapp.processEvents()
+    finally:
+        apply_app_theme(
+            theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+            color_scheme=prev_scheme,
+            accent_mode=prev_accent_mode,
+            custom_accent=prev_custom_accent,
+        )
+        qapp.processEvents()
+
+
+def test_prompt_dialog_tone_adaptive_height_and_live_theme(qapp):
+    """验证快捷弹窗 _PromptDialog 自适应高度/滚动、危险按钮颜色与打开期间实时换肤。"""
+    from qfluentwidgets import PrimaryPushButton, Theme
+    from qfluentwidgets.common.config import qconfig
+    from ui.components.frameless_dialog import _PromptDialog
+    from ui.theme import (
+        apply_app_theme,
+        get_current_accent_mode,
+        get_current_color_scheme_id,
+        get_current_custom_accent,
+        get_palette,
+    )
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+    short_dlg = None
+    long_dlg = None
+    try:
+        apply_app_theme(theme_mode="light", color_scheme="ocean", accent_mode="scheme")
+        qapp.processEvents()
+        short_dlg = _PromptDialog("确认退选课程", "确定退选《高等数学》吗？", tone="danger", min_width=452, max_width=520)
+        ok_btn = PrimaryPushButton("确认退选", short_dlg._outer)
+        short_dlg.mark_danger_button(ok_btn)
+        short_dlg.add_buttons(ok_btn)
+        short_dlg.finalize_size(None, button_widths=(104,))
+        assert short_dlg._scroll is None
+        assert "#c42b1c" in ok_btn.styleSheet()
+        assert str(get_palette()["error_fg"]) in short_dlg._title_accent.styleSheet()
+
+        long_lines = "\n".join(f"• 第 {i} 门冲突课程：软件工程导论（周一 3-4 节）" for i in range(1, 28))
+        long_dlg = _PromptDialog("检测到上课时间冲突", long_lines, tone="warning", min_width=452, max_width=520)
+        long_dlg.finalize_size(None, button_widths=(100, 110))
+        assert long_dlg._scroll is not None
+        assert long_dlg.height() <= 520
+
+        # 实时切换至深色 rose 主题
+        apply_app_theme(theme_mode="dark", color_scheme="rose", accent_mode="scheme")
+        qapp.processEvents()
+        dark_pal = get_palette()
+        assert "#d13438" in ok_btn.styleSheet()
+        assert str(dark_pal["error_fg"]) in short_dlg._title_accent.styleSheet()
+        assert str(dark_pal["text"]) in short_dlg._content_label.styleSheet()
+        assert str(dark_pal["warning_fg"]) in long_dlg._title_accent.styleSheet()
+        assert str(dark_pal["text"]) in long_dlg._content_label.styleSheet()
+    finally:
+        for d in (short_dlg, long_dlg):
+            if d is not None:
+                d.close()
+        apply_app_theme(
+            theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+            color_scheme=prev_scheme,
+            accent_mode=prev_accent_mode,
+            custom_accent=prev_custom_accent,
+        )
+        qapp.processEvents()
+
+
+def test_notify_popup_and_plugin_dialogs_live_theme_refresh(qapp):
+    """验证通知浮窗与切换IP/汕大助手子弹窗打开期间实时响应主题与配色切换。"""
+    import importlib.util
+    import sys
+    from qfluentwidgets import Theme
+    from qfluentwidgets.common.config import qconfig
+    from ui.theme import (
+        apply_app_theme,
+        get_current_accent_mode,
+        get_current_color_scheme_id,
+        get_current_custom_accent,
+        get_palette,
+    )
+
+    plugins_dir = Path(__file__).resolve().parents[1] / "plugins"
+    if str(plugins_dir) not in sys.path:
+        sys.path.insert(0, str(plugins_dir))
+    from plugin_sdk import _NotifyPopup
+
+    prev_mode = qconfig.themeMode.value
+    prev_scheme = get_current_color_scheme_id()
+    prev_accent_mode = get_current_accent_mode()
+    prev_custom_accent = get_current_custom_accent()
+
+    popup = None
+    ip_dlg = None
+    svc_dlg = None
+    try:
+        apply_app_theme(theme_mode="light", color_scheme="amber", accent_mode="scheme")
+        qapp.processEvents()
+
+        popup = _NotifyPopup("主题通知", "测试实时换肤正文", on_click=lambda: None, msecs=30000)
+        amber_pal = get_palette()
+        assert str(amber_pal["dialog_bg"]) in popup._card.styleSheet()
+        assert str(amber_pal["accent"]) in popup._accent_bar.styleSheet()
+
+        ip_path = plugins_dir / "切换ip" / "main.py"
+        spec = importlib.util.spec_from_file_location("test_switch_ip_theme_mod", str(ip_path))
+        ip_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ip_mod)
+        ip_dlg = ip_mod.AdminRequiredDialog("测试修改 IP")
+
+        stu_dir = plugins_dir / "汕大助手"
+        if str(stu_dir) not in sys.path:
+            sys.path.insert(0, str(stu_dir))
+        from stu_assistant_core.service_module import SmartcardLostDialog
+        svc_dlg = SmartcardLostDialog(MagicMock(), "oid_test")
+
+        # 切换到深色 emerald
+        apply_app_theme(theme_mode="dark", color_scheme="emerald", accent_mode="scheme")
+        qapp.processEvents()
+        em_pal = get_palette()
+        assert str(em_pal["dialog_bg"]) in popup._card.styleSheet()
+        assert str(em_pal["accent"]) in popup._accent_bar.styleSheet()
+        assert str(em_pal["text"]) in popup._title_lbl.styleSheet()
+        assert str(em_pal["accent"]) in popup._hint_lbl.styleSheet()
+        assert str(em_pal["text"]).lstrip("#").lower() in ip_dlg._msg_lbl.styleSheet().lower()
+        assert str(em_pal["subtext"]).lstrip("#").lower() in ip_dlg._note_lbl.styleSheet().lower()
+        assert str(em_pal["error_fg"]).lstrip("#").lower() in svc_dlg._warn_title.styleSheet().lower()
+        assert str(em_pal["subtext"]).lstrip("#").lower() in svc_dlg._warn_desc.styleSheet().lower()
+    finally:
+        if popup is not None:
+            popup._dismiss()
+        for d in (ip_dlg, svc_dlg):
+            if d is not None:
+                d.close()
+        apply_app_theme(
+            theme_mode="dark" if prev_mode == Theme.DARK else ("light" if prev_mode == Theme.LIGHT else "auto"),
+            color_scheme=prev_scheme,
+            accent_mode=prev_accent_mode,
+            custom_accent=prev_custom_accent,
+        )
+        qapp.processEvents()
+
+
+
 
 
 

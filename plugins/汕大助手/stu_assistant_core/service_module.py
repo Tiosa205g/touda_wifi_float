@@ -63,7 +63,8 @@ from qfluentwidgets import (
 from plugin_sdk import PluginMenu, PluginSDK, install_row_hover
 from src.touda import run_bg
 from ui.components.frameless_dialog import FramelessDialog, _theme_colors, show_toast
-from ui.components.settings_cards import StatusPill, theme_palette
+from ui.components.settings_cards import StatusPill, ThemedCardWidget, theme_palette
+from ui.theme import set_themed_label_style
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -1100,21 +1101,21 @@ class SmartcardLostDialog(FramelessDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        warn_card = CardWidget(body)
+        warn_card = ThemedCardWidget(body)
         wl = QVBoxLayout(warn_card)
         wl.setContentsMargins(14, 10, 14, 10)
         wl.setSpacing(4)
-        w_title = StrongBodyLabel('高风险操作提示', warn_card)
+        self._warn_title = StrongBodyLabel('高风险操作提示', warn_card)
         p = theme_palette()
-        w_title.setStyleSheet(f'color: {p["error_fg"]}; background: transparent;')
-        w_desc = CaptionLabel(
+        self._warn_title.setStyleSheet(f'color: {p["error_fg"]}; background: transparent;')
+        self._warn_desc = CaptionLabel(
             '提交挂失后一卡通将立即冻结消费功能，请确认卡片确已遗失后再输入查询密码执行挂失。',
             warn_card,
         )
-        w_desc.setWordWrap(True)
-        w_desc.setStyleSheet(f'color: {sec}; background: transparent;')
-        wl.addWidget(w_title)
-        wl.addWidget(w_desc)
+        self._warn_desc.setWordWrap(True)
+        self._warn_desc.setStyleSheet(f'color: {sec}; background: transparent;')
+        wl.addWidget(self._warn_title)
+        wl.addWidget(self._warn_desc)
         lay.addWidget(warn_card)
 
         lbl = BodyLabel('一卡通查询密码', body)
@@ -1142,6 +1143,20 @@ class SmartcardLostDialog(FramelessDialog):
         self._disposed = True
         super().closeEvent(event)
 
+    def _on_theme_changed(self):
+        p = theme_palette()
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, '_warn_title', None) is not None:
+            set_themed_label_style(self._warn_title, str(p["error_fg"]))
+        if getattr(self, '_warn_desc', None) is not None:
+            set_themed_label_style(self._warn_desc, str(p["subtext"]))
+        if getattr(self, 'lblFeedback', None) is not None:
+            set_themed_label_style(self.lblFeedback, str(p["subtext"]))
+
     def _on_submit(self):
         if self._busy:
             return
@@ -1154,6 +1169,8 @@ class SmartcardLostDialog(FramelessDialog):
             '确认挂失一卡通',
             '挂失后卡片将立即冻结，确定要继续提交挂失申请吗？',
             self,
+            ok_text='确认挂失',
+            tone='danger',
         ):
             return
         self._busy = True
@@ -1260,20 +1277,23 @@ class AddMacDialog(FramelessDialog):
         if mac_val:
             self.editMac.setText(str(mac_val))
 
+    def _on_theme_changed(self):
+        self._on_mac_changed(self.editMac.text())
+
     def _on_mac_changed(self, txt: str):
         p = theme_palette()
         sec = str(p['subtext'])
         if not txt.strip():
             self.lblMacHint.setText('请输入 12 位十六进制 MAC 地址')
-            self.lblMacHint.setStyleSheet(f'color: {sec}; background: transparent;')
+            set_themed_label_style(self.lblMacHint, sec)
             return
         norm = normalize_mac(txt)
         if norm:
             self.lblMacHint.setText(f'格式有效，将提交：{norm}')
-            self.lblMacHint.setStyleSheet(f'color: {p["success_fg"]}; background: transparent;')
+            set_themed_label_style(self.lblMacHint, str(p["success_fg"]))
         else:
             self.lblMacHint.setText('格式有误，请输入 12 位十六进制地址（如 aa:bb:cc:dd:ee:ff）')
-            self.lblMacHint.setStyleSheet(f'color: {p["error_fg"]}; background: transparent;')
+            set_themed_label_style(self.lblMacHint, str(p["error_fg"]))
 
     def _on_submit(self):
         if self._busy:
@@ -1344,7 +1364,7 @@ class DormWifiDialog(FramelessDialog):
         self._lay.setSpacing(10)
 
         # AP 卡片
-        ap_card = CardWidget(body)
+        ap_card = ThemedCardWidget(body)
         ap_l = QVBoxLayout(ap_card)
         ap_l.setContentsMargins(14, 12, 14, 12)
         ap_l.setSpacing(4)
@@ -1364,7 +1384,7 @@ class DormWifiDialog(FramelessDialog):
         self._lay.addWidget(self.ssidContainer)
 
         # 已连接终端表
-        cli_card = CardWidget(body)
+        cli_card = ThemedCardWidget(body)
         cli_l = QVBoxLayout(cli_card)
         cli_l.setContentsMargins(14, 12, 14, 12)
         cli_l.setSpacing(6)
@@ -1400,6 +1420,16 @@ class DormWifiDialog(FramelessDialog):
     def closeEvent(self, event):
         self._disposed = True
         super().closeEvent(event)
+
+    def _on_theme_changed(self):
+        p = theme_palette()
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, 'lblApInfo', None) is not None:
+            set_themed_label_style(self.lblApInfo, str(p["subtext"]))
 
     def load_data(self):
         if self._busy:
@@ -1446,7 +1476,7 @@ class DormWifiDialog(FramelessDialog):
         run_bg(lambda: self._client.fetch_dorm_wifi(self._openid), '加载宿舍Wi-Fi', _done)
 
     def _add_ssid_card(self, item: dict):
-        card = CardWidget(self.ssidContainer)
+        card = ThemedCardWidget(self.ssidContainer)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(8)
@@ -2570,6 +2600,8 @@ class ServicePageWidget(QWidget):
             '确定要解除绑定 WebVPN 动态口令吗？\n'
             '该操作耗时约 10 秒，解绑后当前 TOTP 密钥将失效，需重新扫码绑定。',
             self,
+            ok_text='确认解绑',
+            tone='danger',
         ):
             return
         self.btnUnbindTotp.setEnabled(False)
@@ -2706,6 +2738,8 @@ class ServicePageWidget(QWidget):
             '确认删除 MAC 绑定',
             f'确定要删除终端 {mac_str} 的 MAC 绑定吗？\n删除后需断开 Wi-Fi 等待约 5 分钟再重新连接。',
             self,
+            ok_text='删除',
+            tone='danger',
         ):
             return
 
@@ -3198,6 +3232,8 @@ class WebVPNServiceGuideWidget(QWidget):
             f'确定要解除账号 {name} 过去的 WebVPN 动态口令（数盾 2FA）绑定吗？\n'
             '该操作耗时约 10 秒，解绑后原有动态口令将失效，下次登录 WebVPN 可重新扫码获取新密钥。',
             self._toast_parent(),
+            ok_text='确认解绑',
+            tone='danger',
         ):
             return
         self.lblUnbindResult.setText('正在与服务器通讯，预计需要 10 秒左右，请耐心等待…')

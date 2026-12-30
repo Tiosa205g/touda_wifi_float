@@ -3490,3 +3490,118 @@ def test_ui_department_public_cat_filters_and_no_campus_controls(tmp_path, monke
         mod.PLUGIN_CFG = old_cfg
 
 
+def test_manual_drop_and_conflict_enroll_use_themed_frameless_confirm(tmp_path, monkeypatch):
+    """验证手动退选课与冲突选课确认不再使用原生 MessageBox，而是使用统一主题 FramelessDialog.show_confirm。"""
+    app = _app()
+    from src.plugin_manager import Api
+    import course_grabber_core.manual_tab as mt_mod
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.ui_dialog import CourseGrabberDialog
+
+    assert not hasattr(mt_mod, "MessageBox")
+    monkeypatch.setattr(ui_mod, "show_toast", lambda *a, **kw: None)
+    monkeypatch.setattr(mt_mod, "show_toast", lambda *a, **kw: None)
+
+    bg_calls = []
+    monkeypatch.setattr(mt_mod, "run_bg", lambda fn, name, cb, **kw: bg_calls.append(name))
+
+    confirm_calls = []
+    confirm_return = [False]
+
+    def fake_confirm(title, content, parent=None, **kwargs):
+        confirm_calls.append({"title": title, "content": content, "parent": parent, **kwargs})
+        return confirm_return[0]
+
+    monkeypatch.setattr(mt_mod.FramelessDialog, "show_confirm", staticmethod(fake_confirm))
+
+    mod, cls, _recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "manual_confirm_ui.toml"
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        plg = cls()
+        assert plg.start(api) is True
+
+        dlg = CourseGrabberDialog(plg)
+        try:
+            mt = dlg._page_manual
+            enrolled_row = {
+                "code": "MAT101",
+                "name": "高等数学",
+                "teacher": "张老师",
+                "raw_time": "1-16周 星期一 3-4",
+                "time_text": "1-16周 星期一 3-4",
+                "lesson_id": "L100",
+                "record_id": "R100",
+                "course_type": "inplan",
+                "xkzt": "9",
+            }
+            mt._selected_courses = [enrolled_row]
+            mt._selected_by_lid = {"L100": enrolled_row}
+
+            # 1. 退选课程确认：取消不发起请求，确认才触发后台任务；使用 tone="danger"
+            mt._mode = "selected"
+            mt._raw_results = [enrolled_row]
+            mt._render_table()
+            mt.tableResults.selectRow(0)
+            app.processEvents()
+
+            confirm_return[0] = False
+            mt._on_drop_clicked()
+            assert len(confirm_calls) == 1
+            assert confirm_calls[-1]["title"] == "确认退选课程"
+            assert confirm_calls[-1]["ok_text"] == "确认退选"
+            assert confirm_calls[-1]["cancel_text"] == "取消"
+            assert confirm_calls[-1]["tone"] == "danger"
+            assert bg_calls == []
+
+            confirm_return[0] = True
+            mt._on_drop_clicked()
+            assert bg_calls == ["course_grabber_manual_drop_tab"]
+
+            # 2. 冲突选课确认：取消不发起请求，确认才触发后台任务；使用 tone="warning"
+            bg_calls.clear()
+            conflict_cand = {
+                "code": "PHY201",
+                "name": "大学物理",
+                "teacher": "李老师",
+                "raw_time": "1-16周 星期一 3-4",
+                "time_text": "1-16周 星期一 3-4",
+                "lesson_id": "L200",
+                "enroll_id": "E200",
+                "course_type": "inplan",
+                "xkzt": "0",
+                "remaining_int": 3,
+                "remaining": "3",
+                "enrolled": "10",
+            }
+            mt._mode = "inplan"
+            mt._last_query_dept = ""
+            mt._last_query_pcat = 0
+            mt._raw_results = [conflict_cand]
+            mt._render_table()
+            mt.tableResults.selectRow(0)
+            app.processEvents()
+
+            confirm_return[0] = False
+            mt._on_enroll_clicked()
+            assert len(confirm_calls) == 3
+            assert confirm_calls[-1]["title"] == "检测到上课时间冲突"
+            assert confirm_calls[-1]["ok_text"] == "仍然提交"
+            assert confirm_calls[-1]["cancel_text"] == "取消"
+            assert confirm_calls[-1]["tone"] == "warning"
+            assert bg_calls == []
+
+            confirm_return[0] = True
+            mt._on_enroll_clicked()
+            assert bg_calls == ["course_grabber_manual_enroll_tab"]
+        finally:
+            dlg.close()
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
+

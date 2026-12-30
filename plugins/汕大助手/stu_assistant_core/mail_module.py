@@ -2101,7 +2101,12 @@ class MailPageWidget(QWidget):
             self.plugin.sdk.show_message('提示', '请先选中一封邮件', parent=self)
             return
         ok = FramelessDialog.show_confirm(
-            '删除邮件', '确定删除这封邮件吗？\n删除后可在「已删除」文件夹或网页版中找回。', self)
+            '删除邮件',
+            '确定删除这封邮件吗？\n删除后可在「已删除」文件夹或网页版中找回。',
+            self,
+            ok_text='删除',
+            tone='danger',
+        )
         if not ok:
             return
         self._msg_cache.pop(str(uid), None)
@@ -2202,6 +2207,7 @@ class ComposeDialog(FramelessDialog):
         self._title_label.setText('写邮件')
 
         bg, text, sec, border = _theme_colors()
+        self._field_labels: list[BodyLabel] = []
 
         # ── 紧凑单行信头表单（标签与输入框同行，节省纵向空间且最小尺寸不挤压） ──
         header_box = QWidget(self._outer)
@@ -2219,6 +2225,7 @@ class ComposeDialog(FramelessDialog):
             lbl = BodyLabel(label, row)
             lbl.setFixedWidth(68)
             lbl.setStyleSheet(f'color: {text}; background: transparent;')
+            self._field_labels.append(lbl)
             rl.addWidget(lbl, 0)
             rl.addWidget(widget, 1)
             hl_box.addWidget(row)
@@ -2296,6 +2303,24 @@ class ComposeDialog(FramelessDialog):
         w, h = _get_win_size('compose', 680, 580, min_w=540, min_h=460)
         self.fit_initial_size(w, h, min_w=540, min_h=460, parent=parent)
         self.disable_auto_default()
+
+    def _on_theme_changed(self):
+        from ui.theme import set_themed_label_style
+
+        bg, text, sec, border = _theme_colors()
+        for lbl in getattr(self, '_field_labels', ()):
+            try:
+                set_themed_label_style(lbl, text)
+            except RuntimeError:
+                pass
+        if getattr(self, 'edit_body', None) is not None:
+            self.edit_body.setStyleSheet(
+                f'QPlainTextEdit {{ background: {bg}; color: {text};'
+                f' border: 1px solid {border}; border-radius: 6px; padding: 8px;'
+                f' font-size: 13px; }}'
+            )
+        if getattr(self, 'att_label', None) is not None:
+            set_themed_label_style(self.att_label, sec)
 
     def _persist_geometry(self):
         if not self._is_maximized:

@@ -88,7 +88,26 @@ class PluginSDK:
             from ui.components.frameless_dialog import _position_dialog
             from ui.theme import get_palette
 
-            dlg = FramelessDialog()
+            class _InputListDialog(FramelessDialog):
+                def __init__(self):
+                    super().__init__()
+                    self._prompt_lbl = None
+                    self._list_widget = None
+
+                def _on_theme_changed(self):
+                    pal = get_palette()
+                    txt = str(pal["text"])
+                    if self._prompt_lbl is not None:
+                        self._prompt_lbl.setStyleSheet(
+                            f"color: {txt}; font-size: 13px; background: transparent;"
+                        )
+                    if self._list_widget is not None:
+                        self._list_widget.setStyleSheet(
+                            f"background: {pal['list_bg']}; color: {txt};"
+                            f" border: 1px solid {pal['list_border']}; border-radius: 6px;"
+                        )
+
+            dlg = _InputListDialog()
             dlg.setWindowTitle(title)
             dlg._title_label.setText(title)
             dlg.setFixedSize(412, 432)
@@ -100,6 +119,7 @@ class PluginSDK:
             lbl = QLabel(prompt, dlg._outer)
             lbl.setWordWrap(True)
             lbl.setStyleSheet(f"color: {text}; font-size: 13px; background: transparent;")
+            dlg._prompt_lbl = lbl
             dlg.add_content(lbl, 0)
 
             list_widget = ListWidget(dlg._outer)
@@ -107,6 +127,7 @@ class PluginSDK:
             list_widget.setStyleSheet(
                 f"background: {p['list_bg']}; color: {text}; border: 1px solid {p['list_border']}; border-radius: 6px;"
             )
+            dlg._list_widget = list_widget
             dlg.add_content(list_widget, 1)
 
             cancel_btn = PushButton(FIF.CANCEL, "取消", dlg._outer)
@@ -354,31 +375,29 @@ class _NotifyPopup(QWidget):
         self.setFixedWidth(self._W)
 
         # ── 主题色（与主程序主题配色方案完全一致） ──
-        from ui.theme import get_palette
-
-        p = get_palette()
-        bg = str(p["dialog_bg"])
-        text = str(p["text"])
-        border = str(p["dialog_border"])
-        hint_color = str(p["accent"])
+        from ui.theme import connect_theme_watcher
 
         # ── 圆角背景卡片 ──
         card = QWidget(self)
         card.setObjectName('npCard')
-        card.setStyleSheet(
-            f'#npCard {{ background: {bg}; border: 1px solid {border};'
-            f' border-radius: 10px; }}')
+        self._card = card
         lay = QVBoxLayout(card)
         lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(6)
 
-        # 标题行：图标 + 标题 + 关闭
+        # 标题行：强调色竖条 + 图标 + 标题 + 关闭
         trow = QWidget(card)
         trow.setStyleSheet('background: transparent;')
         tl = QHBoxLayout(trow)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(8)
 
+        accent_bar = QLabel('', trow)
+        accent_bar.setFixedSize(3, 14)
+        self._accent_bar = accent_bar
+        tl.addWidget(accent_bar, 0, Qt.AlignVCenter)
+
+        self._fallback_icon = None
         try:
             from qfluentwidgets import FluentIcon as _FIF, IconWidget as _IconWidget
             icon = _IconWidget(_FIF.RINGER, trow)
@@ -386,14 +405,11 @@ class _NotifyPopup(QWidget):
         except Exception:
             icon = QLabel('', trow)
             icon.setFixedSize(8, 8)
-            icon.setStyleSheet(
-                f'background: {hint_color}; border-radius: 4px;')
+            self._fallback_icon = icon
         tl.addWidget(icon, 0, Qt.AlignVCenter)
 
         title_lbl = QLabel(str(title)[:80], trow)
-        title_lbl.setStyleSheet(
-            f'color: {text}; font-size: 13px; font-weight: 600;'
-            f' background: transparent;')
+        self._title_lbl = title_lbl
         tl.addWidget(title_lbl, 1)
 
         from ui.components.window_controls import WindowControlButton
@@ -406,7 +422,6 @@ class _NotifyPopup(QWidget):
             cursor=Qt.PointingHandCursor,
         )
         self._btn_close.setFixedSize(24, 24)
-        self._btn_close.apply_theme(p, variant="popup")
         self._btn_close.clicked.connect(self._dismiss)
         tl.addWidget(self._btn_close, 0, Qt.AlignVCenter)
         lay.addWidget(trow)
@@ -414,17 +429,18 @@ class _NotifyPopup(QWidget):
         # 正文
         body_lbl = QLabel(str(body)[:300], card)
         body_lbl.setWordWrap(True)
-        body_lbl.setStyleSheet(
-            f'color: {text}; font-size: 12px; background: transparent;')
+        self._body_lbl = body_lbl
         lay.addWidget(body_lbl)
 
         # 点击提示
+        self._hint_lbl = None
         if self._on_click:
             hint = QLabel('\u70b9\u51fb\u67e5\u770b', card)
-            hint.setStyleSheet(
-                f'color: {hint_color}; font-size: 11px;'
-                f' background: transparent;')
+            self._hint_lbl = hint
             lay.addWidget(hint)
+
+        self._apply_theme()
+        connect_theme_watcher(self, "_apply_theme")
 
         outer = QVBoxLayout(self)
         # 四周留白给柔和投影（与主程序弹窗一致）
@@ -454,6 +470,43 @@ class _NotifyPopup(QWidget):
 
         self._beep()
         self.show()
+
+    def _apply_theme(self):
+        from ui.theme import _blend_hex, get_palette
+
+        p = get_palette()
+        bg = str(p["dialog_bg"])
+        text = str(p["text"])
+        subtext = str(p["subtext"])
+        body_fg = _blend_hex(text, subtext, 0.22)
+        border = str(p["dialog_border"])
+        accent = str(p["accent"])
+
+        self._card.setStyleSheet(
+            f'#npCard {{ background: {bg}; border: 1px solid {border};'
+            f' border-radius: 10px; }}'
+        )
+        if self._accent_bar is not None:
+            self._accent_bar.setStyleSheet(
+                f'background: {accent}; border-radius: 2px;'
+            )
+        if self._fallback_icon is not None:
+            self._fallback_icon.setStyleSheet(
+                f'background: {accent}; border-radius: 4px;'
+            )
+        self._title_lbl.setStyleSheet(
+            f'color: {text}; font-size: 13px; font-weight: 600;'
+            f' background: transparent;'
+        )
+        self._body_lbl.setStyleSheet(
+            f'color: {body_fg}; font-size: 12px; background: transparent;'
+        )
+        if self._hint_lbl is not None:
+            self._hint_lbl.setStyleSheet(
+                f'color: {accent}; font-size: 11px; background: transparent;'
+            )
+        if self._btn_close is not None:
+            self._btn_close.apply_theme(p, variant="popup")
 
     # ── 堆叠定位 ──
 

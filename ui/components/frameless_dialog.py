@@ -1,15 +1,15 @@
 """通用无边框弹窗基类 — 支持深浅主题、拖拽、按钮自定义"""
 
 from html import escape as html_escape
-from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QEvent, QEasingCurve, QPropertyAnimation
-from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QMouseEvent, QPainter
+from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QEvent, QEasingCurve, QPropertyAnimation
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QWidget, QTextBrowser, QAbstractButton,
+    QApplication, QDialog, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
+    QScrollArea, QWidget, QTextBrowser, QAbstractButton,
 )
 from qfluentwidgets import (
     PrimaryPushButton, PushButton, InfoBar, IconWidget,
-    FluentIcon as FIF, isDarkTheme,
+    FluentIcon as FIF, isDarkTheme, setCustomStyleSheet,
 )
 from typing import Optional
 
@@ -19,7 +19,9 @@ from ui.theme import (
     connect_theme_watcher,
     get_dialog_colors,
     get_palette,
+    install_fluent_theme_hooks,
     normalize_hex_color,
+    parse_css_color,
 )
 
 
@@ -124,6 +126,7 @@ def show_toast(
         if logger is not None:
             logger.info(f"[Toast/{kind}] {title}: {content}")
         return
+    install_fluent_theme_hooks()
     try:
         getattr(InfoBar, kind)(
             title=title,
@@ -134,6 +137,86 @@ def show_toast(
     except Exception:
         if logger is not None:
             logger.info(f"[Toast/{kind}] {title}: {content}")
+
+
+class _ToneBadge(QWidget):
+    """快捷弹窗语义图标徽章（动态读取全局色板绘制，实时响应主题与配色切换）。"""
+
+    _TONE_KEYS = {
+        "info": ("accent", "accent_bg", "accent_border"),
+        "link": ("accent", "accent_bg", "accent_border"),
+        "success": ("success_fg", "success_bg", "success_border"),
+        "warning": ("warning_fg", "warning_bg", "warning_border"),
+        "danger": ("error_fg", "error_bg", "error_border"),
+    }
+
+    def __init__(self, tone: str = "info", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._tone = tone if tone in self._TONE_KEYS else "info"
+        self.setFixedSize(36, 36)
+
+    def paintEvent(self, event):
+        p = get_palette()
+        fg_key, bg_key, bd_key = self._TONE_KEYS.get(self._tone, self._TONE_KEYS["info"])
+        fg = parse_css_color(p[fg_key], fallback="#0067c0")
+        bg = parse_css_color(p[bg_key], fallback="#e8f2fc")
+        bd = parse_css_color(p[bd_key], fallback="#b8d4f0")
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 1.0))
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        pen = QPen(fg, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        if self._tone == "success":
+            path = QPainterPath()
+            path.moveTo(cx - 5.5, cy + 0.3)
+            path.lineTo(cx - 1.6, cy + 4.2)
+            path.lineTo(cx + 5.8, cy - 3.8)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(pen)
+            painter.drawPath(path)
+        elif self._tone in ("warning", "danger"):
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx, cy - 6.0), QPointF(cx, cy + 1.2))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fg)
+            painter.drawEllipse(QRectF(cx - 1.3, cy + 3.6, 2.6, 2.6))
+        elif self._tone == "link":
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx - 4.8, cy + 4.8), QPointF(cx + 4.8, cy - 4.8))
+            path = QPainterPath()
+            path.moveTo(cx - 1.2, cy - 4.8)
+            path.lineTo(cx + 4.8, cy - 4.8)
+            path.lineTo(cx + 4.8, cy + 1.2)
+            painter.drawPath(path)
+        else:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fg)
+            painter.drawEllipse(QRectF(cx - 1.3, cy - 6.4, 2.6, 2.6))
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx, cy - 1.4), QPointF(cx, cy + 6.0))
+        painter.end()
+
+
+def _danger_button_stylesheet(dark: bool) -> str:
+    if dark:
+        bg, hov, prs, dis = "#d13438", "#e04347", "#b52b2f", "#6e393b"
+    else:
+        bg, hov, prs, dis = "#c42b1c", "#a82316", "#8f1d12", "#e5a9a3"
+    return (
+        f"PrimaryPushButton {{"
+        f" background-color: {bg}; color: #ffffff;"
+        f" border: 1px solid {bg}; border-radius: 6px;"
+        f" padding: 5px 12px 6px 12px; font-size: 14px; }}"
+        f"PrimaryPushButton:hover {{ background-color: {hov}; border-color: {hov}; }}"
+        f"PrimaryPushButton:pressed {{ background-color: {prs}; border-color: {prs}; color: rgba(255, 255, 255, 0.85); }}"
+        f"PrimaryPushButton:disabled {{ background-color: {dis}; border-color: {dis}; color: rgba(255, 255, 255, 0.72); }}"
+    )
 
 
 class FramelessDialog(QDialog):
@@ -157,6 +240,7 @@ class FramelessDialog(QDialog):
         minimizable: Optional[bool] = None,
     ):
         super().__init__(parent)
+        install_fluent_theme_hooks()
         self._resizable = bool(resizable)
         self._stay_on_top = bool(stay_on_top)
         self._minimizable = (
@@ -644,7 +728,9 @@ class FramelessDialog(QDialog):
                 painter = QPainter(self)
                 painter.setRenderHint(QPainter.Antialiasing, True)
                 painter.setPen(Qt.NoPen)
-                for spread, dy, alpha in ((8.0, 4.0, 16), (5.0, 2.5, 26), (2.5, 1.2, 38)):
+                dark = bool(get_palette().get("dark", False))
+                alphas = (24, 38, 54) if dark else (16, 26, 38)
+                for (spread, dy), alpha in zip(((8.0, 4.0), (5.0, 2.5), (2.5, 1.2)), alphas):
                     sr = outer_r.adjusted(
                         -spread * 0.85,
                         -spread * 0.55 + dy,
@@ -703,74 +789,62 @@ class FramelessDialog(QDialog):
 
     # ── 快捷静态方法 ──
     @staticmethod
-    def show_message(title: str, content: str, parent=None):
+    def show_message(
+        title: str,
+        content: str,
+        parent=None,
+        *,
+        ok_text: str = "确定",
+        tone: str = "info",
+    ):
         """显示信息弹窗"""
-        dlg = FramelessDialog(parent)
-        dlg.setWindowTitle(title)
-        # 尺寸 = 内容区 + 阴影留白（四周约 16px）
-        dlg.setFixedSize(432, 248)
-        dlg._title_label.setText(title)
-        _position_dialog(dlg, parent)
-
-        label = QLabel(content, dlg._outer)
-        label.setWordWrap(True)
-        bg, text, sec, border = _theme_colors()
-        label.setStyleSheet(f"color: {text}; font-size: 13px; background: transparent;")
-        dlg.add_content(label)
-
-        btn = PrimaryPushButton(FIF.ACCEPT, "确定", dlg._outer)
-        btn.setFixedWidth(100)
+        dlg = _PromptDialog(title, content, parent=parent, tone=tone, min_width=436, max_width=520)
+        btn = PrimaryPushButton(FIF.ACCEPT, ok_text, dlg._outer)
+        btn.setMinimumWidth(100)
         btn.setDefault(True)
         btn.setAutoDefault(True)
         btn.clicked.connect(dlg.accept)
+        if dlg._tone == "danger":
+            btn.setIcon(FIF.ACCEPT.icon(color=QColor("#ffffff")))
+            dlg.mark_danger_button(btn)
         dlg.add_buttons(btn)
+        dlg.finalize_size(parent)
         btn.setFocus()
         return dlg.exec()
 
     @staticmethod
-    def show_confirm(title: str, content: str, parent=None) -> bool:
+    def show_confirm(
+        title: str,
+        content: str,
+        parent=None,
+        *,
+        ok_text: str = "确定",
+        cancel_text: str = "取消",
+        tone: str = "info",
+    ) -> bool:
         """显示确认弹窗，返回 True=确认 / False=取消"""
-        dlg = FramelessDialog(parent)
-        dlg.setWindowTitle(title)
-        # 尺寸 = 内容区 + 阴影留白（四周约 16px）
-        dlg.setFixedSize(452, 228)
-        dlg._title_label.setText(title)
-        _position_dialog(dlg, parent)
-
-        label = QLabel(content, dlg._outer)
-        label.setWordWrap(True)
-        bg, text, sec, border = _theme_colors()
-        label.setStyleSheet(f"color: {text}; font-size: 13px; background: transparent;")
-        dlg.add_content(label)
-
-        cancel_btn = PushButton(FIF.CANCEL, "取消", dlg._outer)
-        cancel_btn.setFixedWidth(100)
+        dlg = _PromptDialog(title, content, parent=parent, tone=tone, min_width=452, max_width=520)
+        cancel_btn = PushButton(FIF.CANCEL, cancel_text, dlg._outer)
+        cancel_btn.setMinimumWidth(100)
         cancel_btn.setAutoDefault(False)
         cancel_btn.clicked.connect(dlg.reject)
-        ok_btn = PrimaryPushButton(FIF.ACCEPT, "确定", dlg._outer)
-        ok_btn.setFixedWidth(100)
+        ok_btn = PrimaryPushButton(FIF.ACCEPT, ok_text, dlg._outer)
+        ok_btn.setMinimumWidth(104)
         ok_btn.setDefault(True)
         ok_btn.setAutoDefault(True)
         ok_btn.clicked.connect(dlg.accept)
+        if dlg._tone == "danger":
+            ok_btn.setIcon(FIF.ACCEPT.icon(color=QColor("#ffffff")))
+            dlg.mark_danger_button(ok_btn)
         dlg.add_buttons(cancel_btn, ok_btn)
+        dlg.finalize_size(parent, button_widths=(100, max(104, ok_btn.sizeHint().width())))
         ok_btn.setFocus()
         return bool(dlg.exec())
 
     @staticmethod
     def show_link_choice(title: str, content: str, parent=None) -> str:
         """显示三态链接打开方式弹窗，返回 'webvpn' | 'direct' | 'cancel'（Esc/✕ 安全取消）"""
-        dlg = FramelessDialog(parent)
-        dlg.setWindowTitle(title)
-        dlg.setFixedSize(486, 236)
-        dlg._title_label.setText(title)
-        _position_dialog(dlg, parent)
-
-        label = QLabel(content, dlg._outer)
-        label.setWordWrap(True)
-        bg, text, sec, border = _theme_colors()
-        label.setStyleSheet(f"color: {text}; font-size: 13px; background: transparent;")
-        dlg.add_content(label)
-
+        dlg = _PromptDialog(title, content, parent=parent, tone="link", min_width=486, max_width=540)
         choice = ["cancel"]
 
         def _choose(val: str):
@@ -794,10 +868,181 @@ class FramelessDialog(QDialog):
         vpn_btn.clicked.connect(lambda: _choose("webvpn"))
 
         dlg.add_buttons(cancel_btn, direct_btn, vpn_btn)
+        dlg.finalize_size(parent, button_widths=(88, 112, 132))
         vpn_btn.setFocus()
         if dlg.exec() == QDialog.Accepted:
             return choice[0]
         return "cancel"
+
+
+class _PromptDialog(FramelessDialog):
+    """统一语义提示/确认/选择弹窗：左侧语义徽章、自适应高度/长文本滚动、危险操作按钮与实时换肤。"""
+
+    _ACCENT_KEY_BY_TONE = {
+        "info": "accent",
+        "link": "accent",
+        "success": "success_fg",
+        "warning": "warning_fg",
+        "danger": "error_fg",
+    }
+
+    def __init__(
+        self,
+        title: str,
+        content: str,
+        parent=None,
+        *,
+        tone: str = "info",
+        min_width: int = 440,
+        max_width: int = 520,
+    ):
+        self._tone = tone if tone in self._ACCENT_KEY_BY_TONE else "info"
+        self._content_text = str(content or "")
+        self._min_width = int(min_width)
+        self._max_width = int(max_width)
+        self._danger_btns: list[PrimaryPushButton] = []
+        self._scroll: Optional[QScrollArea] = None
+        self._measured_body_h = 36
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self._title_label.setText(title)
+
+        row = QWidget(self._outer)
+        row.setStyleSheet("background: transparent;")
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(0, 2, 0, 0)
+        hl.setSpacing(14)
+
+        self._badge = _ToneBadge(self._tone, row)
+        hl.addWidget(self._badge, 0, Qt.AlignTop)
+
+        self._content_label = QLabel(self._content_text, self._outer)
+        self._content_label.setWordWrap(True)
+        self._content_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        font = self._content_label.font()
+        font.setPixelSize(13)
+        self._content_label.setFont(font)
+
+        fm = QFontMetrics(font)
+        # 预估初始文本宽度：外框留白 32 + 内容边距 48 + 徽章及间距 50 = 130
+        base_text_w = max(240, self._max_width - 130)
+        br = fm.boundingRect(QRect(0, 0, base_text_w, 10000), Qt.TextWordWrap | Qt.AlignLeft, self._content_text)
+        raw_h = max(36, br.height() + 14)
+        self._measured_body_h = raw_h
+
+        if raw_h > 280:
+            scroll = QScrollArea(row)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            scroll.viewport().setStyleSheet("background: transparent;")
+            wrap = QWidget(scroll)
+            wrap.setStyleSheet("background: transparent;")
+            wl = QVBoxLayout(wrap)
+            wl.setContentsMargins(0, 0, 6, 0)
+            wl.setSpacing(0)
+            wl.addWidget(self._content_label)
+            wl.addStretch(1)
+            scroll.setWidget(wrap)
+            scroll.setMinimumHeight(200)
+            scroll.setMaximumHeight(300)
+            self._scroll = scroll
+            hl.addWidget(scroll, 1)
+        else:
+            self._content_label.setParent(row)
+            hl.addWidget(self._content_label, 1)
+
+        self.add_content(row, 1)
+        self._apply_prompt_theme()
+
+    def mark_danger_button(self, btn: PrimaryPushButton):
+        if btn not in self._danger_btns:
+            self._danger_btns.append(btn)
+        setCustomStyleSheet(
+            btn,
+            _danger_button_stylesheet(False),
+            _danger_button_stylesheet(True),
+        )
+
+    def finalize_size(self, parent=None, button_widths: tuple[int, ...] = (100,)):
+        btn_row_w = sum(button_widths) + max(0, len(button_widths) - 1) * 12 + 80
+        fm = QFontMetrics(self._content_label.font())
+        # 长文本适当展宽至 max_width，短文本贴合 min_width
+        line_probe = fm.boundingRect(
+            QRect(0, 0, max(240, self._min_width - 130), 10000),
+            Qt.TextWordWrap | Qt.AlignLeft,
+            self._content_text,
+        )
+        target_w = self._min_width
+        if line_probe.height() > 110 or "\n" in self._content_text:
+            target_w = self._max_width
+        dlg_w = max(self._min_width, btn_row_w, min(target_w, self._max_width))
+
+        scroll_buf = 18 if self._scroll is not None else 0
+        text_w = max(200, dlg_w - 130 - scroll_buf)
+        br = fm.boundingRect(QRect(0, 0, text_w, 10000), Qt.TextWordWrap | Qt.AlignLeft, self._content_text)
+        body_h = max(36, br.height() + 14)
+        if self._scroll is not None:
+            body_h = min(300, max(200, body_h))
+
+        # 外框上下边距 26 + 标题栏 44 + fdContent 上下边距 32 + 间距 16 + 按钮行 42 = 160
+        raw_dlg_h = 160 + body_h
+        anchor = None
+        if isinstance(parent, QWidget):
+            top = parent.window()
+            if top is not self and top.isVisible():
+                anchor = top.geometry().center()
+        if anchor is None:
+            anchor = QCursor.pos()
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+        max_h = 520
+        max_w = self._max_width
+        if screen is not None:
+            sg = screen.availableGeometry()
+            max_h = min(520, max(240, sg.height() - 40))
+            max_w = max(self._min_width, min(max_w, sg.width() - 40))
+        dlg_w = min(dlg_w, max_w)
+        dlg_h = max(204, min(raw_dlg_h, max_h))
+        self.setFixedSize(int(dlg_w), int(dlg_h))
+        _position_dialog(self, parent)
+
+    def _apply_prompt_theme(self):
+        p = get_palette()
+        is_dark = bool(p.get("dark", False))
+        accent_key = self._ACCENT_KEY_BY_TONE.get(self._tone, "accent")
+        accent_c = str(p[accent_key])
+        if getattr(self, "_title_accent", None) is not None:
+            self._title_accent.setStyleSheet(f"background: {accent_c}; border-radius: 2px;")
+        if getattr(self, "_content_label", None) is not None:
+            self._content_label.setStyleSheet(
+                f"color: {p['text']}; font-size: 13px; background: transparent;"
+            )
+        if getattr(self, "_badge", None) is not None:
+            self._badge.update()
+        if getattr(self, "_scroll", None) is not None:
+            thumb = "rgba(255, 255, 255, 0.22)" if is_dark else "rgba(15, 23, 42, 0.18)"
+            thumb_hover = "rgba(255, 255, 255, 0.36)" if is_dark else "rgba(15, 23, 42, 0.32)"
+            self._scroll.setStyleSheet(f"""
+                QScrollArea {{ background: transparent; border: none; }}
+                QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px 0; }}
+                QScrollBar::handle:vertical {{ background: {thumb}; border-radius: 3px; min-height: 24px; }}
+                QScrollBar::handle:vertical:hover {{ background: {thumb_hover}; }}
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+            """)
+        for btn in self._danger_btns:
+            try:
+                setCustomStyleSheet(
+                    btn,
+                    _danger_button_stylesheet(False),
+                    _danger_button_stylesheet(True),
+                )
+            except RuntimeError:
+                pass
+
+    def _on_theme_changed(self):
+        self._apply_prompt_theme()
 
 
 class UpdateDialog(FramelessDialog):

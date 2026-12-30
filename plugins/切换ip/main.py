@@ -40,6 +40,8 @@ from qfluentwidgets import (
     InfoBar, CardWidget, InfoBarPosition, SpinBox, SwitchButton,
     CaptionLabel, ToolButton, ProgressBar, isDarkTheme,
 )
+from ui.components.settings_cards import ThemedCardWidget
+from ui.theme import set_themed_label_style
 
 PLUGIN_NAME = '切换静态IP'
 PLUGIN_VERSION = '1.1.0'
@@ -613,8 +615,13 @@ class _FramelessDialog(QDialog):
             )
             if getattr(self, "_close_btn", None) is not None:
                 self._close_btn.apply_theme(p, variant="dialog")
+            self._on_theme_changed()
         except Exception:
             pass
+
+    def _on_theme_changed(self):
+        """供子类覆写的主题变更刷新钩子"""
+        pass
 
     def setCentralWidget(self, widget, stretch=1):
         """设置（或替换）内容区唯一控件"""
@@ -694,36 +701,25 @@ class _FramelessDialog(QDialog):
 # =========================================================================
 # 适配器信息卡片
 # =========================================================================
-class _AdapterCard(CardWidget):
+class _AdapterCard(ThemedCardWidget):
     def __init__(self, info: dict, parent=None):
-        super().__init__(parent)
-        self.setBorderRadius(8)
+        super().__init__(parent, radius=8)
+        self._is_dhcp = bool(info['dhcp'])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(4)
 
         header = QHBoxLayout()
-        title = StrongBodyLabel(info['name'])
-        title.setStyleSheet(f'font-size: 14px; color: {_text_primary()};')
-        header.addWidget(title)
+        self._title_lbl = StrongBodyLabel(info['name'])
+        header.addWidget(self._title_lbl)
         header.addStretch()
 
-        from ui.theme import get_palette
-
-        p = get_palette()
-        dhcp_badge = BodyLabel('DHCP' if info['dhcp'] else '静态')
-        if info['dhcp']:
-            badge_bg, badge_fg = p['muted_bg'], p['muted_fg']
-        else:
-            badge_bg, badge_fg = p['accent_bg'], p['accent']
-        dhcp_badge.setStyleSheet(f'''
-            background-color: {badge_bg};
-            border-radius: 4px; padding: 1px 8px; font-size: 11px;
-            color: {badge_fg}; font-weight: 600;
-        ''')
-        header.addWidget(dhcp_badge)
+        self._dhcp_badge = QLabel('DHCP' if self._is_dhcp else '静态')
+        header.addWidget(self._dhcp_badge)
         layout.addLayout(header)
 
+        self._row_lbls: list[BodyLabel] = []
+        self._row_vals: list[BodyLabel] = []
         rows_data = [
             ('IP', info['ip'] or '—'),
             ('子网掩码', info['mask'] or '—'),
@@ -732,13 +728,36 @@ class _AdapterCard(CardWidget):
         for label, value in rows_data:
             row = QHBoxLayout()
             lbl = BodyLabel(f'{label}:')
-            lbl.setStyleSheet(f'color: {_text_secondary()}; font-size: 12px; min-width: 50px;')
             val = BodyLabel(value)
-            val.setStyleSheet(f'color: {_text_primary()}; font-size: 12px;')
+            self._row_lbls.append(lbl)
+            self._row_vals.append(val)
             row.addWidget(lbl)
             row.addWidget(val)
             row.addStretch()
             layout.addLayout(row)
+        self.refresh_theme()
+
+    def refresh_theme(self):
+        from ui.theme import get_palette
+
+        p = get_palette()
+        text_c = str(p['text'])
+        sec_c = str(p['subtext'])
+        set_themed_label_style(self._title_lbl, text_c, extra_qss='font-size: 14px;')
+        if self._is_dhcp:
+            badge_bg, badge_fg = p['muted_bg'], p['muted_fg']
+        else:
+            badge_bg, badge_fg = p['accent_bg'], p['accent']
+        self._dhcp_badge.setStyleSheet(
+            f'QLabel {{ background-color: {badge_bg};'
+            f' border-radius: 4px; padding: 1px 8px; font-size: 11px;'
+            f' color: {badge_fg}; font-weight: 600; }}'
+        )
+        for lbl in self._row_lbls:
+            set_themed_label_style(lbl, sec_c, extra_qss='font-size: 12px; min-width: 50px;')
+        for val in self._row_vals:
+            set_themed_label_style(val, text_c, extra_qss='font-size: 12px;')
+        self.update()
 
 
 # =========================================================================
@@ -761,9 +780,11 @@ class NetworkInfoDialog(_FramelessDialog):
         self._scroll_layout.setContentsMargins(0, 0, 0, 0)
         self._scroll_layout.setSpacing(8)
 
+        self._status_lbls: list[BodyLabel] = []
         loading_lbl = BodyLabel('正在获取网络适配器信息…')
         loading_lbl.setStyleSheet(f'color: {_text_secondary()}; padding: 20px;')
         loading_lbl.setAlignment(Qt.AlignCenter)
+        self._status_lbls.append(loading_lbl)
         self._scroll_layout.addWidget(loading_lbl)
         self._scroll_layout.addStretch()
 
@@ -800,10 +821,12 @@ class NetworkInfoDialog(_FramelessDialog):
                 if w is not None:
                     w.deleteLater()
 
+            self._status_lbls.clear()
             if not adapters:
                 empty = BodyLabel('未检测到网络适配器')
                 empty.setStyleSheet(f'color: {_text_secondary()}; padding: 20px;')
                 empty.setAlignment(Qt.AlignCenter)
+                self._status_lbls.append(empty)
                 self._scroll_layout.addWidget(empty)
             else:
                 for a in adapters:
@@ -811,6 +834,21 @@ class NetworkInfoDialog(_FramelessDialog):
             self._scroll_layout.addStretch()
         except RuntimeError:
             pass
+
+    def _on_theme_changed(self):
+        sec = _text_secondary()
+        if getattr(self, '_subtitle', None) is not None:
+            set_themed_label_style(self._subtitle, sec, extra_qss='margin-bottom: 4px;')
+        for lbl in getattr(self, '_status_lbls', ()):
+            try:
+                set_themed_label_style(lbl, sec, extra_qss='padding: 20px;')
+            except RuntimeError:
+                pass
+        for card in self.findChildren(_AdapterCard):
+            try:
+                card.refresh_theme()
+            except RuntimeError:
+                pass
 
 
 # =========================================================================
@@ -828,9 +866,9 @@ class AdapterSelectDialog(_FramelessDialog):
         self.combo.setEnabled(False)
         self._content_layout.addWidget(self.combo)
 
-        tip_label = BodyLabel(tip)
-        tip_label.setStyleSheet(f'color: {_text_secondary()};')
-        self._content_layout.addWidget(tip_label)
+        self._tip_label = BodyLabel(tip)
+        self._tip_label.setStyleSheet(f'color: {_text_secondary()};')
+        self._content_layout.addWidget(self._tip_label)
 
         self._content_layout.addStretch()
 
@@ -885,6 +923,10 @@ class AdapterSelectDialog(_FramelessDialog):
             return self._adapters[idx]
         return None
 
+    def _on_theme_changed(self):
+        if getattr(self, '_tip_label', None) is not None:
+            set_themed_label_style(self._tip_label, _text_secondary())
+
 
 # =========================================================================
 # 管理员权限提示对话框
@@ -896,9 +938,7 @@ class AdminRequiredDialog(_FramelessDialog):
         super().__init__(parent=parent, title='需要管理员权限', stay_on_top=True)
         self.resize(432, 296)
 
-        card = CardWidget()
-        card.setBorderRadius(8)
-        card.setStyleSheet(_card_style())
+        card = ThemedCardWidget(radius=8)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(10)
@@ -907,17 +947,17 @@ class AdminRequiredDialog(_FramelessDialog):
         icon.setFixedSize(32, 32)
         lay.addWidget(icon, 0, Qt.AlignHCenter)
 
-        msg = BodyLabel(f'{reason}需要管理员权限，\n当前程序未以管理员身份运行。')
-        msg.setWordWrap(True)
-        msg.setAlignment(Qt.AlignCenter)
-        msg.setStyleSheet(f'color: {_text_primary()}; font-size: 13px; background: transparent;')
-        lay.addWidget(msg)
+        self._msg_lbl = BodyLabel(f'{reason}需要管理员权限，\n当前程序未以管理员身份运行。')
+        self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setAlignment(Qt.AlignCenter)
+        self._msg_lbl.setStyleSheet(f'color: {_text_primary()}; font-size: 13px; background: transparent;')
+        lay.addWidget(self._msg_lbl)
 
-        note = CaptionLabel('可点击下方按钮一键重启并授权，也可手动以管理员身份运行程序')
-        note.setWordWrap(True)
-        note.setAlignment(Qt.AlignCenter)
-        note.setStyleSheet(f'color: {_text_secondary()}; background: transparent;')
-        lay.addWidget(note)
+        self._note_lbl = CaptionLabel('可点击下方按钮一键重启并授权，也可手动以管理员身份运行程序')
+        self._note_lbl.setWordWrap(True)
+        self._note_lbl.setAlignment(Qt.AlignCenter)
+        self._note_lbl.setStyleSheet(f'color: {_text_secondary()}; background: transparent;')
+        lay.addWidget(self._note_lbl)
 
         self._content_layout.addWidget(card)
         self._content_layout.addStretch()
@@ -931,6 +971,17 @@ class AdminRequiredDialog(_FramelessDialog):
         btn_layout.addWidget(btn_cancel)
         btn_layout.addWidget(btn_restart)
         self._content_layout.addLayout(btn_layout)
+
+    def _on_theme_changed(self):
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, '_msg_lbl', None) is not None:
+            set_themed_label_style(self._msg_lbl, _text_primary(), extra_qss='font-size: 13px;')
+        if getattr(self, '_note_lbl', None) is not None:
+            set_themed_label_style(self._note_lbl, _text_secondary())
 
     def _on_restart(self):
         if _request_admin_restart():
@@ -1028,9 +1079,7 @@ class ScanResultDialog(_FramelessDialog):
         self._on_ip_set = on_ip_set  # IP 设置成功后的回调
 
         # 适配器信息卡片
-        info_card = CardWidget()
-        info_card.setBorderRadius(8)
-        info_card.setStyleSheet(_card_style())
+        info_card = ThemedCardWidget(radius=8)
         info_layout = QHBoxLayout(info_card)
         info_layout.setContentsMargins(12, 8, 12, 8)
         info_layout.setSpacing(8)
@@ -1073,9 +1122,9 @@ class ScanResultDialog(_FramelessDialog):
         self.table.itemDoubleClicked.connect(self._on_row_double_click)
         self._content_layout.addWidget(self.table, stretch=1)
 
-        hint = CaptionLabel('双击空闲 IP 可直接填入并应用')
-        hint.setStyleSheet(f'color: {_text_secondary()};')
-        self._content_layout.addWidget(hint)
+        self._hint_lbl = CaptionLabel('双击空闲 IP 可直接填入并应用')
+        self._hint_lbl.setStyleSheet(f'color: {_text_secondary()};')
+        self._content_layout.addWidget(self._hint_lbl)
 
         btn_layout = QHBoxLayout()
         self.btn_apply = PushButton(FIF.CHECKBOX, '应用选中')
@@ -1120,6 +1169,29 @@ class ScanResultDialog(_FramelessDialog):
         """关闭对话框时确保扫描停止"""
         self._cancel_scan()
         super().reject()
+
+    def _on_theme_changed(self):
+        from ui.theme import get_palette
+
+        p = get_palette()
+        sec_c = str(p['subtext'])
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, 'progress_label', None) is not None:
+            set_themed_label_style(self.progress_label, sec_c)
+        if getattr(self, '_hint_lbl', None) is not None:
+            set_themed_label_style(self._hint_lbl, sec_c)
+        if getattr(self, 'table', None) is not None:
+            self.table.setStyleSheet(_table_style())
+            muted_c = QColor(str(p['muted_fg']))
+            ok_c = QColor(str(p['success_fg']))
+            for row in range(self.table.rowCount()):
+                item_s = self.table.item(row, 1)
+                if item_s is not None:
+                    item_s.setForeground(muted_c if '在线' in item_s.text() else ok_c)
 
     def _on_progress(self, current: int, total: int):
         self.progress_bar.setValue(current)
@@ -1228,9 +1300,7 @@ class ManualIpDialog(_FramelessDialog):
         self.resize(472, 366)
         self.adapter = adapter
 
-        card = CardWidget()
-        card.setBorderRadius(8)
-        card.setStyleSheet(_card_style())
+        card = ThemedCardWidget(radius=8)
         form_layout = QVBoxLayout(card)
         form_layout.setContentsMargins(16, 16, 16, 16)
         form_layout.setSpacing(12)
@@ -1296,6 +1366,13 @@ class ManualIpDialog(_FramelessDialog):
 
         self._applying = False
         run_bg(get_adapters, '刷新适配器列表', self._on_adapters_loaded)
+
+    def _on_theme_changed(self):
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
 
     def _on_adapters_loaded(self, result):
         if self._closed or isinstance(result, Exception) or not result:
@@ -1372,14 +1449,12 @@ class DdnsConfigDialog(_FramelessDialog):
         super().__init__(parent=parent, title='阿里云 DDNS 配置')
         self.resize(552, 506)
 
-        sub = CaptionLabel('将当前适配器的内网 IP 自动同步到阿里云 DNS 解析记录')
-        sub.setStyleSheet(f'color: {_text_secondary()}; margin-bottom: 4px;')
-        self._content_layout.addWidget(sub)
+        self._sub_lbl = CaptionLabel('将当前适配器的内网 IP 自动同步到阿里云 DNS 解析记录')
+        self._sub_lbl.setStyleSheet(f'color: {_text_secondary()}; margin-bottom: 4px;')
+        self._content_layout.addWidget(self._sub_lbl)
 
         # 配置卡片
-        card = CardWidget()
-        card.setBorderRadius(8)
-        card.setStyleSheet(_card_style())
+        card = ThemedCardWidget(radius=8)
         form = QVBoxLayout(card)
         form.setContentsMargins(16, 16, 16, 16)
         form.setSpacing(12)
@@ -1449,9 +1524,7 @@ class DdnsConfigDialog(_FramelessDialog):
         self._content_layout.addWidget(card)
 
         # 状态显示
-        self.status_card = CardWidget()
-        self.status_card.setBorderRadius(8)
-        self.status_card.setStyleSheet(_card_style())
+        self.status_card = ThemedCardWidget(radius=8)
         status_layout = QVBoxLayout(self.status_card)
         status_layout.setContentsMargins(12, 8, 12, 8)
 
@@ -1487,6 +1560,15 @@ class DdnsConfigDialog(_FramelessDialog):
         btn_layout.addWidget(self.btn_cancel)
         btn_layout.addWidget(self.btn_save)
         self._content_layout.addLayout(btn_layout)
+
+    def _on_theme_changed(self):
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, '_sub_lbl', None) is not None:
+            set_themed_label_style(self._sub_lbl, _text_secondary(), extra_qss='margin-bottom: 4px;')
 
     def _load_config(self):
         ddns = _get_ddns_config()
@@ -1610,9 +1692,7 @@ class DdnsStatusDialog(_FramelessDialog):
         self._updating = False
 
         # 配置信息卡片
-        self.cfg_card = CardWidget()
-        self.cfg_card.setBorderRadius(8)
-        self.cfg_card.setStyleSheet(_card_style())
+        self.cfg_card = ThemedCardWidget(radius=8)
         cfg_layout = QVBoxLayout(self.cfg_card)
         cfg_layout.setContentsMargins(16, 12, 16, 12)
         self.cfg_text = BodyLabel('')
@@ -1621,9 +1701,7 @@ class DdnsStatusDialog(_FramelessDialog):
         self._content_layout.addWidget(self.cfg_card)
 
         # 内网 IP 卡片
-        ip_card = CardWidget()
-        ip_card.setBorderRadius(8)
-        ip_card.setStyleSheet(_card_style())
+        ip_card = ThemedCardWidget(radius=8)
         ip_layout = QVBoxLayout(ip_card)
         ip_layout.setContentsMargins(16, 12, 16, 12)
 
@@ -1642,9 +1720,7 @@ class DdnsStatusDialog(_FramelessDialog):
         self._content_layout.addWidget(ip_card)
 
         # DNS 记录卡片
-        self.status_card = CardWidget()
-        self.status_card.setBorderRadius(8)
-        self.status_card.setStyleSheet(_card_style())
+        self.status_card = ThemedCardWidget(radius=8)
         status_layout = QVBoxLayout(self.status_card)
         status_layout.setContentsMargins(16, 12, 16, 12)
         status_layout.addWidget(StrongBodyLabel('DNS 记录'))
@@ -1666,6 +1742,18 @@ class DdnsStatusDialog(_FramelessDialog):
         self._content_layout.addLayout(btn_layout)
 
         self._refresh_status()
+
+    def _on_theme_changed(self):
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        if getattr(self, 'ip_detail', None) is not None:
+            set_themed_label_style(self.ip_detail, _text_secondary())
+        if getattr(self, 'record_text', None) is not None:
+            col = _text_primary() if getattr(self, '_records', None) else _text_secondary()
+            set_themed_label_style(self.record_text, col)
 
     def _refresh_status(self):
         ddns = _get_ddns_config()

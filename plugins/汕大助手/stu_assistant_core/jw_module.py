@@ -55,7 +55,7 @@ from qfluentwidgets import (
 from plugin_sdk import install_row_hover
 from src.touda import run_bg
 from ui.components.frameless_dialog import FramelessDialog, _theme_colors, show_toast
-from ui.components.settings_cards import StatusPill, theme_palette
+from ui.components.settings_cards import StatusPill, ThemedCardWidget, theme_palette
 
 from . import jw_client
 from .table_utils import (
@@ -356,7 +356,7 @@ class CourseCatalogDetailDialog(FramelessDialog):
         self._body_lay.setSpacing(10)
 
         # 1. 目录状态提示条
-        self._sync_banner = CardWidget(self._body)
+        self._sync_banner = ThemedCardWidget(self._body)
         sbl = QHBoxLayout(self._sync_banner)
         sbl.setContentsMargins(12, 8, 12, 8)
         sbl.setSpacing(8)
@@ -370,7 +370,7 @@ class CourseCatalogDetailDialog(FramelessDialog):
         self._body_lay.addWidget(self._sync_banner)
 
         # 2. 完整 25 列字段卡片
-        self._cat_card = CardWidget(self._body)
+        self._cat_card = ThemedCardWidget(self._body)
         cat_outer = QVBoxLayout(self._cat_card)
         cat_outer.setContentsMargins(14, 10, 14, 10)
         cat_outer.setSpacing(8)
@@ -389,7 +389,7 @@ class CourseCatalogDetailDialog(FramelessDialog):
         self._body_lay.addWidget(self._cat_card)
 
         # 3. 二级「查看详情」卡片
-        self._detail_card = CardWidget(self._body)
+        self._detail_card = ThemedCardWidget(self._body)
         det_outer = QVBoxLayout(self._detail_card)
         det_outer.setContentsMargins(14, 10, 14, 10)
         det_outer.setSpacing(8)
@@ -407,7 +407,7 @@ class CourseCatalogDetailDialog(FramelessDialog):
         self._body_lay.addWidget(self._detail_card)
 
         # 4. 教学大纲卡片
-        self._syl_card = CardWidget(self._body)
+        self._syl_card = ThemedCardWidget(self._body)
         syl_outer = QVBoxLayout(self._syl_card)
         syl_outer.setContentsMargins(14, 10, 14, 10)
         syl_outer.setSpacing(8)
@@ -473,6 +473,19 @@ class CourseCatalogDetailDialog(FramelessDialog):
         if code:
             return code
         return str(self._info.get("name") or self._seed.get("course_name") or self._seed.get("name") or "").strip()
+
+    def _on_theme_changed(self):
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        for pill in (self._pill_code, self._pill_assess, self._pill_online):
+            try:
+                pill.refresh_theme()
+            except RuntimeError:
+                pass
+        self._render_all()
 
     @staticmethod
     def _clear_layout(layout):
@@ -939,15 +952,21 @@ class CourseDetailDialog(FramelessDialog):
         title_lbl = SubtitleLabel(cname, root)
         title_lbl.setWordWrap(True)
         hdr.addWidget(title_lbl, 1)
+        self._pills: list[StatusPill] = []
+        self._info_keys: list[CaptionLabel] = []
+        self._info_vals: list[BodyLabel] = []
         assess_raw = str(self._resolved_info.get("assess") or "").strip()
         if assess_raw:
             a_txt, a_tone = _assess_display_and_tone(assess_raw)
-            hdr.addWidget(StatusPill(a_txt, a_tone, root), 0, Qt.AlignTop)
+            a_pill = StatusPill(a_txt, a_tone, root)
+            self._pills.append(a_pill)
+            hdr.addWidget(a_pill, 0, Qt.AlignTop)
         pill = StatusPill("实验课" if is_lab else "理论课", "info" if is_lab else "accent", root)
+        self._pills.append(pill)
         hdr.addWidget(pill, 0, Qt.AlignTop)
         lay.addLayout(hdr)
 
-        info_card = CardWidget(root)
+        info_card = ThemedCardWidget(root)
         il = QGridLayout(info_card)
         il.setContentsMargins(14, 12, 14, 12)
         il.setHorizontalSpacing(14)
@@ -1003,6 +1022,8 @@ class CourseDetailDialog(FramelessDialog):
             lv.setWordWrap(True)
             lv.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lv.setStyleSheet(f"color: {text_c}; background: transparent;")
+            self._info_keys.append(lk)
+            self._info_vals.append(lv)
             il.addWidget(lk, idx, 0, Qt.AlignTop)
             il.addWidget(lv, idx, 1)
         il.setColumnStretch(1, 1)
@@ -1010,7 +1031,7 @@ class CourseDetailDialog(FramelessDialog):
 
         online = str(self.course.get("online_info") or "").strip()
         if online:
-            ol_card = CardWidget(root)
+            ol_card = ThemedCardWidget(root)
             oll = QVBoxLayout(ol_card)
             oll.setContentsMargins(14, 10, 14, 10)
             oll.setSpacing(6)
@@ -1036,7 +1057,7 @@ class CourseDetailDialog(FramelessDialog):
         qr_url = str(self.course.get("qr_url") or "").strip()
         self._qr_label: Optional[QLabel] = None
         if qr_url:
-            qr_card = CardWidget(root)
+            qr_card = ThemedCardWidget(root)
             ql = QVBoxLayout(qr_card)
             ql.setContentsMargins(14, 10, 14, 10)
             ql.setSpacing(6)
@@ -1069,6 +1090,35 @@ class CourseDetailDialog(FramelessDialog):
         self.add_content(root, 1)
         self.fit_initial_size(500, 480 if qr_url else 380, min_w=400, min_h=260, parent=parent)
         self.disable_auto_default()
+
+    def _on_theme_changed(self):
+        from ui.theme import set_themed_label_style
+
+        p = theme_palette()
+        sec_c = str(p["subtext"])
+        text_c = str(p["text"])
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
+        for pill in getattr(self, "_pills", ()):
+            try:
+                pill.refresh_theme()
+            except RuntimeError:
+                pass
+        for lk in getattr(self, "_info_keys", ()):
+            try:
+                set_themed_label_style(lk, sec_c)
+            except RuntimeError:
+                pass
+        for lv in getattr(self, "_info_vals", ()):
+            try:
+                set_themed_label_style(lv, text_c)
+            except RuntimeError:
+                pass
+        if getattr(self, "_qr_label", None) is not None:
+            self._qr_label.setStyleSheet(f"color: {sec_c}; background: transparent;")
 
     def _open_full_catalog_detail(self):
         if callable(self._on_open_catalog_detail):

@@ -28,7 +28,6 @@ from qfluentwidgets import (
     FluentIcon as FIF,
     FlowLayout,
     LineEdit,
-    MessageBox,
     PrimaryPushButton,
     PushButton,
     RoundMenu,
@@ -41,7 +40,7 @@ from qfluentwidgets import (
 
 from plugin_sdk import install_row_hover
 from src.touda import run_bg
-from ui.components.frameless_dialog import _theme_colors, show_toast
+from ui.components.frameless_dialog import FramelessDialog, _theme_colors, show_toast
 from ui.components.settings_cards import ThemedCardWidget
 from ui.theme import get_palette, parse_css_color
 
@@ -1354,14 +1353,14 @@ class ManualSelectTabWidget(QWidget):
                 f"• {c.get('name', '')}（{c.get('teacher', '')}）：{'、'.join(c.get('overlap_slots') or ())}"
                 for c in confs[:5]
             ]
-            box = MessageBox(
+            if not FramelessDialog.show_confirm(
                 "检测到上课时间冲突",
                 f"「{cand.get('name', '')}」与以下已选课程时间重叠：\n\n" + "\n".join(lines) + "\n\n仍要继续提交选课吗？",
                 self.window() or self,
-            )
-            box.yesButton.setText("仍然提交")
-            box.cancelButton.setText("取消")
-            if not box.exec():
+                ok_text="仍然提交",
+                cancel_text="取消",
+                tone="warning",
+            ):
                 return
 
         user, pwd = self.plugin.resolve_credentials()
@@ -1410,14 +1409,14 @@ class ManualSelectTabWidget(QWidget):
         teacher = str(rec.get("teacher") or row.get("teacher") or "").strip()
         time_text = str(rec.get("time_text") or row.get("time_text") or "").strip()
 
-        box = MessageBox(
+        if not FramelessDialog.show_confirm(
             "确认退选课程",
             f"确定要退选以下课程吗？\n\n课程：{name} ({code})\n教师：{teacher}\n时间：{time_text}",
             self.window() or self,
-        )
-        box.yesButton.setText("确认退选")
-        box.cancelButton.setText("取消")
-        if not box.exec():
+            ok_text="确认退选",
+            cancel_text="取消",
+            tone="danger",
+        ):
             return
 
         user, pwd = self.plugin.resolve_credentials()
