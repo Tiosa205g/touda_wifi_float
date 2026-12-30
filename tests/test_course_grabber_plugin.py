@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -2009,6 +2010,14 @@ def test_ui_auto_course_type_and_fallback_setting(tmp_path, monkeypatch):
         mod.PLUGIN_CFG = old_cfg
 
 
+def _active_round_time_range() -> str:
+    """生成相对当前本地时钟必然处于开放窗内的选课时间区间，避免跨时区（如 CI UTC）或跨日失效。"""
+    now = datetime.now()
+    start = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+    end = (now + timedelta(days=2)).strftime("%Y-%m-%d %H:%M")
+    return f"{start}~{end}"
+
+
 def _make_extended_mock_jw_server(state: dict):
     """支持 comeXkjglb、getKnjxk/getKzyxk、抽签模式壳页、分页与自定义 enroll_handler 的本地 Mock 服务器。"""
 
@@ -2046,9 +2055,10 @@ def _make_extended_mock_jw_server(state: dict):
                 return
             if u.path == "/jsxsd/xsxk/xklc_list":
                 term = state.get("round_term", "2027年春季学期")
+                time_range = state.get("round_time_range") or _active_round_time_range()
                 html = (
                     "<table><tbody>"
-                    f"<tr><td>{term}</td><td>初选课</td><td>2026-12-30 10:00~2026-12-31 17:00</td>"
+                    f"<tr><td>{term}</td><td>初选课</td><td>{time_range}</td>"
                     "<td><span onclick=\"jrxk('1','ABCDEF0123456789ABCDEF0123456789','0')\">进入选课</span></td></tr>"
                     "</tbody></table>"
                 )
@@ -2732,7 +2742,8 @@ def test_manual_workspace_parsers_search_enroll_drop_and_parallel_with_engine():
                 self._send(200, "<html>ok</html>")
                 return
             if u.path == "/jsxsd/xsxk/xklc_list":
-                self._send(200, "<table><tr><td>2027年春季学期</td><td>初选课</td><td>2026-12-30 10:00~2026-12-31 17:00</td><td><span onclick=\"jrxk('1','ABCDEF0123456789ABCDEF0123456789','0')\">进入选课</span></td></tr></table>")
+                time_range = _active_round_time_range()
+                self._send(200, f"<table><tr><td>2027年春季学期</td><td>初选课</td><td>{time_range}</td><td><span onclick=\"jrxk('1','ABCDEF0123456789ABCDEF0123456789','0')\">进入选课</span></td></tr></table>")
                 return
             if u.path in ("/jsxsd/xsxk/newXsxkzx", "/jsxsd/xsxk/selectBottom"):
                 self._send(200, "<html>ok</html>")
