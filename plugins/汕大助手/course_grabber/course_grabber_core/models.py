@@ -32,7 +32,7 @@ COURSE_TYPE_SHORT_LABELS: dict[str, str] = {
 }
 
 PUBLIC_CATEGORIES: tuple[tuple[int, str], ...] = (
-    (0, "全部课程"),
+    (0, "全部通选类别"),
     (1, "体育课"),
     (2, "艺术教育课"),
     (3, "书院实践（劳动）课程"),
@@ -62,6 +62,13 @@ TIME_MATCH_MODES: tuple[tuple[str, str], ...] = (
     ("overlap", "时间有重叠即命中"),
     ("contained", "完全落在所选时段内"),
 )
+
+RATE_LIMIT_MODES: tuple[tuple[str, str], ...] = (
+    ("adaptive", "自适应安全限流（按接口路径端到端节流 + 熔断退避，推荐）"),
+    ("all_requests", "全部请求统一串行限流（保守固定间隔）"),
+    ("enroll_only", "高速检索 / 重点限流选退提交（保留同接口防瞬崩底线）"),
+)
+RATE_LIMIT_MODE_LABELS: dict[str, str] = dict(RATE_LIMIT_MODES)
 
 WEEKDAY_LABELS: dict[int, str] = {
     1: "周一",
@@ -330,6 +337,29 @@ def is_within_daily_window(
     return False, today_open
 
 
+def normalize_term_code(term: str) -> str:
+    """将教务轮次中的中文/混合学期名规范为强智 xnxqid（如 '2027年春季学期' -> '2026-2027-2'）。"""
+    raw = str(term or "").strip()
+    if not raw:
+        return ""
+    m_code = re.search(r"\b(\d{4}-\d{4}-[123])\b", raw)
+    if m_code:
+        return m_code.group(1)
+    m_spring = re.search(r"(\d{4})\s*年?\s*春季学期", raw)
+    if m_spring:
+        y = int(m_spring.group(1))
+        return f"{y - 1}-{y}-2"
+    m_autumn = re.search(r"(\d{4})\s*年?\s*秋季学期", raw)
+    if m_autumn:
+        y = int(m_autumn.group(1))
+        return f"{y}-{y + 1}-1"
+    m_summer = re.search(r"(\d{4})\s*年?\s*(?:暑假|夏季学期)", raw)
+    if m_summer:
+        y = int(m_summer.group(1))
+        return f"{y - 1}-{y}-3"
+    return raw
+
+
 @dataclass
 class GrabTarget:
     """单条抢课目标配置。"""
@@ -351,11 +381,12 @@ class GrabTarget:
     time_match_mode: str = "overlap"
     time_contains: str = ""
     time_excludes: str = ""
-    campus: str = ""
+    department: str = ""
     group_tag: str = ""
     filter_full: bool = True
     filter_conflict: bool = True
     filter_restricted: bool = True
+    type_locked: bool = False
     note: str = ""
 
     def effective_keyword(self) -> str:
@@ -365,10 +396,14 @@ class GrabTarget:
                 return s
         return ""
 
+    def has_query_criteria(self) -> bool:
+        return bool(self.effective_keyword() or str(self.department or "").strip())
+
     def display_course(self) -> str:
         code = str(self.course_code or "").strip()
         name = str(self.course_name or "").strip()
         kw = str(self.keyword or "").strip()
+        dept = str(self.department or "").strip()
         if code and name:
             return f"{name} ({code})"
         if name:
@@ -380,8 +415,17 @@ class GrabTarget:
         if self.lesson_id:
             return f"教学班：{self.lesson_id}"
         if self.course_type == "public":
-            cat = PUBLIC_CATEGORY_LABELS.get(int(self.public_category or 0), "全部课程")
-            return f"公选课（{cat}）"
+            pcat = int(self.public_category or 0)
+            cat_label = PUBLIC_CATEGORY_LABELS.get(pcat, "全部通选类别")
+            if pcat > 0 and dept:
+                return f"公选课（{cat_label} · {dept}）"
+            if pcat > 0:
+                return f"公选课（{cat_label}）"
+            if dept:
+                return f"公选课（{dept}）"
+            return f"公选课（{cat_label}）"
+        if dept:
+            return f"开课单位：{dept}"
         return "(未命名目标)"
 
     def display_time(self) -> str:
@@ -409,7 +453,8 @@ class GrabTarget:
         t_label = COURSE_TYPE_LABELS.get(self.course_type, self.course_type)
         if self.course_type == "public" and self.public_category:
             t_label += f"·{PUBLIC_CATEGORY_LABELS.get(self.public_category, str(self.public_category))}"
-        parts = [f"[{t_label}] {self.display_course()}"]
+        lock_prefix = "🔒 " if self.type_locked and self.course_type in CONCRETE_COURSE_TYPES else ""
+        parts = [f"[{lock_prefix}{t_label}] {self.display_course()}"]
         if self.lesson_id.strip():
             parts.append(f"教学班:{self.lesson_id.strip()}")
         if self.teachers:
@@ -417,8 +462,8 @@ class GrabTarget:
         if self.exclude_teachers:
             parts.append(f"排除教师:{'/'.join(self.exclude_teachers)}")
         parts.append(f"时间:{self.display_time()}")
-        if self.campus.strip():
-            parts.append(f"校区:{self.campus.strip()}")
+        if self.department.strip():
+            parts.append(f"开课单位:{self.department.strip()}")
         if self.group_tag.strip():
             parts.append(f"互斥组:{self.group_tag.strip()}")
         flags = []
@@ -451,11 +496,12 @@ class GrabTarget:
             "time_match_mode": "contained" if self.time_match_mode == "contained" else "overlap",
             "time_contains": str(self.time_contains or "").strip(),
             "time_excludes": str(self.time_excludes or "").strip(),
-            "campus": str(self.campus or "").strip(),
+            "department": str(self.department or "").strip(),
             "group_tag": str(self.group_tag or "").strip(),
             "filter_full": bool(self.filter_full),
             "filter_conflict": bool(self.filter_conflict),
             "filter_restricted": bool(self.filter_restricted),
+            "type_locked": bool(self.type_locked) and (self.course_type in CONCRETE_COURSE_TYPES),
             "note": str(self.note or "").strip(),
         }
 
@@ -490,11 +536,12 @@ class GrabTarget:
             time_match_mode=tmode,
             time_contains=str(d.get("time_contains") or "").strip(),
             time_excludes=str(d.get("time_excludes") or "").strip(),
-            campus=str(d.get("campus") or "").strip(),
+            department=str(d.get("department") or "").strip(),
             group_tag=str(d.get("group_tag") or "").strip(),
             filter_full=_to_bool(d.get("filter_full"), True),
             filter_conflict=_to_bool(d.get("filter_conflict"), True),
             filter_restricted=_to_bool(d.get("filter_restricted"), True),
+            type_locked=_to_bool(d.get("type_locked"), False) and (ctype in CONCRETE_COURSE_TYPES),
             note=str(d.get("note") or "").strip(),
         )
 
@@ -507,7 +554,8 @@ class GrabberSettings:
     custom_username: str = ""
     custom_password_b64: str = ""
     dry_run: bool = True
-    min_request_interval_sec: float = 2.5
+    rate_limit_mode: str = "adaptive"
+    min_request_interval_sec: float = 1.5
     poll_cycle_interval_sec: float = 3.0
     round_wait_interval_sec: float = 15.0
     rate_limit_cooldown_sec: float = 30.0
@@ -528,12 +576,14 @@ class GrabberSettings:
 
     def to_dict(self) -> dict[str, Any]:
         src = self.credential_source if self.credential_source in CRED_SOURCE_LABELS else "shared"
+        rl_mode = self.rate_limit_mode if self.rate_limit_mode in RATE_LIMIT_MODE_LABELS else "adaptive"
         return {
             "credential_source": src,
             "custom_username": str(self.custom_username or "").strip(),
             "custom_password_b64": str(self.custom_password_b64 or "").strip(),
             "dry_run": bool(self.dry_run),
-            "min_request_interval_sec": max(0.3, round(_to_float(self.min_request_interval_sec, 2.5), 2)),
+            "rate_limit_mode": rl_mode,
+            "min_request_interval_sec": max(0.3, round(_to_float(self.min_request_interval_sec, 1.5), 2)),
             "poll_cycle_interval_sec": max(0.5, round(_to_float(self.poll_cycle_interval_sec, 3.0), 2)),
             "round_wait_interval_sec": max(2.0, round(_to_float(self.round_wait_interval_sec, 15.0), 2)),
             "rate_limit_cooldown_sec": max(5.0, round(_to_float(self.rate_limit_cooldown_sec, 30.0), 2)),
@@ -559,12 +609,16 @@ class GrabberSettings:
         src = str(d.get("credential_source") or "shared").strip().lower()
         if src not in CRED_SOURCE_LABELS:
             src = "shared"
+        rl_mode = str(d.get("rate_limit_mode") or "adaptive").strip().lower()
+        if rl_mode not in RATE_LIMIT_MODE_LABELS:
+            rl_mode = "adaptive"
         return cls(
             credential_source=src,
             custom_username=str(d.get("custom_username") or "").strip(),
             custom_password_b64=str(d.get("custom_password_b64") or "").strip(),
             dry_run=_to_bool(d.get("dry_run"), True),
-            min_request_interval_sec=max(0.3, _to_float(d.get("min_request_interval_sec"), 2.5)),
+            rate_limit_mode=rl_mode,
+            min_request_interval_sec=max(0.3, _to_float(d.get("min_request_interval_sec"), 1.5)),
             poll_cycle_interval_sec=max(0.5, _to_float(d.get("poll_cycle_interval_sec"), 3.0)),
             round_wait_interval_sec=max(2.0, _to_float(d.get("round_wait_interval_sec"), 15.0)),
             rate_limit_cooldown_sec=max(5.0, _to_float(d.get("rate_limit_cooldown_sec"), 30.0)),
@@ -654,6 +708,34 @@ class CourseCandidate:
     operation: str = ""
     course_type: str = "inplan"
     remaining_int: int | None = None
+    cfbs: str = ""
+    xkzt: str = ""
+    public_category: int = 0
+    public_category_name: str = ""
+    department: str = ""
+    department_code: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SelectedCourseRecord:
+    """当轮已选课程明细记录（解析自 comeXkjglb）。"""
+
+    code: str = ""
+    name: str = ""
+    credit: str = ""
+    attr: str = ""
+    teacher: str = ""
+    time_text: str = ""
+    raw_time: str = ""
+    location: str = ""
+    campus: str = ""
+    select_type: str = ""
+    status: str = ""
+    lesson_id: str = ""
+    record_id: str = ""  # jx0501id，用于 xstkOper(jx0404id, jx0501id)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

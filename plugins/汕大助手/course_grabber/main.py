@@ -1,10 +1,11 @@
-"""汕大助手附属插件：教务自动抢课（支持预先配置科目/教师/上课时间/校区与安全限流）。"""
+"""汕大助手附属插件：教务自动抢课（支持预先配置科目/开课单位/通选课类别/教师/上课时间与安全限流）。"""
 
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
 import sys
+import threading
 import weakref
 
 import pluggy
@@ -14,6 +15,7 @@ if str(PLUGIN_PATH) not in sys.path:
     sys.path.insert(0, str(PLUGIN_PATH))
 
 from course_grabber_core import (
+    CONCRETE_COURSE_TYPES,
     GrabTarget,
     GrabberConfigStore,
     GrabberSettings,
@@ -43,6 +45,7 @@ class Plugin:
         self.store: GrabberConfigStore | None = None
         self.settings = GrabberSettings()
         self.targets: list[GrabTarget] = []
+        self._targets_lock = threading.RLock()
         self.client: XsxkClient | None = None
         self.engine: CourseGrabberEngine | None = None
         self._dialog: CourseGrabberDialog | None = None
@@ -63,10 +66,15 @@ class Plugin:
         self.store = GrabberConfigStore(PLUGIN_CFG)
         self.settings, self.targets = self.store.load()
 
-        self.client = XsxkClient(api=api, min_interval_sec=self.settings.min_request_interval_sec)
+        self.client = XsxkClient(
+            api=api,
+            min_interval_sec=self.settings.min_request_interval_sec,
+            rate_limit_mode=self.settings.rate_limit_mode,
+        )
         self.engine = CourseGrabberEngine(
             self.client,
             on_notify=self._handle_notify,
+            on_target_locked=self._handle_target_locked,
         )
 
         self._last_cred_sig = self._compute_cred_sig()
@@ -205,6 +213,7 @@ class Plugin:
         self.settings = GrabberSettings.from_dict(settings.to_dict())
         if self.client is not None:
             self.client.set_min_interval(self.settings.min_request_interval_sec)
+            self.client.set_rate_limit_mode(self.settings.rate_limit_mode)
         self._last_cred_sig = self._compute_cred_sig()
         if self.store is None:
             return False, "配置存储未初始化"
@@ -212,23 +221,74 @@ class Plugin:
         return (True, "策略与凭据已保存") if ok else (False, err)
 
     def save_targets(self, targets: list[GrabTarget]) -> tuple[bool, str]:
-        normalized = [GrabTarget.from_dict(t.to_dict(), default_priority=i) for i, t in enumerate(targets, start=1)]
-        for idx, t in enumerate(normalized, start=1):
-            t.priority = idx
-        self.targets = normalized
-        if self.store is None:
-            return False, "配置存储未初始化"
-        ok, err = self.store.save_targets(self.targets)
-        return (True, "目标列表已保存") if ok else (False, err)
+        with self._targets_lock:
+            normalized = [GrabTarget.from_dict(t.to_dict(), default_priority=i) for i, t in enumerate(targets, start=1)]
+            for idx, t in enumerate(normalized, start=1):
+                t.priority = idx
+            self.targets = normalized
+            if self.store is None:
+                return False, "配置存储未初始化"
+            ok, err = self.store.save_targets(self.targets)
+            return (True, "目标列表已保存") if ok else (False, err)
+
+    def _handle_target_locked(self, target_id: str, course_type: str, public_category: int):
+        ct = str(course_type or "").strip().lower()
+        if ct not in CONCRETE_COURSE_TYPES:
+            return
+        pcat = int(public_category or 0) if ct == "public" else 0
+        with self._targets_lock:
+            target = next((t for t in self.targets if t.id == target_id), None)
+            if target is None:
+                return
+            changed = (
+                target.course_type != ct
+                or int(target.public_category or 0) != pcat
+                or not bool(target.type_locked)
+            )
+            if not changed:
+                return
+            target.course_type = ct
+            target.public_category = pcat
+            target.type_locked = True
+            if self.store is not None:
+                self.store.save_targets(self.targets)
+
+    def unlock_target(self, target_id: str) -> tuple[bool, str]:
+        tid = str(target_id or "").strip()
+        if not tid:
+            return False, "未指定目标"
+        with self._targets_lock:
+            target = next((t for t in self.targets if t.id == tid), None)
+            if target is None:
+                return False, "未找到对应目标"
+            target.course_type = "auto"
+            target.public_category = 0
+            target.type_locked = False
+            ok, err = self.save_targets(self.targets)
+        if self.engine is not None:
+            self.engine.unlock_target(tid)
+        return (True, f"已解锁「{target.display_course()}」并重置为自动识别") if ok else (False, err)
+
+    def add_target_from_manual(self, target: GrabTarget) -> tuple[bool, str]:
+        with self._targets_lock:
+            nt = GrabTarget.from_dict(target.to_dict(), default_priority=len(self.targets) + 1)
+            nt.priority = len(self.targets) + 1
+            if nt.course_type in CONCRETE_COURSE_TYPES:
+                nt.type_locked = True
+            self.targets.append(nt)
+            ok, err = self.save_targets(self.targets)
+        return (True, f"已加入抢课目标：{nt.display_course()}") if ok else (False, err)
 
     def apply_settings(self):
         """兼容通用 config.toml 编辑器保存后的热重载回调。"""
         if self.store is None:
             return
         self.store.cfg_path = PLUGIN_CFG
-        self.settings, self.targets = self.store.load()
+        with self._targets_lock:
+            self.settings, self.targets = self.store.load()
         if self.client is not None:
             self.client.set_min_interval(self.settings.min_request_interval_sec)
+            self.client.set_rate_limit_mode(self.settings.rate_limit_mode)
         self._last_cred_sig = self._compute_cred_sig()
 
     def start_grabber(self) -> tuple[bool, str]:

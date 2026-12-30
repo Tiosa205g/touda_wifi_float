@@ -11,13 +11,11 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
@@ -27,15 +25,17 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    CardWidget,
+    CheckBox,
     ComboBox,
     DoubleSpinBox,
+    EditableComboBox,
     FluentIcon as FIF,
     FlowLayout,
     LineEdit,
     PasswordLineEdit,
     PrimaryPushButton,
     PushButton,
+    ScrollArea,
     SegmentedWidget,
     SpinBox,
     StrongBodyLabel,
@@ -51,8 +51,8 @@ from ui.components.frameless_dialog import (
     _theme_colors,
     show_toast,
 )
-from ui.components.settings_cards import StatusPill
-from ui.theme import get_palette
+from ui.components.settings_cards import StatusPill, ThemedCardWidget
+from ui.theme import get_palette, parse_css_color
 
 from .engine import STATE_LABELS, TARGET_STATUS_LABELS
 from .matcher import (
@@ -62,6 +62,7 @@ from .matcher import (
 )
 from .models import (
     BIG_PERIOD_PRESETS,
+    CONCRETE_COURSE_TYPES,
     COURSE_TYPES,
     COURSE_TYPE_LABELS,
     COURSE_TYPE_SHORT_LABELS,
@@ -70,6 +71,7 @@ from .models import (
     GrabberSettings,
     PUBLIC_CATEGORIES,
     PUBLIC_CATEGORY_LABELS,
+    RATE_LIMIT_MODES,
     TIME_MATCH_MODES,
     WEEKDAY_LABELS,
     decode_b64,
@@ -79,6 +81,7 @@ from .models import (
     parse_hm_str,
     split_list_tokens,
 )
+from .manual_tab import ManualSelectTabWidget
 
 
 def _toast(
@@ -137,15 +140,44 @@ def _configure_table_columns(
                 table.setColumnWidth(col, int(col_widths[col]))
 
 
-def _make_card(parent_vbox: QVBoxLayout, outer: QWidget, title: str, text_color: str, theme_hdrs: list[QLabel]):
-    card = CardWidget(outer)
+def _apply_label_style(
+    lbl: QLabel,
+    color: str,
+    *,
+    pixel_size: Optional[int] = None,
+    bold: Optional[bool] = None,
+):
+    c = parse_css_color(color, "#1a1f2c")
+    if hasattr(lbl, "setTextColor"):
+        try:
+            lbl.setTextColor(c, c)
+        except Exception:
+            pass
+    if pixel_size is not None or bold is not None:
+        f = lbl.font()
+        if pixel_size is not None:
+            f.setPixelSize(int(pixel_size))
+        if bold is not None:
+            f.setBold(bool(bold))
+        lbl.setFont(f)
+    if not hasattr(lbl, "setTextColor"):
+        parts = [f"color: {color};", "background: transparent;"]
+        if pixel_size is not None:
+            parts.append(f"font-size: {int(pixel_size)}px;")
+        if bold is not None:
+            parts.append(f"font-weight: {'600' if bold else 'normal'};")
+        lbl.setStyleSheet(" ".join(parts))
+
+
+def _make_card(parent_vbox: QVBoxLayout, outer: QWidget, title: str, text_color: str, theme_hdrs: list):
+    card = ThemedCardWidget(outer)
     card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     lay = QVBoxLayout(card)
     lay.setContentsMargins(16, 12, 16, 12)
     lay.setSpacing(10)
     hdr = StrongBodyLabel(title, card)
-    hdr.setStyleSheet(f"color: {text_color}; font-size: 14px; background: transparent;")
-    theme_hdrs.append(hdr)
+    _apply_label_style(hdr, text_color, pixel_size=14)
+    theme_hdrs.append((hdr, 14))
     lay.addWidget(hdr)
     parent_vbox.addWidget(card)
     return card, lay
@@ -167,7 +199,7 @@ def _make_switch_row(
     t_lbl.setWordWrap(True)
     d_lbl = CaptionLabel(desc, card)
     d_lbl.setWordWrap(True)
-    d_lbl.setStyleSheet(f"color: {sec_color}; background: transparent;")
+    _apply_label_style(d_lbl, sec_color)
     theme_secs.append(d_lbl)
     left.addWidget(t_lbl)
     left.addWidget(d_lbl)
@@ -291,6 +323,37 @@ def _load_local_course_catalog_map(plugin_or_api) -> dict[str, dict[str, Any]]:
         code = str(item.get("code") or "").strip().upper()
         if code:
             out[code] = item
+    return out
+
+
+def _collect_department_choices(plugin_or_api) -> list[str]:
+    """合并选课壳页缓存的开课单位与本地全校课程库单一开课单位（保序去重）。"""
+    plugin, _api = _resolve_plugin_and_api(plugin_or_api)
+    out: list[str] = []
+    seen: set[str] = set()
+
+    client = getattr(plugin, "client", None) if plugin is not None else None
+    get_opts_fn = getattr(client, "get_shell_filter_options", None)
+    if callable(get_opts_fn):
+        try:
+            shell_opts = get_opts_fn() or {}
+            for _val, lbl in (shell_opts.get("kkdw_options") or ()):
+                s = str(lbl or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+        except Exception:
+            pass
+
+    cat_depts: set[str] = set()
+    for item in _load_local_course_catalog(plugin_or_api):
+        d = str(item.get("dept") or "").strip()
+        if d and "," not in d and "，" not in d and d != "校外课程":
+            cat_depts.add(d)
+    for d in sorted(cat_depts):
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
     return out
 
 
@@ -421,18 +484,18 @@ class ProgressCoursePickerDialog(FramelessDialog):
         lay.setSpacing(10)
 
         # 顶部信息与刷新栏
-        info_card = CardWidget(root)
+        info_card = ThemedCardWidget(root)
         il = QHBoxLayout(info_card)
         il.setContentsMargins(14, 10, 14, 10)
         il.setSpacing(10)
         info_col = QVBoxLayout()
         info_col.setSpacing(2)
         self.lblSummaryTitle = StrongBodyLabel("培养方案学业进度", info_card)
-        self.lblSummaryTitle.setStyleSheet(f"color: {text_c}; font-size: 13px; background: transparent;")
+        _apply_label_style(self.lblSummaryTitle, text_c, pixel_size=13)
         self._theme_hdrs.append(self.lblSummaryTitle)
         self.lblSummary = CaptionLabel("正在读取本地学业进度缓存…", info_card)
         self.lblSummary.setWordWrap(True)
-        self.lblSummary.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblSummary, sec_c)
         self._theme_secs.append(self.lblSummary)
         info_col.addWidget(self.lblSummaryTitle)
         info_col.addWidget(self.lblSummary)
@@ -447,7 +510,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
             root,
         )
         self.lblEmptyHint.setWordWrap(True)
-        self.lblEmptyHint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblEmptyHint, sec_c)
         self._theme_secs.append(self.lblEmptyHint)
         self.lblEmptyHint.setVisible(False)
         lay.addWidget(self.lblEmptyHint)
@@ -460,7 +523,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self.pivot.addItem("general", "通识与校外学分", onClick=lambda: self._switch_view("general"))
         nav_row.addWidget(self.pivot)
         nav_row.addStretch(1)
-        self.chkOnlyUnfinished = QCheckBox("仅显示未完成课程", root)
+        self.chkOnlyUnfinished = CheckBox("仅显示未完成课程", root)
         self.chkOnlyUnfinished.setChecked(True)
         self.chkOnlyUnfinished.toggled.connect(self._on_filter_changed)
         nav_row.addWidget(self.chkOnlyUnfinished)
@@ -473,7 +536,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self.editSearch.setClearButtonEnabled(True)
         self.editSearch.textChanged.connect(self._on_filter_changed)
         self.lblCount = CaptionLabel("", root)
-        self.lblCount.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblCount, sec_c)
         self._theme_secs.append(self.lblCount)
         search_row.addWidget(self.editSearch, 1)
         search_row.addWidget(self.lblCount)
@@ -504,7 +567,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         cvl.addWidget(self.tableCategories)
 
         self.lblCatHint = CaptionLabel("点击上方任意课程体系查看课程明细（未完成体系优先排列）", cat_view)
-        self.lblCatHint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblCatHint, sec_c)
         self._theme_secs.append(self.lblCatHint)
         cvl.addWidget(self.lblCatHint)
 
@@ -542,7 +605,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         gvl.addWidget(self.tableGeneral)
 
         self.lblGenHint = CaptionLabel("包含全部通识素质类别与院外/校外学分（通识课将自动映射选课类别 szjylb）", gen_view)
-        self.lblGenHint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblGenHint, sec_c)
         self._theme_secs.append(self.lblGenHint)
         gvl.addWidget(self.lblGenHint)
 
@@ -582,14 +645,19 @@ class ProgressCoursePickerDialog(FramelessDialog):
 
     def _on_theme_changed(self):
         _, text_c, sec_c, _ = _theme_colors()
+        for cw in self.findChildren(ThemedCardWidget):
+            try:
+                cw.update()
+            except RuntimeError:
+                pass
         for hdr in self._theme_hdrs:
             try:
-                hdr.setStyleSheet(f"color: {text_c}; font-size: 13px; background: transparent;")
+                _apply_label_style(hdr, text_c, pixel_size=13)
             except RuntimeError:
                 pass
         for lbl in self._theme_secs:
             try:
-                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                _apply_label_style(lbl, sec_c)
             except RuntimeError:
                 pass
         self._render_group_tables()
@@ -966,6 +1034,8 @@ class CatalogPickerDialog(FramelessDialog):
         super().__init__(parent, resizable=True, stay_on_top=False)
         self.api = api
         self._all_items: list[dict[str, Any]] = _load_local_course_catalog(api)
+        self._item_depts: list[str] = [str(it.get("dept") or "").strip() for it in self._all_items]
+        self._item_gcats: list[str] = [str(it.get("general_cat") or "").strip() for it in self._all_items]
         # 预构建小写检索串与展示行元组，避免每次击键重复拼接 5,000+ 条记录
         self._search_haystacks: list[str] = [
             " ".join(
@@ -1013,10 +1083,30 @@ class CatalogPickerDialog(FramelessDialog):
         self.editSearch.setPlaceholderText("搜索课程编号 / 课程名称 / 开课单位 / 通选类别…")
         self.editSearch.setClearButtonEnabled(True)
         self.editSearch.textChanged.connect(lambda _t: self._search_timer.start())
+
+        self.cmbDept = ComboBox(root)
+        self.cmbDept.addItem("全部开课单位", userData="")
+        single_depts = sorted({d for d in self._item_depts if d and "," not in d and "，" not in d})
+        for d in single_depts:
+            self.cmbDept.addItem(d, userData=d)
+        self.cmbDept.setMinimumWidth(132)
+        self.cmbDept.setMaximumWidth(188)
+        self.cmbDept.currentIndexChanged.connect(self._apply_filter)
+
+        self.cmbGeneralCat = ComboBox(root)
+        self.cmbGeneralCat.addItem("全部通选类别", userData="")
+        for _val, g_lbl in PUBLIC_CATEGORIES[1:]:
+            self.cmbGeneralCat.addItem(g_lbl, userData=g_lbl)
+        self.cmbGeneralCat.setMinimumWidth(128)
+        self.cmbGeneralCat.setMaximumWidth(172)
+        self.cmbGeneralCat.currentIndexChanged.connect(self._apply_filter)
+
         self.lblCount = CaptionLabel("", root)
-        self.lblCount.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblCount, sec_c)
         self._theme_secs.append(self.lblCount)
         bar.addWidget(self.editSearch, 1)
+        bar.addWidget(self.cmbDept)
+        bar.addWidget(self.cmbGeneralCat)
         bar.addWidget(self.lblCount)
         lay.addLayout(bar)
 
@@ -1025,7 +1115,7 @@ class CatalogPickerDialog(FramelessDialog):
             root,
         )
         self.lblEmptyHint.setWordWrap(True)
-        self.lblEmptyHint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblEmptyHint, sec_c)
         self._theme_secs.append(self.lblEmptyHint)
         self.lblEmptyHint.setVisible(not self._all_items)
         lay.addWidget(self.lblEmptyHint)
@@ -1058,14 +1148,16 @@ class CatalogPickerDialog(FramelessDialog):
         _, _, sec_c, _ = _theme_colors()
         for lbl in self._theme_secs:
             try:
-                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                _apply_label_style(lbl, sec_c)
             except RuntimeError:
                 pass
 
     def _apply_filter(self):
         kw = self.editSearch.text().strip().lower()
+        dept_want = str(self.cmbDept.currentData() or "").strip() if hasattr(self, "cmbDept") else ""
+        gcat_want = str(self.cmbGeneralCat.currentData() or "").strip() if hasattr(self, "cmbGeneralCat") else ""
         max_display = 200
-        if not kw:
+        if not kw and not dept_want and not gcat_want:
             matched_total = len(self._all_items)
             rows = self._all_items[:max_display]
             row_vals = self._row_tuples[:max_display]
@@ -1073,12 +1165,23 @@ class CatalogPickerDialog(FramelessDialog):
             matched_total = 0
             rows = []
             row_vals = []
-            for item, hay, vals in zip(self._all_items, self._search_haystacks, self._row_tuples):
-                if kw in hay:
-                    matched_total += 1
-                    if len(rows) < max_display:
-                        rows.append(item)
-                        row_vals.append(vals)
+            for item, hay, vals, i_dept, i_gcat in zip(
+                self._all_items,
+                self._search_haystacks,
+                self._row_tuples,
+                self._item_depts,
+                self._item_gcats,
+            ):
+                if dept_want and dept_want not in i_dept:
+                    continue
+                if gcat_want and i_gcat != gcat_want:
+                    continue
+                if kw and kw not in hay:
+                    continue
+                matched_total += 1
+                if len(rows) < max_display:
+                    rows.append(item)
+                    row_vals.append(vals)
 
         self._filtered = rows
         if matched_total > len(rows):
@@ -1122,12 +1225,20 @@ class CatalogPickerDialog(FramelessDialog):
 # =========================================================================
 
 class TargetEditDialog(FramelessDialog):
-    """添加或编辑单条抢课目标规则（科目 / 教师 / 上课时间 / 校区 / 互斥组 / 过滤）。"""
+    """添加或编辑单条抢课目标规则（科目 / 开课单位 / 通选课类别 / 教师 / 上课时间 / 互斥组 / 过滤）。"""
 
-    def __init__(self, plugin_or_api, target: Optional[GrabTarget] = None, parent=None):
+    def __init__(
+        self,
+        plugin_or_api,
+        target: Optional[GrabTarget] = None,
+        parent=None,
+        *,
+        source_candidate: Optional[dict[str, Any]] = None,
+    ):
         super().__init__(parent, resizable=True, stay_on_top=False)
         self.plugin, self.api = _resolve_plugin_and_api(plugin_or_api)
         self._orig = GrabTarget.from_dict(target.to_dict()) if target is not None else GrabTarget()
+        self._source_candidate = dict(source_candidate) if isinstance(source_candidate, dict) else None
         self._result_target: Optional[GrabTarget] = None
         self._theme_hdrs: list[QLabel] = []
         self._theme_secs: list[QLabel] = []
@@ -1147,15 +1258,11 @@ class TargetEditDialog(FramelessDialog):
     def _build_ui(self):
         _, text_c, sec_c, _ = _theme_colors()
 
-        scroll = QScrollArea(self._outer)
+        scroll = ScrollArea(self._outer)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        try:
-            scroll.viewport().setStyleSheet("background: transparent;")
-        except Exception:
-            pass
+        scroll.setFrameShape(ScrollArea.NoFrame)
+        scroll.enableTransparentBackground()
         container = QWidget(scroll)
         container.setStyleSheet("background: transparent;")
         vbox = QVBoxLayout(container)
@@ -1171,7 +1278,7 @@ class TargetEditDialog(FramelessDialog):
         self.btnImportProgress.clicked.connect(self._on_pick_progress)
         self.btnImportCatalog = PushButton(FIF.BOOK_SHELF, "从全校课程库导入", container)
         self.btnImportCatalog.clicked.connect(self._on_pick_catalog)
-        self.chkEnabled = QCheckBox("启用此目标", container)
+        self.chkEnabled = CheckBox("启用此目标", container)
         self.chkEnabled.setChecked(True)
         top_row.addWidget(self.btnImportProgress)
         top_row.addWidget(self.btnImportCatalog)
@@ -1194,16 +1301,38 @@ class TargetEditDialog(FramelessDialog):
 
         self.lblTypeHint = CaptionLabel("", c1)
         self.lblTypeHint.setWordWrap(True)
-        self.lblTypeHint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblTypeHint, sec_c)
         self._theme_secs.append(self.lblTypeHint)
         l1.addWidget(self.lblTypeHint)
+
+        self.chkTypeLocked = CheckBox("🔒 锁定此选课类型（不再跨类型重探，改回「自动识别」自动解锁）", c1)
+        self.chkTypeLocked.toggled.connect(self._update_preview)
+        l1.addWidget(self.chkTypeLocked)
+
+        self.chkOnlyTeacher: Optional[CheckBox] = None
+        self.chkOnlyLesson: Optional[CheckBox] = None
+        if self._source_candidate is not None:
+            sc_row = QHBoxLayout()
+            sc_row.setSpacing(12)
+            sc_teacher = str(self._source_candidate.get("teacher") or "").strip()
+            sc_lid = str(self._source_candidate.get("lesson_id") or "").strip()
+            self.chkOnlyTeacher = CheckBox(f"仅限当前教师：{sc_teacher or '（无）'}", c1)
+            self.chkOnlyTeacher.setEnabled(bool(sc_teacher))
+            self.chkOnlyTeacher.toggled.connect(self._on_quick_lock_toggled)
+            self.chkOnlyLesson = CheckBox(f"仅限当前教学班号：{sc_lid or '（无）'}", c1)
+            self.chkOnlyLesson.setEnabled(bool(sc_lid))
+            self.chkOnlyLesson.toggled.connect(self._on_quick_lock_toggled)
+            sc_row.addWidget(self.chkOnlyTeacher)
+            sc_row.addWidget(self.chkOnlyLesson)
+            sc_row.addStretch(1)
+            l1.addLayout(sc_row)
 
         self.catRowWrap = QWidget(c1)
         self.catRowWrap.setStyleSheet("background: transparent;")
         r_cat = QHBoxLayout(self.catRowWrap)
         r_cat.setContentsMargins(0, 0, 0, 0)
         r_cat.setSpacing(10)
-        r_cat.addWidget(BodyLabel("素质类别", self.catRowWrap))
+        r_cat.addWidget(BodyLabel("通选课类别", self.catRowWrap))
         self.cmbPublicCat = ComboBox(self.catRowWrap)
         for val, label in PUBLIC_CATEGORIES:
             self.cmbPublicCat.addItem(f"{val} · {label}", userData=val)
@@ -1211,6 +1340,23 @@ class TargetEditDialog(FramelessDialog):
         self.cmbPublicCat.currentIndexChanged.connect(self._update_preview)
         r_cat.addWidget(self.cmbPublicCat, 1)
         l1.addWidget(self.catRowWrap)
+
+        r_dept = QHBoxLayout()
+        r_dept.setSpacing(10)
+        lb_dept = BodyLabel("开课单位", c1)
+        lb_dept.setFixedWidth(84)
+        self.cmbDepartment = EditableComboBox(c1)
+        self.cmbDepartment.setPlaceholderText("留空不限，可下拉选择或输入开课单位（如 商学院 / 土木与智慧建设工程系）")
+        self.cmbDepartment.setClearButtonEnabled(True)
+        for dept_name in _collect_department_choices(self.plugin or self.api):
+            self.cmbDepartment.addItem(dept_name)
+        self.cmbDepartment.setCurrentIndex(-1)
+        self.cmbDepartment.setText("")
+        self.cmbDepartment.textChanged.connect(self._update_preview)
+        self.cmbDepartment.currentIndexChanged.connect(self._update_preview)
+        r_dept.addWidget(lb_dept)
+        r_dept.addWidget(self.cmbDepartment, 1)
+        l1.addLayout(r_dept)
 
         def _field_row(lay, card, lbl_txt, placeholder):
             r = QHBoxLayout()
@@ -1239,9 +1385,9 @@ class TargetEditDialog(FramelessDialog):
         c3, l3 = _make_card(vbox, container, "上课时间（可选）", text_c, self._theme_hdrs)
         wd_row = QHBoxLayout()
         wd_row.setSpacing(8)
-        self.chkWeekdays: dict[int, QCheckBox] = {}
+        self.chkWeekdays: dict[int, CheckBox] = {}
         for w in range(1, 8):
-            cb = QCheckBox(WEEKDAY_LABELS[w], c3)
+            cb = CheckBox(WEEKDAY_LABELS[w], c3)
             cb.toggled.connect(self._update_preview)
             wd_row.addWidget(cb)
             self.chkWeekdays[w] = cb
@@ -1288,36 +1434,16 @@ class TargetEditDialog(FramelessDialog):
         self.editTimeContains = _field_row(l3, c3, "时间包含词", "如 1-16周 / 单周（可选）")
         self.editTimeExcludes = _field_row(l3, c3, "时间排除词", "如 周五 / 晚（可选）")
 
-        # 4. 校区与过滤策略
-        c4, l4 = _make_card(vbox, container, "校区、互斥组与过滤", text_c, self._theme_hdrs)
-        cp_row = QHBoxLayout()
-        cp_row.setSpacing(8)
-        lb_cp = BodyLabel("期望校区", c4)
-        lb_cp.setFixedWidth(84)
-        self.editCampus = LineEdit(c4)
-        self.editCampus.setPlaceholderText("留空不限，如 桑浦山校区 / 东海岸校区")
-        self.editCampus.textChanged.connect(self._update_preview)
-        b_cp_all = PushButton("不限", c4)
-        b_cp_all.clicked.connect(lambda: self.editCampus.setText(""))
-        b_cp_sps = PushButton("桑浦山", c4)
-        b_cp_sps.clicked.connect(lambda: self.editCampus.setText("桑浦山"))
-        b_cp_dha = PushButton("东海岸", c4)
-        b_cp_dha.clicked.connect(lambda: self.editCampus.setText("东海岸"))
-        cp_row.addWidget(lb_cp)
-        cp_row.addWidget(self.editCampus, 1)
-        cp_row.addWidget(b_cp_all)
-        cp_row.addWidget(b_cp_sps)
-        cp_row.addWidget(b_cp_dha)
-        l4.addLayout(cp_row)
-
+        # 4. 互斥组与过滤策略
+        c4, l4 = _make_card(vbox, container, "互斥组与过滤", text_c, self._theme_hdrs)
         self.editGroup = _field_row(l4, c4, "互斥分组", "同组任一门抢到后自动跳过其余，如 通识二选一")
         self.editNote = _field_row(l4, c4, "备注", "仅本地展示")
 
         chk_row = QHBoxLayout()
         chk_row.setSpacing(14)
-        self.chkFilterFull = QCheckBox("过滤已满课程 (sfym)", c4)
-        self.chkFilterConflict = QCheckBox("过滤时间冲突 (sfct)", c4)
-        self.chkFilterRestricted = QCheckBox("过滤限选课程 (sfxx)", c4)
+        self.chkFilterFull = CheckBox("过滤已满课程 (sfym)", c4)
+        self.chkFilterConflict = CheckBox("过滤时间冲突 (sfct)", c4)
+        self.chkFilterRestricted = CheckBox("过滤限选课程 (sfxx)", c4)
         self.chkFilterFull.toggled.connect(self._update_preview)
         self.chkFilterConflict.toggled.connect(self._update_preview)
         self.chkFilterRestricted.toggled.connect(self._update_preview)
@@ -1330,7 +1456,7 @@ class TargetEditDialog(FramelessDialog):
         # 实时规则摘要
         self.lblPreview = CaptionLabel("", container)
         self.lblPreview.setWordWrap(True)
-        self.lblPreview.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblPreview, sec_c)
         self._theme_secs.append(self.lblPreview)
         vbox.addWidget(self.lblPreview)
         vbox.addStretch(1)
@@ -1343,20 +1469,31 @@ class TargetEditDialog(FramelessDialog):
 
     def _on_theme_changed(self):
         _, text_c, sec_c, _ = _theme_colors()
-        for hdr in self._theme_hdrs:
+        for cw in self.findChildren(ThemedCardWidget):
             try:
-                hdr.setStyleSheet(f"color: {text_c}; font-size: 14px; background: transparent;")
+                cw.update()
+            except RuntimeError:
+                pass
+        for item in self._theme_hdrs:
+            hdr, sz = item if isinstance(item, tuple) else (item, 14)
+            try:
+                _apply_label_style(hdr, text_c, pixel_size=sz)
             except RuntimeError:
                 pass
         for lbl in self._theme_secs:
             try:
-                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                _apply_label_style(lbl, sec_c)
             except RuntimeError:
                 pass
 
     def _on_type_changed(self):
         ctype = self.cmbType.currentData() or "auto"
         self.catRowWrap.setVisible(ctype == "public")
+        if hasattr(self, "chkTypeLocked"):
+            is_concrete = ctype in CONCRETE_COURSE_TYPES
+            self.chkTypeLocked.setVisible(is_concrete)
+            if not is_concrete:
+                self.chkTypeLocked.setChecked(False)
         if hasattr(self, "lblTypeHint"):
             if ctype == "auto":
                 self.lblTypeHint.setText(
@@ -1364,13 +1501,30 @@ class TargetEditDialog(FramelessDialog):
                 )
             elif ctype == "public":
                 self.lblTypeHint.setText(
-                    "已指定公选/通识选课；若开启「选课类型未命中时自动检索其他类型」且填写了关键词/编号，未命中时会自动放宽至全部素质类别及其他类型。"
+                    "已指定公选/通识选课，可按通选课类别筛选；若开启「选课类型未命中时自动检索其他类型」且填写了关键词/编号，未命中时会自动放宽至全部通选课类别及其他类型。"
                 )
             else:
                 self.lblTypeHint.setText(
                     "将优先检索所选类型；若开启「选课类型未命中时自动检索其他类型」且填写了关键词/编号，未命中时会自动尝试其余选课类型。"
                 )
         self._update_preview()
+
+    def _on_quick_lock_toggled(self):
+        sc = self._source_candidate
+        if not sc:
+            return
+        if self.chkOnlyTeacher is not None:
+            sc_t = str(sc.get("teacher") or "").strip()
+            if self.chkOnlyTeacher.isChecked() and sc_t:
+                self.editTeachers.setText(sc_t)
+            elif self.editTeachers.text().strip() == sc_t:
+                self.editTeachers.clear()
+        if self.chkOnlyLesson is not None:
+            sc_l = str(sc.get("lesson_id") or "").strip()
+            if self.chkOnlyLesson.isChecked() and sc_l:
+                self.editLessonId.setText(sc_l)
+            elif self.editLessonId.text().strip() == sc_l:
+                self.editLessonId.clear()
 
     def _set_section_preset(self, lo: int, hi: int):
         self.spnStartSec.setValue(lo)
@@ -1407,20 +1561,25 @@ class TargetEditDialog(FramelessDialog):
         self._set_combo_data(self.cmbTimeMode, t.time_match_mode)
         self.editTimeContains.setText(t.time_contains)
         self.editTimeExcludes.setText(t.time_excludes)
-        self.editCampus.setText(t.campus)
+        self.cmbDepartment.blockSignals(True)
+        self.cmbDepartment.setCurrentIndex(-1)
+        self.cmbDepartment.setText(str(t.department or "").strip())
+        self.cmbDepartment.blockSignals(False)
         self.editGroup.setText(t.group_tag)
         self.editNote.setText(t.note)
         self.chkFilterFull.setChecked(bool(t.filter_full))
         self.chkFilterConflict.setChecked(bool(t.filter_conflict))
         self.chkFilterRestricted.setChecked(bool(t.filter_restricted))
+        self.chkTypeLocked.setChecked(bool(t.type_locked) and (t.course_type in CONCRETE_COURSE_TYPES))
         self._on_type_changed()
 
     def _build_target_from_ui(self) -> GrabTarget:
+        ctype = str(self.cmbType.currentData() or "auto")
         return GrabTarget(
             id=self._orig.id,
             enabled=self.chkEnabled.isChecked(),
             priority=self._orig.priority,
-            course_type=str(self.cmbType.currentData() or "auto"),
+            course_type=ctype,
             public_category=int(self.cmbPublicCat.currentData() or 0),
             keyword=self.editKeyword.text().strip(),
             course_code=self.editCode.text().strip(),
@@ -1434,11 +1593,12 @@ class TargetEditDialog(FramelessDialog):
             time_match_mode=str(self.cmbTimeMode.currentData() or "overlap"),
             time_contains=self.editTimeContains.text().strip(),
             time_excludes=self.editTimeExcludes.text().strip(),
-            campus=self.editCampus.text().strip(),
+            department=self.cmbDepartment.text().strip(),
             group_tag=self.editGroup.text().strip(),
             filter_full=self.chkFilterFull.isChecked(),
             filter_conflict=self.chkFilterConflict.isChecked(),
             filter_restricted=self.chkFilterRestricted.isChecked(),
+            type_locked=(self.chkTypeLocked.isChecked() and ctype in CONCRETE_COURSE_TYPES),
             note=self.editNote.text().strip(),
         )
 
@@ -1477,9 +1637,15 @@ class TargetEditDialog(FramelessDialog):
             _toast(self, "起始节次不能大于结束节次", kind="warning")
             return
         t = self._build_target_from_ui()
-        if t.course_type in ("auto", "inplan") and not t.effective_keyword():
-            kind_lbl = "自动识别" if t.course_type == "auto" else "计划选课"
-            _toast(self, f"{kind_lbl}必须填写搜索关键词、课程编号或课程名称", kind="warning")
+        _empty_kw_labels = {
+            "auto": "自动识别",
+            "inplan": "计划选课",
+            "knj": "专业跨年级选课",
+            "faw": "方案外/跨专业选课",
+        }
+        if t.course_type in _empty_kw_labels and not t.has_query_criteria():
+            kind_lbl = _empty_kw_labels[t.course_type]
+            _toast(self, f"{kind_lbl}必须填写搜索关键词、课程编号、课程名称或开课单位", kind="warning")
             return
         self._result_target = t
         self.accept()
@@ -1532,7 +1698,7 @@ class CourseGrabberDialog(FramelessDialog):
         root_lay.setSpacing(10)
 
         # ── 顶部状态与控制卡 ──
-        top_card = CardWidget(root)
+        top_card = ThemedCardWidget(root)
         top_lay = QVBoxLayout(top_card)
         top_lay.setContentsMargins(14, 10, 14, 10)
         top_lay.setSpacing(8)
@@ -1543,7 +1709,7 @@ class CourseGrabberDialog(FramelessDialog):
         self.lblStatusMsg = BodyLabel("尚未启动", top_card)
         self.lblStatusMsg.setWordWrap(True)
         self.lblMeta = CaptionLabel("", top_card)
-        self.lblMeta.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblMeta, sec_c)
         self._theme_secs.append(self.lblMeta)
         row1.addWidget(self.pillState)
         row1.addWidget(self.lblStatusMsg, 1)
@@ -1558,7 +1724,7 @@ class CourseGrabberDialog(FramelessDialog):
         ctrl_flow.setVerticalSpacing(6)
 
         self.lblStats = CaptionLabel("轮次 0 · 命中 0 · 已抢 0 · 请求 0 · 限流 0 · 重登 0", ctrl_wrap)
-        self.lblStats.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(self.lblStats, sec_c)
         self._theme_secs.append(self.lblStats)
 
         self.swDryRun = SwitchButton(ctrl_wrap)
@@ -1586,6 +1752,7 @@ class CourseGrabberDialog(FramelessDialog):
         # ── 标签页导航 ──
         self.pivot = SegmentedWidget(root)
         self.pivot.addItem("targets", "目标课程", onClick=lambda: self._switch_tab("targets"))
+        self.pivot.addItem("manual", "手动选课", onClick=lambda: self._switch_tab("manual"))
         self.pivot.addItem("logs", "命中与日志", onClick=lambda: self._switch_tab("logs"))
         self.pivot.addItem("settings", "策略与凭据", onClick=lambda: self._switch_tab("settings"))
         root_lay.addWidget(self.pivot)
@@ -1593,9 +1760,15 @@ class CourseGrabberDialog(FramelessDialog):
         self.stack = QStackedWidget(root)
         self.stack.setStyleSheet("background: transparent;")
         self._page_targets = self._build_targets_page(text_c, sec_c)
+        self._page_manual = ManualSelectTabWidget(
+            self.plugin,
+            on_targets_changed=lambda: self._refresh_target_table(force=True),
+            parent=self.stack,
+        )
         self._page_logs = self._build_logs_page(text_c, sec_c)
         self._page_settings = self._build_settings_page(text_c, sec_c)
         self.stack.addWidget(self._page_targets)
+        self.stack.addWidget(self._page_manual)
         self.stack.addWidget(self._page_logs)
         self.stack.addWidget(self._page_settings)
         root_lay.addWidget(self.stack, 1)
@@ -1612,12 +1785,15 @@ class CourseGrabberDialog(FramelessDialog):
     def _switch_tab(self, key: str):
         mapping = {
             "targets": self._page_targets,
+            "manual": self._page_manual,
             "logs": self._page_logs,
             "settings": self._page_settings,
         }
         w = mapping.get(key, self._page_targets)
         self.pivot.setCurrentItem(key)
         self.stack.setCurrentWidget(w)
+        if key == "manual":
+            self._page_manual.ensure_initial_loaded()
 
     def _build_targets_page(self, _text_c: str, sec_c: str) -> QWidget:
         page = QWidget(self.stack)
@@ -1647,19 +1823,31 @@ class CourseGrabberDialog(FramelessDialog):
         self.btnDownTarget.clicked.connect(lambda: self._on_move_target(1))
         self.btnDelTarget = PushButton(FIF.DELETE, "删除", bar_wrap)
         self.btnDelTarget.clicked.connect(self._on_delete_target)
-        for b in (self.btnAddFromProgress, self.btnAddTarget, self.btnAddFromCatalog, self.btnEditTarget, self.btnUpTarget, self.btnDownTarget, self.btnDelTarget):
+        self.btnUnlockTarget = PushButton(FIF.SYNC, "解锁/重识类型", bar_wrap)
+        self.btnUnlockTarget.setToolTip("解除当前目标的选课类型锁定并重置为「自动识别」")
+        self.btnUnlockTarget.clicked.connect(self._on_unlock_target)
+        for b in (
+            self.btnAddFromProgress,
+            self.btnAddTarget,
+            self.btnAddFromCatalog,
+            self.btnEditTarget,
+            self.btnUnlockTarget,
+            self.btnUpTarget,
+            self.btnDownTarget,
+            self.btnDelTarget,
+        ):
             flow.addWidget(b)
         lay.addWidget(bar_wrap)
 
         hint = CaptionLabel("优先从学业进度（课程体系进度 / 通识与校外学分）选取待修课程；不确定课程所属选课类型时可选「自动识别」或开启跨类型自动检索。同互斥组任一门成功后自动跳过其余。", page)
         hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(hint, sec_c)
         self._theme_secs.append(hint)
         lay.addWidget(hint)
 
         self.tableTargets = TableWidget(page)
         self.tableTargets.setColumnCount(8)
-        self.tableTargets.setHorizontalHeaderLabels(["启用", "优先", "类型", "目标课程", "教师", "时间", "校区/分组", "状态"])
+        self.tableTargets.setHorizontalHeaderLabels(["启用", "优先", "类型", "目标课程", "教师", "时间", "开课单位/分组", "状态"])
         self.tableTargets.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableTargets.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableTargets.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -1685,8 +1873,8 @@ class CourseGrabberDialog(FramelessDialog):
 
         matched_hdr_row = QHBoxLayout()
         lbl_m = StrongBodyLabel("已命中候选教学班", page)
-        lbl_m.setStyleSheet(f"color: {text_c}; font-size: 13px; background: transparent;")
-        self._theme_hdrs.append(lbl_m)
+        _apply_label_style(lbl_m, text_c, pixel_size=13)
+        self._theme_hdrs.append((lbl_m, 13))
         self.btnManualEnrollSelected = PushButton(FIF.SEND, "单次提交选中班", page)
         self.btnManualEnrollSelected.clicked.connect(lambda: self._on_manual_enroll_selected())
         matched_hdr_row.addWidget(lbl_m)
@@ -1696,7 +1884,7 @@ class CourseGrabberDialog(FramelessDialog):
 
         self.tableMatched = TableWidget(page)
         self.tableMatched.setColumnCount(7)
-        self.tableMatched.setHorizontalHeaderLabels(["课程编号", "课程名称", "教师", "时间", "地点/校区", "余量", "状态"])
+        self.tableMatched.setHorizontalHeaderLabels(["课程编号", "课程名称", "教师", "时间", "开课单位/地点", "余量", "状态"])
         self.tableMatched.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableMatched.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableMatched.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -1712,8 +1900,8 @@ class CourseGrabberDialog(FramelessDialog):
 
         log_hdr_row = QHBoxLayout()
         lbl_l = StrongBodyLabel("实时运行日志", page)
-        lbl_l.setStyleSheet(f"color: {text_c}; font-size: 13px; background: transparent;")
-        self._theme_hdrs.append(lbl_l)
+        _apply_label_style(lbl_l, text_c, pixel_size=13)
+        self._theme_hdrs.append((lbl_l, 13))
         self.btnClearLogs = PushButton(FIF.DELETE, "清空日志", page)
         self.btnClearLogs.clicked.connect(self._on_clear_logs)
         log_hdr_row.addWidget(lbl_l)
@@ -1730,15 +1918,11 @@ class CourseGrabberDialog(FramelessDialog):
         return page
 
     def _build_settings_page(self, text_c: str, sec_c: str) -> QWidget:
-        scroll = QScrollArea(self.stack)
+        scroll = ScrollArea(self.stack)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        try:
-            scroll.viewport().setStyleSheet("background: transparent;")
-        except Exception:
-            pass
+        scroll.setFrameShape(ScrollArea.NoFrame)
+        scroll.enableTransparentBackground()
         container = QWidget(scroll)
         container.setStyleSheet("background: transparent;")
         vbox = QVBoxLayout(container)
@@ -1780,6 +1964,17 @@ class CourseGrabberDialog(FramelessDialog):
 
         # 频控参数
         c_rate, l_rate = _make_card(vbox, container, "请求频控与轮次策略", text_c, self._theme_hdrs)
+
+        r_rlmode = QHBoxLayout()
+        r_rlmode.setSpacing(10)
+        r_rlmode.addWidget(BodyLabel("限流方案", c_rate))
+        self.cmbRateLimitMode = ComboBox(c_rate)
+        for key, label in RATE_LIMIT_MODES:
+            self.cmbRateLimitMode.addItem(label, userData=key)
+        _setup_combo(self.cmbRateLimitMode)
+        self.cmbRateLimitMode.currentIndexChanged.connect(self._update_rate_warning)
+        r_rlmode.addWidget(self.cmbRateLimitMode, 1)
+        l_rate.addLayout(r_rlmode)
 
         r_min = QHBoxLayout()
         r_min.setSpacing(10)
@@ -1913,7 +2108,7 @@ class CourseGrabberDialog(FramelessDialog):
 
         open_tip = CaptionLabel("提示：开窗前预登录会自动通过教务响应 Date 头校准本机时钟偏差，避免本机时间慢/快导致错过准点。", c_open)
         open_tip.setWordWrap(True)
-        open_tip.setStyleSheet(f"color: {sec_c}; background: transparent;")
+        _apply_label_style(open_tip, sec_c)
         self._theme_secs.append(open_tip)
         l_open.addWidget(open_tip)
 
@@ -1934,7 +2129,7 @@ class CourseGrabberDialog(FramelessDialog):
         self.swAutoFallbackType = _make_switch_row(
             l_sw, c_sw,
             "选课类型未命中时自动检索其他类型",
-            "目标指定的选课类型（或指定通识类别）未查到课程且填写了关键词/编号时，自动依次检索其余类型并锁定提交（选「自动识别」始终全类型检索）",
+            "目标指定的选课类型（或指定通选课类别）未查到课程且填写了关键词/编号时，自动依次检索其余类型并锁定提交（选「自动识别」始终全类型检索）",
             sec_c, self._theme_secs,
         )
         self.swNotify = _make_switch_row(
@@ -1959,27 +2154,56 @@ class CourseGrabberDialog(FramelessDialog):
             self.pillState.refresh_theme()
         except RuntimeError:
             pass
-        for hdr in self._theme_hdrs:
+        for cw in self.findChildren(ThemedCardWidget):
             try:
-                hdr.setStyleSheet(f"color: {text_c}; font-size: 14px; background: transparent;")
+                cw.update()
+            except RuntimeError:
+                pass
+        for item in self._theme_hdrs:
+            hdr, sz = item if isinstance(item, tuple) else (item, 14)
+            try:
+                _apply_label_style(hdr, text_c, pixel_size=sz)
             except RuntimeError:
                 pass
         for lbl in self._theme_secs:
             try:
-                lbl.setStyleSheet(f"color: {sec_c}; background: transparent;")
+                _apply_label_style(lbl, sec_c)
             except RuntimeError:
                 pass
+        if hasattr(self, "_page_manual"):
+            try:
+                self._page_manual.refresh_theme()
+            except RuntimeError:
+                pass
+        self._refresh_target_table(force=True)
         self._update_rate_warning()
 
     def _update_rate_warning(self):
+        mode = str(self.cmbRateLimitMode.currentData() or "adaptive") if hasattr(self, "cmbRateLimitMode") else "adaptive"
         val = float(self.spnMinInterval.value())
-        if val < 2.0:
-            self.lblRateWarn.setText("风险提示：实测间隔低于 2.0s 极易触发教务系统「操作过于频繁」强制注销 SSO，建议保持 ≥ 2.5s！")
-            self.lblRateWarn.setStyleSheet("color: #d97706; background: transparent; font-weight: 600;")
+        p = get_palette()
+        warn_c = str(p["warning_fg"])
+        sec_c = str(p["subtext"])
+        if mode == "adaptive":
+            if val < 1.0:
+                self.lblRateWarn.setText("当前为「自适应安全限流」：搜课按接口路径端到端节流（保底 0.45s），提交保底 1.2s；触发熔断将自动阶梯退避并上调间隔。")
+                _apply_label_style(self.lblRateWarn, warn_c, bold=True)
+            else:
+                self.lblRateWarn.setText("当前为「自适应安全限流」（推荐）：同接口按响应完成时间端到端节流（读 ≥ 0.45s、写 ≥ 1.2s），支持同类型批量合并查询、跨接口交错与熔断阶梯指数退避自愈。")
+                _apply_label_style(self.lblRateWarn, sec_c, bold=False)
+        elif mode == "enroll_only":
+            if val < 1.2:
+                self.lblRateWarn.setText("当前为「高速检索 / 重点限流提交」：只读同接口仍保留 0.35s 防瞬崩底线；提交间隔低于 1.2s 易触发熔断，建议切回「自适应安全限流」。")
+                _apply_label_style(self.lblRateWarn, warn_c, bold=True)
+            else:
+                self.lblRateWarn.setText("当前为「高速检索 / 重点限流提交」：不同接口可零等待切换，同接口保留 0.35s 防瞬崩底线；选退提交按最小间隔串行排队。若反复熔断请切回「自适应安全限流」。")
+                _apply_label_style(self.lblRateWarn, sec_c, bold=False)
+        elif val < 1.5:
+            self.lblRateWarn.setText("风险提示：全部请求固定间隔低于 1.5s 且跨接口串行，建议切至「自适应安全限流」或调高至 ≥ 1.5s。")
+            _apply_label_style(self.lblRateWarn, warn_c, bold=True)
         else:
-            self.lblRateWarn.setText("当前间隔处于保守安全范围（建议 ≥ 2.5s，默认 2.5s）。")
-            _, _, sec_c, _ = _theme_colors()
-            self.lblRateWarn.setStyleSheet(f"color: {sec_c}; background: transparent;")
+            self.lblRateWarn.setText("当前为「全部请求统一串行限流」（保守固定间隔，按响应完成时间 end-to-start 排队）。")
+            _apply_label_style(self.lblRateWarn, sec_c, bold=False)
 
     def _update_custom_cred_visibility(self):
         src = self.cmbCredSource.currentData() or "shared"
@@ -2039,6 +2263,7 @@ class CourseGrabberDialog(FramelessDialog):
         self.editCustomPwd.setText(decode_b64(s.custom_password_b64))
         self._update_custom_cred_visibility()
 
+        self._set_combo_data(self.cmbRateLimitMode, s.rate_limit_mode)
         self.spnMinInterval.setValue(float(s.min_request_interval_sec))
         self.spnCycleInterval.setValue(float(s.poll_cycle_interval_sec))
         self.spnRoundWait.setValue(float(s.round_wait_interval_sec))
@@ -2067,6 +2292,7 @@ class CourseGrabberDialog(FramelessDialog):
             custom_username=self.editCustomUser.text().strip(),
             custom_password_b64=encode_b64(self.editCustomPwd.text()),
             dry_run=self.swDryRun.isChecked(),
+            rate_limit_mode=str(self.cmbRateLimitMode.currentData() or "adaptive"),
             min_request_interval_sec=float(self.spnMinInterval.value()),
             poll_cycle_interval_sec=float(self.spnCycleInterval.value()),
             round_wait_interval_sec=float(self.spnRoundWait.value()),
@@ -2128,11 +2354,12 @@ class CourseGrabberDialog(FramelessDialog):
                 r_idx,
                 t.course_type,
                 int(t.public_category or 0),
+                bool(t.type_locked),
                 t.display_course(),
                 tuple(t.teachers),
                 tuple(t.exclude_teachers),
                 t.display_time(),
-                t.campus.strip(),
+                t.department.strip(),
                 t.group_tag.strip(),
                 t.summary_text(),
                 str((states.get(t.id) or {}).get("status") or "pending"),
@@ -2181,7 +2408,13 @@ class CourseGrabberDialog(FramelessDialog):
                 if t.course_type == "public" and t.public_category:
                     t_lbl = f"公选·{PUBLIC_CATEGORY_LABELS.get(t.public_category, str(t.public_category))[:4]}"
                 type_tip = ""
-                if resolved_type and resolved_type in COURSE_TYPE_SHORT_LABELS:
+                if t.type_locked and t.course_type in CONCRETE_COURSE_TYPES:
+                    t_lbl = f"🔒 {t_lbl}"
+                    type_tip = (
+                        f"已锁定为「{COURSE_TYPE_LABELS.get(t.course_type, t.course_type)}」，不再跨类型重探。\n"
+                        "如需重新自动识别，请选中后点击「解锁/重识类型」或在编辑窗中改回「自动识别」。"
+                    )
+                elif resolved_type and resolved_type in COURSE_TYPE_SHORT_LABELS:
                     res_short = COURSE_TYPE_SHORT_LABELS[resolved_type]
                     res_full = COURSE_TYPE_LABELS.get(resolved_type, resolved_type)
                     if t.course_type == "auto":
@@ -2196,8 +2429,8 @@ class CourseGrabberDialog(FramelessDialog):
                 if t.exclude_teachers:
                     teacher_txt += f" (排:{'/'.join(t.exclude_teachers)})"
                 cg_parts = []
-                if t.campus.strip():
-                    cg_parts.append(t.campus.strip())
+                if t.department.strip():
+                    cg_parts.append(t.department.strip())
                 if t.group_tag.strip():
                     cg_parts.append(f"组:{t.group_tag.strip()}")
                 cg_txt = " / ".join(cg_parts) if cg_parts else "—"
@@ -2340,6 +2573,16 @@ class CourseGrabberDialog(FramelessDialog):
         self._refresh_target_table()
         self.tableTargets.selectRow(new_row)
 
+    def _on_unlock_target(self):
+        row = self.tableTargets.currentRow()
+        if row < 0 or row >= len(self.plugin.targets):
+            _toast(self, "请先选择一条目标课程", kind="warning")
+            return
+        cur = self.plugin.targets[row]
+        ok, msg = self.plugin.unlock_target(cur.id)
+        _toast(self, msg, kind="success" if ok else "error")
+        self._refresh_target_table(force=True)
+
     def _on_delete_target(self):
         row = self.tableTargets.currentRow()
         if row < 0 or row >= len(self.plugin.targets):
@@ -2453,6 +2696,8 @@ class CourseGrabberDialog(FramelessDialog):
             if tr:
                 r_label = f"{r_label}（{tr}）"
             meta_parts.append(f"轮次：{r_label}")
+        if snap.get("lottery_mode"):
+            meta_parts.append("抽签模式(含满员)")
         if snap.get("clock_synced"):
             off = float(snap.get("clock_offset_sec") or 0.0)
             if abs(off) >= 1.5:
@@ -2460,13 +2705,15 @@ class CourseGrabberDialog(FramelessDialog):
         self.lblMeta.setText(" · ".join(meta_parts))
 
         stats = snap.get("stats") or {}
+        scale = float(snap.get("adaptive_scale") or 1.0)
+        backoff_part = f" · 退避 {scale:.1f}×" if scale > 1.0 else ""
         self.lblStats.setText(
             f"轮次 {stats.get('cycle_count', 0)} · "
             f"命中 {stats.get('matched_count', 0)} · "
             f"已抢 {stats.get('enrolled_count', 0)} · "
             f"请求 {stats.get('request_count', 0)} · "
             f"限流 {stats.get('rate_limit_count', 0)} · "
-            f"重登 {stats.get('relogin_count', 0)}"
+            f"重登 {stats.get('relogin_count', 0)}{backoff_part}"
         )
 
         running = bool(snap.get("running"))
@@ -2508,7 +2755,7 @@ class CourseGrabberDialog(FramelessDialog):
                 self.tableMatched.setItem(r_idx, 1, name_item)
                 self.tableMatched.setItem(r_idx, 2, QTableWidgetItem(str(c.get("teacher") or "")))
                 self.tableMatched.setItem(r_idx, 3, QTableWidgetItem(str(c.get("time_text") or "")))
-                loc = " / ".join(x for x in (str(c.get("campus") or ""), str(c.get("location") or "")) if x)
+                loc = " / ".join(x for x in (str(c.get("department") or ""), str(c.get("location") or "")) if x) or str(c.get("campus") or "")
                 self.tableMatched.setItem(r_idx, 4, QTableWidgetItem(loc))
                 rem_item = QTableWidgetItem(str(c.get("remaining") or ""))
                 rem_item.setTextAlignment(Qt.AlignCenter)
@@ -2549,6 +2796,11 @@ class CourseGrabberDialog(FramelessDialog):
 
     def closeEvent(self, event):
         self._disposed = True
+        if hasattr(self, "_page_manual"):
+            try:
+                self._page_manual.dispose()
+            except Exception:
+                pass
         timer = getattr(self, "_timer", None)
         if timer is not None:
             try:

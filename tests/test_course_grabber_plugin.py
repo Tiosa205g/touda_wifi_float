@@ -119,7 +119,7 @@ def test_config_store_roundtrip_and_b64_password(tmp_path):
 
     s_default, t_default = store.load()
     assert s_default.dry_run is True
-    assert s_default.min_request_interval_sec == pytest.approx(2.5)
+    assert s_default.min_request_interval_sec == pytest.approx(1.5)
     assert t_default == []
     assert cfg_path.is_file()
 
@@ -142,7 +142,7 @@ def test_config_store_roundtrip_and_b64_password(tmp_path):
             start_section=3,
             end_section=5,
             time_match_mode="contained",
-            campus="桑浦山",
+            department="计算机系",
             group_tag="核心课",
             priority=2,
         ),
@@ -165,12 +165,25 @@ def test_config_store_roundtrip_and_b64_password(tmp_path):
     assert s_loaded.round_keyword == "正选"
     assert len(t_loaded) == 2
     assert t_loaded[0].priority == 1 and t_loaded[0].course_code == "CST2010A"
+    assert t_loaded[0].department == "计算机系"
+    assert "campus" not in t_loaded[0].to_dict()
     assert t_loaded[1].priority == 2 and t_loaded[1].public_category == 2
     assert "p@ssw0rd!" not in cfg_path.read_text(encoding="utf-8")
 
+    # 兼容旧 config.toml 遗留 campus 字段：静默忽略且不报错
+    legacy_path = tmp_path / "legacy_campus.toml"
+    legacy_path.write_text(
+        '[settings]\ndry_run = true\n\n[[targets]]\n'
+        'id = "old1"\nenabled = true\npriority = 1\ncourse_type = "inplan"\n'
+        'course_code = "CST1001A"\ncampus = "桑浦山"\n',
+        encoding="utf-8",
+    )
+    _ls, lt = GrabberConfigStore(legacy_path).load()
+    assert len(lt) == 1 and lt[0].course_code == "CST1001A" and lt[0].department == ""
+
 
 def test_sksj_parser_matcher_and_catalog_infer():
-    """测试 sksj 多格式解析、overlap/contained、教师/校区/余量/冲突及课程库类型推导。"""
+    """测试 sksj 多格式解析、overlap/contained、教师/开课单位/通选课类别/余量/冲突及课程库类型推导。"""
     from course_grabber_core.matcher import (
         infer_target_from_catalog_item,
         match_course,
@@ -194,6 +207,10 @@ def test_sksj_parser_matcher_and_catalog_infer():
         raw_time="1-16(周) 星期一 [03-04节]<br/>1-16(周) 星期三 [06-07节]",
         time_text="1-16(周) 星期一 [03-04节]\n1-16(周) 星期三 [06-07节]",
         campus="桑浦山校区",
+        department="计算机系",
+        department_code="08",
+        public_category=2,
+        public_category_name="艺术教育课",
         remaining="5",
         remaining_int=5,
         conflict_note="",
@@ -207,7 +224,7 @@ def test_sksj_parser_matcher_and_catalog_infer():
         start_section=3,
         end_section=5,
         time_match_mode="overlap",
-        campus="桑浦山",
+        department="计算机",
     )
     assert match_course(t_overlap, cand)[0] is True
 
@@ -232,9 +249,16 @@ def test_sksj_parser_matcher_and_catalog_infer():
     )
     assert match_course(t_contained_ok, cand)[0] is True
 
-    # 排除教师、校区、已满、冲突
+    # 排除教师、开课单位、通选课类别、已满、冲突
     assert match_course(GrabTarget(exclude_teachers=["赵六"]), cand)[0] is False
-    assert match_course(GrabTarget(campus="东海岸"), cand)[0] is False
+    assert match_course(GrabTarget(department="08"), cand)[0] is True
+    assert match_course(GrabTarget(department="商学院, 计算机系"), cand)[0] is True
+    assert match_course(GrabTarget(department="商学院"), cand)[0] is False
+    cand_nodept = CourseCandidate(**{**cand.to_dict(), "department": "", "department_code": ""})
+    assert match_course(GrabTarget(department="商学院"), cand_nodept)[0] is False
+    assert match_course(GrabTarget(course_type="public", public_category=2), cand)[0] is True
+    assert match_course(GrabTarget(course_type="public", public_category=5), cand)[0] is False
+    assert match_course(GrabTarget(course_type="public", public_category=5), cand, ignore_public_category=True)[0] is True
     cand_full = CourseCandidate(**{**cand.to_dict(), "remaining": "0", "remaining_int": 0})
     assert match_course(GrabTarget(filter_full=True), cand_full)[0] is False
     assert match_course(GrabTarget(filter_full=False), cand_full)[0] is True
@@ -1941,7 +1965,7 @@ def test_ui_auto_course_type_and_fallback_setting(tmp_path, monkeypatch):
             assert toasts and toasts[-1][0] == "warning" and "自动识别" in toasts[-1][2]
             idx_pub = ed.cmbType.findData("public")
             ed.cmbType.setCurrentIndex(idx_pub)
-            assert "素质类别" in ed.lblTypeHint.text()
+            assert "通选课类别" in ed.lblTypeHint.text()
         finally:
             ed.close()
 
@@ -1975,6 +1999,1491 @@ def test_ui_auto_course_type_and_fallback_setting(tmp_path, monkeypatch):
             assert s_loaded.auto_fallback_course_type is False
         finally:
             dlg.close()
+
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
+def _make_extended_mock_jw_server(state: dict):
+    """支持 comeXkjglb、getKnjxk/getKzyxk、抽签模式壳页、分页与自定义 enroll_handler 的本地 Mock 服务器。"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: str, ctype: str = "text/html; charset=utf-8", cookies: list[str] | None = None):
+            raw = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            for c in cookies or ():
+                self.send_header("Set-Cookie", c)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _is_authed(self) -> bool:
+            return f"JSESSIONID={state['session_id']}" in self.headers.get("Cookie", "")
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query, keep_blank_values=True)
+            state["requests"].append(("GET", u.path, dict(qs)))
+
+            if u.path == "/" and not self._is_authed():
+                self._send(200, '<form id="fm1" action="/sso/login" method="post"><input name="username"><input name="password"></form>')
+                return
+            if u.path == "/sso/login":
+                self._send(200, '<form id="fm1" action="/sso/login" method="post"><input name="username"><input name="password"></form>')
+                return
+            if not self._is_authed():
+                self._send(200, '<form id="fm1" action="/sso/login"></form>')
+                return
+
+            if u.path == "/jsxsd/framework/blankPage.jsp":
+                self._send(200, "<html>ok</html>")
+                return
+            if u.path == "/jsxsd/xsxk/xklc_list":
+                term = state.get("round_term", "2027年春季学期")
+                html = (
+                    "<table><tbody>"
+                    f"<tr><td>{term}</td><td>初选课</td><td>2026-12-30 10:00~2026-12-31 17:00</td>"
+                    "<td><span onclick=\"jrxk('1','ABCDEF0123456789ABCDEF0123456789','0')\">进入选课</span></td></tr>"
+                    "</tbody></table>"
+                )
+                self._send(200, html)
+                return
+            if u.path == "/jsxsd/xsxk/newXsxkzx":
+                self._send(200, "<html>workspace ok</html>")
+                return
+            if u.path == "/jsxsd/xsxk/selectBottom":
+                self._send(200, "<html>bottom ok</html>")
+                return
+            if u.path == "/jsxsd/xsxkjg/comeXkjglb":
+                codes = state.get("round_selected_codes", ())
+                rows_html = "".join(
+                    f"<tr><td>{code}</td><td>已选课程</td><td>2</td><td>必修</td><td>张老师</td><td>周一 1-2</td><td>E101</td><td>桑浦山</td><td>计划</td><td>选中</td><td>退课</td></tr>"
+                    for code in codes
+                )
+                html = (
+                    "<table class='display'><thead><tr>"
+                    "<th>课程编号</th><th>课程名</th><th>学分</th><th>课程属性</th><th>上课教师</th>"
+                    "<th>上课时间</th><th>上课地点</th><th>上课校区</th><th>选修类型</th><th>选课状态</th><th>操作</th>"
+                    f"</tr></thead><tbody>{rows_html}</tbody></table>"
+                )
+                self._send(200, html)
+                return
+
+            shell_map = {
+                "/jsxsd/xsxkkc/getBxqjxk": "inplan",
+                "/jsxsd/xsxkkc/getGgxxk": "public",
+                "/jsxsd/xsxkkc/getKnjxk": "knj",
+                "/jsxsd/xsxkkc/getKzyxk": "faw",
+            }
+            if u.path in shell_map:
+                ct = shell_map[u.path]
+                if "custom_shells" in state and ct in state["custom_shells"]:
+                    self._send(200, state["custom_shells"][ct])
+                    return
+                yzm = "1" if state.get("captcha_types") and ct in state["captcha_types"] else "0"
+                qycq = "1" if state.get("lottery_enabled") else "0"
+                sfym_html = "" if (state.get("lottery_enabled") and not state.get("lottery_has_sfym")) else '<input type="checkbox" id="sfym" name="sfym"/>'
+                self._send(
+                    200,
+                    f'<html><input id="sfyzmxk" value="{yzm}"/>{sfym_html}'
+                    f'<script>var qycqxk = "{qycq}"; var cqxklx = "1";</script></html>',
+                )
+                return
+
+            if u.path in (
+                "/jsxsd/xsxkkc/bxqjhxkOper",
+                "/jsxsd/xsxkkc/ggxxkxkOper",
+                "/jsxsd/xsxkkc/knjxkOper",
+                "/jsxsd/xsxkkc/fawxkOper",
+            ):
+                flat_q = {k: v[0] for k, v in qs.items()}
+                state["enroll_calls"].append((u.path, flat_q))
+                handler = state.get("enroll_handler", lambda _p, _q: {"success": [True], "message": "选课成功"})
+                self._send(200, json.dumps(handler(u.path, flat_q), ensure_ascii=False), "application/json; charset=utf-8")
+                return
+
+            self._send(404, "")
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            form = parse_qs(body, keep_blank_values=True)
+            state["requests"].append(("POST", u.path, {k: v[0] for k, v in qs.items()}))
+
+            if u.path == "/sso/login":
+                self._send(200, "<html>ok</html>", cookies=[f"JSESSIONID={state['session_id']}; Path=/"])
+                return
+            if not self._is_authed():
+                self._send(200, '<form id="fm1" action="/sso/login"></form>')
+                return
+            if u.path == "/jsxsd/xkgl/loadXsxkjgList":
+                xnxqid = form.get("xnxqid", [""])[0]
+                state.setdefault("selected_xnxqids", []).append(xnxqid)
+                codes = state.get("selected_by_term", {}).get(xnxqid, ())
+                rows_html = "".join(
+                    f"<tr><td>1</td><td>已选课</td><td>{code}</td><td>教师</td><td>32</td><td>2</td><td>必修</td><td>专业</td><td></td></tr>"
+                    for code in codes
+                )
+                html = f"<table class='layui-table'><tr><th>序号</th><th>课程名称</th><th>课程编号</th><th>上课教师</th><th>总学时</th><th>学分</th><th>属性</th><th>性质</th><th>分组</th></tr>{rows_html}</table>"
+                self._send(200, html)
+                return
+
+            search_ep_map = {
+                "/jsxsd/xsxkkc/xsxkBxqjhxk": "inplan",
+                "/jsxsd/xsxkkc/xsxkGgxxkxk": "public",
+                "/jsxsd/xsxkkc/xsxkKnjxk": "knj",
+                "/jsxsd/xsxkkc/xsxkFawxk": "faw",
+            }
+            if u.path in search_ep_map:
+                ctype = search_ep_map[u.path]
+                kw = qs.get("kcxx", [""])[0]
+                kkdw = qs.get("kkdw", [""])[0]
+                szjylb = qs.get("szjylb", [""])[0]
+                kkdw_map = state.get("kkdw_label_map") or {}
+                if "catalog_by_type" in state:
+                    pool = list(state["catalog_by_type"].get(ctype, ()))
+                else:
+                    pool = list(state.get("catalog_rows", ()))
+
+                def _row_match_kkdw(row: dict) -> bool:
+                    if not kkdw:
+                        return True
+                    vals = [
+                        str(row.get(k) or "").strip()
+                        for k in ("kkdw", "dwbm", "kkdwbh", "kkdwdm", "dwdm", "dwmc", "kkdwmc")
+                    ]
+                    if any(v == kkdw for v in vals if v):
+                        return True
+                    mapped_lbl = str(kkdw_map.get(kkdw) or "").strip()
+                    if mapped_lbl and any(mapped_lbl in v for v in vals if v):
+                        return True
+                    return False
+
+                def _row_match_szjylb(row: dict) -> bool:
+                    if ctype != "public" or not szjylb:
+                        return True
+                    r_cat = str(row.get("szjylb") or row.get("szkcfl") or "").strip()
+                    if not r_cat:
+                        return False
+                    if r_cat.isdigit() and szjylb.isdigit():
+                        return int(r_cat) == int(szjylb)
+                    return r_cat == szjylb
+
+                matched = [
+                    r for r in pool
+                    if ((not kw) or (kw in r["kch"] or kw in r["kcmc"]))
+                    and _row_match_kkdw(r)
+                    and _row_match_szjylb(r)
+                ]
+                start = int(form.get("iDisplayStart", ["0"])[0] or 0)
+                length_req = int(form.get("iDisplayLength", ["20"])[0] or 20)
+                page_rows = matched[start:start + length_req]
+                payload = {
+                    "aaData": page_rows,
+                    "iTotalRecords": len(matched),
+                    "iTotalDisplayRecords": len(matched),
+                }
+                self._send(200, json.dumps(payload, ensure_ascii=False), "application/json; charset=utf-8")
+                return
+
+            self._send(404, "")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_term_normalization_come_xkjglb_and_xkzt_already_selected():
+    """验证学期规范化、comeXkjglb + loadXsxkjgList 合并防重及 aaData xkzt='9' 已选跳过。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.matcher import match_course
+    from course_grabber_core.models import CourseCandidate, GrabTarget, GrabberSettings, normalize_term_code
+
+    assert normalize_term_code("2027年春季学期") == "2026-2027-2"
+    assert normalize_term_code("2026年秋季学期") == "2026-2027-1"
+    assert normalize_term_code("2026年暑假") == "2025-2026-3"
+    assert normalize_term_code("2026年夏季学期") == "2025-2026-3"
+    assert normalize_term_code("2026-2027-2") == "2026-2027-2"
+    assert normalize_term_code("") == ""
+
+    assert match_course(GrabTarget(course_code="CS101"), CourseCandidate(code="CS101", xkzt="9"))[0] is False
+
+    state = {
+        "session_id": "TERMSID1",
+        "requests": [],
+        "enroll_calls": [],
+        "round_selected_codes": ["CUR201"],
+        "selected_by_term": {"2026-2027-2": ["OLD202"]},
+        "catalog_rows": [
+            {
+                "jx0404id": "LX1", "jx02id": "CX1", "kch": "XKZT9", "kcmc": "已选列表课",
+                "skls": "陈老师", "sksj": "1-16周 星期一 1-2", "skdd": "E101",
+                "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "5", "ctsm": "", "xkzt": "9",
+            },
+        ],
+    }
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        cli = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3)
+        cli.login("u", "p")
+        cli.enter_round("ABCDEF0123456789ABCDEF0123456789")
+        codes = cli.fetch_selected_course_codes("2027年春季学期")
+        assert codes == {"CUR201", "OLD202"}
+        assert state["selected_xnxqids"] == ["2026-2027-2"]
+
+        eng = CourseGrabberEngine(cli)
+        s = GrabberSettings(dry_run=False, min_request_interval_sec=0.3, poll_cycle_interval_sec=0.5)
+        ok, _ = eng.start("u", "p", s, [GrabTarget(id="t_xkzt", course_type="inplan", course_code="XKZT9")])
+        assert ok is True
+        assert _wait_until(lambda: eng.get_snapshot()["state"] == "completed", timeout=10.0)
+        assert eng.get_snapshot()["target_states"]["t_xkzt"]["status"] == "skipped_already"
+        assert state["enroll_calls"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_enroll_failure_classification_conflict_limit_vs_already_selected():
+    """验证失败分类：冲突不误标已选、超学分/门数不误跳互斥组、全阻塞保持 failed。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine, _classify_enroll_failure
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    assert _classify_enroll_failure("与已选课程时间冲突") == "conflict"
+    assert _classify_enroll_failure("已选学分超过最高总学分") == "limit"
+    assert _classify_enroll_failure("公选课已选门数超限") == "limit"
+    assert _classify_enroll_failure("您已选过该课程") == "already_selected"
+    assert _classify_enroll_failure("限选本专业学生") == "permanent"
+    assert _classify_enroll_failure("名额已满") == "transient"
+
+    state: dict = {
+        "session_id": "CLSSSID1",
+        "requests": [],
+        "enroll_calls": [],
+        "t_lim1_when_lim2_called": None,
+    }
+
+    def enroll_handler(_path, q):
+        lid = q.get("jx0404id", "")
+        if lid == "L1":
+            return {"success": [False], "message": "与已选课程《桥梁工程》时间冲突"}
+        if lid == "L2":
+            return {"success": [True], "message": "选课成功"}
+        if lid == "LLIM1":
+            return {"success": [False], "message": "已选学分超过最高总学分"}
+        if lid == "LLIM2":
+            state["t_lim1_when_lim2_called"] = eng.get_snapshot()["target_states"].get("t_lim1", {}).get("status")
+            return {"success": [True], "message": "选课成功"}
+        if lid == "LBLK":
+            return {"success": [False], "message": "限选本专业学生"}
+        return {"success": [False], "message": "未知错误"}
+
+    state["enroll_handler"] = enroll_handler
+    state["catalog_rows"] = [
+        {"jx0404id": "L1", "jx02id": "C1", "kch": "CS101", "kcmc": "计算机", "skls": "甲", "sksj": "1-16周 星期一 1-2", "skdd": "E101", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""},
+        {"jx0404id": "L2", "jx02id": "C1", "kch": "CS101", "kcmc": "计算机", "skls": "乙", "sksj": "1-16周 星期二 1-2", "skdd": "E102", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""},
+        {"jx0404id": "LLIM1", "jx02id": "CL1", "kch": "LIM1", "kcmc": "超学分课一", "skls": "丙", "sksj": "1-16周 星期三 1-2", "skdd": "E103", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""},
+        {"jx0404id": "LLIM2", "jx02id": "CL2", "kch": "LIM2", "kcmc": "超学分课二", "skls": "丁", "sksj": "1-16周 星期四 1-2", "skdd": "E104", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""},
+        {"jx0404id": "LBLK", "jx02id": "CB1", "kch": "BLK1", "kcmc": "限选课", "skls": "戊", "sksj": "1-16周 星期五 1-2", "skdd": "E105", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""},
+    ]
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        cli = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3)
+        eng = CourseGrabberEngine(cli)
+        s = GrabberSettings(dry_run=False, min_request_interval_sec=0.3, poll_cycle_interval_sec=0.4)
+
+        # Case A & B：冲突切到第二班成功；超学分不误跳过同组后续目标
+        targets = [
+            GrabTarget(id="t_conf", course_type="inplan", course_code="CS101", priority=1),
+            GrabTarget(id="t_lim1", course_type="inplan", course_code="LIM1", group_tag="g1", priority=2),
+            GrabTarget(id="t_lim2", course_type="inplan", course_code="LIM2", group_tag="g1", priority=3),
+            GrabTarget(id="t_blk", course_type="inplan", course_code="BLK1", priority=4),
+        ]
+        ok, _ = eng.start("u", "p", s, targets)
+        assert ok is True
+        assert _wait_until(lambda: eng.get_snapshot()["stats"]["cycle_count"] >= 2, timeout=12.0)
+        eng.stop(wait_sec=2.0)
+
+        snap = eng.get_snapshot()
+        assert snap["target_states"]["t_conf"]["status"] == "enrolled"
+        assert state["t_lim1_when_lim2_called"] == "failed"
+        assert snap["target_states"]["t_lim2"]["status"] == "enrolled"
+        # 第 2 轮因同组 t_lim2 已成功，t_lim1 才正常转为 skipped_group
+        assert snap["target_states"]["t_lim1"]["status"] == "skipped_group"
+        # Case C：全阻塞后下一轮扫描必须保持 failed 与原原因，不能被覆写为 pending
+        assert snap["target_states"]["t_blk"]["status"] == "failed"
+        assert "限选本专业学生" in snap["target_states"]["t_blk"]["detail"]
+        enrolled_lids = [q.get("jx0404id") for _p, q in state["enroll_calls"]]
+        assert "L1" in enrolled_lids and "L2" in enrolled_lids
+        assert "LLIM1" in enrolled_lids and "LLIM2" in enrolled_lids
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_lottery_round_mode_bypasses_filter_full_and_cfbs_and_public_columns(tmp_path, monkeypatch):
+    """验证抽签模式忽略过滤已满、透传 cfbs、public DataTables 列定义、knj/faw 壳页与空关键词校验。"""
+    from course_grabber_core.client import SHELL_ENDPOINTS, XsxkClient, build_datatable_payload
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    assert "knj" in SHELL_ENDPOINTS and "faw" in SHELL_ENDPOINTS
+    pub_payload = build_datatable_payload(course_type="public")
+    assert pub_payload["iColumns"] == "14"
+    assert pub_payload["mDataProp_12"] == "szkcflmc"
+    assert pub_payload["mDataProp_13"] == "czOper"
+
+    # 1. 抽签模式（qycqxk=1 且无 #sfym）：filter_full=True 仍发 sfym=false 并成功报名 syrs='0' + 透传 cfbs='CF42'
+    state = {
+        "session_id": "LOTSID1",
+        "lottery_enabled": True,
+        "lottery_has_sfym": False,
+        "requests": [],
+        "enroll_calls": [],
+        "catalog_rows": [
+            {
+                "jx0404id": "LFULL", "jx02id": "CFULL", "cfbs": "CF42", "kch": "PED101", "kcmc": "热门体育",
+                "skls": "李老师", "sksj": "1-16周 星期一 3-4", "skdd": "操场",
+                "xqmc": "桑浦山校区", "xkrs": 40, "syrs": "0", "ctsm": "",
+            },
+        ],
+    }
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        cli = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3)
+        eng = CourseGrabberEngine(cli)
+        s = GrabberSettings(dry_run=False, min_request_interval_sec=0.3, poll_cycle_interval_sec=0.5)
+        ok, _ = eng.start("u", "p", s, [GrabTarget(id="t_full", course_type="inplan", course_code="PED101", filter_full=True)])
+        assert ok is True
+        assert _wait_until(lambda: eng.get_snapshot()["state"] == "completed", timeout=10.0)
+        assert eng.get_snapshot()["lottery_mode"] is True
+        search_reqs = [q for m, p, q in state["requests"] if m == "POST" and p == "/jsxsd/xsxkkc/xsxkBxqjhxk"]
+        assert search_reqs and search_reqs[0].get("sfym") == "false"
+        assert len(state["enroll_calls"]) == 1
+        assert state["enroll_calls"][0][1]["cfbs"] == "CF42"
+
+        # 2. 非抽签模式：filter_full=True 仍拒绝 syrs='0'
+        state["lottery_enabled"] = False
+        state["enroll_calls"].clear()
+        eng.reset_target_states()
+        ok2, _ = eng.start("u", "p", s, [GrabTarget(id="t_full2", course_type="inplan", course_code="PED101", filter_full=True)])
+        assert ok2 is True
+        assert _wait_until(lambda: eng.get_snapshot()["stats"]["cycle_count"] >= 1, timeout=8.0)
+        eng.stop(wait_sec=2.0)
+        assert eng.get_snapshot()["lottery_mode"] is False
+        assert state["enroll_calls"] == []
+
+        # 3. faw 壳页启用验证码时 enter_round 必须检出 captcha_required=True
+        state["captcha_types"] = {"faw"}
+        cli2 = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3)
+        cli2.login("u", "p")
+        info = cli2.enter_round("ABCDEF0123456789ABCDEF0123456789", check_shell_types=("faw",))
+        assert info["captcha_required"] is True
+
+        # 4. engine.start() 拒绝 knj / faw 空关键词
+        for ct, label in (("knj", "跨年级"), ("faw", "方案外")):
+            ok_e, msg_e = eng.start("u", "p", s, [GrabTarget(id=f"e_{ct}", course_type=ct)])
+            assert ok_e is False and label in msg_e
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 5. TargetEditDialog._on_save() 拒绝 knj / faw 空关键词
+    _app()
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.ui_dialog import TargetEditDialog
+    from src.plugin_manager import Api
+
+    toasts = []
+    monkeypatch.setattr(ui_mod, "show_toast", lambda k, t, c, duration=3000, parent=None, logger=None: toasts.append((k, t, c)))
+    api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+    for ct, label in (("knj", "跨年级"), ("faw", "方案外")):
+        ed = TargetEditDialog(api)
+        try:
+            ed.cmbType.setCurrentIndex(ed.cmbType.findData(ct))
+            ed._on_save()
+            assert toasts and toasts[-1][0] == "warning" and label in toasts[-1][2]
+        finally:
+            ed.close()
+
+
+def test_pagination_over_100_and_empty_target_fallback_backoff():
+    """验证超过 100 条结果自动分页命中，及全空目标在次轮降低跨类型全扫频率。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    many_rows = [
+        {
+            "jx0404id": f"LO{i:03d}", "jx02id": f"CO{i:03d}", "kch": f"OTHER{i:03d}", "kcmc": f"课程{i}",
+            "skls": "老师", "sksj": "1-16周 星期一 1-2", "skdd": "E101",
+            "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": "",
+        }
+        for i in range(119)
+    ]
+    many_rows.append({
+        "jx0404id": "L999", "jx02id": "C999", "kch": "TARGET999", "kcmc": "课程999",
+        "skls": "目标老师", "sksj": "1-16周 星期二 3-4", "skdd": "E202",
+        "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "3", "ctsm": "",
+    })
+
+    state = {
+        "session_id": "PAGSID1",
+        "requests": [],
+        "enroll_calls": [],
+        "catalog_by_type": {
+            "inplan": [],
+            "public": many_rows,
+            "knj": [],
+            "faw": [],
+        },
+    }
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        cli = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3)
+        eng = CourseGrabberEngine(cli)
+
+        # 1. 分页命中第 120 条目标
+        s_pag = GrabberSettings(dry_run=False, min_request_interval_sec=0.3, poll_cycle_interval_sec=0.4)
+        ok, _ = eng.start("u", "p", s_pag, [GrabTarget(id="t_pag", course_type="public", keyword="课程", course_code="TARGET999")])
+        assert ok is True
+        assert _wait_until(lambda: eng.get_snapshot()["state"] == "completed", timeout=12.0)
+        assert len(state["enroll_calls"]) == 1
+        assert state["enroll_calls"][0][1]["jx0404id"] == "L999"
+
+        # 2. 全空目标（4 个类型全返回 0）：第 1 轮扫 4 次，第 2 轮降频只扫 1 次 (inplan)
+        state["catalog_by_type"] = {"inplan": [], "public": [], "knj": [], "faw": []}
+        state["requests"].clear()
+        eng.reset_target_states()
+        s_empty = GrabberSettings(
+            dry_run=True,
+            auto_fallback_course_type=True,
+            min_request_interval_sec=0.3,
+            poll_cycle_interval_sec=0.4,
+        )
+        ok2, _ = eng.start("u", "p", s_empty, [GrabTarget(id="t_emp", course_type="inplan", course_code="NONE404")])
+        assert ok2 is True
+        assert _wait_until(lambda: eng.get_snapshot()["stats"]["cycle_count"] >= 2, timeout=12.0)
+        eng.stop(wait_sec=2.0)
+
+        search_paths = [p for m, p, _q in state["requests"] if m == "POST" and p.startswith("/jsxsd/xsxkkc/")]
+        assert search_paths == [
+            "/jsxsd/xsxkkc/xsxkBxqjhxk",
+            "/jsxsd/xsxkkc/xsxkGgxxkxk",
+            "/jsxsd/xsxkkc/xsxkKnjxk",
+            "/jsxsd/xsxkkc/xsxkFawxk",
+            "/jsxsd/xsxkkc/xsxkBxqjhxk",
+        ]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_rate_limit_two_modes_enroll_only_vs_all_requests(tmp_path):
+    """验证三种限流模式：adaptive 默认端到端节流、enroll_only 同接口保留防瞬崩底线、all_requests 全局串行。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.models import GrabTarget, GrabberConfigStore, GrabberSettings
+
+    store = GrabberConfigStore(tmp_path / "rl_cfg.toml")
+    s0, _ = store.load()
+    assert s0.rate_limit_mode == "adaptive"
+    assert store.save_settings(GrabberSettings(rate_limit_mode="all_requests"))[0] is True
+    s1, _ = store.load()
+    assert s1.rate_limit_mode == "all_requests"
+
+    state = {
+        "session_id": "RLSID1",
+        "requests": [],
+        "enroll_calls": [],
+        "catalog_rows": [
+            {
+                "jx0404id": "LR1", "jx02id": "CR1", "kch": "CS101", "kcmc": "导论",
+                "skls": "张", "sksj": "1-16周 星期一 1-2", "skdd": "E101",
+                "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": "",
+            },
+        ],
+    }
+
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        # 1. enroll_only 模式：同 URI 连续 3 次只读检索遵守 0.35s 防瞬崩底线；写操作受写限流保护
+        cli = XsxkClient(
+            base_url=base,
+            sso_login_url=f"{base}/sso/login",
+            min_interval_sec=0.4,
+            rate_limit_mode="enroll_only",
+            read_uri_floor_sec=0.35,
+            write_floor_sec=0.4,
+            enroll_only_uri_floor_sec=0.35,
+        )
+        cli.login("u", "p")
+        cli.enter_round("ABCDEF0123456789ABCDEF0123456789", check_shell_types=())
+        cli.limiter.reset_count()
+
+        t_read = time.monotonic()
+        for _ in range(3):
+            cli.search_courses(GrabTarget(course_type="inplan", keyword="CS101"), course_type_override="inplan")
+        read_elapsed = time.monotonic() - t_read
+        assert read_elapsed >= 0.65, f"enroll_only 同 URI 连续搜课必须遵守防瞬崩底线: {read_elapsed:.3f}s"
+        assert cli.limiter.request_count == 3
+
+        t_mut = time.monotonic()
+        cli.enroll_course("inplan", "LR1", "CR1")
+        cli.drop_course("LR1", "REC1")
+        mut_elapsed = time.monotonic() - t_mut
+        assert mut_elapsed >= 0.35, f"enroll_only 模式下连续选/退课必须受限流保护: {mut_elapsed:.3f}s"
+        assert cli.limiter.request_count == 5
+
+        # 2. all_requests 模式：连续 3 次只读搜课必须按间隔排队
+        cli.set_rate_limit_mode("all_requests")
+        t_all = time.monotonic()
+        for _ in range(3):
+            cli.search_courses(GrabTarget(course_type="inplan", keyword="CS101"), course_type_override="inplan")
+        all_elapsed = time.monotonic() - t_all
+        assert all_elapsed >= 0.7, f"all_requests 模式下连续搜课必须按间隔排队: {all_elapsed:.3f}s"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_strict_type_lock_persists_to_config_and_unlock_resets(tmp_path):
+    """命中/识别后立即锁定选课类型并持久化至 config.toml；重启加载后严格不重探，支持解锁回退 auto。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+    from src.plugin_manager import Api
+
+    mod, cls, _recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "lock_cfg.toml"
+
+    state = {
+        "session_id": "LOCKSID1",
+        "requests": [],
+        "enroll_calls": [],
+        "catalog_by_type": {
+            "inplan": [],
+            "public": [
+                {
+                    "jx0404id": "LP5", "jx02id": "CP5", "kch": "GEN501", "kcmc": "哲学",
+                    "skls": "周", "sksj": "1-16周 星期三 6-7", "skdd": "A101",
+                    "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": "",
+                    "szkcfl": "5", "szkcflmc": "文化与价值选修课",
+                }
+            ],
+            "knj": [
+                {
+                    "jx0404id": "LK1", "jx02id": "CK1", "kch": "MAT201", "kcmc": "高代",
+                    "skls": "陈", "sksj": "1-16周 星期二 3-4", "skdd": "E203",
+                    "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "3", "ctsm": "",
+                }
+            ],
+            "faw": [],
+        },
+    }
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "pwd"
+        api.pm = MagicMock()
+        api.pm.get_plugin_object.return_value = MagicMock()
+        plg = cls()
+        assert plg.start(api) is True
+
+        plg.client = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3)
+        plg.engine = CourseGrabberEngine(plg.client, on_target_locked=plg._handle_target_locked)
+
+        plg.targets = [
+            GrabTarget(id="t_knj", course_type="auto", course_code="MAT201", priority=1),
+            GrabTarget(id="t_pub", course_type="public", public_category=0, course_code="GEN501", priority=2),
+        ]
+        plg.save_targets(plg.targets)
+        s = GrabberSettings(dry_run=True, min_request_interval_sec=0.3, poll_cycle_interval_sec=0.3)
+        plg.save_settings(s)
+
+        ok, _ = plg.start_grabber()
+        assert ok is True
+        assert _wait_until(lambda: plg.engine.get_snapshot()["target_states"].get("t_pub", {}).get("status") == "matched", timeout=8.0)
+        plg.engine.stop(wait_sec=2.0)
+
+        # 验证已写入 config.toml
+        _s_loaded, t_loaded = plg.store.load()
+        t_map = {t.id: t for t in t_loaded}
+        assert t_map["t_knj"].course_type == "knj" and t_map["t_knj"].type_locked is True
+        assert t_map["t_pub"].course_type == "public" and t_map["t_pub"].public_category == 5 and t_map["t_pub"].type_locked is True
+
+        # 模拟后续轮次该课程返回空超过 6 轮：仍严格只查 knj，绝不跨类型回退
+        state["catalog_by_type"]["knj"] = []
+        state["requests"].clear()
+        plg.targets = [t_map["t_knj"]]
+        plg.engine.reset_target_states()
+        ok2, _ = plg.start_grabber()
+        assert ok2 is True
+        assert _wait_until(lambda: plg.engine.get_snapshot()["stats"]["cycle_count"] >= 6, timeout=10.0)
+        plg.engine.stop(wait_sec=2.0)
+        search_paths = [p for m, p, _q in state["requests"] if m == "POST" and p.startswith("/jsxsd/xsxkkc/")]
+        assert search_paths and all(p == "/jsxsd/xsxkkc/xsxkKnjxk" for p in search_paths)
+
+        # 解锁重置为 auto + type_locked=False 并落盘
+        ok_u, _ = plg.unlock_target("t_knj")
+        assert ok_u is True
+        _s2, t_after = plg.store.load()
+        assert t_after[0].course_type == "auto" and t_after[0].public_category == 0 and t_after[0].type_locked is False
+
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_manual_workspace_parsers_search_enroll_drop_and_parallel_with_engine():
+    """验证实测 HTML 解析（comeXkjglb + xsxk_tzsm）、课表冲突检测，及手动选/退课与运行中抢课并行协同。"""
+    from course_grabber_core.client import (
+        XsxkClient,
+        parse_credit_limits_html,
+        parse_selected_courses_detail_html,
+    )
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.matcher import find_timetable_conflicts
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    # 1. 解析真实 comeXkjglb 结构（含 xstkOper 双参数 jx0404id, jx0501id）
+    come_html = (
+        '<table class="display"><thead><tr>'
+        '<th>课程编号</th><th>课程名</th><th>学分</th><th>课程属性</th><th>上课教师</th>'
+        '<th>上课时间</th><th>上课地点</th><th>上课校区</th><th>选修类型</th><th>选课状态</th><th>操作</th>'
+        '</tr></thead><tbody>'
+        '<tr><td>ICE3050A</td><td>结构健康监测与智能运维</td><td>2.00</td><td>必修</td><td>姜涛</td>'
+        '<td>1-9,11-13周 星期三 3-4 </td><td>桑浦山-D座306</td><td>桑浦山校区</td><td>主修</td><td>待抽签</td>'
+        '<td><div id="div_202620272001352">'
+        '<a href="javascript:xstkOper(\'202620272001352\',\'REC501\');">退选</a>'
+        '</div></td></tr></tbody></table>'
+    )
+    recs = parse_selected_courses_detail_html(come_html)
+    assert len(recs) == 1
+    assert recs[0].code == "ICE3050A"
+    assert recs[0].lesson_id == "202620272001352"
+    assert recs[0].record_id == "REC501"
+    assert recs[0].status == "待抽签"
+
+    # 冲突检测：SOC6120C 蒋洋洋 星期三 3-5 与 ICE3050A 星期三 3-4 冲突
+    confs = find_timetable_conflicts([r.to_dict() for r in recs], "1-10,12-16周 星期三 3-5")
+    assert len(confs) == 1 and confs[0]["code"] == "ICE3050A" and "周三" in confs[0]["overlap_slots"][0]
+    assert find_timetable_conflicts([r.to_dict() for r in recs], "1-16周 星期二 8-10") == []
+
+    # 2. 解析真实 xsxk_tzsm 结构
+    tzsm_html = (
+        "<table>"
+        "<tr><th></th><th>最高总学分</th><th>必修选课(控制)</th><th>选修选课(控制)</th><th>本学期计划选课(控制)</th>"
+        "<th>专业内跨年级选课(控制)</th><th>跨专业选课(控制)</th><th>公选课选课(控制)</th><th>辅修选课(控制)</th></tr>"
+        "<tr><td>学分</td><td>门数</td></tr>"
+        "<tr><td>设置(控制)要求</td><td>25</td><td>不控制</td><td>不控制</td><td>不控制</td><td>不控制</td><td>不控制</td>"
+        "<td>不控制</td><td>不控制</td><td>不控制</td><td>不控制</td><td>不控制</td><td>不控制</td><td>不控制</td><td>4</td><td>不控制</td><td>不控制</td></tr>"
+        "<tr><td>已选统计</td><td>9.0</td><td>4.0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>7.0</td><td>3</td><td>0</td><td>0</td><td>2.0</td><td>1</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>"
+        "</table>"
+        "<table>"
+        "<tr><th></th><th>体育课(控制)</th><th>艺术教育课(控制)</th></tr>"
+        "<tr><td>学分</td><td>门数</td></tr>"
+        "<tr><td>设置(控制)要求</td><td>不控制</td><td>1</td><td>不控制</td><td>1</td></tr>"
+        "<tr><td>已选统计</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>"
+        "</table>"
+    )
+    lim = parse_credit_limits_html(tzsm_html)
+    assert lim["max_credits"] == "25" and lim["selected_credits"] == "9.0"
+    assert lim["public_max_count"] == "4" and lim["public_selected_count"] == "0"
+    assert len(lim["public_categories"]) == 2 and lim["public_categories"][0]["label"] == "体育课"
+
+    # 3. 并行协同 E2E：后台自动抢课运行中执行 manual_load_workspace / manual_search_courses / manual_enroll_once / manual_drop_once
+    drop_calls = []
+
+    class ParallelHandler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: str, ctype: str = "text/html; charset=utf-8", cookies: list[str] | None = None):
+            raw = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            for c in cookies or ():
+                self.send_header("Set-Cookie", c)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query, keep_blank_values=True)
+            if u.path in ("/", "/sso/login"):
+                self._send(200, '<form id="fm1" action="/sso/login" method="post"><input name="username"><input name="password"></form>')
+                return
+            if u.path == "/jsxsd/framework/blankPage.jsp":
+                self._send(200, "<html>ok</html>")
+                return
+            if u.path == "/jsxsd/xsxk/xklc_list":
+                self._send(200, "<table><tr><td>2027年春季学期</td><td>初选课</td><td>2026-12-30 10:00~2026-12-31 17:00</td><td><span onclick=\"jrxk('1','ABCDEF0123456789ABCDEF0123456789','0')\">进入选课</span></td></tr></table>")
+                return
+            if u.path in ("/jsxsd/xsxk/newXsxkzx", "/jsxsd/xsxk/selectBottom"):
+                self._send(200, "<html>ok</html>")
+                return
+            if u.path in ("/jsxsd/xsxkkc/getBxqjxk", "/jsxsd/xsxkkc/getGgxxk", "/jsxsd/xsxkkc/getKnjxk", "/jsxsd/xsxkkc/getKzyxk"):
+                self._send(200, '<html><input id="sfyzmxk" value="0"/><script>var qycqxk="1";var cqxklx="1";</script></html>')
+                return
+            if u.path == "/jsxsd/xsxkjg/comeXkjglb":
+                self._send(200, come_html)
+                return
+            if u.path == "/jsxsd/xsxk/xsxk_tzsm":
+                self._send(200, tzsm_html)
+                return
+            if u.path == "/jsxsd/xsxkkc/fawxkOper":
+                self._send(200, json.dumps({"success": [True], "message": "选课成功"}, ensure_ascii=False), "application/json")
+                return
+            if u.path == "/jsxsd/xsxkjg/xstkOper":
+                drop_calls.append({k: v[0] for k, v in qs.items()})
+                self._send(200, json.dumps({"success": [True], "message": "退课成功"}, ensure_ascii=False), "application/json")
+                return
+            self._send(404, "")
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query, keep_blank_values=True)
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if u.path == "/sso/login":
+                self._send(200, "<html>ok</html>", cookies=["JSESSIONID=PAR1; Path=/"])
+                return
+            if u.path == "/jsxsd/xkgl/loadXsxkjgList":
+                self._send(200, "<table></table>")
+                return
+            if u.path == "/jsxsd/xsxkkc/xsxkFawxk":
+                kw = qs.get("kcxx", [""])[0]
+                rows = [{
+                    "jx0404id": "LFW1", "jx02id": "CFW1", "kch": "ICE5009A", "kcmc": "工程数字孪生与应用",
+                    "skls": "姜子涵", "sksj": "1-16周 星期二 3-4", "skdd": "桑浦山-E303",
+                    "xqmc": "桑浦山校区", "xkrs": 6, "syrs": "114", "ctsm": "", "xkzt": "0",
+                }] if (not kw or kw in "ICE5009A工程数字孪生与应用") else []
+                self._send(200, json.dumps({"aaData": rows, "iTotalRecords": len(rows), "iTotalDisplayRecords": len(rows)}, ensure_ascii=False), "application/json")
+                return
+            if u.path.startswith("/jsxsd/xsxkkc/"):
+                self._send(200, json.dumps({"aaData": [], "iTotalRecords": 0, "iTotalDisplayRecords": 0}), "application/json")
+                return
+            self._send(404, "")
+
+        def log_message(self, *_args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ParallelHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        cli = XsxkClient(base_url=base, sso_login_url=f"{base}/sso/login", min_interval_sec=0.3, rate_limit_mode="enroll_only")
+        eng = CourseGrabberEngine(cli)
+        s = GrabberSettings(dry_run=True, rate_limit_mode="enroll_only", min_request_interval_sec=0.3, poll_cycle_interval_sec=0.5)
+        assert eng.start("u", "p", s, [GrabTarget(id="t_bg", course_type="inplan", course_code="NOHIT")])[0] is True
+        assert _wait_until(lambda: eng.get_snapshot()["state"] == "dry_run", timeout=6.0)
+
+        # 自动抢课仍在运行时直接手动加载、跨类型搜课、选课与退课
+        assert eng.is_running() is True
+        ws = eng.manual_load_workspace("u", "p")
+        assert ws["ok"] is True and len(ws["selected_courses"]) == 1 and ws["credit_limits"]["max_credits"] == "25"
+
+        res_all = eng.manual_search_courses("u", "p", course_type="all", keyword="ICE5009A")
+        assert res_all["ok"] is True and len(res_all["candidates"]) == 1 and res_all["candidates"][0]["course_type"] == "faw"
+
+        ok_en, _ = eng.manual_enroll_once("u", "p", res_all["candidates"][0])
+        assert ok_en is True
+        assert "ICE5009A" in eng._selected_codes
+
+        ok_dr, _ = eng.manual_drop_once("u", "p", "202620272001352", "REC501", course_code="ICE3050A", course_name="结构健康监测与智能运维")
+        assert ok_dr is True
+        assert drop_calls == [{"jx0404id": "202620272001352", "jx0501id": "REC501"}]
+        assert "ICE3050A" not in eng._selected_codes
+
+        eng.stop(wait_sec=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_offscreen_manual_tab_timetable_preview_and_ui_controls(tmp_path, monkeypatch):
+    """离屏测试 4 标签主控台、手动选课页本地快筛/紧凑课表冲突高亮、目标锁定解锁及双限流下拉保存。"""
+    app = _app()
+    from PySide6.QtWidgets import QHeaderView
+    from src.plugin_manager import Api, Manager
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.models import GrabTarget
+    from course_grabber_core.ui_dialog import CourseGrabberDialog, TargetEditDialog
+
+    monkeypatch.setattr(ui_mod, "show_toast", lambda *a, **kw: None)
+    mod, cls, recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "manual_ui.toml"
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        mgr = object.__new__(Manager)
+        api.pm = mgr
+        mgr.api = api
+        mgr._registry = {
+            "汕大助手": next(r for r in recs if r["id"] == "汕大助手"),
+            "汕大助手/course_grabber": next(r for r in recs if r["id"] == "汕大助手/course_grabber"),
+        }
+        mgr._parent_ids = {"汕大助手": "", "汕大助手/course_grabber": "汕大助手"}
+        mgr.plugins = []
+        plg = cls()
+        assert plg.start(api) is True
+
+        plg.targets = [
+            GrabTarget(id="t_lock", course_type="faw", course_code="ICE5009A", type_locked=True, priority=1),
+        ]
+        plg.save_targets(plg.targets)
+
+        dlg = CourseGrabberDialog(plg)
+        try:
+            dlg.show()
+            app.processEvents()
+
+            # 1. 目标表显示锁定徽标，解锁按钮可重置回 auto
+            assert "🔒" in dlg.tableTargets.item(0, 2).text()
+            assert "已锁定" in dlg.tableTargets.item(0, 2).toolTip()
+            dlg.tableTargets.selectRow(0)
+            dlg._on_unlock_target()
+            assert plg.targets[0].course_type == "auto" and plg.targets[0].type_locked is False
+            assert "🔒" not in dlg.tableTargets.item(0, 2).text()
+
+            # 2. 三限流模式下拉保存与重载（默认 adaptive）
+            assert dlg.cmbRateLimitMode.currentData() == "adaptive"
+            dlg.cmbRateLimitMode.setCurrentIndex(dlg.cmbRateLimitMode.findData("all_requests"))
+            dlg._on_save_settings()
+            s_loaded, _ = plg.store.load()
+            assert s_loaded.rate_limit_mode == "all_requests"
+
+            # 3. 手动选课页表格无 ResizeToContents，注入数据测试本地快筛与紧凑课表冲突高亮
+            mt = dlg._page_manual
+            hdr = mt.tableResults.horizontalHeader()
+            for c in range(mt.tableResults.columnCount()):
+                assert hdr.sectionResizeMode(c) != QHeaderView.ResizeToContents
+
+            mt._selected_courses = [{
+                "code": "ICE3050A", "name": "结构健康监测", "credit": "2", "teacher": "姜涛",
+                "raw_time": "1-9周 星期三 3-4", "time_text": "1-9周 星期三 3-4",
+                "location": "D306", "campus": "桑浦山校区", "lesson_id": "LSEL1", "record_id": "R1", "status": "待抽签",
+            }]
+            mt._selected_by_lid = {"LSEL1": mt._selected_courses[0]}
+            mt.timetablePreview.set_enrolled_courses(mt._selected_courses)
+            mt._raw_results = [
+                {
+                    "code": "SOC6120C", "name": "思修冲突班", "teacher": "蒋洋洋",
+                    "raw_time": "1-16周 星期三 3-5", "time_text": "1-16周 星期三 3-5",
+                    "location": "E306", "campus": "桑浦山校区", "enrolled": "35", "remaining": "55",
+                    "remaining_int": 55, "conflict_note": "", "xkzt": "0", "lesson_id": "LC1", "enroll_id": "EC1", "course_type": "inplan",
+                },
+                {
+                    "code": "ICE5009A", "name": "数字孪生", "teacher": "姜子涵",
+                    "raw_time": "1-16周 星期二 3-4", "time_text": "1-16周 星期二 3-4",
+                    "location": "E303", "campus": "东海岸校区", "enrolled": "6", "remaining": "0",
+                    "remaining_int": 0, "conflict_note": "", "xkzt": "0", "lesson_id": "LC2", "enroll_id": "EC2", "course_type": "faw",
+                },
+            ]
+            mt._render_table()
+            assert mt.tableResults.rowCount() == 2
+            # 选中冲突班 -> 预览提示包含冲突
+            mt.tableResults.selectRow(0)
+            app.processEvents()
+            assert "冲突" in mt.timetablePreview.lblPreviewStatus.text()
+
+            # 选中无冲突班 -> 预览提示无冲突
+            mt.tableResults.selectRow(1)
+            app.processEvents()
+            assert "无时间冲突" in mt.timetablePreview.lblPreviewStatus.text()
+
+            # 本地快筛：隐藏冲突只剩第 2 条；再勾选仅看有余量剩 0 条
+            mt.chkLocalHideConflict.setChecked(True)
+            assert mt.tableResults.rowCount() == 1
+            assert mt.tableResults.item(0, 0).text() == "ICE5009A"
+            mt.chkLocalOnlyFree.setChecked(True)
+            assert mt.tableResults.rowCount() == 0
+            mt.chkLocalHideConflict.setChecked(False)
+            mt.chkLocalOnlyFree.setChecked(False)
+            assert mt.tableResults.rowCount() == 2
+
+            # 明暗主题切换冒烟
+            setTheme(Theme.LIGHT)
+            dlg._on_theme_changed()
+            setTheme(Theme.DARK)
+            dlg._on_theme_changed()
+            app.processEvents()
+
+            # 4. TargetEditDialog 带 source_candidate 快捷勾选教师/教学班号
+            sample_cand = mt._raw_results[1]
+            t_pre = mt._build_locked_target(sample_cand, exact_class=False)
+            ed = TargetEditDialog(plg, target=t_pre, source_candidate=sample_cand)
+            try:
+                assert ed.chkTypeLocked.isChecked() is True
+                assert ed.chkOnlyTeacher is not None and ed.chkOnlyLesson is not None
+                ed.chkOnlyTeacher.setChecked(True)
+                ed.chkOnlyLesson.setChecked(True)
+                ed._on_save()
+                res_t = ed.result_target()
+                assert res_t is not None
+                assert res_t.type_locked is True
+                assert res_t.teachers == ["姜子涵"]
+                assert res_t.lesson_id == "LC2"
+            finally:
+                ed.close()
+        finally:
+            dlg.close()
+
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
+def test_adaptive_uri_end_to_end_limiter_and_webvpn_normalization():
+    """验证按 URI 端到端节流（含 WebVPN 路径归一化）、跨 URI 低延迟与完成时间记账。"""
+    from course_grabber_core.client import SerialRateLimiter, _normalize_rate_uri
+
+    assert _normalize_rate_uri("https://jw.stu.edu.cn/jsxsd/xsxkkc/xsxkBxqjhxk?kcxx=ICE") == "/jsxsd/xsxkkc/xsxkBxqjhxk"
+    assert _normalize_rate_uri("https://webvpn.stu.edu.cn/https/77726476706e6973/jsxsd/xsxkkc/xsxkBxqjhxk?kcxx=A") == "/jsxsd/xsxkkc/xsxkBxqjhxk"
+
+    lim = SerialRateLimiter(
+        min_interval_sec=0.3,
+        read_uri_floor_sec=0.25,
+        global_read_floor_sec=0.02,
+        write_floor_sec=0.4,
+    )
+
+    # 1. 同 URI 端到端（模拟 RTT=0.18s > 0）：第 2 次必须等响应结束后 >= 0.25s 才开始
+    t0 = time.monotonic()
+    with lim.acquire("https://jw.stu.edu.cn/jsxsd/xsxkkc/xsxkBxqjhxk?kcxx=A", mode="adaptive", kind="read"):
+        time.sleep(0.18)
+    end1 = time.monotonic()
+    with lim.acquire("https://jw.stu.edu.cn/jsxsd/xsxkkc/xsxkBxqjhxk?kcxx=B", mode="adaptive", kind="read"):
+        start2 = time.monotonic()
+    assert (start2 - end1) >= 0.23, f"同 URI 必须按响应完成时间 end-to-start 节流: {start2 - end1:.3f}s"
+    assert (start2 - t0) >= 0.41
+
+    # 2. 不同 URI 之间无需等待同 URI 冷却（仅 global_read_floor=0.02s）
+    end2 = time.monotonic()
+    with lim.acquire("https://jw.stu.edu.cn/jsxsd/xsxkkc/xsxkGgxxkxk?kcxx=", mode="adaptive", kind="read"):
+        start_diff = time.monotonic()
+    assert (start_diff - end2) < 0.15, f"跨 URI 不应受同 URI 冷却阻塞: {start_diff - end2:.3f}s"
+
+
+def test_aimd_scaling_staircase_backoff_and_recovery():
+    """验证 AIMD 倍率放大/恢复与 adaptive 阶梯指数退避（3s -> 6s -> 12s -> 上限）。"""
+    from course_grabber_core.client import SerialRateLimiter, XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabberSettings
+
+    lim = SerialRateLimiter(min_interval_sec=1.0, read_uri_floor_sec=0.45, write_floor_sec=1.2)
+    assert lim.get_adaptive_status("adaptive")["scale"] == 1.0
+    s1 = lim.on_rate_limited()
+    assert s1 == 1.5
+    s2 = lim.on_rate_limited()
+    assert s2 == 2.25
+    # 连续 20 次干净请求后缓慢回调 0.9x
+    for _ in range(20):
+        lim.on_request_ok()
+    assert lim.get_adaptive_status("adaptive")["scale"] == round(2.25 * 0.9, 3)
+
+    # 验证引擎阶梯指数退避等待时长
+    recorded_waits: list[float] = []
+    cli = XsxkClient(min_interval_sec=1.5, rate_limit_mode="adaptive")
+    eng = CourseGrabberEngine(cli)
+    eng._sleep = lambda sec: (recorded_waits.append(sec) or True)  # type: ignore[assignment]
+    cfg = GrabberSettings(rate_limit_mode="adaptive", rate_limit_cooldown_sec=20.0)
+    eng._handle_cooldown(cfg, "rl1")
+    eng._handle_cooldown(cfg, "rl2")
+    eng._handle_cooldown(cfg, "rl3")
+    eng._handle_cooldown(cfg, "rl4")
+    assert recorded_waits == [3.0, 6.0, 12.0, 20.0]
+
+
+def test_cycle_batch_prefetch_public_prefix_and_truncation_fallback():
+    """验证同类型批量合并查询（5 个 ICE 目标合并为 1 次、公选合并为 1 次、截断自动回退单查）。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    inplan_rows = [
+        {"jx0404id": f"LI{i}", "jx02id": f"CI{i}", "kch": f"ICE600{i}A", "kcmc": f"智能课程{i}",
+         "skls": "张", "sksj": "1-16周 星期一 1-2", "skdd": "E101", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""}
+        for i in range(1, 6)
+    ]
+    pub_rows = [
+        {"jx0404id": "LP1", "jx02id": "CP1", "kch": "GEN101", "kcmc": "艺术A", "skls": "王", "sksj": "1-16周 星期二 3-4",
+         "skdd": "A101", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": "", "szkcfl": "2", "szkcflmc": "艺术教育课"},
+        {"jx0404id": "LP2", "jx02id": "CP2", "kch": "GEN202", "kcmc": "科学B", "skls": "李", "sksj": "1-16周 星期四 6-7",
+         "skdd": "A102", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": "", "szkcfl": "6", "szkcflmc": "科学与科学方法选修课"},
+    ]
+    state = {
+        "session_id": "BATCH1",
+        "requests": [],
+        "enroll_calls": [],
+        "catalog_by_type": {"inplan": inplan_rows, "public": pub_rows, "knj": [], "faw": []},
+    }
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        cli = XsxkClient(
+            base_url=base,
+            sso_login_url=f"{base}/sso/login",
+            min_interval_sec=0.3,
+            rate_limit_mode="adaptive",
+            read_uri_floor_sec=0.05,
+            global_read_floor_sec=0.01,
+            write_floor_sec=0.1,
+        )
+        eng = CourseGrabberEngine(cli)
+        targets = [
+            GrabTarget(id=f"ti{i}", course_type="inplan", course_code=f"ICE600{i}A", type_locked=True, priority=i)
+            for i in range(1, 6)
+        ] + [
+            GrabTarget(id="tp1", course_type="public", public_category=2, course_code="GEN101", type_locked=True, priority=6),
+            GrabTarget(id="tp2", course_type="public", public_category=6, course_code="GEN202", type_locked=True, priority=7),
+        ]
+        s = GrabberSettings(dry_run=True, rate_limit_mode="adaptive", min_request_interval_sec=0.3, poll_cycle_interval_sec=0.5)
+        ok, _ = eng.start("u", "p", s, targets)
+        assert ok is True
+        assert _wait_until(lambda: eng.get_snapshot()["stats"]["cycle_count"] >= 1 and eng.get_snapshot()["stats"]["matched_count"] >= 7, timeout=8.0)
+        eng.stop(wait_sec=2.0)
+
+        search_reqs = [(p, q) for m, p, q in state["requests"] if m == "POST" and p.startswith("/jsxsd/xsxkkc/")]
+        inplan_reqs = [q for p, q in search_reqs if p == "/jsxsd/xsxkkc/xsxkBxqjhxk"]
+        public_reqs = [q for p, q in search_reqs if p == "/jsxsd/xsxkkc/xsxkGgxxkxk"]
+        assert any(q.get("kcxx") == "ICE" for q in inplan_reqs), f"5 个 ICE 目标应合并为 kcxx=ICE 批量查: {inplan_reqs}"
+        assert len(inplan_reqs) == 1, f"首轮 5 个 ICE 目标只应发 1 次 inplan 请求，实际: {inplan_reqs}"
+        assert len(public_reqs) == 1 and public_reqs[0].get("kcxx") == "", f"2 个公选目标应合并为 1 次空词全拉: {public_reqs}"
+
+        # 测试截断回退：超过单页上限 100 时，标记为不可批量并回退单目标精确查
+        state_trunc = {
+            "session_id": "BATCH2",
+            "requests": [],
+            "enroll_calls": [],
+            "catalog_by_type": {
+                "inplan": [
+                    {"jx0404id": f"LT{i}", "jx02id": f"CT{i}", "kch": f"MAT{1000 + i}A", "kcmc": f"数学{i}",
+                     "skls": "赵", "sksj": "1-16周 星期一 1-2", "skdd": "E101", "xqmc": "桑浦山校区", "xkrs": 10, "syrs": "5", "ctsm": ""}
+                    for i in range(1, 106)
+                ],
+                "public": [], "knj": [], "faw": [],
+            },
+        }
+        srv2, base2 = _make_extended_mock_jw_server(state_trunc)
+        try:
+            cli2 = XsxkClient(
+                base_url=base2,
+                sso_login_url=f"{base2}/sso/login",
+                min_interval_sec=0.3,
+                rate_limit_mode="adaptive",
+                read_uri_floor_sec=0.05,
+                global_read_floor_sec=0.01,
+            )
+            eng2 = CourseGrabberEngine(cli2)
+            t_trunc = [
+                GrabTarget(id="tt1", course_type="inplan", course_code="MAT1001A", type_locked=True, priority=1),
+                GrabTarget(id="tt2", course_type="inplan", course_code="MAT1105A", type_locked=True, priority=2),
+            ]
+            ok2, _ = eng2.start("u", "p", s, t_trunc)
+            assert ok2 is True
+            assert _wait_until(lambda: eng2.get_snapshot()["stats"]["matched_count"] >= 2, timeout=8.0)
+            eng2.stop(wait_sec=2.0)
+            assert ("inplan", "MAT") in eng2._non_batchable_prefixes
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_all_dialogs_theme_sync_no_raw_widgets(tmp_path, monkeypatch):
+    """离屏断言全部 4 个弹窗无原生 QCheckBox/QScrollArea/非Themd CardWidget，且 8 套配色切换同步。"""
+    app = _app()
+    from PySide6.QtWidgets import QCheckBox, QScrollArea
+    from qfluentwidgets import CardWidget, CheckBox, ScrollArea
+    from ui.components.settings_cards import ThemedCardWidget
+    from ui.theme import apply_app_theme, get_palette
+    from src.plugin_manager import Api
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.models import GrabTarget
+    from course_grabber_core.ui_dialog import (
+        CatalogPickerDialog,
+        CourseGrabberDialog,
+        ProgressCoursePickerDialog,
+        TargetEditDialog,
+    )
+
+    monkeypatch.setattr(ui_mod, "show_toast", lambda *a, **kw: None)
+    mod, cls, _recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "theme_ui.toml"
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        plg = cls()
+        assert plg.start(api) is True
+        plg.targets = [GrabTarget(id="t1", course_type="inplan", course_code="ICE1001A", course_name="测试课", priority=1)]
+        plg.save_targets(plg.targets)
+
+        dialogs = [
+            ("CourseGrabberDialog", CourseGrabberDialog(plg)),
+            ("TargetEditDialog", TargetEditDialog(plg, source_candidate={"teacher": "张", "lesson_id": "L1"})),
+            ("ProgressCoursePickerDialog", ProgressCoursePickerDialog(plg)),
+            ("CatalogPickerDialog", CatalogPickerDialog(api)),
+        ]
+        try:
+            for dname, dlg in dialogs:
+                raw_chks = [w for w in dlg.findChildren(QCheckBox) if not isinstance(w, CheckBox)]
+                raw_scrolls = [w for w in dlg.findChildren(QScrollArea) if not isinstance(w, ScrollArea)]
+                raw_cards = [w for w in dlg.findChildren(CardWidget) if not isinstance(w, ThemedCardWidget)]
+                assert not raw_chks, f"{dname} 存在未替换的原生 QCheckBox: {len(raw_chks)}"
+                assert not raw_scrolls, f"{dname} 存在未替换的原生 QScrollArea: {len(raw_scrolls)}"
+                assert not raw_cards, f"{dname} 存在未替换的原生 CardWidget: {len(raw_cards)}"
+
+            main_dlg = dialogs[0][1]
+            mt = main_dlg._page_manual
+            for mode, scheme in (("light", "ocean"), ("dark", "rose"), ("light", "emerald")):
+                apply_app_theme(theme_mode=mode, color_scheme=scheme)
+                app.processEvents()
+                p = get_palette()
+                tt_ss = mt.timetablePreview.table.styleSheet()
+                assert "QTableCornerButton::section" in tt_ss
+                assert str(p["table_bg"]).lower() in tt_ss.lower()
+                assert str(p["table_header_bg"]).lower() in tt_ss.lower()
+                sp_ss = mt.splitter.styleSheet()
+                assert str(p["divider"]).lower() in sp_ss.lower()
+                assert str(p["accent"]).lower() in sp_ss.lower()
+                # 验证日志页 13px 标题未被误刷成 14px，且文字颜色未被 FluentLabelBase 覆写回默认黑/白
+                for hdr, sz in main_dlg._theme_hdrs:
+                    if sz == 13:
+                        assert hdr.font().pixelSize() == 13
+                        assert hdr.lightColor.name().lower() == str(p["text"]).lower()
+                        assert hdr.darkColor.name().lower() == str(p["text"]).lower()
+                # 验证 CatalogPickerDialog.lblCount 与主弹窗 lblMeta / lblStats 均精确同步 subtext
+                sub_hex = str(p["subtext"]).lower()
+                cat_dlg = dialogs[3][1]
+                for sec_lbl in (cat_dlg.lblCount, main_dlg.lblMeta, main_dlg.lblStats):
+                    assert sec_lbl.lightColor.name().lower() == sub_hex
+                    assert sec_lbl.darkColor.name().lower() == sub_hex
+        finally:
+            for _dname, dlg in dialogs:
+                dlg.close()
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
+def test_shell_filter_options_parsing_and_kkdw_szjylb_resolution():
+    """验证壳页 <select> 开课单位与通选课类别解析、映射优先级及 build_search_query 参数生成。"""
+    from course_grabber_core.client import (
+        build_search_query,
+        parse_round_shell_flags,
+        parse_shell_filter_options,
+        resolve_kkdw_param,
+        resolve_szjylb_param,
+    )
+    from course_grabber_core.models import GrabTarget
+
+    shell_html = (
+        '<html><input id="sfyzmxk" value="0"/>'
+        '<select id="kkdw" name="kkdw">'
+        '<option value="">--请选择开课单位--</option>'
+        '<option value="null">全部</option>'
+        '<option value="05">商学院</option>'
+        '<option value="05">商学院重复</option>'
+        '<option value="12">土木与智慧建设工程系</option>'
+        '<option value="13">土木工程学院</option>'
+        '</select>'
+        '<select id="szjylb" name="szjylb">'
+        '<option value="">请选择</option>'
+        '<option value="01">体育课</option>'
+        '<option value="02">艺术教育课</option>'
+        '<option value="05">文化与价值选修课</option>'
+        '</select>'
+        '</html>'
+    )
+    opts = parse_shell_filter_options(shell_html)
+    assert opts["kkdw_options"] == [
+        ("05", "商学院"),
+        ("12", "土木与智慧建设工程系"),
+        ("13", "土木工程学院"),
+    ]
+    assert opts["public_cat_options"] == [
+        ("01", "体育课"),
+        ("02", "艺术教育课"),
+        ("05", "文化与价值选修课"),
+    ]
+    flags = parse_round_shell_flags(shell_html)
+    assert flags["kkdw_options"] == opts["kkdw_options"]
+    assert flags["public_cat_options"] == opts["public_cat_options"]
+
+    k_opts = opts["kkdw_options"]
+    p_opts = opts["public_cat_options"]
+    # 精确编码 / 精确名称 / 唯一子串 / 歧义子串 / 多单位 / 无选项透传
+    assert resolve_kkdw_param("05", k_opts) == ("05", "商学院", True)
+    assert resolve_kkdw_param("商学院", k_opts) == ("05", "商学院", True)
+    assert resolve_kkdw_param("智慧建设", k_opts) == ("12", "土木与智慧建设工程系", True)
+    assert resolve_kkdw_param("土木", k_opts) == ("", "", False)
+    assert resolve_kkdw_param("商学院, 土木与智慧建设工程系", k_opts) == ("", "", False)
+    assert resolve_kkdw_param("自定义学院", []) == ("自定义学院", "自定义学院", True)
+    assert resolve_kkdw_param("未知学院", k_opts) == ("未知学院", "未知学院", False)
+
+    # szjylb 兼容前导零 '01' / '02'
+    assert resolve_szjylb_param(0, p_opts) == ""
+    assert resolve_szjylb_param(1, p_opts) == "01"
+    assert resolve_szjylb_param(2, p_opts) == "02"
+    assert resolve_szjylb_param(6, p_opts) == "6"
+
+    t = GrabTarget(course_type="public", public_category=2, department="商学院")
+    q = build_search_query(t, kkdw_options=k_opts, public_cat_options=p_opts)
+    assert q["kkdw"] == "05"
+    assert q["szjylb"] == "02"
+    assert q["kcxx"] == ""
+    assert t.has_query_criteria() is True
+    assert "开课单位:商学院" in t.summary_text()
+    assert "校区" not in t.summary_text()
+
+
+def test_department_and_public_category_e2e_grab_and_manual_search():
+    """端到端验证仅按开课单位抢课、服务端过滤回传补标，及手动工作台 kkdw/szjylb 联动。"""
+    from course_grabber_core.client import XsxkClient
+    from course_grabber_core.engine import CourseGrabberEngine
+    from course_grabber_core.models import GrabTarget, GrabberSettings
+
+    shell_inplan = (
+        '<html><input id="sfyzmxk" value="0"/>'
+        '<select id="kkdw"><option value="">全部</option>'
+        '<option value="05">商学院</option><option value="12">土木与智慧建设工程系</option></select></html>'
+    )
+    shell_public = (
+        '<html><input id="sfyzmxk" value="0"/>'
+        '<select id="kkdw"><option value="">全部</option>'
+        '<option value="05">商学院</option><option value="20">艺术教育中心</option></select>'
+        '<select id="szjylb"><option value="">全部</option>'
+        '<option value="1">体育课</option><option value="2">艺术教育课</option></select></html>'
+    )
+    state = {
+        "session_id": "DEPTSID1",
+        "requests": [],
+        "enroll_calls": [],
+        "kkdw_label_map": {"05": "商学院", "12": "土木与智慧建设工程系", "20": "艺术教育中心"},
+        "custom_shells": {
+            "inplan": shell_inplan,
+            "public": shell_public,
+            "knj": shell_inplan,
+            "faw": shell_inplan,
+        },
+        "catalog_by_type": {
+            "inplan": [
+                # 刻意不返回 dwmc/kkdwmc，验证服务端已精确按 kkdw=05 过滤时客户端正确补标
+                {
+                    "jx0404id": "LB1", "jx02id": "CB1", "kch": "BUS101", "kcmc": "管理学",
+                    "skls": "陈老师", "sksj": "1-16周 星期一 3-4", "skdd": "E101",
+                    "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "5", "ctsm": "",
+                    "kkdw": "05",
+                },
+                {
+                    "jx0404id": "LC1", "jx02id": "CC1", "kch": "CIV101", "kcmc": "土木导论",
+                    "skls": "刘老师", "sksj": "1-16周 星期二 1-2", "skdd": "D101",
+                    "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "5", "ctsm": "",
+                    "kkdw": "12",
+                },
+            ],
+            "public": [
+                {
+                    "jx0404id": "LP_ART", "jx02id": "CP_ART", "kch": "ART201", "kcmc": "音乐鉴赏",
+                    "skls": "王老师", "sksj": "1-16周 星期三 6-7", "skdd": "A201",
+                    "xqmc": "东海岸校区", "xkrs": 30, "syrs": "10", "ctsm": "",
+                    "szkcfl": "2", "szkcflmc": "艺术教育课", "dwmc": "艺术教育中心",
+                },
+                {
+                    "jx0404id": "LP_PE", "jx02id": "CP_PE", "kch": "PED101", "kcmc": "篮球",
+                    "skls": "赵老师", "sksj": "1-16周 星期四 8-10", "skdd": "操场",
+                    "xqmc": "桑浦山校区", "xkrs": 30, "syrs": "10", "ctsm": "",
+                    "szkcfl": "1", "szkcflmc": "体育课", "dwmc": "体育教学研究部",
+                },
+            ],
+            "knj": [],
+            "faw": [],
+        },
+    }
+    srv, base = _make_extended_mock_jw_server(state)
+    try:
+        cli = XsxkClient(
+            base_url=base,
+            sso_login_url=f"{base}/sso/login",
+            min_interval_sec=0.3,
+            rate_limit_mode="adaptive",
+            read_uri_floor_sec=0.05,
+            global_read_floor_sec=0.01,
+            write_floor_sec=0.1,
+        )
+        eng = CourseGrabberEngine(cli)
+
+        # 1. 仅指定 department="商学院"（无关键词）可启动抢课并绕过批量缓存，向服务端发送 kkdw=05
+        t_dept = GrabTarget(id="td1", course_type="inplan", department="商学院", priority=1)
+        s = GrabberSettings(dry_run=False, rate_limit_mode="adaptive", min_request_interval_sec=0.3, poll_cycle_interval_sec=0.5)
+        ok, msg = eng.start("u", "p", s, [t_dept])
+        assert ok is True, msg
+        assert _wait_until(lambda: eng.get_snapshot()["state"] == "completed", timeout=10.0)
+        inplan_qs = [q for m, p, q in state["requests"] if m == "POST" and p == "/jsxsd/xsxkkc/xsxkBxqjhxk"]
+        assert inplan_qs and all(q.get("kkdw") == "05" for q in inplan_qs)
+        assert [q.get("jx0404id") for _p, q in state["enroll_calls"]] == ["LB1"]
+
+        # 2. 手动工作台加载壳页选项 + 按开课单位和通选课类别检索
+        ws = eng.manual_load_workspace("u", "p", force_refresh_round=True)
+        assert ws["ok"] is True
+        assert any(o["value"] == "05" and o["label"] == "商学院" for o in ws["kkdw_options"])
+        assert any(o["value"] == "2" and o["label"] == "艺术教育课" for o in ws["public_cat_options"])
+
+        res_dept = eng.manual_search_courses("u", "p", course_type="inplan", department="05")
+        assert res_dept["ok"] is True
+        assert [c["code"] for c in res_dept["candidates"]] == ["BUS101"]
+        assert res_dept["candidates"][0]["department"] == "商学院"
+        assert res_dept["candidates"][0]["department_code"] == "05"
+
+        res_pub = eng.manual_search_courses("u", "p", course_type="public", public_category=2)
+        assert res_pub["ok"] is True
+        assert [c["code"] for c in res_pub["candidates"]] == ["ART201"]
+        pub_qs = [q for m, p, q in state["requests"] if m == "POST" and p == "/jsxsd/xsxkkc/xsxkGgxxkxk"]
+        assert pub_qs and pub_qs[-1].get("szjylb") == "2"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ui_department_public_cat_filters_and_no_campus_controls(tmp_path, monkeypatch):
+    """离屏 UI：验证移除校区筛选控件、新增开课单位与通选课类别筛选及仅填开课单位保存。"""
+    app = _app()
+    from src.plugin_manager import Api
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.ui_dialog import CatalogPickerDialog, CourseGrabberDialog, TargetEditDialog
+
+    monkeypatch.setattr(ui_mod, "show_toast", lambda *a, **kw: None)
+    mod, cls, _recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "dept_ui.toml"
+
+    cat_dir = tmp_path / "stu_assistant_cache" / "jw"
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    (cat_dir / "course_catalog.json").write_text(
+        json.dumps({
+            "courses": {
+                "BUS101": {"code": "BUS101", "name": "管理学", "credit": "2", "dept": "商学院", "general_cat": "", "leader": "陈"},
+                "ART101": {"code": "ART101", "name": "美术鉴赏", "credit": "2", "dept": "艺术教育中心", "general_cat": "艺术教育课", "leader": "王"},
+                "SCI101": {"code": "SCI101", "name": "科学导论", "credit": "2", "dept": "物理系", "general_cat": "科学与科学方法选修课", "leader": "李"},
+            }
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        plg = cls()
+        assert plg.start(api) is True
+
+        # 1. TargetEditDialog：无 editCampus、有 cmbDepartment（初始为空字符串）、通选课类别文案、仅填开课单位可保存
+        ed = TargetEditDialog(plg)
+        try:
+            assert not hasattr(ed, "editCampus")
+            assert hasattr(ed, "cmbDepartment")
+            assert ed.cmbDepartment.text() == ""
+            assert ed.cmbDepartment.count() >= 3
+            ed.cmbType.setCurrentIndex(ed.cmbType.findData("inplan"))
+            ed.cmbDepartment.setText("商学院")
+            ed._on_save()
+            t_res = ed.result_target()
+            assert t_res is not None
+            assert t_res.department == "商学院"
+            assert not hasattr(t_res, "campus")
+            plg.targets.append(t_res)
+            plg.save_targets(plg.targets)
+        finally:
+            ed.close()
+
+        # 2. CourseGrabberDialog：表头无校区，第 6 列显示 开课单位/分组；手动页无 cmbLocalCampus，支持本地按开课单位与通选课类别筛选
+        dlg = CourseGrabberDialog(plg)
+        try:
+            dlg.show()
+            app.processEvents()
+            assert dlg.tableTargets.horizontalHeaderItem(6).text() == "开课单位/分组"
+            assert "商学院" in dlg.tableTargets.item(0, 6).text()
+            assert dlg.tableMatched.horizontalHeaderItem(4).text() == "开课单位/地点"
+
+            mt = dlg._page_manual
+            assert not hasattr(mt, "cmbLocalCampus")
+            assert hasattr(mt, "cmbDepartment") and hasattr(mt, "cmbPublicCat")
+            assert mt.cmbDepartment.isVisibleTo(mt) is True
+            assert mt.cmbPublicCat.isVisibleTo(mt) is False
+
+            mt._switch_mode("public")
+            app.processEvents()
+            assert mt.cmbPublicCat.isVisibleTo(mt) is True
+            mt._last_query_dept = ""
+            mt._last_query_pcat = 0
+            mt._raw_results = [
+                {
+                    "code": "ART101", "name": "美术鉴赏", "teacher": "王",
+                    "raw_time": "1-16周 星期一 3-4", "time_text": "1-16周 星期一 3-4",
+                    "location": "A101", "campus": "东海岸校区", "department": "艺术教育中心",
+                    "public_category": 2, "public_category_name": "艺术教育课",
+                    "enrolled": "10", "remaining": "5", "remaining_int": 5,
+                    "conflict_note": "", "xkzt": "0", "lesson_id": "L1", "enroll_id": "E1", "course_type": "public",
+                },
+                {
+                    "code": "SCI101", "name": "科学导论", "teacher": "李",
+                    "raw_time": "1-16周 星期二 3-4", "time_text": "1-16周 星期二 3-4",
+                    "location": "E101", "campus": "桑浦山校区", "department": "物理系",
+                    "public_category": 6, "public_category_name": "科学与科学方法选修课",
+                    "enrolled": "10", "remaining": "5", "remaining_int": 5,
+                    "conflict_note": "", "xkzt": "0", "lesson_id": "L2", "enroll_id": "E2", "course_type": "public",
+                },
+            ]
+            mt._render_table()
+            assert mt.tableResults.rowCount() == 2
+            assert "[艺术教育]" in mt.tableResults.item(0, 1).text()
+            assert "艺术教育中心" in mt.tableResults.item(0, 4).text()
+
+            # 本地按通选课类别快筛
+            mt.cmbPublicCat.setCurrentIndex(mt.cmbPublicCat.findData(2))
+            assert mt.tableResults.rowCount() == 1
+            assert mt.tableResults.item(0, 0).text() == "ART101"
+            mt.cmbPublicCat.setCurrentIndex(0)
+            assert mt.tableResults.rowCount() == 2
+
+            # 本地按开课单位快筛
+            idx_phy = mt.cmbDepartment.findData("物理系")
+            assert idx_phy > 0
+            mt.cmbDepartment.setCurrentIndex(idx_phy)
+            assert mt.tableResults.rowCount() == 1
+            assert mt.tableResults.item(0, 0).text() == "SCI101"
+        finally:
+            dlg.close()
+
+        # 3. CatalogPickerDialog：按开课单位与通选课类别筛选准确
+        cat_dlg = CatalogPickerDialog(api)
+        try:
+            assert cat_dlg.table.rowCount() == 3
+            cat_dlg.cmbDept.setCurrentIndex(cat_dlg.cmbDept.findData("商学院"))
+            assert cat_dlg.table.rowCount() == 1
+            assert cat_dlg.table.item(0, 0).text() == "BUS101"
+            cat_dlg.cmbDept.setCurrentIndex(0)
+            cat_dlg.cmbGeneralCat.setCurrentIndex(cat_dlg.cmbGeneralCat.findData("艺术教育课"))
+            assert cat_dlg.table.rowCount() == 1
+            assert cat_dlg.table.item(0, 0).text() == "ART101"
+        finally:
+            cat_dlg.close()
 
         plg.on_disable()
     finally:

@@ -6,7 +6,15 @@ import html as html_lib
 import re
 from typing import Any
 
-from .models import BIG_PERIOD_PRESETS, CourseCandidate, GrabTarget, split_list_tokens
+from .models import (
+    BIG_PERIOD_PRESETS,
+    CourseCandidate,
+    GrabTarget,
+    PUBLIC_CATEGORY_LABELS,
+    SelectedCourseRecord,
+    WEEKDAY_LABELS,
+    split_list_tokens,
+)
 
 _WEEKDAY_MAP: dict[str, int] = {
     "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
@@ -199,8 +207,18 @@ def _match_time_slots(target: GrabTarget, course: CourseCandidate) -> tuple[bool
     return False, "上课时间不在期望范围内"
 
 
-def match_course(target: GrabTarget, course: CourseCandidate) -> tuple[bool, str]:
+def match_course(
+    target: GrabTarget,
+    course: CourseCandidate,
+    *,
+    ignore_filter_full: bool = False,
+    ignore_public_category: bool = False,
+) -> tuple[bool, str]:
     """按目标规则校验单个候选教学班，返回 (是否命中, 说明/未命中原因)。"""
+    # 0. 本轮列表中已选中教学班（强智 xkzt == '9'）直接跳过
+    if str(getattr(course, "xkzt", "") or "").strip() == "9":
+        return False, "教学班已在当前轮次选中"
+
     # 1. 精确教学班号
     want_lid = str(target.lesson_id or "").strip()
     if want_lid and str(course.lesson_id or "").strip() != want_lid:
@@ -243,12 +261,34 @@ def match_course(target: GrabTarget, course: CourseCandidate) -> tuple[bool, str
         if hit_bad:
             return False, f"授课教师命中排除列表（{course.teacher}）"
 
-    # 5. 校区
-    want_campus = str(target.campus or "").strip().lower()
-    if want_campus:
-        cand_campus = str(course.campus or "").strip().lower()
-        if want_campus not in cand_campus:
-            return False, f"校区不匹配（期望 {target.campus.strip()}）"
+    # 5. 开课单位（支持中文名包含、编码精确及多单位 OR）
+    want_dept = str(getattr(target, "department", "") or "").strip()
+    if want_dept:
+        cand_dept = str(getattr(course, "department", "") or "").strip()
+        cand_code = str(getattr(course, "department_code", "") or "").strip()
+        if not cand_dept and not cand_code:
+            return False, f"课程缺少开课单位信息（期望 {want_dept}）"
+        want_tokens = [tok.lower() for tok in split_list_tokens(want_dept)]
+        cand_dept_l = cand_dept.lower()
+        cand_code_l = cand_code.lower()
+        hit_dept = any(
+            (wt in cand_dept_l) or (cand_code_l and wt == cand_code_l)
+            for wt in want_tokens
+        )
+        if not hit_dept:
+            return False, f"开课单位不匹配（期望 {want_dept}，实际 {cand_dept or cand_code}）"
+
+    # 5b. 公选课通选课类别
+    want_pcat = int(getattr(target, "public_category", 0) or 0)
+    if target.course_type == "public" and want_pcat > 0 and not ignore_public_category:
+        cand_pcat = int(getattr(course, "public_category", 0) or 0)
+        cand_pcat_name = str(getattr(course, "public_category_name", "") or "").strip()
+        if cand_pcat <= 0 and cand_pcat_name:
+            cand_pcat = _map_general_category_to_szjylb(cand_pcat_name)
+        if cand_pcat > 0 and cand_pcat != want_pcat:
+            want_lbl = PUBLIC_CATEGORY_LABELS.get(want_pcat, str(want_pcat))
+            cand_lbl = cand_pcat_name or PUBLIC_CATEGORY_LABELS.get(cand_pcat, str(cand_pcat))
+            return False, f"通选课类别不匹配（期望 {want_lbl}，实际 {cand_lbl}）"
 
     # 6. 结构化时间校验
     if _has_time_constraint(target):
@@ -265,8 +305,8 @@ def match_course(target: GrabTarget, course: CourseCandidate) -> tuple[bool, str
     if t_exc and t_exc in time_blob:
         return False, f"时间文本命中排除词「{target.time_excludes.strip()}」"
 
-    # 8. 过滤已满
-    if target.filter_full and course.remaining_int is not None and course.remaining_int <= 0:
+    # 8. 过滤已满（一轮抽签模式无 #sfym 开关时由引擎传 ignore_filter_full=True 放行）
+    if target.filter_full and not ignore_filter_full and course.remaining_int is not None and course.remaining_int <= 0:
         return False, "教学班已满（剩余 0）"
 
     # 9. 过滤冲突
@@ -276,6 +316,84 @@ def match_course(target: GrabTarget, course: CourseCandidate) -> tuple[bool, str
             return False, f"存在时间冲突（{ct}）"
 
     return True, "命中所有条件"
+
+
+def map_general_category_to_szjylb(general_cat: str) -> int:
+    """将通识素质教育类别名称映射为强智 szjylb 编码（1..7，未识别返回 0）。"""
+    return _map_general_category_to_szjylb(general_cat)
+
+
+def _format_overlap_slots(pairs: set[tuple[int, int]]) -> list[str]:
+    by_day: dict[int, list[int]] = {}
+    for wd, sec in pairs:
+        if 1 <= wd <= 7 and 1 <= sec <= 13:
+            by_day.setdefault(wd, []).append(sec)
+    out: list[str] = []
+    for wd in sorted(by_day):
+        secs = sorted(set(by_day[wd]))
+        if not secs:
+            continue
+        ranges: list[str] = []
+        start = prev = secs[0]
+        for s in secs[1:]:
+            if s == prev + 1:
+                prev = s
+            else:
+                ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+                start = prev = s
+        ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+        day_lbl = WEEKDAY_LABELS.get(wd, f"周{wd}")
+        out.append(f"{day_lbl} 第{','.join(ranges)}节")
+    return out
+
+
+def find_timetable_conflicts(
+    enrolled_records: list[dict[str, Any] | SelectedCourseRecord],
+    candidate_time: str,
+) -> list[dict[str, Any]]:
+    """检查候选教学班上课时间与已选课程列表是否存在星期+节次重叠。"""
+    cand_slots = parse_sksj_slots(candidate_time)
+    if not cand_slots:
+        return []
+    cand_pairs: set[tuple[int, int]] = set()
+    for slot in cand_slots:
+        wd = int(slot.get("weekday") or 0)
+        if 1 <= wd <= 7:
+            for sec in slot.get("sections") or ():
+                cand_pairs.add((wd, int(sec)))
+    if not cand_pairs:
+        return []
+
+    conflicts: list[dict[str, Any]] = []
+    for rec in enrolled_records or ():
+        if isinstance(rec, SelectedCourseRecord):
+            r_time = rec.raw_time or rec.time_text
+            r_code, r_name, r_teacher, r_lid = rec.code, rec.name, rec.teacher, rec.lesson_id
+        elif isinstance(rec, dict):
+            r_time = str(rec.get("raw_time") or rec.get("time_text") or "")
+            r_code = str(rec.get("code") or "")
+            r_name = str(rec.get("name") or "")
+            r_teacher = str(rec.get("teacher") or "")
+            r_lid = str(rec.get("lesson_id") or "")
+        else:
+            continue
+        rec_slots = parse_sksj_slots(r_time)
+        rec_pairs: set[tuple[int, int]] = set()
+        for slot in rec_slots:
+            wd = int(slot.get("weekday") or 0)
+            if 1 <= wd <= 7:
+                for sec in slot.get("sections") or ():
+                    rec_pairs.add((wd, int(sec)))
+        overlap = cand_pairs & rec_pairs
+        if overlap:
+            conflicts.append({
+                "code": r_code,
+                "name": r_name,
+                "teacher": r_teacher,
+                "lesson_id": r_lid,
+                "overlap_slots": _format_overlap_slots(overlap),
+            })
+    return conflicts
 
 
 def _map_general_category_to_szjylb(general_cat: str) -> int:
@@ -400,6 +518,8 @@ __all__ = [
     "clean_sksj_html",
     "parse_sksj_slots",
     "match_course",
+    "find_timetable_conflicts",
+    "map_general_category_to_szjylb",
     "is_course_unfinished",
     "infer_target_from_progress_course",
     "infer_target_from_catalog_item",
