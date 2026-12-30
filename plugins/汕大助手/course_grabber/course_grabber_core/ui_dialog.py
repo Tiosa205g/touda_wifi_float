@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    Action,
     BodyLabel,
     CaptionLabel,
     CheckBox,
@@ -35,6 +36,7 @@ from qfluentwidgets import (
     PasswordLineEdit,
     PrimaryPushButton,
     PushButton,
+    RoundMenu,
     ScrollArea,
     SegmentedWidget,
     SpinBox,
@@ -44,7 +46,7 @@ from qfluentwidgets import (
     TextEdit,
 )
 
-from plugin_sdk import install_row_hover
+from plugin_sdk import configure_table_columns, install_row_hover
 from src.touda import run_bg
 from ui.components.frameless_dialog import (
     FramelessDialog,
@@ -115,29 +117,14 @@ def _setup_combo(combo: ComboBox):
     combo.setSizePolicy(sp)
 
 
-def _configure_table_columns(
-    table: TableWidget,
-    stretch_col: int,
-    col_widths: dict[int, int],
-    *,
-    fixed_cols: tuple[int, ...] = (),
-):
-    """显式配置 Stretch / Interactive / Fixed 列宽，避免 QHeaderView.ResizeToContents 在大表重排时卡死。"""
-    hdr = table.horizontalHeader()
-    hdr.setMinimumSectionSize(36)
-    hdr.setStretchLastSection(False)
-    fixed_set = set(fixed_cols)
-    for col in range(table.columnCount()):
-        if col == stretch_col:
-            hdr.setSectionResizeMode(col, QHeaderView.Stretch)
-        elif col in fixed_set:
-            hdr.setSectionResizeMode(col, QHeaderView.Fixed)
-            if col in col_widths:
-                table.setColumnWidth(col, int(col_widths[col]))
-        else:
-            hdr.setSectionResizeMode(col, QHeaderView.Interactive)
-            if col in col_widths:
-                table.setColumnWidth(col, int(col_widths[col]))
+def _single_line_text(text: str) -> str:
+    """将多行文本折叠为单行展示，避免默认行高下纵向裁切（完整多行文本置于 ToolTip）。"""
+    parts = [
+        p.strip()
+        for p in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if p.strip()
+    ]
+    return " / ".join(parts)
 
 
 def _apply_label_style(
@@ -561,7 +548,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self.tableCategories.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableCategories.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tableCategories.setFixedHeight(175)
-        _configure_table_columns(self.tableCategories, 0, {1: 72, 2: 72, 3: 62, 4: 62, 5: 62})
+        configure_table_columns(self.tableCategories, 0, {1: 72, 2: 72, 3: 62, 4: 62, 5: 62})
         self.tableCategories.itemSelectionChanged.connect(self._render_cat_courses)
         install_row_hover(self.tableCategories)
         cvl.addWidget(self.tableCategories)
@@ -578,7 +565,12 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self.tableCatCourses.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableCatCourses.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableCatCourses.setSelectionMode(sel_mode)
-        _configure_table_columns(self.tableCatCourses, 1, {0: 92, 2: 52, 3: 130, 4: 64, 5: 96, 6: 74})
+        configure_table_columns(
+            self.tableCatCourses,
+            1,
+            {0: 92, 2: 52, 3: 130, 4: 64, 5: 96, 6: 74},
+            primary_min_width=140,
+        )
         self.tableCatCourses.itemSelectionChanged.connect(self._update_action_buttons)
         self.tableCatCourses.cellDoubleClicked.connect(lambda _r, _c: self._on_edit_single())
         install_row_hover(self.tableCatCourses)
@@ -599,7 +591,7 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self.tableGeneral.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableGeneral.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tableGeneral.setFixedHeight(175)
-        _configure_table_columns(self.tableGeneral, 0, {1: 72, 2: 72, 3: 62, 4: 62, 5: 62})
+        configure_table_columns(self.tableGeneral, 0, {1: 72, 2: 72, 3: 62, 4: 62, 5: 62})
         self.tableGeneral.itemSelectionChanged.connect(self._render_gen_courses)
         install_row_hover(self.tableGeneral)
         gvl.addWidget(self.tableGeneral)
@@ -616,7 +608,12 @@ class ProgressCoursePickerDialog(FramelessDialog):
         self.tableGenCourses.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableGenCourses.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableGenCourses.setSelectionMode(sel_mode)
-        _configure_table_columns(self.tableGenCourses, 1, {0: 92, 2: 52, 3: 64, 4: 58, 5: 105, 6: 74})
+        configure_table_columns(
+            self.tableGenCourses,
+            1,
+            {0: 92, 2: 52, 3: 64, 4: 58, 5: 105, 6: 74},
+            primary_min_width=140,
+        )
         self.tableGenCourses.itemSelectionChanged.connect(self._update_action_buttons)
         self.tableGenCourses.cellDoubleClicked.connect(lambda _r, _c: self._on_edit_single())
         install_row_hover(self.tableGenCourses)
@@ -840,6 +837,8 @@ class ProgressCoursePickerDialog(FramelessDialog):
                     it = QTableWidgetItem(txt)
                     if c in (0, 2, 4, 5, 6):
                         it.setTextAlignment(Qt.AlignCenter)
+                    if c in (1, 3, 5) and txt:
+                        it.setToolTip(txt)
                     if c == 6:
                         if any(tok in st for tok in ("已完成", "已修", "通过")):
                             it.setForeground(ok_brush)
@@ -914,6 +913,8 @@ class ProgressCoursePickerDialog(FramelessDialog):
                     it = QTableWidgetItem(txt)
                     if c in (0, 2, 3, 4, 6):
                         it.setTextAlignment(Qt.AlignCenter)
+                    if c in (1, 5) and txt:
+                        it.setToolTip(txt)
                     if c == 6:
                         if any(tok in st for tok in ("已完成", "已修", "通过")):
                             it.setForeground(ok_brush)
@@ -1127,7 +1128,12 @@ class CatalogPickerDialog(FramelessDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.verticalHeader().setVisible(False)
-        _configure_table_columns(self.table, 1, {0: 96, 2: 52, 3: 145, 4: 135, 5: 90})
+        configure_table_columns(
+            self.table,
+            1,
+            {0: 96, 2: 52, 3: 145, 4: 135, 5: 90},
+            primary_min_width=140,
+        )
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._on_confirm())
         install_row_hover(self.table)
         lay.addWidget(self.table, 1)
@@ -1195,7 +1201,12 @@ class CatalogPickerDialog(FramelessDialog):
             self.table.setRowCount(len(rows))
             for r_idx, vals in enumerate(row_vals):
                 for c_idx, val in enumerate(vals):
-                    self.table.setItem(r_idx, c_idx, QTableWidgetItem(val))
+                    it = QTableWidgetItem(val)
+                    if c_idx in (0, 2):
+                        it.setTextAlignment(Qt.AlignCenter)
+                    if c_idx in (1, 3, 4, 5) and val:
+                        it.setToolTip(val)
+                    self.table.setItem(r_idx, c_idx, it)
         finally:
             self.table.setUpdatesEnabled(True)
 
@@ -1341,11 +1352,14 @@ class TargetEditDialog(FramelessDialog):
         r_cat.addWidget(self.cmbPublicCat, 1)
         l1.addWidget(self.catRowWrap)
 
-        r_dept = QHBoxLayout()
+        self.deptRowWrap = QWidget(c1)
+        self.deptRowWrap.setStyleSheet("background: transparent;")
+        r_dept = QHBoxLayout(self.deptRowWrap)
+        r_dept.setContentsMargins(0, 0, 0, 0)
         r_dept.setSpacing(10)
-        lb_dept = BodyLabel("开课单位", c1)
+        lb_dept = BodyLabel("开课单位", self.deptRowWrap)
         lb_dept.setFixedWidth(84)
-        self.cmbDepartment = EditableComboBox(c1)
+        self.cmbDepartment = EditableComboBox(self.deptRowWrap)
         self.cmbDepartment.setPlaceholderText("留空不限，可下拉选择或输入开课单位（如 商学院 / 土木与智慧建设工程系）")
         self.cmbDepartment.setClearButtonEnabled(True)
         for dept_name in _collect_department_choices(self.plugin or self.api):
@@ -1356,7 +1370,7 @@ class TargetEditDialog(FramelessDialog):
         self.cmbDepartment.currentIndexChanged.connect(self._update_preview)
         r_dept.addWidget(lb_dept)
         r_dept.addWidget(self.cmbDepartment, 1)
-        l1.addLayout(r_dept)
+        l1.addWidget(self.deptRowWrap)
 
         def _field_row(lay, card, lbl_txt, placeholder):
             r = QHBoxLayout()
@@ -1489,6 +1503,8 @@ class TargetEditDialog(FramelessDialog):
     def _on_type_changed(self):
         ctype = self.cmbType.currentData() or "auto"
         self.catRowWrap.setVisible(ctype == "public")
+        if hasattr(self, "deptRowWrap"):
+            self.deptRowWrap.setVisible(ctype != "public")
         if hasattr(self, "chkTypeLocked"):
             is_concrete = ctype in CONCRETE_COURSE_TYPES
             self.chkTypeLocked.setVisible(is_concrete)
@@ -1563,7 +1579,7 @@ class TargetEditDialog(FramelessDialog):
         self.editTimeExcludes.setText(t.time_excludes)
         self.cmbDepartment.blockSignals(True)
         self.cmbDepartment.setCurrentIndex(-1)
-        self.cmbDepartment.setText(str(t.department or "").strip())
+        self.cmbDepartment.setText("" if t.course_type == "public" else str(t.department or "").strip())
         self.cmbDepartment.blockSignals(False)
         self.editGroup.setText(t.group_tag)
         self.editNote.setText(t.note)
@@ -1593,7 +1609,7 @@ class TargetEditDialog(FramelessDialog):
             time_match_mode=str(self.cmbTimeMode.currentData() or "overlap"),
             time_contains=self.editTimeContains.text().strip(),
             time_excludes=self.editTimeExcludes.text().strip(),
-            department=self.cmbDepartment.text().strip(),
+            department="" if ctype == "public" else self.cmbDepartment.text().strip(),
             group_tag=self.editGroup.text().strip(),
             filter_full=self.chkFilterFull.isChecked(),
             filter_conflict=self.chkFilterConflict.isChecked(),
@@ -1852,11 +1868,13 @@ class CourseGrabberDialog(FramelessDialog):
         self.tableTargets.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableTargets.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tableTargets.verticalHeader().setVisible(False)
-        _configure_table_columns(
+        self.tableTargets.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tableTargets.customContextMenuRequested.connect(self._on_target_context_menu)
+        configure_table_columns(
             self.tableTargets,
             3,
-            {0: 50, 1: 48, 2: 112, 4: 96, 5: 130, 6: 104, 7: 88},
-            fixed_cols=(0,),
+            {0: 50, 1: 48, 2: 110, 4: 94, 5: 126, 6: 104, 7: 86},
+            primary_min_width=140,
         )
         self.tableTargets.itemChanged.connect(self._on_target_item_changed)
         self.tableTargets.cellDoubleClicked.connect(lambda _r, c: None if c == 0 else self._on_edit_target())
@@ -1889,10 +1907,13 @@ class CourseGrabberDialog(FramelessDialog):
         self.tableMatched.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableMatched.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tableMatched.verticalHeader().setVisible(False)
-        _configure_table_columns(
+        self.tableMatched.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tableMatched.customContextMenuRequested.connect(self._on_matched_context_menu)
+        configure_table_columns(
             self.tableMatched,
             1,
-            {0: 92, 2: 88, 3: 135, 4: 120, 5: 56, 6: 108},
+            {0: 90, 2: 86, 3: 132, 4: 118, 5: 56, 6: 102},
+            primary_min_width=140,
         )
         self.tableMatched.cellDoubleClicked.connect(lambda r, _c: self._on_manual_enroll_selected(r))
         install_row_hover(self.tableMatched)
@@ -2176,6 +2197,7 @@ class CourseGrabberDialog(FramelessDialog):
             except RuntimeError:
                 pass
         self._refresh_target_table(force=True)
+        self._refresh_matched_table(self._matched_rows, force=True)
         self._update_rate_warning()
 
     def _update_rate_warning(self):
@@ -2359,7 +2381,7 @@ class CourseGrabberDialog(FramelessDialog):
                 tuple(t.teachers),
                 tuple(t.exclude_teachers),
                 t.display_time(),
-                t.department.strip(),
+                "" if t.course_type == "public" else t.department.strip(),
                 t.group_tag.strip(),
                 t.summary_text(),
                 str((states.get(t.id) or {}).get("status") or "pending"),
@@ -2388,6 +2410,15 @@ class CourseGrabberDialog(FramelessDialog):
         self._targets_render_sig = sig
 
         cur_row = self.tableTargets.currentRow()
+        pal = get_palette()
+        st_color_map = {
+            "enrolled": QColor(str(pal["success_fg"])),
+            "matched": QColor(str(pal["accent"])),
+            "failed": QColor(str(pal["error_fg"])),
+            "skipped_group": QColor(str(pal["subtext"])),
+            "skipped_already": QColor(str(pal["subtext"])),
+            "disabled": QColor(str(pal["subtext"])),
+        }
         self.tableTargets.setUpdatesEnabled(False)
         self.tableTargets.blockSignals(True)
         try:
@@ -2429,16 +2460,20 @@ class CourseGrabberDialog(FramelessDialog):
                 if t.exclude_teachers:
                     teacher_txt += f" (排:{'/'.join(t.exclude_teachers)})"
                 cg_parts = []
-                if t.department.strip():
+                if t.course_type != "public" and t.department.strip():
                     cg_parts.append(t.department.strip())
                 if t.group_tag.strip():
                     cg_parts.append(f"组:{t.group_tag.strip()}")
                 cg_txt = " / ".join(cg_parts) if cg_parts else "—"
+                time_txt = t.display_time()
 
                 st_code = str(st_rec.get("status") or "pending")
                 st_txt = TARGET_STATUS_LABELS.get(st_code, st_code)
                 detail = str(st_rec.get("detail") or "").strip()
                 st_item = QTableWidgetItem(st_txt)
+                st_item.setTextAlignment(Qt.AlignCenter)
+                if st_code in st_color_map:
+                    st_item.setForeground(st_color_map[st_code])
                 if detail:
                     st_item.setToolTip(detail)
 
@@ -2452,9 +2487,18 @@ class CourseGrabberDialog(FramelessDialog):
                 course_item = QTableWidgetItem(t.display_course())
                 course_item.setToolTip(t.summary_text())
                 self.tableTargets.setItem(r_idx, 3, course_item)
-                self.tableTargets.setItem(r_idx, 4, QTableWidgetItem(teacher_txt))
-                self.tableTargets.setItem(r_idx, 5, QTableWidgetItem(t.display_time()))
-                self.tableTargets.setItem(r_idx, 6, QTableWidgetItem(cg_txt))
+                teacher_item = QTableWidgetItem(teacher_txt)
+                if teacher_txt:
+                    teacher_item.setToolTip(teacher_txt)
+                self.tableTargets.setItem(r_idx, 4, teacher_item)
+                time_item = QTableWidgetItem(_single_line_text(time_txt))
+                if time_txt:
+                    time_item.setToolTip(time_txt)
+                self.tableTargets.setItem(r_idx, 5, time_item)
+                cg_item = QTableWidgetItem(cg_txt)
+                if cg_txt and cg_txt != "—":
+                    cg_item.setToolTip(cg_txt)
+                self.tableTargets.setItem(r_idx, 6, cg_item)
                 self.tableTargets.setItem(r_idx, 7, st_item)
 
             if 0 <= cur_row < len(targets):
@@ -2462,6 +2506,56 @@ class CourseGrabberDialog(FramelessDialog):
         finally:
             self.tableTargets.blockSignals(False)
             self.tableTargets.setUpdatesEnabled(True)
+
+    def _on_target_context_menu(self, pos):
+        idx = self.tableTargets.indexAt(pos)
+        if not idx.isValid():
+            return
+        row = idx.row()
+        if row < 0 or row >= len(self.plugin.targets):
+            return
+        self.tableTargets.selectRow(row)
+        t = self.plugin.targets[row]
+        menu = RoundMenu(parent=self)
+
+        def _toggle_enabled():
+            self._on_toggle_target_enabled(t.id, not t.enabled)
+            self._refresh_target_table(force=True)
+
+        act_toggle = Action(
+            FIF.PAUSE if t.enabled else FIF.PLAY,
+            "停用此目标" if t.enabled else "启用此目标",
+            menu,
+        )
+        act_toggle.triggered.connect(_toggle_enabled)
+        menu.addAction(act_toggle)
+
+        act_edit = Action(FIF.EDIT, "编辑目标", menu)
+        act_edit.triggered.connect(self._on_edit_target)
+        menu.addAction(act_edit)
+
+        act_unlock = Action(FIF.SYNC, "解锁/重识类型", menu)
+        act_unlock.setEnabled(bool(t.type_locked or t.course_type != "auto"))
+        act_unlock.triggered.connect(self._on_unlock_target)
+        menu.addAction(act_unlock)
+
+        menu.addSeparator()
+        act_up = Action(FIF.UP, "上移", menu)
+        act_up.setEnabled(row > 0)
+        act_up.triggered.connect(lambda: self._on_move_target(-1))
+        menu.addAction(act_up)
+
+        act_down = Action(FIF.DOWN, "下移", menu)
+        act_down.setEnabled(row < len(self.plugin.targets) - 1)
+        act_down.triggered.connect(lambda: self._on_move_target(1))
+        menu.addAction(act_down)
+
+        menu.addSeparator()
+        act_del = Action(FIF.DELETE, "删除目标", menu)
+        act_del.triggered.connect(self._on_delete_target)
+        menu.addAction(act_del)
+
+        menu.exec(self.tableTargets.viewport().mapToGlobal(pos))
 
     def _on_target_item_changed(self, item: QTableWidgetItem):
         if item is None or item.column() != 0:
@@ -2736,11 +2830,32 @@ class CourseGrabberDialog(FramelessDialog):
             return
         self._on_manual_enroll_row(cand)
 
-    def _refresh_matched_table(self, rows: list[dict[str, Any]]):
-        if len(rows) == len(self._matched_rows) and rows == self._matched_rows:
+    def _on_matched_context_menu(self, pos):
+        idx = self.tableMatched.indexAt(pos)
+        if not idx.isValid():
+            return
+        row = idx.row()
+        if row < 0 or row >= len(self._matched_rows):
+            return
+        self.tableMatched.selectRow(row)
+        cand = self._matched_rows[row]
+        menu = RoundMenu(parent=self)
+        act_submit = Action(FIF.SEND, "单次提交此教学班", menu)
+        act_submit.setEnabled(str(cand.get("status") or "") != "已抢到")
+        act_submit.triggered.connect(lambda: self._on_manual_enroll_selected(row))
+        menu.addAction(act_submit)
+        menu.exec(self.tableMatched.viewport().mapToGlobal(pos))
+
+    def _refresh_matched_table(self, rows: list[dict[str, Any]], *, force: bool = False):
+        if not force and len(rows) == len(self._matched_rows) and rows == self._matched_rows:
             return
         self._matched_rows = [dict(r) for r in rows]
         cur_row = self.tableMatched.currentRow()
+        pal = get_palette()
+        ok_c = QColor(str(pal["success_fg"]))
+        err_c = QColor(str(pal["error_fg"]))
+        warn_c = QColor(str(pal["warning_fg"]))
+        accent_c = QColor(str(pal["accent"]))
         self.tableMatched.setUpdatesEnabled(False)
         try:
             self.tableMatched.setRowCount(0)
@@ -2748,21 +2863,42 @@ class CourseGrabberDialog(FramelessDialog):
             for r_idx, c in enumerate(self._matched_rows):
                 ctype = str(c.get("course_type") or "").strip()
                 ctype_tip = f"所属选课类型：{COURSE_TYPE_LABELS.get(ctype, ctype)}" if ctype else ""
-                self.tableMatched.setItem(r_idx, 0, QTableWidgetItem(str(c.get("code") or "")))
+                code_item = QTableWidgetItem(str(c.get("code") or ""))
+                code_item.setTextAlignment(Qt.AlignCenter)
+                self.tableMatched.setItem(r_idx, 0, code_item)
                 name_item = QTableWidgetItem(str(c.get("name") or ""))
                 if ctype_tip:
                     name_item.setToolTip(ctype_tip)
                 self.tableMatched.setItem(r_idx, 1, name_item)
-                self.tableMatched.setItem(r_idx, 2, QTableWidgetItem(str(c.get("teacher") or "")))
-                self.tableMatched.setItem(r_idx, 3, QTableWidgetItem(str(c.get("time_text") or "")))
+                teacher_txt = str(c.get("teacher") or "")
+                teacher_item = QTableWidgetItem(teacher_txt)
+                if teacher_txt:
+                    teacher_item.setToolTip(teacher_txt)
+                self.tableMatched.setItem(r_idx, 2, teacher_item)
+                raw_time = str(c.get("time_text") or "")
+                time_item = QTableWidgetItem(_single_line_text(raw_time))
+                if raw_time.strip():
+                    time_item.setToolTip(raw_time.strip())
+                self.tableMatched.setItem(r_idx, 3, time_item)
                 loc = " / ".join(x for x in (str(c.get("department") or ""), str(c.get("location") or "")) if x) or str(c.get("campus") or "")
-                self.tableMatched.setItem(r_idx, 4, QTableWidgetItem(loc))
+                loc_item = QTableWidgetItem(_single_line_text(loc))
+                if loc.strip():
+                    loc_item.setToolTip(loc.strip())
+                self.tableMatched.setItem(r_idx, 4, loc_item)
                 rem_item = QTableWidgetItem(str(c.get("remaining") or ""))
                 rem_item.setTextAlignment(Qt.AlignCenter)
                 self.tableMatched.setItem(r_idx, 5, rem_item)
                 st_txt = str(c.get("status") or "")
                 st_item = QTableWidgetItem(st_txt)
                 st_item.setTextAlignment(Qt.AlignCenter)
+                if st_txt == "已抢到":
+                    st_item.setForeground(ok_c)
+                elif "失败" in st_txt or "冲突" in st_txt:
+                    st_item.setForeground(err_c)
+                elif "满" in st_txt:
+                    st_item.setForeground(warn_c)
+                elif "命中" in st_txt:
+                    st_item.setForeground(accent_c)
                 tips = []
                 if ctype_tip:
                     tips.append(ctype_tip)

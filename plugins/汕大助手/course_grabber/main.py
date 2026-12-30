@@ -243,12 +243,15 @@ class Plugin:
             changed = (
                 target.course_type != ct
                 or int(target.public_category or 0) != pcat
+                or (ct == "public" and bool(str(target.department or "").strip()))
                 or not bool(target.type_locked)
             )
             if not changed:
                 return
             target.course_type = ct
             target.public_category = pcat
+            if ct == "public":
+                target.department = ""
             target.type_locked = True
             if self.store is not None:
                 self.store.save_targets(self.targets)

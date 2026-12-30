@@ -397,7 +397,7 @@ class GrabTarget:
         return ""
 
     def has_query_criteria(self) -> bool:
-        return bool(self.effective_keyword() or str(self.department or "").strip())
+        return bool(self.effective_keyword() or (self.course_type != "public" and str(self.department or "").strip()))
 
     def display_course(self) -> str:
         code = str(self.course_code or "").strip()
@@ -417,12 +417,6 @@ class GrabTarget:
         if self.course_type == "public":
             pcat = int(self.public_category or 0)
             cat_label = PUBLIC_CATEGORY_LABELS.get(pcat, "全部通选类别")
-            if pcat > 0 and dept:
-                return f"公选课（{cat_label} · {dept}）"
-            if pcat > 0:
-                return f"公选课（{cat_label}）"
-            if dept:
-                return f"公选课（{dept}）"
             return f"公选课（{cat_label}）"
         if dept:
             return f"开课单位：{dept}"
@@ -462,7 +456,7 @@ class GrabTarget:
         if self.exclude_teachers:
             parts.append(f"排除教师:{'/'.join(self.exclude_teachers)}")
         parts.append(f"时间:{self.display_time()}")
-        if self.department.strip():
+        if self.course_type != "public" and self.department.strip():
             parts.append(f"开课单位:{self.department.strip()}")
         if self.group_tag.strip():
             parts.append(f"互斥组:{self.group_tag.strip()}")
@@ -496,7 +490,7 @@ class GrabTarget:
             "time_match_mode": "contained" if self.time_match_mode == "contained" else "overlap",
             "time_contains": str(self.time_contains or "").strip(),
             "time_excludes": str(self.time_excludes or "").strip(),
-            "department": str(self.department or "").strip(),
+            "department": "" if self.course_type == "public" else str(self.department or "").strip(),
             "group_tag": str(self.group_tag or "").strip(),
             "filter_full": bool(self.filter_full),
             "filter_conflict": bool(self.filter_conflict),
@@ -536,7 +530,7 @@ class GrabTarget:
             time_match_mode=tmode,
             time_contains=str(d.get("time_contains") or "").strip(),
             time_excludes=str(d.get("time_excludes") or "").strip(),
-            department=str(d.get("department") or "").strip(),
+            department="" if ctype == "public" else str(d.get("department") or "").strip(),
             group_tag=str(d.get("group_tag") or "").strip(),
             filter_full=_to_bool(d.get("filter_full"), True),
             filter_conflict=_to_bool(d.get("filter_conflict"), True),

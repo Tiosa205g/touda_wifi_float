@@ -261,8 +261,12 @@ def match_course(
         if hit_bad:
             return False, f"授课教师命中排除列表（{course.teacher}）"
 
-    # 5. 开课单位（支持中文名包含、编码精确及多单位 OR）
-    want_dept = str(getattr(target, "department", "") or "").strip()
+    # 5. 开课单位（支持中文名包含、编码精确及多单位 OR；公选课不支持按开课单位筛选）
+    want_dept = (
+        ""
+        if str(getattr(target, "course_type", "") or "").strip().lower() == "public"
+        else str(getattr(target, "department", "") or "").strip()
+    )
     if want_dept:
         cand_dept = str(getattr(course, "department", "") or "").strip()
         cand_code = str(getattr(course, "department_code", "") or "").strip()

@@ -473,6 +473,23 @@ class FramelessDialog(QDialog):
         self.resize(w, h)
         _position_dialog(self, parent)
 
+    def hasHeightForWidth(self) -> bool:
+        """可缩放顶层弹窗禁用基于首选 heightForWidth 的硬性高度下限。
+
+        Qt 的 QWidgetItem::minimumHeightForWidth 会退回调用子控件的首选 heightForWidth()
+        （如 QStackedWidget/FlowLayout + TableWidget 会把表格首选 sizeHint 高度当成最小高度），
+        导致 Windows 端 QWindowsWindow::setGeometry 收到高于 minimumSize/MINMAXINFO 的高度反弹与警告。
+        内部子布局仍完整保留 heightForWidth 换行能力。
+        """
+        if self._resizable:
+            return False
+        return super().hasHeightForWidth()
+
+    def heightForWidth(self, width: int) -> int:
+        if self._resizable:
+            return -1
+        return super().heightForWidth(width)
+
     def disable_auto_default(self):
         """取消弹窗内所有按钮的 autoDefault/default，防止输入框按回车误触工具栏按钮"""
         for btn in self.findChildren(QAbstractButton):

@@ -1085,10 +1085,12 @@ def test_target_table_native_checkbox_and_resize_stability(tmp_path):
 
             tbl = dlg.tableTargets
             hdr = tbl.horizontalHeader()
-            for c in range(tbl.columnCount()):
-                assert hdr.sectionResizeMode(c) != QHeaderView.ResizeToContents
-            assert hdr.sectionResizeMode(0) == QHeaderView.Fixed
-            assert tbl.columnWidth(0) == 50
+            n_cols = tbl.columnCount()
+            for c in range(n_cols - 1):
+                assert hdr.sectionResizeMode(c) == QHeaderView.Interactive
+            assert hdr.sectionResizeMode(n_cols - 1) == QHeaderView.Fixed
+            assert tbl.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+            assert sum(tbl.columnWidth(c) for c in range(n_cols)) == tbl.viewport().width()
 
             # 无 cellWidget，使用原生可勾选 item
             assert tbl.rowCount() == 3
@@ -1114,7 +1116,9 @@ def test_target_table_native_checkbox_and_resize_stability(tmp_path):
                 app.processEvents()
                 dlg._refresh_from_snapshot()
                 app.processEvents()
-                assert tbl.columnWidth(0) == 50
+                col0_w = tbl.columnWidth(0)
+                assert sum(tbl.columnWidth(c) for c in range(n_cols)) == tbl.viewport().width()
+                assert tbl.horizontalScrollBar().maximum() == 0
                 assert tbl.cellWidget(0, 0) is None
                 for r in range(3):
                     rect = tbl.visualItemRect(tbl.item(r, 0))
@@ -1122,7 +1126,7 @@ def test_target_table_native_checkbox_and_resize_stability(tmp_path):
                     assert rect.top() == row_rect.top()
                     assert rect.height() == row_rect.height()
                     assert rect.left() == 0
-                    assert rect.width() == 50
+                    assert rect.width() == col0_w
             assert tbl.item(0, 0) is item_ref_0
 
             # tableMatched 也不使用 cellWidget 或 ResizeToContents
@@ -3244,14 +3248,25 @@ def test_shell_filter_options_parsing_and_kkdw_szjylb_resolution():
     assert resolve_szjylb_param(2, p_opts) == "02"
     assert resolve_szjylb_param(6, p_opts) == "6"
 
-    t = GrabTarget(course_type="public", public_category=2, department="商学院")
+    t = GrabTarget(course_type="inplan", department="商学院")
     q = build_search_query(t, kkdw_options=k_opts, public_cat_options=p_opts)
     assert q["kkdw"] == "05"
-    assert q["szjylb"] == "02"
+    assert "szjylb" not in q
     assert q["kcxx"] == ""
     assert t.has_query_criteria() is True
     assert "开课单位:商学院" in t.summary_text()
     assert "校区" not in t.summary_text()
+
+    # 公选课忽略开课单位，仅提交 szjylb，模型序列化/反序列化均规范化为空
+    t_pub = GrabTarget(course_type="public", public_category=2, department="商学院")
+    q_pub = build_search_query(t_pub, kkdw_options=k_opts, public_cat_options=p_opts)
+    assert q_pub["kkdw"] == ""
+    assert q_pub["szjylb"] == "02"
+    assert t_pub.has_query_criteria() is False
+    assert t_pub.display_course() == "公选课（艺术教育课）"
+    assert "开课单位" not in t_pub.summary_text()
+    assert t_pub.to_dict()["department"] == ""
+    assert GrabTarget.from_dict({"course_type": "public", "public_category": 2, "department": "商学院"}).department == ""
 
 
 def test_department_and_public_category_e2e_grab_and_manual_search():
@@ -3285,18 +3300,25 @@ def test_department_and_public_category_e2e_grab_and_manual_search():
         },
         "catalog_by_type": {
             "inplan": [
-                # 刻意不返回 dwmc/kkdwmc，验证服务端已精确按 kkdw=05 过滤时客户端正确补标
+                # 刻意返回 dwmc="null" 占位串验证不污染字段且服务端精确过滤后正确补标
                 {
                     "jx0404id": "LB1", "jx02id": "CB1", "kch": "BUS101", "kcmc": "管理学",
                     "skls": "陈老师", "sksj": "1-16周 星期一 3-4", "skdd": "E101",
                     "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "5", "ctsm": "",
-                    "kkdw": "05",
+                    "dwmc": "null", "kkdw": "05",
                 },
                 {
                     "jx0404id": "LC1", "jx02id": "CC1", "kch": "CIV101", "kcmc": "土木导论",
                     "skls": "刘老师", "sksj": "1-16周 星期二 1-2", "skdd": "D101",
                     "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "5", "ctsm": "",
                     "kkdw": "12",
+                },
+                # 子系名非空但无 dwbm，验证保留子系名并同步补标 department_code="05"
+                {
+                    "jx0404id": "LB2", "jx02id": "CB2", "kch": "ACC101", "kcmc": "会计学",
+                    "skls": "林老师", "sksj": "1-16周 星期三 1-2", "skdd": "E102",
+                    "xqmc": "桑浦山校区", "xkrs": 20, "syrs": "5", "ctsm": "",
+                    "dwmc": "会计与财务系", "kkdw": "05",
                 },
             ],
             "public": [
@@ -3340,23 +3362,34 @@ def test_department_and_public_category_e2e_grab_and_manual_search():
         assert inplan_qs and all(q.get("kkdw") == "05" for q in inplan_qs)
         assert [q.get("jx0404id") for _p, q in state["enroll_calls"]] == ["LB1"]
 
-        # 2. 手动工作台加载壳页选项 + 按开课单位和通选课类别检索
+        # 2. 手动工作台加载壳页选项 + 按开课单位和通选课类别检索（公选课不收集/不提交 kkdw）
         ws = eng.manual_load_workspace("u", "p", force_refresh_round=True)
         assert ws["ok"] is True
         assert any(o["value"] == "05" and o["label"] == "商学院" for o in ws["kkdw_options"])
+        assert "public" not in ws["kkdw_options_by_type"]
+        assert all(o["value"] != "20" for o in ws["kkdw_options"])
         assert any(o["value"] == "2" and o["label"] == "艺术教育课" for o in ws["public_cat_options"])
 
         res_dept = eng.manual_search_courses("u", "p", course_type="inplan", department="05")
         assert res_dept["ok"] is True
-        assert [c["code"] for c in res_dept["candidates"]] == ["BUS101"]
+        assert [c["code"] for c in res_dept["candidates"]] == ["BUS101", "ACC101"]
         assert res_dept["candidates"][0]["department"] == "商学院"
         assert res_dept["candidates"][0]["department_code"] == "05"
+        assert res_dept["candidates"][1]["department"] == "会计与财务系"
+        assert res_dept["candidates"][1]["department_code"] == "05"
 
-        res_pub = eng.manual_search_courses("u", "p", course_type="public", public_category=2)
+        res_pub = eng.manual_search_courses("u", "p", course_type="public", public_category=2, department="05")
         assert res_pub["ok"] is True
         assert [c["code"] for c in res_pub["candidates"]] == ["ART201"]
         pub_qs = [q for m, p, q in state["requests"] if m == "POST" and p == "/jsxsd/xsxkkc/xsxkGgxxkxk"]
-        assert pub_qs and pub_qs[-1].get("szjylb") == "2"
+        assert pub_qs and pub_qs[-1].get("szjylb") == "2" and pub_qs[-1].get("kkdw") == ""
+
+        # course_type="all" 带开课单位时跳过公选课接口
+        state["requests"].clear()
+        res_all_dept = eng.manual_search_courses("u", "p", course_type="all", department="05")
+        assert res_all_dept["ok"] is True
+        all_paths = [p for m, p, _q in state["requests"] if m == "POST" and p.startswith("/jsxsd/xsxkkc/")]
+        assert "/jsxsd/xsxkkc/xsxkGgxxkxk" not in all_paths
     finally:
         srv.shutdown()
         srv.server_close()
@@ -3393,14 +3426,27 @@ def test_ui_department_public_cat_filters_and_no_campus_controls(tmp_path, monke
         plg = cls()
         assert plg.start(api) is True
 
-        # 1. TargetEditDialog：无 editCampus、有 cmbDepartment（初始为空字符串）、通选课类别文案、仅填开课单位可保存
+        # 1. TargetEditDialog：无 editCampus、有 cmbDepartment（初始为空字符串）、公选课隐藏 deptRowWrap 且保存清空 department
         ed = TargetEditDialog(plg)
         try:
             assert not hasattr(ed, "editCampus")
-            assert hasattr(ed, "cmbDepartment")
+            assert hasattr(ed, "cmbDepartment") and hasattr(ed, "deptRowWrap")
             assert ed.cmbDepartment.text() == ""
             assert ed.cmbDepartment.count() >= 3
             ed.cmbType.setCurrentIndex(ed.cmbType.findData("inplan"))
+            assert ed.deptRowWrap.isHidden() is False
+            assert ed.catRowWrap.isHidden() is True
+            ed.cmbDepartment.setText("商学院")
+            # 切到公选课：隐藏开课单位行、显示通选课类别行，保存后 department 为空
+            ed.cmbType.setCurrentIndex(ed.cmbType.findData("public"))
+            assert ed.deptRowWrap.isHidden() is True
+            assert ed.catRowWrap.isHidden() is False
+            ed._on_save()
+            t_pub_res = ed.result_target()
+            assert t_pub_res is not None and t_pub_res.course_type == "public" and t_pub_res.department == ""
+            # 切回计划选课：重新显示开课单位行并仅填开课单位可保存
+            ed.cmbType.setCurrentIndex(ed.cmbType.findData("inplan"))
+            assert ed.deptRowWrap.isHidden() is False
             ed.cmbDepartment.setText("商学院")
             ed._on_save()
             t_res = ed.result_target()
@@ -3412,7 +3458,7 @@ def test_ui_department_public_cat_filters_and_no_campus_controls(tmp_path, monke
         finally:
             ed.close()
 
-        # 2. CourseGrabberDialog：表头无校区，第 6 列显示 开课单位/分组；手动页无 cmbLocalCampus，支持本地按开课单位与通选课类别筛选
+        # 2. CourseGrabberDialog：表头无校区，第 6 列显示 开课单位/分组；手动页公选课隐藏 cmbDepartment，仅显示 cmbPublicCat
         dlg = CourseGrabberDialog(plg)
         try:
             dlg.show()
@@ -3429,7 +3475,9 @@ def test_ui_department_public_cat_filters_and_no_campus_controls(tmp_path, monke
 
             mt._switch_mode("public")
             app.processEvents()
+            assert mt.cmbDepartment.isVisibleTo(mt) is False
             assert mt.cmbPublicCat.isVisibleTo(mt) is True
+            assert "开课单位" not in mt.editKeyword.placeholderText()
             mt._last_query_dept = ""
             mt._last_query_pcat = 0
             mt._raw_results = [
@@ -3455,15 +3503,21 @@ def test_ui_department_public_cat_filters_and_no_campus_controls(tmp_path, monke
             assert "[艺术教育]" in mt.tableResults.item(0, 1).text()
             assert "艺术教育中心" in mt.tableResults.item(0, 4).text()
 
-            # 本地按通选课类别快筛
+            # 公选课本地按通选课类别快筛
             mt.cmbPublicCat.setCurrentIndex(mt.cmbPublicCat.findData(2))
             assert mt.tableResults.rowCount() == 1
             assert mt.tableResults.item(0, 0).text() == "ART101"
             mt.cmbPublicCat.setCurrentIndex(0)
             assert mt.tableResults.rowCount() == 2
 
-            # 本地按开课单位快筛
-            idx_phy = mt.cmbDepartment.findData("物理系")
+            # inplan 模式本地按开课单位快筛（含带前导编号前缀选项 '[05]物理系'）
+            mt._switch_mode("inplan")
+            mt._update_shell_filter_options({
+                "kkdw_options": [{"value": "05", "label": "[05]物理系"}, {"value": "06", "label": "商学院"}],
+            })
+            mt._last_query_dept = ""
+            mt._render_table()
+            idx_phy = mt.cmbDepartment.findData("05")
             assert idx_phy > 0
             mt.cmbDepartment.setCurrentIndex(idx_phy)
             assert mt.tableResults.rowCount() == 1
@@ -3602,6 +3656,443 @@ def test_manual_drop_and_conflict_enroll_use_themed_frameless_confirm(tmp_path, 
         plg.on_disable()
     finally:
         mod.PLUGIN_CFG = old_cfg
+
+
+def test_course_grabber_tables_unified_column_controller_and_ergonomics(tmp_path, monkeypatch):
+    """验证抢课附属插件全部 8 张表格统一使用 _InteractiveTableColumnController、成对拖动、防叠加 detach、单行提示与主题着色。"""
+    app = _app()
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QHeaderView
+    from plugin_sdk import _InteractiveTableColumnController
+    from src.plugin_manager import Api
+    from ui.theme import apply_app_theme, get_palette
+    import course_grabber_core.manual_tab as mt_mod
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.models import GrabTarget
+    from course_grabber_core.ui_dialog import (
+        CatalogPickerDialog,
+        CourseGrabberDialog,
+        ProgressCoursePickerDialog,
+        _account_hash,
+    )
+
+    monkeypatch.setattr(ui_mod, "show_toast", lambda *a, **kw: None)
+    monkeypatch.setattr(mt_mod, "show_toast", lambda *a, **kw: None)
+
+    mod, cls, _recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "cg_tables_unified.toml"
+
+    # 准备课程库与学业进度缓存
+    jw_dir = tmp_path / "stu_assistant_cache" / "jw"
+    acc_dir = jw_dir / _account_hash("24demo")
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    (jw_dir / "course_catalog.json").write_text(
+        json.dumps({
+            "courses": {
+                "CST2010A": {"code": "CST2010A", "name": "操作系统原理与设计", "credit": "3", "dept": "工学院", "assess": "考试", "leader": "王老师"}
+            }
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (acc_dir / "progress.json").write_text(
+        json.dumps({
+            "title": "培养方案学业进度",
+            "categories": [{
+                "name": "专业核心课程",
+                "status": "未完成",
+                "required": 6.0, "earned": 0.0, "in_progress": 0.0, "remaining": 6.0,
+                "courses": [{"code": "CST2010A", "name": "操作系统原理与设计", "nature": "专业必修", "attr": "必修", "credit": 3.0, "term": "3", "status": "未完成"}],
+            }],
+            "general_edu": [{
+                "name": "艺术教育课",
+                "status": "未完成",
+                "required": 2.0, "earned": 0.0, "in_progress": 0.0, "remaining": 2.0,
+                "courses": [{"code": "ART101", "name": "合唱艺术", "nature": "公共选修", "credit": 2.0, "status": "未完成"}],
+            }],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    def _assert_controller_invariants(tbl, label: str):
+        ctrl = getattr(tbl, "_col_controller", None)
+        assert isinstance(ctrl, _InteractiveTableColumnController), f"{label} 缺少 _InteractiveTableColumnController"
+        hh = tbl.horizontalHeader()
+        n = tbl.columnCount()
+        assert hh.stretchLastSection() is False, label
+        assert hh.cascadingSectionResizes() is False, label
+        assert tbl.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff, label
+        for c in range(n - 1):
+            assert hh.sectionResizeMode(c) == QHeaderView.Interactive, f"{label} col {c}"
+        assert hh.sectionResizeMode(n - 1) == QHeaderView.Fixed, f"{label} last col"
+        widths = [tbl.columnWidth(c) for c in range(n)]
+        assert sum(widths) == tbl.viewport().width(), f"{label} widths={widths} vp={tbl.viewport().width()}"
+        assert all(cw >= ctrl.MIN_COL_WIDTH for cw in widths), f"{label} widths={widths}"
+        assert tbl.horizontalScrollBar().maximum() == 0, label
+
+    def _drag_divider(tbl, left_col: int, dx: int):
+        hh = tbl.horizontalHeader()
+        x0 = hh.sectionPosition(left_col + 1)
+        y0 = hh.height() // 2
+        hvp = hh.viewport()
+        QTest.mousePress(hvp, Qt.LeftButton, Qt.NoModifier, QPoint(x0, y0))
+        app.processEvents()
+        QTest.mouseMove(hvp, QPoint(x0 + dx, y0))
+        app.processEvents()
+        QTest.mouseRelease(hvp, Qt.LeftButton, Qt.NoModifier, QPoint(x0 + dx, y0))
+        app.processEvents()
+
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        plg = cls()
+        assert plg.start(api) is True
+        plg.targets = [
+            GrabTarget(id="t1", enabled=True, course_type="inplan", course_code="CST2010A", course_name="操作系统", teachers=["王老师"], priority=1),
+            GrabTarget(id="t2", enabled=True, course_type="public", keyword="合唱", priority=2),
+        ]
+        plg.save_targets(plg.targets)
+
+        dlg = CourseGrabberDialog(plg)
+        prog_dlg = ProgressCoursePickerDialog(plg, multi_select=True)
+        cat_dlg = CatalogPickerDialog(api)
+        try:
+            dlg.show()
+            prog_dlg.show()
+            cat_dlg.show()
+            app.processEvents()
+
+            # 1. 验证全部 8 张表格的控制器与不变量（宽/窄尺寸）及顶层弹窗禁用 heightForWidth 反弹
+            from PySide6.QtCore import QRect
+            assert dlg.hasHeightForWidth() is False
+            assert dlg.heightForWidth(940) == -1
+            for tab_key in ("targets", "manual"):
+                if tab_key == "manual":
+                    dlg._page_manual._initial_loaded = True
+                dlg._switch_tab(tab_key)
+                app.processEvents()
+                for target_h in (739, 727, 680):
+                    req_h = max(target_h, dlg.minimumHeight())
+                    dlg.setGeometry(QRect(0, 0, 940, req_h))
+                    app.processEvents()
+                    assert dlg.width() == 940 and dlg.height() == req_h
+
+            dlg._switch_tab("targets")
+            app.processEvents()
+            assert dlg.tableTargets.contextMenuPolicy() == Qt.CustomContextMenu
+            _assert_controller_invariants(dlg.tableTargets, "tableTargets")
+
+            # 在 tableTargets 上执行真实拖拽（主列 3|4 与末条内部分隔线 6|7）
+            for w, h in ((1100, 720), (760, 540), (960, 680)):
+                dlg.resize(w, h)
+                app.processEvents()
+                _assert_controller_invariants(dlg.tableTargets, f"tableTargets@{w}x{h}")
+
+            tbl_t = dlg.tableTargets
+            hh_t = tbl_t.horizontalHeader()
+            nt = tbl_t.columnCount()
+            min_w = tbl_t._col_controller.MIN_COL_WIDTH
+            wt_before = [tbl_t.columnWidth(c) for c in range(nt)]
+            pt_before = [hh_t.sectionPosition(c) for c in range(nt)]
+            vp_t = tbl_t.viewport().width()
+
+            _drag_divider(tbl_t, 3, 28)
+            assert tbl_t.columnWidth(3) == wt_before[3] + 28
+            assert tbl_t.columnWidth(4) == wt_before[4] - 28
+            for c in range(nt):
+                if c not in (3, 4):
+                    assert tbl_t.columnWidth(c) == wt_before[c]
+                    assert hh_t.sectionPosition(c) == pt_before[c]
+            assert sum(tbl_t.columnWidth(c) for c in range(nt)) == vp_t
+
+            # 钳制测试
+            pair_34 = tbl_t.columnWidth(3) + tbl_t.columnWidth(4)
+            _drag_divider(tbl_t, 3, 500)
+            assert tbl_t.columnWidth(4) == min_w
+            assert tbl_t.columnWidth(3) == pair_34 - min_w
+
+            # 末条内部分隔线
+            wt_pre_last = [tbl_t.columnWidth(c) for c in range(nt)]
+            pt_pre_last = [hh_t.sectionPosition(c) for c in range(nt)]
+            _drag_divider(tbl_t, nt - 2, -20)
+            assert tbl_t.columnWidth(nt - 2) == wt_pre_last[nt - 2] - 20
+            assert tbl_t.columnWidth(nt - 1) == wt_pre_last[nt - 1] + 20
+            for c in range(nt - 2):
+                assert tbl_t.columnWidth(c) == wt_pre_last[c]
+                assert hh_t.sectionPosition(c) == pt_pre_last[c]
+
+            # 直接调整最后一列右边界应被拒绝
+            saved_t = [tbl_t.columnWidth(c) for c in range(nt)]
+            hh_t.resizeSection(nt - 1, saved_t[-1] + 40)
+            app.processEvents()
+            assert [tbl_t.columnWidth(c) for c in range(nt)] == saved_t
+
+            # 放大后缩回无舍入漂移
+            dlg.resize(1240, 740)
+            app.processEvents()
+            _assert_controller_invariants(tbl_t, "tableTargets@1240")
+            dlg.resize(960, 680)
+            app.processEvents()
+            assert [tbl_t.columnWidth(c) for c in range(nt)] == saved_t
+
+            # 日志页 tableMatched
+            dlg._switch_tab("logs")
+            app.processEvents()
+            assert dlg.tableMatched.contextMenuPolicy() == Qt.CustomContextMenu
+            matched_row = {
+                "code": "CST2010A",
+                "name": "操作系统",
+                "teacher": "王老师",
+                "time_text": "1-16(周) 周一 [03-04节]\n1-16(周) 周三 [06-07节]",
+                "department": "工学院",
+                "location": "E101",
+                "remaining": "3",
+                "status": "试运行命中",
+                "course_type": "inplan",
+            }
+            plg.engine._matched_map = {("t1", "L_m1"): dict(matched_row)}
+            dlg._refresh_matched_table([matched_row], force=True)
+            _assert_controller_invariants(dlg.tableMatched, "tableMatched")
+            assert dlg.tableMatched.item(0, 3).text() == "1-16(周) 周一 [03-04节] / 1-16(周) 周三 [06-07节]"
+            assert "\n" in dlg.tableMatched.item(0, 3).toolTip()
+
+            # 主题切换同步刷新 tableTargets 与 tableMatched 语义色
+            plg.engine._target_states = {"t1": {"status": "enrolled"}, "t2": {"status": "failed"}}
+            dlg._refresh_target_table(force=True)
+            for mode, scheme in (("light", "ocean"), ("dark", "rose")):
+                apply_app_theme(theme_mode=mode, color_scheme=scheme)
+                app.processEvents()
+                pal = get_palette()
+                assert dlg.tableTargets.item(0, 7).foreground().color().name().lower() == str(pal["success_fg"]).lower()
+                assert dlg.tableTargets.item(1, 7).foreground().color().name().lower() == str(pal["error_fg"]).lower()
+                assert dlg.tableMatched.item(0, 6).foreground().color().name().lower() == str(pal["accent"]).lower()
+
+            # 进度选择器 4 张表 & 课程库选择器表
+            prog_dlg._switch_view("categories")
+            app.processEvents()
+            _assert_controller_invariants(prog_dlg.tableCategories, "tableCategories")
+            _assert_controller_invariants(prog_dlg.tableCatCourses, "tableCatCourses")
+            prog_dlg._switch_view("general")
+            app.processEvents()
+            _assert_controller_invariants(prog_dlg.tableGeneral, "tableGeneral")
+            _assert_controller_invariants(prog_dlg.tableGenCourses, "tableGenCourses")
+            _assert_controller_invariants(cat_dlg.table, "CatalogPickerDialog.table")
+            assert cat_dlg.table.item(0, 0).textAlignment() == Qt.AlignCenter
+            assert cat_dlg.table.item(0, 2).textAlignment() == Qt.AlignCenter
+            assert cat_dlg.table.item(0, 1).toolTip() == "操作系统原理与设计"
+
+            # 2. 手动选课表 tableResults：默认分栏下课程名称 >= 90px、跨搜索模式保宽、切换 selected 后旧控制器正确 detach
+            dlg._page_manual._initial_loaded = True
+            dlg._switch_tab("manual")
+            app.processEvents()
+            mt = dlg._page_manual
+            tbl_r = mt.tableResults
+            _assert_controller_invariants(tbl_r, "tableResults")
+            assert tbl_r.columnWidth(1) >= 90, f"课程名称列过窄: {tbl_r.columnWidth(1)}"
+
+            # 填入多行时间候选，验证单行折叠 + ToolTip 保留全文
+            mt._last_query_dept = ""
+            mt._last_query_pcat = 0
+            mt._raw_results = [{
+                "code": "CST2010A",
+                "name": "操作系统",
+                "teacher": "王老师",
+                "raw_time": "1-16(周) 周一 [03-04节]<br/>1-16(周) 周三 [06-07节]",
+                "time_text": "1-16(周) 周一 [03-04节]\n1-16(周) 周三 [06-07节]",
+                "location": "E101",
+                "department": "工学院",
+                "enrolled": "10",
+                "remaining": "5",
+                "remaining_int": 5,
+                "conflict_note": "",
+                "xkzt": "0",
+                "lesson_id": "L1",
+                "enroll_id": "E1",
+                "course_type": "inplan",
+            }]
+            mt._render_table()
+            assert tbl_r.item(0, 3).text() == "1-16(周) 周一 [03-04节] / 1-16(周) 周三 [06-07节]"
+            assert "1-16(周) 周一 [03-04节]\n1-16(周) 周三 [06-07节]" in tbl_r.item(0, 3).toolTip()
+            assert "开课单位：工学院" in tbl_r.item(0, 3).toolTip()
+
+            # 拖拽 1|2 并确认 inplan <-> public 保留同一控制器和列宽
+            ctrl_search_1 = tbl_r._col_controller
+            wr_before = [tbl_r.columnWidth(c) for c in range(tbl_r.columnCount())]
+            _drag_divider(tbl_r, 1, 20)
+            wr_dragged = [tbl_r.columnWidth(c) for c in range(tbl_r.columnCount())]
+            assert wr_dragged[1] == wr_before[1] + 20
+            assert wr_dragged[2] == wr_before[2] - 20
+
+            mt._switch_mode("public")
+            app.processEvents()
+            assert tbl_r._col_controller is ctrl_search_1
+            assert [tbl_r.columnWidth(c) for c in range(tbl_r.columnCount())] == wr_dragged
+
+            # 切换到 selected 再切回 inplan：旧控制器已 detach，拖拽仍精确等量无二次跳变
+            mt._switch_mode("selected")
+            app.processEvents()
+            ctrl_sel = tbl_r._col_controller
+            assert ctrl_sel is not ctrl_search_1
+            assert ctrl_search_1._table is None
+            _assert_controller_invariants(tbl_r, "tableResults@selected")
+
+            mt._switch_mode("inplan")
+            app.processEvents()
+            ctrl_search_2 = tbl_r._col_controller
+            assert ctrl_search_2 is not ctrl_sel
+            assert ctrl_sel._table is None
+            _assert_controller_invariants(tbl_r, "tableResults@inplan_reentered")
+
+            wr2_before = [tbl_r.columnWidth(c) for c in range(tbl_r.columnCount())]
+            _drag_divider(tbl_r, 1, 18)
+            assert tbl_r.columnWidth(1) == wr2_before[1] + 18
+            assert tbl_r.columnWidth(2) == wr2_before[2] - 18
+
+            # 隐藏课表 / 显示课表后自动重铺满新视口且无横向滚动条
+            mt._toggle_timetable()
+            app.processEvents()
+            _assert_controller_invariants(tbl_r, "tableResults@hidden_tt")
+            mt._toggle_timetable()
+            app.processEvents()
+            _assert_controller_invariants(tbl_r, "tableResults@shown_tt")
+        finally:
+            dlg.close()
+            prog_dlg.close()
+            cat_dlg.close()
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
+def test_manual_tab_dept_query_shows_results_without_switching_and_public_ignores_dept(tmp_path, monkeypatch):
+    """回归：选开课单位/通选类别查询后不切换即显示全部服务端结果；公选课忽略开课单位。"""
+    app = _app()
+    from src.plugin_manager import Api
+    import course_grabber_core.manual_tab as mt_mod
+    import course_grabber_core.ui_dialog as ui_mod
+    from course_grabber_core.matcher import match_course
+    from course_grabber_core.models import CourseCandidate, GrabTarget
+    from course_grabber_core.ui_dialog import CourseGrabberDialog
+
+    # 1. match_course 对 public 目标忽略 department
+    cand_pub = CourseCandidate(code="ART201", name="艺术赏析", course_type="public", department="艺术教育中心")
+    assert match_course(GrabTarget(course_type="public", department="商学院"), cand_pub)[0] is True
+    assert match_course(GrabTarget(course_type="inplan", department="商学院"), cand_pub)[0] is False
+
+    monkeypatch.setattr(ui_mod, "show_toast", lambda *a, **kw: None)
+    monkeypatch.setattr(mt_mod, "show_toast", lambda *a, **kw: None)
+    # 同步执行 run_bg 以便断言 _on_search._done() 完整链路
+    search_calls = []
+
+    def sync_run_bg(fn, name, cb, **kw):
+        res = fn()
+        cb(res)
+
+    monkeypatch.setattr(mt_mod, "run_bg", sync_run_bg)
+
+    mod, cls, _recs = _load_grabber_plugin()
+    old_cfg = mod.PLUGIN_CFG
+    mod.PLUGIN_CFG = tmp_path / "dept_regression.toml"
+    try:
+        api = Api(MagicMock(name="u", password="p"), MagicMock(name="u", password="p", key=""), "test", str(tmp_path), "", "")
+        api.wifi.name = "24demo"
+        api.wifi.password = "secret"
+        plg = cls()
+        assert plg.start(api) is True
+
+        def fake_manual_search(user, pwd, **kwargs):
+            search_calls.append(dict(kwargs))
+            ctype = kwargs.get("course_type")
+            if ctype == "inplan":
+                return {
+                    "ok": True,
+                    "course_type": "inplan",
+                    "paged": True,
+                    "start": 0,
+                    "total": 2,
+                    "kkdw_options": [{"value": "03", "label": "工学院"}, {"value": "05", "label": "商学院"}],
+                    "candidates": [
+                        {
+                            "code": "CIV201", "name": "结构力学", "teacher": "张",
+                            "raw_time": "1-16周 星期一 1-2", "time_text": "1-16周 星期一 1-2",
+                            "location": "D101", "department": "土木与智慧建设工程系", "department_code": "",
+                            "enrolled": "10", "remaining": "5", "remaining_int": 5, "course_type": "inplan",
+                            "lesson_id": "L1", "enroll_id": "E1", "xkzt": "0", "conflict_note": "",
+                        },
+                        {
+                            "code": "ENG202", "name": "工程导论", "teacher": "李",
+                            "raw_time": "1-16周 星期二 3-4", "time_text": "1-16周 星期二 3-4",
+                            "location": "D102", "department": "", "department_code": "",
+                            "enrolled": "10", "remaining": "5", "remaining_int": 5, "course_type": "inplan",
+                            "lesson_id": "L2", "enroll_id": "E2", "xkzt": "0", "conflict_note": "",
+                        },
+                    ],
+                }
+            return {
+                "ok": True,
+                "course_type": "public",
+                "paged": True,
+                "start": 0,
+                "total": 1,
+                "public_cat_options": [{"value": "2", "label": "艺术教育课"}],
+                "candidates": [
+                    {
+                        "code": "ART201", "name": "艺术赏析", "teacher": "王",
+                        "raw_time": "1-16周 星期三 3-4", "time_text": "1-16周 星期三 3-4",
+                        "location": "A101", "department": "", "department_code": "",
+                        "public_category": 0, "public_category_name": "通识选修",
+                        "enrolled": "10", "remaining": "5", "remaining_int": 5, "course_type": "public",
+                        "lesson_id": "L3", "enroll_id": "E3", "xkzt": "0", "conflict_note": "",
+                    },
+                ],
+            }
+
+        plg.engine.manual_search_courses = fake_manual_search
+
+        dlg = CourseGrabberDialog(plg)
+        try:
+            mt = dlg._page_manual
+            # 先模拟仅含 fallback 选项（value="工学院"）升级为壳页编码选项（value="03", label="工学院"）
+            mt._kkdw_options = []
+            mt._fallback_depts = ["工学院", "商学院"]
+            mt._populate_department_combo()
+            mt.cmbDepartment.setCurrentIndex(mt.cmbDepartment.findData("工学院"))
+            mt._on_search(reset_page=True)
+            app.processEvents()
+
+            # 不切换开课单位即刻显示全部 2 条结果，且 _last_query_dept 已同步为 "03"，无误提示
+            assert mt._last_query_dept == "03"
+            assert mt.cmbDepartment.currentData() == "03"
+            assert mt.tableResults.rowCount() == 2
+            assert mt._local_filter_notice == ""
+            assert "筛选条件已变更" not in mt.lblLocalCount.text()
+
+            # 切到另一开课单位 "商学院"：仍展示原结果并给出变更提示；切回 "工学院" 恢复无提示
+            mt.cmbDepartment.setCurrentIndex(mt.cmbDepartment.findData("05"))
+            assert mt.tableResults.rowCount() == 2
+            assert mt._local_filter_notice == "筛选条件已变更，点击「查询」更新"
+            mt.cmbDepartment.setCurrentIndex(mt.cmbDepartment.findData("03"))
+            assert mt.tableResults.rowCount() == 2
+            assert mt._local_filter_notice == ""
+
+            # 切到公选课查询：即使刚才 inplan 选着 "工学院"，提交 department="" 且按 szjylb 查询后无需切换即刻显示结果
+            mt._switch_mode("public")
+            mt.cmbPublicCat.setCurrentIndex(mt.cmbPublicCat.findData(2))
+            mt._on_search(reset_page=True)
+            app.processEvents()
+            assert search_calls[-1]["department"] == ""
+            assert search_calls[-1]["public_category"] == 2
+            assert mt.tableResults.rowCount() == 1
+            assert mt._local_filter_notice == ""
+        finally:
+            dlg.close()
+        plg.on_disable()
+    finally:
+        mod.PLUGIN_CFG = old_cfg
+
+
 
 
 

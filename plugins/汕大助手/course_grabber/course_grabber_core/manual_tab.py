@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import Qt
@@ -38,7 +39,7 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from plugin_sdk import install_row_hover
+from plugin_sdk import configure_table_columns, install_row_hover
 from src.touda import run_bg
 from ui.components.frameless_dialog import FramelessDialog, _theme_colors, show_toast
 from ui.components.settings_cards import ThemedCardWidget
@@ -98,21 +99,23 @@ def _m_setup_combo(combo: ComboBox):
     combo.setSizePolicy(sp)
 
 
-def _m_configure_columns(
-    table: TableWidget,
-    stretch_col: int,
-    col_widths: dict[int, int],
-):
-    hdr = table.horizontalHeader()
-    hdr.setMinimumSectionSize(36)
-    hdr.setStretchLastSection(False)
-    for col in range(table.columnCount()):
-        if col == stretch_col:
-            hdr.setSectionResizeMode(col, QHeaderView.Stretch)
-        else:
-            hdr.setSectionResizeMode(col, QHeaderView.Interactive)
-            if col in col_widths:
-                table.setColumnWidth(col, int(col_widths[col]))
+def _single_line_text(text: str) -> str:
+    """将多行文本折叠为单行展示，避免默认行高下纵向裁切（完整多行文本置于 ToolTip）。"""
+    parts = [
+        p.strip()
+        for p in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if p.strip()
+    ]
+    return " / ".join(parts)
+
+
+_DEPT_CODE_PREFIX_RE = re.compile(r"^(?:\[[^\]]+\]|\([^)]+\)|（[^）]+）|\d+[\s\-_.:、]+)\s*")
+
+
+def _strip_dept_code_prefix(label: str) -> str:
+    """剥离壳页开课单位下拉项可能带有的前导编码前缀（如 '[05]商学院' -> '商学院'）。"""
+    s = str(label or "").strip()
+    return _DEPT_CODE_PREFIX_RE.sub("", s).strip() or s
 
 
 def _short_course_name(name: str, limit: int = 5) -> str:
@@ -431,6 +434,7 @@ class ManualSelectTabWidget(QWidget):
         self._last_query_dept = ""
         self._last_query_pcat = 0
         self._local_filter_notice = ""
+        self._table_layout_mode = ""
         self._theme_hdrs: list[QLabel] = []
         self._theme_secs: list[QLabel] = []
 
@@ -529,21 +533,31 @@ class ManualSelectTabWidget(QWidget):
         fflow.setContentsMargins(0, 0, 0, 0)
         fflow.setHorizontalSpacing(8)
         fflow.setVerticalSpacing(4)
+        self._filter_flow = fflow
 
-        self.cmbDepartment = ComboBox(filter_wrap)
+        self._primaryFilterWrap = QWidget(filter_wrap)
+        self._primaryFilterWrap.setStyleSheet("background: transparent;")
+        pf_lay = QHBoxLayout(self._primaryFilterWrap)
+        pf_lay.setContentsMargins(0, 0, 0, 0)
+        pf_lay.setSpacing(0)
+
+        self.cmbDepartment = ComboBox(self._primaryFilterWrap)
         self.cmbDepartment.addItem("全部开课单位", userData="")
         self.cmbDepartment.setMinimumWidth(128)
         self.cmbDepartment.setMaximumWidth(188)
         self.cmbDepartment.setToolTip("按开课单位筛选（查询时提交强智 kkdw，结果加载后可本地即时筛选）")
         self.cmbDepartment.currentIndexChanged.connect(self._apply_local_filters)
 
-        self.cmbPublicCat = ComboBox(filter_wrap)
+        self.cmbPublicCat = ComboBox(self._primaryFilterWrap)
         for val, label in PUBLIC_CATEGORIES:
             self.cmbPublicCat.addItem(label, userData=val)
         self.cmbPublicCat.setMinimumWidth(128)
         self.cmbPublicCat.setMaximumWidth(176)
         self.cmbPublicCat.setToolTip("公选课通选课类别筛选（查询时提交强智 szjylb，结果加载后可本地即时筛选）")
         self.cmbPublicCat.currentIndexChanged.connect(self._apply_local_filters)
+
+        pf_lay.addWidget(self.cmbDepartment)
+        pf_lay.addWidget(self.cmbPublicCat)
 
         self.chkFilterFull = CheckBox("请求滤满", filter_wrap)
         self.chkFilterConflict = CheckBox("请求滤冲突", filter_wrap)
@@ -571,8 +585,7 @@ class ManualSelectTabWidget(QWidget):
         self._theme_secs.append(self.lblLocalCount)
 
         for w_item in (
-            self.cmbDepartment,
-            self.cmbPublicCat,
+            self._primaryFilterWrap,
             self.chkFilterFull,
             self.chkFilterConflict,
             self.chkFilterRestricted,
@@ -605,7 +618,6 @@ class ManualSelectTabWidget(QWidget):
         # 结果/已选大表
         self.tableResults = TableWidget(left_pane)
         self.tableResults.setColumnCount(7)
-        self.tableResults.setHorizontalHeaderLabels(["课程编号", "课程名称", "教师", "上课时间", "开课单位/地点", "已选/余量", "状态/冲突"])
         self.tableResults.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tableResults.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tableResults.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -613,7 +625,7 @@ class ManualSelectTabWidget(QWidget):
         self.tableResults.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tableResults.customContextMenuRequested.connect(self._on_table_context_menu)
         self.tableResults.itemSelectionChanged.connect(self._on_selection_changed)
-        _m_configure_columns(self.tableResults, 1, {0: 88, 2: 78, 3: 132, 4: 112, 5: 74, 6: 96})
+        self._apply_table_layout("search")
         install_row_hover(self.tableResults)
         ll.addWidget(self.tableResults, 1)
 
@@ -752,7 +764,7 @@ class ManualSelectTabWidget(QWidget):
         prev_lbl = "" if not prev_val else self.cmbDepartment.currentText().strip()
 
         source_opts: list[dict[str, str]] = []
-        if self._mode in CONCRETE_COURSE_TYPES and self._kkdw_options_by_type.get(self._mode):
+        if self._mode in CONCRETE_COURSE_TYPES and self._mode != "public" and self._kkdw_options_by_type.get(self._mode):
             source_opts = self._kkdw_options_by_type[self._mode]
         elif self._kkdw_options:
             source_opts = self._kkdw_options
@@ -833,11 +845,38 @@ class ManualSelectTabWidget(QWidget):
             enriched.append(c)
         return enriched
 
+    def _apply_table_layout(self, mode_key: str):
+        if self._table_layout_mode == mode_key:
+            return
+        self._table_layout_mode = mode_key
+        if mode_key == "selected":
+            self.tableResults.setHorizontalHeaderLabels(
+                ["课程编号", "课程名称", "学分", "教师", "上课时间", "上课地点", "选课状态"]
+            )
+            configure_table_columns(
+                self.tableResults,
+                1,
+                {0: 84, 2: 50, 3: 74, 4: 128, 5: 108, 6: 76},
+                primary_min_width=136,
+            )
+        else:
+            self.tableResults.setHorizontalHeaderLabels(
+                ["课程编号", "课程名称", "教师", "上课时间", "开课单位/地点", "已选/余量", "状态/冲突"]
+            )
+            configure_table_columns(
+                self.tableResults,
+                1,
+                {0: 84, 2: 72, 3: 122, 4: 106, 5: 72, 6: 84},
+                primary_min_width=136,
+            )
+
     def _update_mode_ui(self):
         is_sel = self._mode == "selected"
+        is_pub = self._mode == "public"
         self.searchRowWrap.setVisible(not is_sel)
-        self.cmbDepartment.setVisible(not is_sel)
-        self.cmbPublicCat.setVisible(self._mode == "public")
+        self._primaryFilterWrap.setVisible(not is_sel)
+        self.cmbDepartment.setVisible(not is_sel and not is_pub)
+        self.cmbPublicCat.setVisible(is_pub)
         self.emptyFallbackWrap.setVisible(False)
         self.btnEnroll.setVisible(not is_sel)
         self.btnAddTarget.setVisible(not is_sel)
@@ -845,18 +884,15 @@ class ManualSelectTabWidget(QWidget):
         self.btnNextPage.setVisible(not is_sel and self._is_paged)
         self.lblPageInfo.setVisible(not is_sel and bool(self._page_total))
         if not is_sel:
-            if self._mode == "public":
-                self.editKeyword.setPlaceholderText("课程编号或名称关键词（留空可按通选类别/开课单位浏览）")
+            if is_pub:
+                self.editKeyword.setPlaceholderText("课程编号或名称关键词（留空可按通选课类别浏览）")
             else:
                 self.editKeyword.setPlaceholderText("课程编号或名称关键词（留空可按开课单位浏览）")
-            self._populate_department_combo()
+                self._populate_department_combo()
+        if hasattr(self, "_filter_flow"):
+            self._filter_flow.invalidate()
 
-        if is_sel:
-            self.tableResults.setHorizontalHeaderLabels(["课程编号", "课程名称", "学分", "教师", "上课时间", "上课地点", "选课状态"])
-            _m_configure_columns(self.tableResults, 1, {0: 88, 2: 52, 3: 78, 4: 132, 5: 112, 6: 82})
-        else:
-            self.tableResults.setHorizontalHeaderLabels(["课程编号", "课程名称", "教师", "上课时间", "开课单位/地点", "已选/余量", "状态/冲突"])
-            _m_configure_columns(self.tableResults, 1, {0: 88, 2: 78, 3: 132, 4: 112, 5: 74, 6: 96})
+        self._apply_table_layout("selected" if is_sel else "search")
 
     def _toggle_limits_panel(self):
         self.limitsDetailCard.setVisible(not self.limitsDetailCard.isVisible())
@@ -982,7 +1018,8 @@ class ManualSelectTabWidget(QWidget):
         ctype = self._mode
         kw = self.editKeyword.text().strip()
         teacher = self.editTeacher.text().strip()
-        dept_val = str(self.cmbDepartment.currentData() or "").strip()
+        dept_val = "" if ctype == "public" else str(self.cmbDepartment.currentData() or "").strip()
+        dept_lbl = "" if not dept_val else self.cmbDepartment.currentText().strip()
         pcat = int(self.cmbPublicCat.currentData() or 0) if ctype == "public" else 0
         f_full = self.chkFilterFull.isChecked()
         f_conf = self.chkFilterConflict.isChecked()
@@ -1027,7 +1064,13 @@ class ManualSelectTabWidget(QWidget):
             self._update_shell_filter_options(res)
             self._lottery_mode = bool(res.get("lottery_mode", self._lottery_mode))
             self._last_query_mode = ctype
-            self._last_query_dept = dept_val
+            synced_dept = dept_val
+            if dept_val and ctype != "public":
+                now_val = str(self.cmbDepartment.currentData() or "").strip()
+                now_lbl = "" if not now_val else self.cmbDepartment.currentText().strip()
+                if now_val and (now_val == dept_val or (dept_lbl and now_lbl == dept_lbl)):
+                    synced_dept = now_val
+            self._last_query_dept = synced_dept
             self._last_query_pcat = pcat
             raw_list = [dict(c) for c in (res.get("candidates") or ()) if isinstance(c, dict)]
             self._raw_results = self._enrich_candidates(raw_list)
@@ -1078,9 +1121,10 @@ class ManualSelectTabWidget(QWidget):
             self._render_table()
 
     def _filter_candidates_locally(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        cur_dept_val = str(self.cmbDepartment.currentData() or "").strip()
+        is_pub = self._mode == "public"
+        cur_dept_val = "" if is_pub else str(self.cmbDepartment.currentData() or "").strip()
         cur_dept_lbl = "" if not cur_dept_val else self.cmbDepartment.currentText().strip()
-        cur_pcat = int(self.cmbPublicCat.currentData() or 0) if self._mode == "public" else 0
+        cur_pcat = int(self.cmbPublicCat.currentData() or 0) if is_pub else 0
         wd_want = int(self.cmbLocalWeekday.currentData() or 0)
         sec_range = self.cmbLocalSection.currentData() or (0, 0)
         sec_lo, sec_hi = int(sec_range[0] or 0), int(sec_range[1] or 0)
@@ -1089,38 +1133,50 @@ class ManualSelectTabWidget(QWidget):
 
         notices: list[str] = []
         apply_dept_local = False
-        if cur_dept_val:
-            if self._last_query_dept and cur_dept_val != self._last_query_dept:
+        if not is_pub:
+            if cur_dept_val:
+                if self._last_query_dept:
+                    if cur_dept_val != self._last_query_dept:
+                        notices.append("筛选条件已变更，点击「查询」更新")
+                    # 若 cur_dept_val == _last_query_dept，服务端已按 kkdw 过滤，严禁再做严格本地二次过滤
+                else:
+                    has_dept_meta = any(
+                        str(c.get("department") or "").strip() or str(c.get("department_code") or "").strip()
+                        for c in items
+                    )
+                    if has_dept_meta:
+                        apply_dept_local = True
+                    elif items:
+                        notices.append("结果缺少开课单位字段，点击「查询」更新")
+            elif self._last_query_dept and items:
                 notices.append("筛选条件已变更，点击「查询」更新")
-            else:
-                has_dept_meta = any(
-                    str(c.get("department") or "").strip() or str(c.get("department_code") or "").strip()
-                    for c in items
-                )
-                if has_dept_meta:
-                    apply_dept_local = True
-                elif items:
-                    notices.append("结果缺少开课单位字段，点击「查询」更新")
 
         apply_pcat_local = False
-        if cur_pcat > 0:
-            if self._last_query_pcat > 0 and cur_pcat != self._last_query_pcat:
+        if is_pub:
+            if cur_pcat > 0:
+                if self._last_query_pcat > 0:
+                    if cur_pcat != self._last_query_pcat:
+                        if "筛选条件已变更，点击「查询」更新" not in notices:
+                            notices.append("筛选条件已变更，点击「查询」更新")
+                    # 若 cur_pcat == _last_query_pcat，服务端已按 szjylb 过滤，不再本地二次误滤
+                else:
+                    has_pcat_meta = any(
+                        int(c.get("public_category") or 0) > 0 or str(c.get("public_category_name") or "").strip()
+                        for c in items
+                    )
+                    if has_pcat_meta:
+                        apply_pcat_local = True
+                    elif items:
+                        notices.append("结果缺少通选类别字段，点击「查询」更新")
+            elif self._last_query_pcat > 0 and items:
                 if "筛选条件已变更，点击「查询」更新" not in notices:
                     notices.append("筛选条件已变更，点击「查询」更新")
-            else:
-                has_pcat_meta = any(
-                    int(c.get("public_category") or 0) > 0 or str(c.get("public_category_name") or "").strip()
-                    for c in items
-                )
-                if has_pcat_meta:
-                    apply_pcat_local = True
-                elif items:
-                    notices.append("结果缺少通选类别字段，点击「查询」更新")
 
         self._local_filter_notice = "；".join(notices)
 
         dept_val_l = cur_dept_val.lower()
         dept_lbl_l = cur_dept_lbl.lower()
+        dept_lbl_clean_l = _strip_dept_code_prefix(cur_dept_lbl).lower()
         out: list[dict[str, Any]] = []
         for cand in items:
             if apply_dept_local:
@@ -1129,6 +1185,7 @@ class ManualSelectTabWidget(QWidget):
                 hit_dept = (
                     (c_code and c_code == dept_val_l)
                     or (dept_lbl_l and dept_lbl_l in c_dept)
+                    or (dept_lbl_clean_l and dept_lbl_clean_l in c_dept)
                     or (dept_val_l and dept_val_l in c_dept)
                 )
                 if not hit_dept:
@@ -1172,15 +1229,33 @@ class ManualSelectTabWidget(QWidget):
                 self.tableResults.setRowCount(len(self._displayed_rows))
                 bg, fg = tints["enrolled"]
                 for r_idx, rec in enumerate(self._displayed_rows):
-                    loc = str(rec.get("location") or rec.get("campus") or "")
+                    code_txt = str(rec.get("code") or "")
+                    name_txt = str(rec.get("name") or "")
+                    credit_txt = str(rec.get("credit") or "")
+                    teacher_txt = str(rec.get("teacher") or "")
+                    raw_time = str(rec.get("time_text") or "")
+                    raw_loc = str(rec.get("location") or rec.get("campus") or "")
+                    st_txt = str(rec.get("status") or "已选")
+                    tips: list[str] = []
+                    if name_txt or code_txt:
+                        tips.append(f"{name_txt} ({code_txt})" if (name_txt and code_txt) else (name_txt or code_txt))
+                    if teacher_txt:
+                        tips.append(f"教师：{teacher_txt}")
+                    if raw_time.strip():
+                        tips.append(f"时间：{raw_time.strip()}")
+                    if raw_loc.strip():
+                        tips.append(f"地点：{raw_loc.strip()}")
+                    if st_txt:
+                        tips.append(f"状态：{st_txt}")
+                    tip_txt = "\n".join(tips)
                     vals = (
-                        str(rec.get("code") or ""),
-                        str(rec.get("name") or ""),
-                        str(rec.get("credit") or ""),
-                        str(rec.get("teacher") or ""),
-                        str(rec.get("time_text") or ""),
-                        loc,
-                        str(rec.get("status") or "已选"),
+                        code_txt,
+                        name_txt,
+                        credit_txt,
+                        teacher_txt,
+                        _single_line_text(raw_time),
+                        _single_line_text(raw_loc),
+                        st_txt,
                     )
                     for c_idx, val in enumerate(vals):
                         it = QTableWidgetItem(val)
@@ -1189,6 +1264,8 @@ class ManualSelectTabWidget(QWidget):
                         if c_idx == 6:
                             it.setBackground(bg)
                             it.setForeground(fg)
+                        if tip_txt:
+                            it.setToolTip(tip_txt)
                         self.tableResults.setItem(r_idx, c_idx, it)
             finally:
                 self.tableResults.setUpdatesEnabled(True)
@@ -1247,9 +1324,21 @@ class ManualSelectTabWidget(QWidget):
                     st_txt = "可选"
                     row_tint = None
 
+                raw_time = str(cand.get("time_text") or "")
+                raw_name = str(cand.get("name") or "")
+                teacher_txt = str(cand.get("teacher") or "")
                 tips: list[str] = []
+                if raw_name or cand.get("code"):
+                    code_s = str(cand.get("code") or "")
+                    tips.append(f"{raw_name} ({code_s})" if (raw_name and code_s) else (raw_name or code_s))
+                if teacher_txt:
+                    tips.append(f"教师：{teacher_txt}")
+                if raw_time.strip():
+                    tips.append(f"时间：{raw_time.strip()}")
                 if dept_txt:
                     tips.append(f"开课单位：{dept_txt}")
+                if loc_txt:
+                    tips.append(f"地点：{loc_txt}")
                 if pcat_name:
                     tips.append(f"通选课类别：{pcat_name}")
                 if confs:
@@ -1260,9 +1349,9 @@ class ManualSelectTabWidget(QWidget):
                 vals = (
                     str(cand.get("code") or ""),
                     name_txt,
-                    str(cand.get("teacher") or ""),
-                    str(cand.get("time_text") or ""),
-                    loc,
+                    teacher_txt,
+                    _single_line_text(raw_time),
+                    _single_line_text(loc),
                     cap,
                     st_txt,
                 )
@@ -1470,7 +1559,7 @@ class ManualSelectTabWidget(QWidget):
             course_name=name,
             lesson_id=lid if exact_class else "",
             teachers=[teacher] if (exact_class and teacher) else [],
-            department=str(cand.get("department") or "").strip() if exact_class else "",
+            department="" if ct == "public" else (str(cand.get("department") or "").strip() if exact_class else ""),
             type_locked=True,
             note=f"来自手动选课（{'精确教学班' if exact_class else '已锁类型'}）",
         )

@@ -392,6 +392,11 @@ def _raw_str(val: Any) -> str:
     return str(val)
 
 
+def _clean_nullable_str(val: Any) -> str:
+    s = _raw_str(val).strip()
+    return "" if s.lower() in ("null", "none") else s
+
+
 def _norm_timeout(timeout: float | tuple[float, float]) -> tuple[float, float]:
     if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
         return (float(timeout[0]), float(timeout[1]))
@@ -1009,7 +1014,7 @@ def build_search_query(
     teachers = [t for t in (target.teachers or ()) if str(t).strip()]
     skls = str(teachers[0]).strip() if len(teachers) == 1 else ""
     filter_full_flag = False if ignore_filter_full else bool(target.filter_full)
-    raw_dept = target.department if department_override is None else department_override
+    raw_dept = "" if effective_type == "public" else (target.department if department_override is None else department_override)
     kkdw_val, _kkdw_lbl, _kkdw_exact = resolve_kkdw_param(str(raw_dept or ""), kkdw_options)
     params: dict[str, str] = {
         "kcxx": target.effective_keyword(),
@@ -1207,14 +1212,15 @@ class XsxkClient:
         self._fetched_shell_types = set()
 
     def _merge_shell_options_locked(self, ct: str, flags: dict[str, Any]):
-        k_opts = [(str(v), str(l)) for v, l in (flags.get("kkdw_options") or ()) if str(v).strip() and str(l).strip()]
-        if k_opts:
-            self._kkdw_options_by_type[ct] = list(k_opts)
-            seen = {v for v, _l in self._kkdw_options}
-            for v, l in k_opts:
-                if v not in seen:
-                    seen.add(v)
-                    self._kkdw_options.append((v, l))
+        if ct != "public":
+            k_opts = [(str(v), str(l)) for v, l in (flags.get("kkdw_options") or ()) if str(v).strip() and str(l).strip()]
+            if k_opts:
+                self._kkdw_options_by_type[ct] = list(k_opts)
+                seen = {v for v, _l in self._kkdw_options}
+                for v, l in k_opts:
+                    if v not in seen:
+                        seen.add(v)
+                        self._kkdw_options.append((v, l))
         if ct == "public":
             p_opts = [(str(v), str(l)) for v, l in (flags.get("public_cat_options") or ()) if str(v).strip() and str(l).strip()]
             if p_opts:
@@ -1837,9 +1843,13 @@ class XsxkClient:
         with self._lock:
             self._flush_pending_reset_locked()
             try:
-                kkdw_opts = list(self._kkdw_options_by_type.get(effective_type) or self._kkdw_options)
+                if effective_type == "public":
+                    kkdw_opts = []
+                    kkdw_val, kkdw_lbl, kkdw_exact = ("", "", False)
+                else:
+                    kkdw_opts = list(self._kkdw_options_by_type.get(effective_type) or self._kkdw_options)
+                    kkdw_val, kkdw_lbl, kkdw_exact = resolve_kkdw_param(target.department, kkdw_opts)
                 pub_opts = list(self._public_cat_options)
-                kkdw_val, kkdw_lbl, kkdw_exact = resolve_kkdw_param(target.department, kkdw_opts)
                 eff_pcat = (
                     int(target.public_category or 0)
                     if public_category_override is None
@@ -1914,28 +1924,22 @@ class XsxkClient:
                         if not szkcflmc:
                             szkcflmc = PUBLIC_CATEGORY_LABELS.get(eff_pcat, "")
 
-                    dept_name = _raw_str(
-                        row.get("dwmc")
-                        or row.get("kkdwmc")
-                        or row.get("kkyxmc")
-                        or row.get("yxmc")
-                        or row.get("kkdw")
-                        or row.get("kkyx")
-                    ).strip()
-                    dept_code = _raw_str(
-                        row.get("dwbm")
-                        or row.get("kkdwbh")
-                        or row.get("kkdwdm")
-                        or row.get("dwdm")
-                    ).strip()
+                    dept_name = next(
+                        (v for k in ("dwmc", "kkdwmc", "kkyxmc", "yxmc", "kkdw", "kkyx") if (v := _clean_nullable_str(row.get(k)))),
+                        "",
+                    )
+                    dept_code = next(
+                        (v for k in ("dwbm", "kkdwbh", "kkdwdm", "dwdm") if (v := _clean_nullable_str(row.get(k)))),
+                        "",
+                    )
                     if dept_name and dept_name in kkdw_label_by_code:
                         if not dept_code:
                             dept_code = dept_name
                         dept_name = kkdw_label_by_code[dept_name]
                     if not dept_name and kkdw_val and kkdw_exact:
                         dept_name = kkdw_lbl or kkdw_val
-                        if not dept_code:
-                            dept_code = kkdw_val
+                    if not dept_code and kkdw_val and kkdw_exact:
+                        dept_code = kkdw_val
 
                     cands.append(CourseCandidate(
                         lesson_id=_raw_str(row.get("jx0404id")).strip(),

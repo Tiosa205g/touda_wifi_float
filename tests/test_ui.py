@@ -4795,3 +4795,89 @@ def test_notify_popup_and_plugin_dialogs_live_theme_refresh(qapp):
 
 
 
+
+
+def test_frameless_dialog_resizable_disables_top_level_hfw(qapp):
+    """可缩放 FramelessDialog 禁用顶层 heightForWidth 反弹，同时保留内部 FlowLayout 换行与固定弹窗原有语义。"""
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QLabel, QStackedWidget, QVBoxLayout, QWidget
+    from qfluentwidgets import FlowLayout, PushButton, TableWidget
+    from ui.components.frameless_dialog import FramelessDialog
+
+    def _populate_hfw_content(dlg: FramelessDialog):
+        wrap = QWidget(dlg._outer)
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(8)
+
+        lbl = QLabel("这是一段支持自动换行的说明文字，用于触发布局 heightForWidth 计算链路。", wrap)
+        lbl.setWordWrap(True)
+        vl.addWidget(lbl)
+
+        bar = QWidget(wrap)
+        fl = FlowLayout(bar, needAni=False)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setHorizontalSpacing(8)
+        fl.setVerticalSpacing(6)
+        btns = []
+        for i in range(6):
+            b = PushButton(f"操作按钮{i + 1}", bar)
+            b.setMinimumWidth(110)
+            fl.addWidget(b)
+            btns.append(b)
+        vl.addWidget(bar)
+
+        stack = QStackedWidget(wrap)
+        tbl = TableWidget(stack)
+        tbl.setColumnCount(3)
+        tbl.setRowCount(2)
+        stack.addWidget(tbl)
+        vl.addWidget(stack, 1)
+
+        dlg.add_content(wrap, 1)
+        return bar, btns
+
+    dlg_res = FramelessDialog(resizable=True, stay_on_top=False)
+    dlg_fix = FramelessDialog(resizable=False)
+    try:
+        bar, btns = _populate_hfw_content(dlg_res)
+        _populate_hfw_content(dlg_fix)
+        dlg_res.fit_initial_size(860, 560, min_w=500, min_h=340)
+        dlg_fix.fit_initial_size(860, 560, min_w=500, min_h=340)
+        dlg_res.show()
+        dlg_fix.show()
+        qapp.processEvents()
+
+        # 1. 可缩放弹窗顶层禁用 heightForWidth，非可缩放弹窗保持父类语义
+        assert dlg_res.hasHeightForWidth() is False
+        assert dlg_res.heightForWidth(940) == -1
+        assert dlg_fix.hasHeightForWidth() == super(FramelessDialog, dlg_fix).hasHeightForWidth()
+
+        # 2. 内部 FlowLayout 在窄/宽窗口间正常自动换行，按钮不重叠
+        dlg_res.setGeometry(QRect(0, 0, 500, 420))
+        qapp.processEvents()
+        narrow_h = bar.height()
+        dlg_res.setGeometry(QRect(0, 0, 960, 420))
+        qapp.processEvents()
+        wide_h = bar.height()
+        assert narrow_h > wide_h
+
+        dlg_res.setGeometry(QRect(0, 0, 500, 420))
+        qapp.processEvents()
+        for i in range(len(btns)):
+            for j in range(i + 1, len(btns)):
+                assert not btns[i].geometry().intersects(btns[j].geometry())
+
+        # 3. 可在 minimumHeight() 与首选高度之间自由缩小 setGeometry/resize，不被反弹
+        target_min_h = max(dlg_res.minimumHeight(), 360)
+        layout_pref_h = dlg_res.layout().minimumHeightForWidth(860)
+        candidate_h = min(layout_pref_h - 10, 400) if layout_pref_h > target_min_h + 20 else target_min_h
+        candidate_h = max(target_min_h, candidate_h)
+        dlg_res.setGeometry(QRect(0, 0, 860, candidate_h))
+        qapp.processEvents()
+        assert dlg_res.width() == 860
+        assert dlg_res.height() == candidate_h
+    finally:
+        dlg_res.close()
+        dlg_fix.close()
+        qapp.processEvents()

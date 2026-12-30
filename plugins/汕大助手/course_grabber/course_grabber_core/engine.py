@@ -288,6 +288,8 @@ class CourseGrabberEngine:
         ct = target.course_type if target.course_type in COURSE_TYPE_LABELS else "auto"
         if ct == "auto":
             base: list[tuple[str, int]] = [(t, 0) for t in CONCRETE_COURSE_TYPES]
+            if str(target.department or "").strip() and not target.effective_keyword():
+                base = [s for s in base if s[0] != "public"]
         else:
             first = (ct, int(target.public_category or 0) if ct == "public" else 0)
             base = [first]
@@ -350,6 +352,8 @@ class CourseGrabberEngine:
 
         target.course_type = slot_ct
         target.public_category = final_pcat
+        if slot_ct == "public":
+            target.department = ""
         target.type_locked = True
 
         if need_log:
@@ -402,7 +406,8 @@ class CourseGrabberEngine:
 
         for t in pending_targets:
             # 仅合并单一教师筛选或无开课单位筛选以外的目标（skls / kkdw 参数会改变服务端返回集）
-            if len([x for x in (t.teachers or ()) if str(x).strip()]) == 1 or str(t.department or "").strip():
+            has_dept = (t.course_type != "public") and bool(str(t.department or "").strip())
+            if len([x for x in (t.teachers or ()) if str(x).strip()]) == 1 or has_dept:
                 continue
             plan, _is_full = self._build_probe_plan(t, settings, cycle_no)
             if not plan:
@@ -528,7 +533,7 @@ class CourseGrabberEngine:
         can_use_batch = (
             bool(batch_cache)
             and len([x for x in (target.teachers or ()) if str(x).strip()]) != 1
-            and not str(target.department or "").strip()
+            and not ((target.course_type != "public") and bool(str(target.department or "").strip()))
         )
         eff_full = False if ignore_full else bool(target.filter_full)
         target_pref = _extract_batch_prefix(target)
@@ -1690,7 +1695,7 @@ class CourseGrabberEngine:
 
         kw = str(keyword or "").strip()
         skls = str(teacher or "").strip()
-        dept = str(department or "").strip()
+        dept = "" if ctype == "public" else str(department or "").strip()
         t_obj = GrabTarget(
             course_type="public" if ctype == "public" else ("inplan" if ctype == "all" else ctype),
             public_category=int(public_category or 0),
@@ -1715,11 +1720,19 @@ class CourseGrabberEngine:
                 lottery_mode = bool(ensured.get("lottery_mode", False))
                 ev = threading.Event()
                 get_opts_fn = getattr(self.client, "get_shell_filter_options", None)
+                ensure_opts_fn = getattr(self.client, "ensure_shell_filter_options", None)
+                if dept and callable(ensure_opts_fn):
+                    want_shells = tuple(t for t in CONCRETE_COURSE_TYPES if t != "public") if ctype == "all" else (ctype,)
+                    ensure_opts_fn(want_shells, ev, priority=True)
 
                 if ctype == "all":
                     with self._lock:
                         unavail = set(self._unavailable_types)
                     types_to_query = [t for t in CONCRETE_COURSE_TYPES if t not in unavail] or list(CONCRETE_COURSE_TYPES)
+                    if dept:
+                        non_pub = [t for t in types_to_query if t != "public"]
+                        if non_pub:
+                            types_to_query = non_pub
                     merged: list[dict[str, Any]] = []
                     seen: set[tuple[str, str]] = set()
                     not_open_cnt = 0
