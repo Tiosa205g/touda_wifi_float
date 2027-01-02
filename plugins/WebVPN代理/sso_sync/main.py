@@ -243,7 +243,10 @@ class SSOCasClient:
     """线程安全的纯内存 STU CAS (sso.stu.edu.cn) 自动登录与保活客户端。"""
 
     def __init__(self, host: str = 'sso.stu.edu.cn'):
-        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._session_epoch = 0
+        self._close_pending = False
         self.host = _norm_sso_host(host)
         self.session = requests.Session()
         self.session.trust_env = False
@@ -256,31 +259,41 @@ class SSOCasClient:
         self._fail_count = 0
         self._next_retry_at = 0.0
 
+    def _finish_pending_close_locked(self):
+        with self._state_lock:
+            pending = self._close_pending
+            self._close_pending = False
+        if pending:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+
     def set_host(self, host: str):
         norm = _norm_sso_host(host)
-        with self._lock:
+        with self._state_lock:
             if norm != self.host:
                 self.host = norm
                 self.clear()
 
     def has_session(self) -> bool:
-        with self._lock:
+        with self._state_lock:
             return bool(self._cookies)
 
     def get_cookies_copy(self) -> dict[str, str]:
-        with self._lock:
+        with self._state_lock:
             return dict(self._cookies)
 
     def get_username(self) -> str:
-        with self._lock:
+        with self._state_lock:
             return self._username
 
     def get_last_error(self) -> str:
-        with self._lock:
+        with self._state_lock:
             return self._last_error
 
     def get_masked_tgc(self) -> str:
-        with self._lock:
+        with self._state_lock:
             for key in ('TGC', 'CASTGC'):
                 for k, v in self._cookies.items():
                     if k.lower() == key.lower():
@@ -288,42 +301,54 @@ class SSOCasClient:
             return '(已配置)' if self._cookies else ''
 
     def get_cookie_header(self) -> str:
-        with self._lock:
+        with self._state_lock:
             return '; '.join(f'{k}={v}' for k, v in self._cookies.items() if k and v)
 
     def in_backoff(self) -> bool:
-        with self._lock:
+        with self._state_lock:
             return time.monotonic() < self._next_retry_at
 
     def backoff_remaining_sec(self) -> int:
-        with self._lock:
+        with self._state_lock:
             rem = self._next_retry_at - time.monotonic()
             return max(0, int(rem)) if rem > 0 else 0
 
     def reset_backoff(self):
-        with self._lock:
+        with self._state_lock:
             self._fail_count = 0
             self._next_retry_at = 0.0
 
     def clear(self):
-        with self._lock:
-            try:
-                self.session.cookies.clear()
-            except Exception:
-                pass
+        with self._state_lock:
+            self._session_epoch += 1
             self._cookies.clear()
             self._username = ''
             self._last_error = ''
             self._last_keepalive_ts = 0.0
             self._fail_count = 0
             self._next_retry_at = 0.0
+        if self._io_lock.acquire(blocking=False):
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            finally:
+                self._finish_pending_close_locked()
+                self._io_lock.release()
 
     def close(self):
-        with self._lock:
+        if self._io_lock.acquire(blocking=False):
             try:
+                with self._state_lock:
+                    self._close_pending = False
                 self.session.close()
             except Exception:
                 pass
+            finally:
+                self._io_lock.release()
+        else:
+            with self._state_lock:
+                self._close_pending = True
 
     @staticmethod
     def _is_cas_login_page(html_text: str) -> bool:
@@ -345,9 +370,10 @@ class SSOCasClient:
             pass
         return 'SSO 登录未通过，请检查账号或密码是否正确'
 
-    def _extract_host_cookies_locked(self, jar) -> dict[str, str]:
+    def _extract_host_cookies_locked(self, jar, host: Optional[str] = None) -> dict[str, str]:
         out: dict[str, str] = {}
-        target = self.host.split(':', 1)[0].lower().strip('[]').rstrip('.')
+        eff_host = host if host is not None else self.host
+        target = eff_host.split(':', 1)[0].lower().strip('[]').rstrip('.')
         now = time.time()
         for cookie in jar:
             name = str(getattr(cookie, 'name', '') or '').strip()
@@ -378,12 +404,14 @@ class SSOCasClient:
     def _build_attempts(
         self,
         *,
+        host: Optional[str] = None,
         on_campus: bool = True,
         proxy_port: int = 0,
         bypass_token: str = '',
         webvpn_twfid: str = '',
     ) -> list[dict]:
-        base_url = f'https://{self.host}/login'
+        eff_host = host if host is not None else self.host
+        base_url = f'https://{eff_host}/login'
         direct = {
             'kind': 'direct',
             'url': base_url,
@@ -431,11 +459,12 @@ class SSOCasClient:
                 attempts.append(vpn_opt)
         return attempts
 
-    def _seed_request_cookies(self, extra_cookies: dict[str, str], twfid: str = ''):
+    def _seed_request_cookies(self, extra_cookies: dict[str, str], twfid: str = '', host: Optional[str] = None):
+        eff_host = host if host is not None else self.host
         jar = requests.cookies.RequestsCookieJar()
         for k, v in extra_cookies.items():
             if k and v:
-                jar.set(k, v, domain=self.host, path='/')
+                jar.set(k, v, domain=eff_host, path='/')
         if twfid:
             jar.set('TWFID', twfid, domain='.webvpn.stu.edu.cn', path='/')
         return jar
@@ -460,108 +489,129 @@ class SSOCasClient:
         if not sso_user or not password:
             return False, {}, '未配置可用的 SSO 账号或密码'
 
-        with self._lock:
-            attempts = self._build_attempts(
-                on_campus=on_campus,
-                proxy_port=proxy_port,
-                bypass_token=bypass_token,
-                webvpn_twfid=webvpn_twfid,
-            )
-            last_net_err = ''
-            for opt in attempts:
-                try:
-                    self.session.cookies.clear()
-                except Exception:
-                    pass
-                jar = self._seed_request_cookies({}, twfid=opt['twfid'])
-                try:
-                    r = self.session.get(
-                        opt['url'],
-                        headers=opt['headers'],
-                        proxies=opt['proxies'],
-                        cookies=jar,
-                        timeout=(3.0, 8.0),
-                        allow_redirects=True,
-                    )
-                except requests.RequestException as e:
-                    last_net_err = f'连接 {self.host} 失败: {e}'
-                    continue
-
-                if r.status_code != 200:
-                    last_net_err = f'{self.host} 返回异常状态 HTTP {r.status_code}'
-                    continue
-
-                text = r.content.decode('utf-8', errors='replace') if isinstance(r.content, (bytes, bytearray)) else str(r.text or '')
-                soup = BeautifulSoup(text, 'lxml')
-                form = soup.find('form', id='fm1')
-                if form is None:
-                    last_net_err = f'未在 {self.host} 找到 CAS 登录表单'
-                    continue
-
-                action = form.get('action') or r.url or opt['url']
-                login_url = urljoin(r.url or opt['url'], action)
-                payload = {
-                    inp['name']: inp.get('value', '')
-                    for inp in form.find_all('input')
-                    if inp.get('name')
-                }
-                payload['username'] = sso_user
-                payload['password'] = password
-
-                # Merge cookies collected during the initial GET before POSTing
-                merged_jar = self._seed_request_cookies(
-                    self._extract_host_cookies_locked(self.session.cookies),
-                    twfid=opt['twfid'],
+        with self._io_lock:
+            try:
+                with self._state_lock:
+                    host = self.host
+                    epoch = self._session_epoch
+                attempts = self._build_attempts(
+                    host=host,
+                    on_campus=on_campus,
+                    proxy_port=proxy_port,
+                    bypass_token=bypass_token,
+                    webvpn_twfid=webvpn_twfid,
                 )
-                try:
-                    r2 = self.session.post(
-                        login_url,
-                        data=payload,
-                        headers=opt['headers'],
-                        proxies=opt['proxies'],
-                        cookies=merged_jar,
-                        timeout=(3.0, 10.0),
-                        allow_redirects=True,
+                last_net_err = ''
+                for opt in attempts:
+                    try:
+                        self.session.cookies.clear()
+                    except Exception:
+                        pass
+                    jar = self._seed_request_cookies({}, twfid=opt['twfid'], host=host)
+                    try:
+                        r = self.session.get(
+                            opt['url'],
+                            headers=opt['headers'],
+                            proxies=opt['proxies'],
+                            cookies=jar,
+                            timeout=(3.0, 8.0),
+                            allow_redirects=True,
+                        )
+                    except requests.RequestException as e:
+                        last_net_err = f'连接 {host} 失败: {e}'
+                        continue
+
+                    if r.status_code != 200:
+                        last_net_err = f'{host} 返回异常状态 HTTP {r.status_code}'
+                        continue
+
+                    text = r.content.decode('utf-8', errors='replace') if isinstance(r.content, (bytes, bytearray)) else str(r.text or '')
+                    soup = BeautifulSoup(text, 'lxml')
+                    form = soup.find('form', id='fm1')
+                    if form is None:
+                        last_net_err = f'未在 {host} 找到 CAS 登录表单'
+                        continue
+
+                    action = form.get('action') or r.url or opt['url']
+                    login_url = urljoin(r.url or opt['url'], action)
+                    payload = {
+                        inp['name']: inp.get('value', '')
+                        for inp in form.find_all('input')
+                        if inp.get('name')
+                    }
+                    payload['username'] = sso_user
+                    payload['password'] = password
+
+                    # Merge cookies collected during the initial GET before POSTing
+                    merged_jar = self._seed_request_cookies(
+                        self._extract_host_cookies_locked(self.session.cookies, host=host),
+                        twfid=opt['twfid'],
+                        host=host,
                     )
-                except requests.RequestException as e:
-                    last_net_err = f'提交 SSO 登录请求失败: {e}'
-                    continue
+                    try:
+                        r2 = self.session.post(
+                            login_url,
+                            data=payload,
+                            headers=opt['headers'],
+                            proxies=opt['proxies'],
+                            cookies=merged_jar,
+                            timeout=(3.0, 10.0),
+                            allow_redirects=True,
+                        )
+                    except requests.RequestException as e:
+                        last_net_err = f'提交 SSO 登录请求失败: {e}'
+                        continue
 
-                text2 = r2.content.decode('utf-8', errors='replace') if isinstance(r2.content, (bytes, bytearray)) else str(r2.text or '')
-                if self._is_cas_login_page(text2):
-                    err = self._extract_error_message(text2)
-                    self._cookies.clear()
-                    self._record_failure_locked(err)
-                    return False, {}, err
+                    text2 = r2.content.decode('utf-8', errors='replace') if isinstance(r2.content, (bytes, bytearray)) else str(r2.text or '')
+                    if self._is_cas_login_page(text2):
+                        err = self._extract_error_message(text2)
+                        with self._state_lock:
+                            if self._session_epoch == epoch:
+                                self._cookies.clear()
+                                self._record_failure_locked(err)
+                        return False, {}, err
 
-                if r2.status_code != 200:
-                    last_net_err = f'SSO 登录返回异常状态 HTTP {r2.status_code}'
-                    continue
+                    if r2.status_code != 200:
+                        last_net_err = f'SSO 登录返回异常状态 HTTP {r2.status_code}'
+                        continue
 
-                cookies = self._extract_host_cookies_locked(self.session.cookies)
-                # Ensure TGC/CASTGC from response history is captured as well
-                for hist in list(getattr(r2, 'history', ()) or ()) + [r2]:
-                    for k, v in self._extract_host_cookies_locked(getattr(hist, 'cookies', ())).items():
-                        cookies[k] = v
+                    cookies = self._extract_host_cookies_locked(self.session.cookies, host=host)
+                    # Ensure TGC/CASTGC from response history is captured as well
+                    for hist in list(getattr(r2, 'history', ()) or ()) + [r2]:
+                        for k, v in self._extract_host_cookies_locked(getattr(hist, 'cookies', ()), host=host).items():
+                            cookies[k] = v
 
-                if not cookies:
-                    err = 'SSO 登录成功响应中未找到有效会话 Cookie（TGC）'
-                    self._cookies.clear()
-                    self._record_failure_locked(err)
-                    return False, {}, err
+                    if not cookies:
+                        err = 'SSO 登录成功响应中未找到有效会话 Cookie（TGC）'
+                        with self._state_lock:
+                            if self._session_epoch == epoch:
+                                self._cookies.clear()
+                                self._record_failure_locked(err)
+                        return False, {}, err
 
-                self._cookies = cookies
-                self._username = sso_user
-                self._last_error = ''
-                self._last_login_ts = time.time()
-                self._last_keepalive_ts = time.monotonic()
-                self._fail_count = 0
-                self._next_retry_at = 0.0
-                return True, dict(cookies), ''
+                    with self._state_lock:
+                        if self._session_epoch != epoch:
+                            try:
+                                self.session.cookies.clear()
+                            except Exception:
+                                pass
+                            return False, {}, 'SSO 会话已被重置'
+                        self._cookies = cookies
+                        self._username = sso_user
+                        self._last_error = ''
+                        self._last_login_ts = time.time()
+                        self._last_keepalive_ts = time.monotonic()
+                        self._fail_count = 0
+                        self._next_retry_at = 0.0
+                    return True, dict(cookies), ''
 
-            err = last_net_err or f'无法连接 {self.host}'
-            self._record_failure_locked(err)
-            return False, {}, err
+                err = last_net_err or f'无法连接 {host}'
+                with self._state_lock:
+                    if self._session_epoch == epoch:
+                        self._record_failure_locked(err)
+                return False, {}, err
+            finally:
+                self._finish_pending_close_locked()
 
     def check_session(
         self,
@@ -572,43 +622,56 @@ class SSOCasClient:
         webvpn_twfid: str = '',
     ) -> Optional[bool]:
         """探活当前内存 SSO 会话：True=有效，False=已过期，None=网络不可达（暂不误判过期）。"""
-        with self._lock:
-            if not self._cookies:
-                return False
-            self._last_keepalive_ts = time.monotonic()
-            attempts = self._build_attempts(
-                on_campus=on_campus,
-                proxy_port=proxy_port,
-                bypass_token=bypass_token,
-                webvpn_twfid=webvpn_twfid,
-            )
-            for opt in attempts:
-                jar = self._seed_request_cookies(self._cookies, twfid=opt['twfid'])
-                try:
-                    r = self.session.get(
-                        opt['url'],
-                        headers=opt['headers'],
-                        proxies=opt['proxies'],
-                        cookies=jar,
-                        timeout=(3.0, 7.0),
-                        allow_redirects=True,
-                    )
-                except requests.RequestException:
-                    continue
-                if r.status_code != 200:
-                    continue
-                text = r.content.decode('utf-8', errors='replace') if isinstance(r.content, (bytes, bytearray)) else str(r.text or '')
-                if self._is_cas_login_page(text):
-                    self._cookies.clear()
-                    self._last_error = 'SSO 会话已过期'
-                    return False
-                # Refresh any rotated session cookie returned during keepalive
-                refreshed = self._extract_host_cookies_locked(getattr(r, 'cookies', ()))
-                if refreshed:
-                    self._cookies.update(refreshed)
-                self._last_error = ''
-                return True
-            return None
+        with self._io_lock:
+            try:
+                with self._state_lock:
+                    if not self._cookies:
+                        return False
+                    host = self.host
+                    cookies_snap = dict(self._cookies)
+                    epoch = self._session_epoch
+                    self._last_keepalive_ts = time.monotonic()
+                attempts = self._build_attempts(
+                    host=host,
+                    on_campus=on_campus,
+                    proxy_port=proxy_port,
+                    bypass_token=bypass_token,
+                    webvpn_twfid=webvpn_twfid,
+                )
+                for opt in attempts:
+                    jar = self._seed_request_cookies(cookies_snap, twfid=opt['twfid'], host=host)
+                    try:
+                        r = self.session.get(
+                            opt['url'],
+                            headers=opt['headers'],
+                            proxies=opt['proxies'],
+                            cookies=jar,
+                            timeout=(3.0, 7.0),
+                            allow_redirects=True,
+                        )
+                    except requests.RequestException:
+                        continue
+                    if r.status_code != 200:
+                        continue
+                    text = r.content.decode('utf-8', errors='replace') if isinstance(r.content, (bytes, bytearray)) else str(r.text or '')
+                    if self._is_cas_login_page(text):
+                        with self._state_lock:
+                            if self._session_epoch == epoch:
+                                self._cookies.clear()
+                                self._last_error = 'SSO 会话已过期'
+                                return False
+                        return None
+                    # Refresh any rotated session cookie returned during keepalive
+                    refreshed = self._extract_host_cookies_locked(getattr(r, 'cookies', ()), host=host)
+                    with self._state_lock:
+                        if self._session_epoch == epoch:
+                            if refreshed:
+                                self._cookies.update(refreshed)
+                            self._last_error = ''
+                    return True
+                return None
+            finally:
+                self._finish_pending_close_locked()
 
 
 class SSOSyncService:
@@ -1691,11 +1754,4 @@ class Plugin:
             except Exception:
                 pass
 
-        if fast:
-            if info is not None:
-                try:
-                    self._post_kernel_clear(disable=True, info=info)
-                except Exception:
-                    pass
-            info = None
         threading.Thread(target=_bg_stop, name='WebVPNSSOCleanup', daemon=True).start()

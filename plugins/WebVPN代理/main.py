@@ -814,6 +814,7 @@ class WebVPNProxyDialog(FramelessDialog):
 
     def _run_action(self, label: str, fn, refresh_after: bool = True):
         if self._busy:
+            self._render_from_status(self.plugin.get_cached_status())
             return
         self._busy = True
 
@@ -880,7 +881,7 @@ class WebVPNProxyDialog(FramelessDialog):
         if self._syncing_ui:
             return
         if payload.get('tun_enabled'):
-            if not self.plugin.is_admin() and not FramelessDialog.show_confirm(
+            if not self.plugin.is_daemon_admin() and not FramelessDialog.show_confirm(
                 '开启 TUN 虚拟网卡模式',
                 '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
                 self,
@@ -1400,7 +1401,10 @@ class WebVPNProxyGuideWidget(QWidget):
     # ── 交互操作 ──
 
     def _run_action(self, label: str, fn, refresh_after: bool = True):
-        if self._disposed or self._busy:
+        if self._disposed:
+            return
+        if self._busy:
+            self.refresh_state()
             return
         self._busy = True
 
@@ -1480,7 +1484,7 @@ class WebVPNProxyGuideWidget(QWidget):
     def _on_toggle_tun(self, checked: bool):
         if self._syncing:
             return
-        if checked and not self.plugin.is_admin():
+        if checked and not self.plugin.is_daemon_admin():
             if not FramelessDialog.show_confirm(
                 '开启 TUN 虚拟网卡模式',
                 '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
@@ -1517,6 +1521,10 @@ class Plugin:
         self._http.trust_env = False  # 防止系统代理拦截对 127.0.0.1 控制接口的请求
         self._http_lock = threading.RLock()
         self._http_close_pending = False
+        self._ctrl_http = requests.Session()
+        self._ctrl_http.trust_env = False  # 独立控制请求会话，避免与后台 /status 轮询争抢锁
+        self._ctrl_http_lock = threading.RLock()
+        self._ctrl_http_close_pending = False
         self._traffic_http = requests.Session()
         self._traffic_http.trust_env = False
         self._traffic_lock = threading.Lock()
@@ -1529,6 +1537,8 @@ class Plugin:
         self._twfid_connected = False
         self._poll_busy = False
         self._quick_action_busy = False
+        self._quick_action_gen = 0
+        self._quick_action_deadline = 0.0
         self._stop_requested = False
         self._last_status_sig = None
         self._env_switch_lock = threading.Lock()
@@ -1669,6 +1679,43 @@ class Plugin:
                 lock.release()
         else:
             self._http_close_pending = True
+
+    def _get_ctrl_http(self):
+        sess = getattr(self, '_ctrl_http', None)
+        return sess if sess is not None else self._http
+
+    def _get_ctrl_http_lock(self) -> threading.RLock:
+        lock = getattr(self, '_ctrl_http_lock', None)
+        if lock is not None:
+            return lock
+        return self._get_http_lock()
+
+    def _finish_pending_ctrl_http_close_locked(self):
+        if getattr(self, '_ctrl_http', None) is None:
+            self._finish_pending_http_close_locked()
+            return
+        if getattr(self, '_ctrl_http_close_pending', False):
+            self._ctrl_http_close_pending = False
+            try:
+                self._ctrl_http.close()
+            except Exception:
+                pass
+
+    def _close_ctrl_http_nonblocking(self):
+        sess = getattr(self, '_ctrl_http', None)
+        lock = getattr(self, '_ctrl_http_lock', None)
+        if sess is None or lock is None:
+            return
+        if lock.acquire(blocking=False):
+            try:
+                self._ctrl_http_close_pending = False
+                sess.close()
+            except Exception:
+                pass
+            finally:
+                lock.release()
+        else:
+            self._ctrl_http_close_pending = True
 
     def _close_traffic_http_nonblocking(self):
         lock = getattr(self, '_traffic_lock', None)
@@ -2076,6 +2123,10 @@ class Plugin:
             self._elevating_tun = False
         if not hasattr(self, '_last_resync_ts'):
             self._last_resync_ts = 0.0
+        if not hasattr(self, '_quick_action_gen'):
+            self._quick_action_gen = 0
+        if not hasattr(self, '_quick_action_deadline'):
+            self._quick_action_deadline = 0.0
 
     @staticmethod
     def _extract_switch_state(st: Optional[dict]) -> Optional[dict]:
@@ -2375,9 +2426,13 @@ class Plugin:
 
             _run_bg(_revert_on_campus, '回校恢复代理设置', self._on_env_switch_done)
 
-    def _get_host_notify_relay(self) -> _HostNotifyRelay:
+    def _get_host_notify_relay(self) -> Optional[_HostNotifyRelay]:
+        if getattr(self, '_stop_requested', False):
+            return None
         self._ensure_env_switch_attrs()
         with self._host_notify_relay_lock:
+            if getattr(self, '_stop_requested', False):
+                return None
             relay = getattr(self, '_host_notify_relay', None)
             app = QApplication.instance()
             if relay is None or (app is not None and relay.thread() is not app.thread()):
@@ -2413,7 +2468,9 @@ class Plugin:
         delay = max(0, int(delay_ms or 0))
         if QThread.currentThread() is not app.thread():
             try:
-                self._get_host_notify_relay()._resync_poll_sig.emit(delay)
+                relay = self._get_host_notify_relay()
+                if relay is not None:
+                    relay._resync_poll_sig.emit(delay)
             except RuntimeError:
                 pass
             return
@@ -2435,7 +2492,9 @@ class Plugin:
         app = QApplication.instance()
         if app is not None and QThread.currentThread() is not app.thread():
             try:
-                self._get_host_notify_relay()._display_sig.emit()
+                relay = self._get_host_notify_relay()
+                if relay is not None:
+                    relay._display_sig.emit()
             except RuntimeError:
                 pass
             return
@@ -2470,7 +2529,9 @@ class Plugin:
         app = QApplication.instance()
         if app is not None and QThread.currentThread() is not app.thread():
             try:
-                self._get_host_notify_relay()._proxy_changed_sig.emit()
+                relay = self._get_host_notify_relay()
+                if relay is not None:
+                    relay._proxy_changed_sig.emit()
             except RuntimeError:
                 pass
             return
@@ -2529,7 +2590,11 @@ class Plugin:
             return True
 
         if getattr(self, '_quick_action_busy', False):
-            return False
+            deadline = float(getattr(self, '_quick_action_deadline', 0.0) or 0.0)
+            if deadline > 0.0 and time.monotonic() >= deadline:
+                self._quick_action_busy = False
+            else:
+                return False
         if act == 'toggle_daemon':
             want_start = bool(value) if isinstance(value, bool) else (self.get_cached_status() is None)
             act = 'start_daemon' if want_start else 'stop_daemon'
@@ -2551,7 +2616,14 @@ class Plugin:
             task = lambda p=payload: self.update_settings(p)
         elif act == 'set_tun_enabled':
             enable = bool(value)
-            if enable and not self.is_admin():
+            if enable and not self.is_daemon_admin():
+                parent = getattr(getattr(self, 'api', None), 'parent', None)
+                hide_pop = getattr(parent, '_hide_traffic_popover', None)
+                if callable(hide_pop):
+                    try:
+                        hide_pop()
+                    except Exception:
+                        pass
                 if not FramelessDialog.show_confirm(
                     '开启 TUN 虚拟网卡模式',
                     '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',
@@ -2572,10 +2644,18 @@ class Plugin:
         else:
             return False
 
+        self._ensure_env_switch_attrs()
+        my_gen = int(getattr(self, '_quick_action_gen', 0)) + 1
+        self._quick_action_gen = my_gen
         self._quick_action_busy = True
+        self._quick_action_deadline = time.monotonic() + (
+            35.0 if (act == 'set_tun_enabled' and bool(value)) else 20.0
+        )
 
         def _finish(res):
-            self._quick_action_busy = False
+            if getattr(self, '_quick_action_gen', my_gen) == my_gen:
+                self._quick_action_busy = False
+                self._quick_action_deadline = 0.0
             if isinstance(res, Exception):
                 ok, msg = False, str(res)
             elif isinstance(res, tuple) and len(res) >= 2:
@@ -2753,6 +2833,7 @@ class Plugin:
                     daemon=True,
                 ).start()
             self._close_http_nonblocking()
+            self._close_ctrl_http_nonblocking()
             self._close_traffic_http_nonblocking()
         else:
             # 禁用插件路径：将停止守护进程与回调服务放到后台线程，避免阻塞设置界面
@@ -2767,6 +2848,7 @@ class Plugin:
                     except Exception:
                         pass
                 self._close_http_nonblocking()
+                self._close_ctrl_http_nonblocking()
                 self._close_traffic_http_nonblocking()
 
             threading.Thread(
@@ -2782,6 +2864,12 @@ class Plugin:
             return ctypes.windll.shell32.IsUserAnAdmin() != 0
         except Exception:
             return False
+
+    def is_daemon_admin(self) -> bool:
+        if self.is_admin():
+            return True
+        st = self.get_cached_status() if hasattr(self, '_status_lock') else None
+        return bool(isinstance(st, dict) and st.get('is_admin'))
 
     def _ctrl_url(self, path: str) -> str:
         return f'http://127.0.0.1:{self.control_port}{path}'
@@ -2877,10 +2965,10 @@ class Plugin:
             'X-Control-Token': self._control_token,
             'Connection': 'close',
         }
-        http_lock = self._get_http_lock()
-        if http_lock.acquire(blocking=False):
+        ctrl_lock = self._get_ctrl_http_lock()
+        if ctrl_lock.acquire(blocking=False):
             try:
-                self._http.post(
+                self._get_ctrl_http().post(
                     self._ctrl_url('/shutdown'),
                     headers=shutdown_headers,
                     timeout=0.4,
@@ -2888,8 +2976,8 @@ class Plugin:
             except Exception:
                 pass
             finally:
-                self._finish_pending_http_close_locked()
-                http_lock.release()
+                self._finish_pending_ctrl_http_close_locked()
+                ctrl_lock.release()
         else:
             try:
                 with requests.Session() as tmp_sess:
@@ -2924,9 +3012,9 @@ class Plugin:
 
     def stop_daemon(self, *, _from_auto: bool = False) -> tuple[bool, str]:
         with self._daemon_lock:
-            with self._get_http_lock():
+            with self._get_ctrl_http_lock():
                 try:
-                    self._http.post(
+                    self._get_ctrl_http().post(
                         self._ctrl_url('/shutdown'),
                         headers={
                             'X-Control-Token': self._control_token,
@@ -2937,7 +3025,7 @@ class Plugin:
                 except Exception:
                     pass
                 finally:
-                    self._finish_pending_http_close_locked()
+                    self._finish_pending_ctrl_http_close_locked()
 
             if self._proc is not None:
                 try:
@@ -2966,16 +3054,16 @@ class Plugin:
 
     # ── HTTP 控制与状态轮询 ──
 
-    def fetch_status(self, *, strict: bool = False) -> Optional[dict]:
+    def fetch_status(self, *, strict: bool = False, timeout: Optional[tuple[float, float]] = None) -> Optional[dict]:
         with self._get_http_lock():
             cached = self.get_cached_status()
-            timeout = (0.8, 2.5) if cached is not None else (0.6, 1.8)
+            eff_timeout = timeout if timeout is not None else ((0.8, 2.5) if cached is not None else (0.6, 1.8))
             last_exc: Optional[Exception] = None
             url = self._ctrl_url('/status')
             try:
                 for attempt in range(2):
                     try:
-                        kwargs = {'timeout': timeout}
+                        kwargs = {'timeout': eff_timeout}
                         if attempt > 0:
                             kwargs['headers'] = {'Connection': 'close'}
                         r = self._http.get(url, **kwargs)
@@ -3059,12 +3147,12 @@ class Plugin:
         val = (twfid or '').strip()
         if not val:
             return False, 'TWFID 为空'
-        with self._get_http_lock():
+        with self._get_ctrl_http_lock():
             try:
-                r = self._http.post(
+                r = self._get_ctrl_http().post(
                     self._ctrl_url('/twfid'),
                     json={'twfid': val},
-                    timeout=2.0,
+                    timeout=(0.8, 2.0),
                 )
                 if r.status_code == 200:
                     return True, '已同步 TWFID 到代理内核'
@@ -3072,7 +3160,7 @@ class Plugin:
             except Exception as e:
                 return False, f'同步 TWFID 失败: {e}'
             finally:
-                self._finish_pending_http_close_locked()
+                self._finish_pending_ctrl_http_close_locked()
 
     def _on_twfid_updated(self, twfid: str):
         if not self.auto_sync_twfid or not twfid:
@@ -3117,14 +3205,27 @@ class Plugin:
         except Exception as e:
             return False, str(e)
 
+    def _ctrl_post_json(self, path: str, payload: dict, timeout: tuple[float, float]):
+        url = self._ctrl_url(path)
+        with self._get_ctrl_http_lock():
+            try:
+                for attempt in range(2):
+                    try:
+                        kwargs = {'json': payload, 'timeout': timeout}
+                        if attempt > 0:
+                            kwargs['headers'] = {'Connection': 'close'}
+                        r = self._get_ctrl_http().post(url, **kwargs)
+                        return r, r.json()
+                    except Exception as exc:
+                        if attempt == 0 and _is_stale_keepalive_error(exc):
+                            continue
+                        raise
+            finally:
+                self._finish_pending_ctrl_http_close_locked()
+
     def set_mode(self, mode: str, *, _from_auto: bool = False) -> tuple[bool, str]:
         try:
-            with self._get_http_lock():
-                try:
-                    r = self._http.post(self._ctrl_url('/mode'), json={'mode': mode}, timeout=3.0)
-                    data = r.json()
-                finally:
-                    self._finish_pending_http_close_locked()
+            r, data = self._ctrl_post_json('/mode', {'mode': mode}, timeout=(0.8, 3.0))
             if r.status_code == 200 and data.get('ok'):
                 if not _from_auto:
                     self._mark_manual_proxy_change('set_mode')
@@ -3136,41 +3237,54 @@ class Plugin:
 
     def update_settings(self, payload: dict, *, _from_auto: bool = False) -> tuple[bool, str]:
         try:
-            timeout = 12.0 if 'tun_enabled' in payload or 'winhttp_proxy' in payload else 4.0
-            with self._get_http_lock():
-                try:
-                    r = self._http.post(self._ctrl_url('/settings'), json=payload, timeout=timeout)
-                    data = r.json()
-                finally:
-                    self._finish_pending_http_close_locked()
+            timeout = (0.8, 12.0) if ('tun_enabled' in payload or 'winhttp_proxy' in payload) else (0.8, 4.0)
+            r, data = self._ctrl_post_json('/settings', payload, timeout=timeout)
             if r.status_code != 200 or not data.get('ok'):
                 return False, data.get('error', r.text)
             if not _from_auto and isinstance(payload, dict) and (_TRACKED_MANUAL_SETTING_KEYS & set(payload.keys())):
                 self._mark_manual_proxy_change('update_settings')
             if data.get('elevating'):
-                # 等待提权后的新实例重新上线
+                # 等待提权后的新实例重新上线（严格单调时钟预算，区分取消 UAC 回滚与真正提权成功）
                 self._elevating_tun = True
                 self._proc = None
+                start_ts = time.monotonic()
+                deadline = start_ts + 22.0
+                saw_offline = False
                 try:
-                    for _ in range(30):
+                    time.sleep(0.25)
+                    while time.monotonic() < deadline:
                         if self._stop_requested:
                             return False, '已停止'
-                        time.sleep(0.3)
-                        if self._stop_requested:
-                            return False, '已停止'
-                        st = self.fetch_status(strict=True)
-                        if st is not None:
+                        st = self.fetch_status(strict=True, timeout=(0.35, 0.9))
+                        if st is None:
+                            saw_offline = True
+                            time.sleep(0.25)
+                            continue
+                        if bool(st.get('is_admin')):
                             if payload.get('tun_enabled'):
-                                for _wait_tun in range(3):
+                                tun_deadline = min(deadline, time.monotonic() + 3.0)
+                                while time.monotonic() < tun_deadline:
                                     tun_st = st.get('tun_status') or {}
-                                    if tun_st.get('running') or tun_st.get('standby_for_clash'):
+                                    if tun_st.get('running') or tun_st.get('standby_for_clash') or tun_st.get('error'):
                                         break
                                     if self._stop_requested:
                                         return False, '已停止'
-                                    time.sleep(0.3)
-                                    st = self.fetch_status(strict=True) or st
-                            self._notify_host_proxy_changed()
+                                    time.sleep(0.25)
+                                    st = self.fetch_status(strict=True, timeout=(0.35, 0.9)) or st
+                                tun_st = st.get('tun_status') or {}
+                                tun_err = str(tun_st.get('error') or '').strip()
+                                self._notify_host_proxy_changed()
+                                if tun_err and not (tun_st.get('running') or tun_st.get('standby_for_clash')):
+                                    return False, f'TUN 启动失败: {tun_err}'
+                            else:
+                                self._notify_host_proxy_changed()
                             return True, 'TUN 内核已提权并上线'
+                        cfg = st.get('config') or {}
+                        if saw_offline or (time.monotonic() - start_ts >= 1.0 and not cfg.get('tun_enabled')):
+                            self._notify_host_proxy_changed()
+                            return False, '已取消管理员授权，TUN 未开启'
+                        time.sleep(0.25)
+                    self._notify_host_proxy_changed()
                     return False, '等待提权内核启动超时（可能取消了 UAC 授权）'
                 finally:
                     self._elevating_tun = False
@@ -3181,12 +3295,7 @@ class Plugin:
 
     def cert_action(self, act: str) -> tuple[bool, str]:
         try:
-            with self._get_http_lock():
-                try:
-                    r = self._http.post(self._ctrl_url(f'/cert/{act}'), json={}, timeout=15.0)
-                    data = r.json()
-                finally:
-                    self._finish_pending_http_close_locked()
+            r, data = self._ctrl_post_json(f'/cert/{act}', {}, timeout=(0.8, 15.0))
             if r.status_code == 200 and data.get('ok'):
                 self.fetch_status()
                 return True, '根证书已安装到系统' if act == 'install' else '根证书已卸载'
@@ -3251,7 +3360,7 @@ class Plugin:
         _run_bg(lambda: self.update_settings(payload), label, done)
 
     def _menu_toggle_tun(self, enable: bool):
-        if enable and not self.is_admin():
+        if enable and not self.is_daemon_admin():
             if not FramelessDialog.show_confirm(
                 '开启 TUN 虚拟网卡模式',
                 '开启 TUN 虚拟网卡需要管理员权限，系统将弹出 UAC 授权框提权后台代理内核。\n是否继续？',

@@ -67,6 +67,8 @@ type app struct {
 	panelPwdFlag    string
 
 	winhttpManaged atomic.Bool
+	elevating      atomic.Bool
+	elevatingRun   atomic.Bool
 	shutdownOnce   sync.Once
 	doneCh         chan struct{}
 }
@@ -215,11 +217,22 @@ func (a *app) setTunEnabled(enable bool) (bool, error) {
 		return false, err
 	}
 
-	// 标准用户点击开启 TUN：保存配置、释放端口并请求 UAC 提权重启后台引擎
+	// 标准用户点击开启 TUN：标记提权中并先让 HTTP 响应返回，再由 performTunElevation 异步释放端口并拉起 UAC
+	a.elevating.Store(true)
+	return true, nil
+}
+
+func (a *app) performTunElevation() {
+	if !a.elevatingRun.CompareAndSwap(false, true) {
+		return
+	}
 	if err := a.store.Update(func(c *config.Config) {
 		c.TunEnabled = true
 	}); err != nil {
-		return false, err
+		log.Printf("[TUN] 保存提权配置失败: %v", err)
+		a.elevatingRun.Store(false)
+		a.elevating.Store(false)
+		return
 	}
 
 	if a.controlSrv != nil {
@@ -230,6 +243,7 @@ func (a *app) setTunEnabled(enable bool) (bool, error) {
 	}
 
 	if err := winui.RelaunchElevated(!a.standalone, a.buildRelaunchArgs(true)...); err != nil {
+		log.Printf("[TUN] 提权启动失败或已取消 UAC: %v", err)
 		_ = a.store.Update(func(c *config.Config) {
 			c.TunEnabled = false
 		})
@@ -240,14 +254,12 @@ func (a *app) setTunEnabled(enable bool) (bool, error) {
 		if a.controlSrv != nil {
 			_ = a.controlSrv.Start()
 		}
-		return false, fmt.Errorf("开启 TUN 模式需要管理员权限（%v）", err)
+		a.elevatingRun.Store(false)
+		a.elevating.Store(false)
+		return
 	}
 
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		a.requestExit()
-	}()
-	return true, nil
+	a.requestExit()
 }
 
 func (a *app) syncSystemProxyState() control.SysProxyState {
@@ -555,16 +567,19 @@ func main() {
 	a.controlSrv = control.NewServer(store, caMgr, a.authMgr, a.proxySrv, a.tracker, control.Hooks{
 		ApplyMode:             a.applyMode,
 		SetProxyEnabled:       a.setProxyEnabled,
-		SetTunEnabled:         a.setTunEnabled,
-		SetSystemProxy:        a.setSystemProxy,
-		SetWinHTTPProxy:       a.setWinHTTPProxy,
-		SetAllowLAN:           a.setAllowLAN,
-		ProxyRunning:          func() bool { return a.proxySrv.IsRunning() && !a.proxySrv.IsBridgeActive() },
-		TunRunning:            func() bool { return a.tunMgr.IsRunning() },
-		TunStatus:             func() any { return a.tunMgr.Status() },
-		IsAdmin:               winui.IsElevated,
-		SystemProxyActive:     a.sysProxy.IsActive,
-		SystemProxyState:      a.syncSystemProxyState,
+		SetTunEnabled:           a.setTunEnabled,
+		TriggerTunElevation:     a.performTunElevation,
+		SetSystemProxy:          a.setSystemProxy,
+		SetWinHTTPProxy:         a.setWinHTTPProxy,
+		SetAllowLAN:             a.setAllowLAN,
+		ProxyRunning:            func() bool { return a.proxySrv.IsRunning() && !a.proxySrv.IsBridgeActive() },
+		TunRunning:              func() bool { return a.tunMgr.IsRunning() },
+		TunStandby:              func() bool { return a.tunMgr.IsStandby() },
+		TunStatus:               func() any { return a.tunMgr.Status() },
+		IsAdmin:                 winui.IsElevated,
+		SystemProxyActive:       a.sysProxy.IsActive,
+		SystemProxyCachedActive: a.sysProxy.CachedActive,
+		SystemProxyState:        a.syncSystemProxyState,
 		WinHTTPProxyActive:    a.winhttpProxyActive,
 		OnRuleChanged:         a.tunMgr.OnRuleChanged,
 		Shutdown:              a.requestExit,
@@ -600,6 +615,8 @@ func main() {
 				log.Printf("[TUN] 启动自动开启 TUN 失败: %v", err)
 				logHub.Add("TUN", "err", fmt.Sprintf("启动时开启 TUN 失败: %v", err))
 				_ = store.Update(func(c *config.Config) { c.TunEnabled = false })
+			} else {
+				_ = store.Update(func(c *config.Config) { c.TunEnabled = true })
 			}
 		} else {
 			log.Printf("[TUN] 当前非管理员权限启动，已跳过自动开启 TUN 模式")

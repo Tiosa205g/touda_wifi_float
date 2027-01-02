@@ -55,6 +55,13 @@ func NewSysProxyManager() *SysProxyManager {
 	return &SysProxyManager{}
 }
 
+func (m *SysProxyManager) CachedActive() bool {
+	m.mu.Lock()
+	active := m.active
+	m.mu.Unlock()
+	return active
+}
+
 func (m *SysProxyManager) IsActive() bool {
 	m.mu.Lock()
 	cur := m.curAddr
@@ -135,13 +142,11 @@ func (m *SysProxyManager) Sync(expectedAddr string) SysProxyStatus {
 // Enable 开启 Windows 系统代理并指向 proxyAddr（如 "127.0.0.1:18118"）。
 func (m *SysProxyManager) Enable(proxyAddr string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
+		m.mu.Unlock()
 		return fmt.Errorf("打开 Windows 代理注册表失败: %w", err)
 	}
-	defer k.Close()
 
 	if !m.hasSaved {
 		m.backup = readRegBackup(k)
@@ -149,37 +154,45 @@ func (m *SysProxyManager) Enable(proxyAddr string) error {
 	}
 
 	if err := k.SetDWordValue("ProxyEnable", 1); err != nil {
+		_ = k.Close()
+		m.mu.Unlock()
 		return fmt.Errorf("写入 ProxyEnable 失败: %w", err)
 	}
 	if err := k.SetStringValue("ProxyServer", proxyAddr); err != nil {
+		_ = k.Close()
+		m.mu.Unlock()
 		return fmt.Errorf("写入 ProxyServer 失败: %w", err)
 	}
 	if err := k.SetStringValue("ProxyOverride", defaultProxyOverride); err != nil {
+		_ = k.Close()
+		m.mu.Unlock()
 		return fmt.Errorf("写入 ProxyOverride 失败: %w", err)
 	}
 	// 避免残留旧 PAC 覆盖手动代理
 	_ = k.DeleteValue("AutoConfigURL")
+	_ = k.Close()
 
-	notifyWinInetChange()
 	m.active = true
 	m.curAddr = proxyAddr
+	m.mu.Unlock()
+
+	notifyWinInetChangeAsync()
 	return nil
 }
 
 // Disable 关闭本程序接管的 Windows 系统代理，并还原进入前备份的原注册表值。
 func (m *SysProxyManager) Disable() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if !m.active && !m.hasSaved {
+		m.mu.Unlock()
 		return nil
 	}
 
 	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
+		m.mu.Unlock()
 		return fmt.Errorf("打开 Windows 代理注册表失败: %w", err)
 	}
-	defer k.Close()
 
 	if m.hasSaved {
 		restoreRegBackup(k, m.backup)
@@ -187,10 +200,13 @@ func (m *SysProxyManager) Disable() error {
 	} else {
 		_ = k.SetDWordValue("ProxyEnable", 0)
 	}
+	_ = k.Close()
 
-	notifyWinInetChange()
 	m.active = false
 	m.curAddr = ""
+	m.mu.Unlock()
+
+	notifyWinInetChangeAsync()
 	return nil
 }
 
@@ -250,6 +266,25 @@ func delIfExists(k registry.Key, name string) {
 	err := k.DeleteValue(name)
 	if err != nil && !errors.Is(err, registry.ErrNotExist) {
 		_ = err
+	}
+}
+
+var (
+	winInetNotifyOnce sync.Once
+	winInetNotifyCh   = make(chan struct{}, 1)
+)
+
+func notifyWinInetChangeAsync() {
+	winInetNotifyOnce.Do(func() {
+		go func() {
+			for range winInetNotifyCh {
+				notifyWinInetChange()
+			}
+		}()
+	})
+	select {
+	case winInetNotifyCh <- struct{}{}:
+	default:
 	}
 }
 

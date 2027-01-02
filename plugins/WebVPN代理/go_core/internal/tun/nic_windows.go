@@ -3,13 +3,16 @@
 package tun
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -567,10 +570,30 @@ func cleanupTunInterface(luid uint64, tunName string) {
 	_ = flushUnicastAddresses(luid, windows.AF_INET6)
 }
 
+var (
+	dnsFlushOnce sync.Once
+	dnsFlushCh   = make(chan struct{}, 1)
+)
+
 // FlushDNSResolverCache 清空 Windows 本地 DNS 缓存，避免 FakeIP 在启停 TUN 后残留。
 func FlushDNSResolverCache() {
 	if procDnsFlushResolverCache.Find() == nil {
 		_, _, _ = procDnsFlushResolverCache.Call()
+	}
+}
+
+// TriggerFlushDNSResolverCache 合并并异步触发系统 DNS 缓存刷新，避免 Dnscache RPC 阻塞控制接口。
+func TriggerFlushDNSResolverCache() {
+	dnsFlushOnce.Do(func() {
+		go func() {
+			for range dnsFlushCh {
+				FlushDNSResolverCache()
+			}
+		}()
+	})
+	select {
+	case dnsFlushCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -783,7 +806,9 @@ func setInterfaceDNSViaNetsh(tunName string, family uint16, servers []netip.Addr
 	} else {
 		args = []string{"interface", proto, "set", "dnsservers", "name=" + name, "source=static", "address=" + servers[0].String(), "validate=no"}
 	}
-	cmd := exec.Command("netsh", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "netsh", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("netsh dns failed (%s): %w", strings.TrimSpace(string(out)), err)

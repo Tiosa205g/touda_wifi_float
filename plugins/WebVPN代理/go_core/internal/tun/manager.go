@@ -76,6 +76,7 @@ type Manager struct {
 	logHub        *logbuf.Hub
 	onStateChange func()
 
+	opMu            sync.Mutex
 	mu              sync.Mutex
 	desiredRunning  bool
 	standbyForClash bool
@@ -179,6 +180,12 @@ func (m *Manager) IsRunning() bool {
 	return m.running
 }
 
+func (m *Manager) IsStandby() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.standbyForClash
+}
+
 func (m *Manager) IsEnabledOrStandby() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -191,7 +198,7 @@ func (m *Manager) OnRuleChanged() {
 		m.dnsHandler.ClearCache()
 	}
 	if m.IsRunning() {
-		FlushDNSResolverCache()
+		TriggerFlushDNSResolverCache()
 	}
 }
 
@@ -323,6 +330,9 @@ func (m *Manager) DirectDialContext(ctx context.Context, network, addr string) (
 }
 
 func (m *Manager) Start() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	m.desiredRunning = true
 	if m.running {
@@ -351,7 +361,7 @@ func (m *Manager) Start() error {
 		return nil
 	}
 
-	if err := m.startAdapter(); err != nil {
+	if err := m.startAdapterLocked(); err != nil {
 		m.mu.Lock()
 		m.desiredRunning = false
 		m.standbyForClash = false
@@ -361,7 +371,7 @@ func (m *Manager) Start() error {
 	return nil
 }
 
-func (m *Manager) startAdapter() error {
+func (m *Manager) startAdapterLocked() error {
 	m.mu.Lock()
 	if m.running {
 		m.standbyForClash = false
@@ -498,8 +508,8 @@ func (m *Manager) startAdapter() error {
 	go m.readFromWintunLoop(stopCh, sess, sess.ReadWaitEvent(), ep)
 	go m.writeToWintunLoop(stopCh, sess, ep)
 
-	// 在 Wintun 收发循环就绪后再清空系统 DNS 缓存，确保新查询能被立即接管
-	FlushDNSResolverCache()
+	// 在 Wintun 收发循环就绪后再异步清空系统 DNS 缓存，避免 Dnscache RPC 阻塞控制接口
+	TriggerFlushDNSResolverCache()
 
 	m.emitLog("TUN", "ok", "TUN 虚拟网卡 [%s] 已启动 (%s/30, DNS %s / %s, MTU %d)", tunName, tunAdapterIPv4, tunAdapterDNS4, tunAdapterDNS6, mtu)
 	log.Printf("[TUN] 已启动虚拟网卡 %s (%s/30, DNS %s / %s)", tunName, tunAdapterIPv4, tunAdapterDNS4, tunAdapterDNS6)
@@ -508,15 +518,18 @@ func (m *Manager) startAdapter() error {
 }
 
 func (m *Manager) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	m.desiredRunning = false
 	wasStandby := m.standbyForClash
 	m.standbyForClash = false
 	m.mu.Unlock()
-	m.stopAdapter(wasStandby)
+	m.stopAdapterLocked(wasStandby)
 }
 
-func (m *Manager) stopAdapter(logStandby bool) {
+func (m *Manager) stopAdapterLocked(logStandby bool) {
 	m.mu.Lock()
 	if !m.running {
 		m.mu.Unlock()
@@ -564,8 +577,8 @@ func (m *Manager) stopAdapter(logStandby bool) {
 	if wt != nil {
 		_ = wt.Close()
 	}
-	// 适配器销毁后再清空系统 DNS 缓存和内存映射，避免关闭瞬间残留 FakeIP
-	FlushDNSResolverCache()
+	// 适配器销毁后再异步清空系统 DNS 缓存和内存映射，避免关闭瞬间残留 FakeIP 或阻塞 RPC
+	TriggerFlushDNSResolverCache()
 	m.fakePool.Clear()
 	if m.dnsHandler != nil {
 		m.dnsHandler.ClearCache()
@@ -721,17 +734,31 @@ func (m *Manager) watchLoop(stopCh <-chan struct{}) {
 			}
 			if snap.ClashTUNActive && running {
 				// 检测到用户开启了 Clash TUN：立刻让出 0.0.0.0/1 路由与 DNS，避免 FakeIP 冲突
+				m.opMu.Lock()
 				m.mu.Lock()
-				m.standbyForClash = true
+				stillNeedStop := m.desiredRunning && m.running
+				if stillNeedStop {
+					m.standbyForClash = true
+				}
 				m.mu.Unlock()
-				m.emitLog("TUN", "warn", "检测到 Clash TUN (%v) 已开启：本程序 TUN 已自动让路避让（由 Clash 分流转发至本地代理）", snap.ClashTUNNames)
-				m.stopAdapter(true)
+				if stillNeedStop {
+					m.emitLog("TUN", "warn", "检测到 Clash TUN (%v) 已开启：本程序 TUN 已自动让路避让（由 Clash 分流转发至本地代理）", snap.ClashTUNNames)
+					m.stopAdapterLocked(true)
+				}
+				m.opMu.Unlock()
 			} else if !snap.ClashTUNActive && standby && !running {
 				// Clash TUN 已关闭：自动恢复本程序 TUN 虚拟网卡
-				m.emitLog("TUN", "info", "检测到 Clash TUN 已关闭，正在自动恢复本程序 TUN 虚拟网卡...")
-				if err := m.startAdapter(); err != nil {
-					m.emitLog("TUN", "err", "自动恢复 TUN 失败: %v", err)
+				m.opMu.Lock()
+				m.mu.Lock()
+				stillNeedStart := m.desiredRunning && m.standbyForClash && !m.running
+				m.mu.Unlock()
+				if stillNeedStart {
+					m.emitLog("TUN", "info", "检测到 Clash TUN 已关闭，正在自动恢复本程序 TUN 虚拟网卡...")
+					if err := m.startAdapterLocked(); err != nil {
+						m.emitLog("TUN", "err", "自动恢复 TUN 失败: %v", err)
+					}
 				}
+				m.opMu.Unlock()
 			}
 		}
 	}

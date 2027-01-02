@@ -4881,3 +4881,69 @@ def test_frameless_dialog_resizable_disables_top_level_hfw(qapp):
         dlg_res.close()
         dlg_fix.close()
         qapp.processEvents()
+
+
+def test_traffic_popover_shortcuts_reuse_buttons_and_update_snapshot_diff(qapp):
+    """验证结构指纹未变时复用快捷按钮并原地更新 tooltip/callback，且 update_snapshot 无布局变化返回 False。"""
+    from qfluentwidgets import FluentIcon as FIF
+    from src.traffic_monitor import ProxyTrafficSnapshot, TrafficRate, TrafficSnapshot
+    from ui.components.traffic_widget import TrafficPopover
+
+    pop = TrafficPopover()
+    try:
+        calls = []
+        sc1 = [
+            {
+                "id": "panel",
+                "label": "控制面板",
+                "icon": FIF.VPN,
+                "badge": "",
+                "tone": "default",
+                "tooltip": "旧提示",
+                "callback": lambda: calls.append("old"),
+            }
+        ]
+        pop.set_shortcuts(sc1)
+        assert len(pop._shortcut_buttons) == 1
+        btn1 = pop._shortcut_buttons[0][0]
+        assert btn1.toolTip() == "旧提示"
+
+        sc2 = [
+            {
+                "id": "panel",
+                "label": "控制面板",
+                "icon": FIF.VPN,
+                "badge": "",
+                "tone": "default",
+                "tooltip": "新提示",
+                "callback": lambda: calls.append("new"),
+            }
+        ]
+        pop.set_shortcuts(sc2)
+        assert pop._shortcut_buttons[0][0] is btn1
+        assert btn1.toolTip() == "新提示"
+
+        triggered = []
+        pop.shortcutTriggered.connect(lambda fn: (triggered.append(fn), fn()))
+        btn1.click()
+        assert calls == ["new"]
+        assert len(triggered) == 1
+
+        # 变更 badge 应重建按钮
+        sc3 = [dict(sc2[0], badge="2")]
+        pop.set_shortcuts(sc3)
+        assert pop._shortcut_buttons[0][0] is not btn1
+
+        # update_snapshot 首次切双栏返回 True，后续相同布局帧返回 False
+        snap = TrafficSnapshot(
+            timestamp=1.0,
+            system=TrafficRate(up_bps=10.0, down_bps=20.0),
+            active_adapters=("WLAN",),
+            proxy=ProxyTrafficSnapshot(enabled=True, running=True, mode="campus", mode_label="校内+学术"),
+        )
+        assert pop.update_snapshot(snap) is True
+        assert pop.update_snapshot(snap) is False
+    finally:
+        pop.close()
+        pop.deleteLater()
+        qapp.processEvents()

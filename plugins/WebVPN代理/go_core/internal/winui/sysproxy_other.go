@@ -23,6 +23,10 @@ func (m *SysProxyManager) IsActive() bool {
 	return false
 }
 
+func (m *SysProxyManager) CachedActive() bool {
+	return false
+}
+
 func (m *SysProxyManager) Sync(expectedAddr string) SysProxyStatus {
 	return SysProxyStatus{}
 }

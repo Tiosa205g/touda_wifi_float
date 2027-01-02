@@ -44,16 +44,19 @@ type Capabilities struct {
 type Hooks struct {
 	ApplyMode             func(mode string) error
 	SetProxyEnabled       func(enable bool) error
-	SetTunEnabled         func(enable bool) (elevating bool, err error)
-	SetSystemProxy        func(enable bool) error
-	SetWinHTTPProxy       func(enable bool) error
-	SetAllowLAN           func(enable bool) error
-	ProxyRunning          func() bool
-	TunRunning            func() bool
-	TunStatus             func() any
-	IsAdmin               func() bool
-	SystemProxyActive     func() bool
-	SystemProxyState      func() SysProxyState
+	SetTunEnabled           func(enable bool) (elevating bool, err error)
+	TriggerTunElevation     func()
+	SetSystemProxy          func(enable bool) error
+	SetWinHTTPProxy         func(enable bool) error
+	SetAllowLAN             func(enable bool) error
+	ProxyRunning            func() bool
+	TunRunning              func() bool
+	TunStandby              func() bool
+	TunStatus               func() any
+	IsAdmin                 func() bool
+	SystemProxyActive       func() bool
+	SystemProxyCachedActive func() bool
+	SystemProxyState        func() SysProxyState
 	WinHTTPProxyActive    func() bool
 	OnRuleChanged         func()
 	OnStateChanged        func()
@@ -330,14 +333,22 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	if s.hooks.TunRunning != nil {
 		tunRunning = s.hooks.TunRunning()
 	}
+	tunStandby := s.hooks.TunStandby != nil && s.hooks.TunStandby()
+	sysProxyActive := cfg.SystemProxy && proxyRunning
+	if s.hooks.SystemProxyCachedActive != nil {
+		sysProxyActive = s.hooks.SystemProxyCachedActive() && proxyRunning
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"active":              proxyRunning || clashBridgeActive || tunRunning,
-		"mode":                cfg.Mode,
-		"proxy_running":       proxyRunning,
-		"clash_bridge_active": clashBridgeActive,
-		"tun_running":         tunRunning,
-		"direct_passthrough":  cfg.DirectPassthrough,
-		"traffic":             s.trafficPayload(),
+		"active":                proxyRunning || clashBridgeActive || tunRunning,
+		"mode":                  cfg.Mode,
+		"proxy_running":         proxyRunning,
+		"clash_bridge_active":   clashBridgeActive,
+		"tun_enabled":           cfg.TunEnabled || tunRunning || tunStandby,
+		"tun_running":           tunRunning,
+		"tun_standby_for_clash": !tunRunning && tunStandby,
+		"system_proxy_active":   sysProxyActive,
+		"direct_passthrough":    cfg.DirectPassthrough,
+		"traffic":               s.trafficPayload(),
 	})
 }
 
@@ -585,6 +596,22 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				c.TunEnabled = *req.TunEnabled
 			})
 		}
+	}
+
+	// 需要 UAC 提权重启时先写出并 flush HTTP 响应，再异步停止监听与拉起 UAC，避免调用方遭遇 RemoteDisconnected
+	if elevating && s.hooks.TriggerTunElevation != nil {
+		if s.hooks.OnStateChanged != nil {
+			s.hooks.OnStateChanged()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "elevating": true})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			s.hooks.TriggerTunElevation()
+		}()
+		return
 	}
 
 	// 允许局域网切换可能触发控制面板热重启，放在响应写出后再异步重启控制面板监听，避免断开当前 HTTP 响应

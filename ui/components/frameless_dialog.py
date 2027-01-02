@@ -856,6 +856,8 @@ class FramelessDialog(QDialog):
         dlg.add_buttons(cancel_btn, ok_btn)
         dlg.finalize_size(parent, button_widths=(100, max(104, ok_btn.sizeHint().width())))
         ok_btn.setFocus()
+        dlg.raise_()
+        dlg.activateWindow()
         return bool(dlg.exec())
 
     @staticmethod

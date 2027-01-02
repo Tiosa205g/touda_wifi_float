@@ -1320,8 +1320,8 @@ class TrafficPopover(QWidget):
         show_switches = bool(self._dual_mode and flag)
         changed = (
             (self._proxy_controllable != flag)
-            or (self.proxyControlsBox.isVisible() != show_switches)
-            or (self._modeSegFrame.isVisible() != flag)
+            or ((not self.proxyControlsBox.isHidden()) != show_switches)
+            or ((not self._modeSegFrame.isHidden()) != flag)
         )
         self._proxy_controllable = flag
         self.proxyControlsBox.setVisible(show_switches)
@@ -1457,8 +1457,8 @@ class TrafficPopover(QWidget):
         show_switches = bool(flag and self._proxy_controllable)
         changed = (
             (self._dual_mode != flag)
-            or (self.columnDivider.isVisible() != flag)
-            or (self.proxyControlsBox.isVisible() != show_switches)
+            or ((not self.columnDivider.isHidden()) != flag)
+            or ((not self.proxyControlsBox.isHidden()) != show_switches)
         )
         self._dual_mode = flag
         self.columnDivider.setVisible(flag)
@@ -1501,6 +1501,26 @@ class TrafficPopover(QWidget):
             })
 
         self._shortcut_items = normalized
+        fingerprint = [
+            (
+                m["id"],
+                m["label"],
+                m["badge"],
+                m["tone"],
+                id(m["icon"]) if m["icon"] is not None else None,
+            )
+            for m in normalized
+        ]
+        prev_fp = getattr(self, "_shortcut_fingerprint", None)
+        if prev_fp == fingerprint and len(self._shortcut_buttons) == len(normalized):
+            for (btn, meta), new_meta in zip(self._shortcut_buttons, normalized):
+                meta["callback"] = new_meta["callback"]
+                meta["tooltip"] = new_meta["tooltip"]
+                if btn.toolTip() != new_meta["tooltip"]:
+                    btn.setToolTip(new_meta["tooltip"])
+            return
+
+        self._shortcut_fingerprint = fingerprint
         self._clear_shortcut_rows()
         for btn, _meta in self._shortcut_buttons:
             btn.setParent(None)
@@ -1508,7 +1528,7 @@ class TrafficPopover(QWidget):
         self._shortcut_buttons.clear()
 
         has_items = bool(normalized)
-        vis_changed = (self.shortcutContainer.isVisible() != has_items)
+        vis_changed = ((not self.shortcutContainer.isHidden()) != has_items)
         self.shortcutContainer.setVisible(has_items)
 
         for meta in normalized:
@@ -1521,8 +1541,9 @@ class TrafficPopover(QWidget):
             btn.setIconSize(QSize(12, 12))
             btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             btn.setToolTip(meta["tooltip"])
-            cb = meta["callback"]
-            btn.clicked.connect(lambda _checked=False, f=cb: self.shortcutTriggered.emit(f))
+            btn.clicked.connect(
+                lambda _checked=False, m=meta: self.shortcutTriggered.emit(m["callback"])
+            )
             self._shortcut_buttons.append((btn, meta))
 
         if has_items:
@@ -2097,14 +2118,31 @@ class TrafficPopover(QWidget):
         self._apply_direct_detail_text(self._direct_detail_raw_text, self._direct_detail_tooltip)
         self.update()
 
+    def _activate_popover_layout(self):
+        for lay in (
+            self.layout(),
+            self._card.layout(),
+            self.proxyControlsBox.layout(),
+        ):
+            if lay is not None:
+                lay.invalidate()
+        self.adjustSize()
+        for lay in (
+            self.layout(),
+            self._card.layout(),
+            self.proxyControlsBox.layout(),
+        ):
+            if lay is not None:
+                lay.activate()
+
     def apply_proxy_control_state(self, state: dict):
         """立即将插件缓存的代理控制态同步至浮卡控件，无需等待下一帧流量采样。"""
         if not isinstance(state, dict):
             return
         has_proxy = bool(state.get("enabled", True))
         vis_changed = (
-            (self.proxyContainer.isVisible() != has_proxy)
-            or (self.lblDirectDetail.isVisible() != has_proxy)
+            ((not self.proxyContainer.isHidden()) != has_proxy)
+            or ((not self.lblDirectDetail.isHidden()) != has_proxy)
         )
         self.proxyContainer.setVisible(has_proxy)
         self.lblDirectDetail.setVisible(has_proxy)
@@ -2139,15 +2177,9 @@ class TrafficPopover(QWidget):
             self._sync_proxy_controls()
 
         if vis_changed or layout_changed:
-            self.adjustSize()
-            if self.layout() is not None:
-                self.layout().activate()
-            if self._card.layout() is not None:
-                self._card.layout().activate()
-            if self.proxyControlsBox.layout() is not None:
-                self.proxyControlsBox.layout().activate()
+            self._activate_popover_layout()
 
-    def update_snapshot(self, snap: TrafficSnapshot):
+    def update_snapshot(self, snap: TrafficSnapshot) -> bool:
         self._last_snapshot = snap
         if snap.active_adapters:
             nic = snap.active_adapters[0]
@@ -2168,8 +2200,8 @@ class TrafficPopover(QWidget):
         proxy = snap.proxy
         has_proxy = proxy is not None and proxy.enabled
         vis_changed = (
-            (self.proxyContainer.isVisible() != has_proxy)
-            or (self.lblDirectDetail.isVisible() != has_proxy)
+            ((not self.proxyContainer.isHidden()) != has_proxy)
+            or ((not self.lblDirectDetail.isHidden()) != has_proxy)
         )
         self.proxyContainer.setVisible(has_proxy)
         self.lblDirectDetail.setVisible(has_proxy)
@@ -2214,13 +2246,9 @@ class TrafficPopover(QWidget):
             self.proxySparkline.set_series(snap.proxy_history_down, snap.proxy_history_up)
 
         if vis_changed or layout_changed:
-            self.adjustSize()
-            if self.layout() is not None:
-                self.layout().activate()
-            if self._card.layout() is not None:
-                self._card.layout().activate()
-            if self.proxyControlsBox.layout() is not None:
-                self.proxyControlsBox.layout().activate()
+            self._activate_popover_layout()
+            return True
+        return False
 
     def paintEvent(self, event):
         painter = QPainter(self)

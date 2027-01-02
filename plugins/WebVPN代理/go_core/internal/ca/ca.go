@@ -36,6 +36,19 @@ type Manager struct {
 
 	mu    sync.RWMutex
 	cache map[string]*tls.Certificate
+
+	winInstallMu     sync.Mutex
+	winInstallCached bool
+	winInstallVal    bool
+	winInstallAt     time.Time
+}
+
+func (m *Manager) invalidateWinInstallCache() {
+	m.winInstallMu.Lock()
+	m.winInstallCached = false
+	m.winInstallVal = false
+	m.winInstallAt = time.Time{}
+	m.winInstallMu.Unlock()
 }
 
 // NewManager 加载或首次生成本机独有的 Root CA（存放在 <dataDir>/ca/）。

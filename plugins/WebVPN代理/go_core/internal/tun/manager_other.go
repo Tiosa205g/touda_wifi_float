@@ -46,6 +46,7 @@ func NewManager(store *config.Store, proxySrv *proxy.Server, tracker *traffic.Tr
 func (m *Manager) StartWatcher()            {}
 func (m *Manager) Close()                   {}
 func (m *Manager) IsRunning() bool          { return false }
+func (m *Manager) IsStandby() bool          { return false }
 func (m *Manager) IsEnabledOrStandby() bool { return false }
 func (m *Manager) OnRuleChanged()           {}
 func (m *Manager) Stop()                    {}

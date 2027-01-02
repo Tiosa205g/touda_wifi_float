@@ -3,11 +3,13 @@
 package winui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -16,13 +18,25 @@ import (
 const (
 	winHTTPBypassList = "localhost;127.*;a.stu.edu.cn;1.1.1.2;*.webvpn.stu.edu.cn;*.geetest.com;*.geevisit.com;fe3cr.delivery.mp.microsoft.com;fe3.delivery.mp.microsoft.com;fe2.update.microsoft.com;*.sls.update.microsoft.com"
 
-	seeMaskNoCloseProcess = 0x00000040
+	seeMaskNoCloseProcess       = 0x00000040
+	winhttpAccessTypeNamedProxy = 3
 )
 
 var (
 	shell32DLL          = windows.NewLazySystemDLL("shell32.dll")
 	procShellExecuteExW = shell32DLL.NewProc("ShellExecuteExW")
+
+	winhttpDLL                              = windows.NewLazySystemDLL("winhttp.dll")
+	procWinHttpGetDefaultProxyConfiguration = winhttpDLL.NewProc("WinHttpGetDefaultProxyConfiguration")
+	kernel32DLL                             = windows.NewLazySystemDLL("kernel32.dll")
+	procGlobalFree                          = kernel32DLL.NewProc("GlobalFree")
 )
+
+type winHTTPProxyInfo struct {
+	AccessType  uint32
+	Proxy       *uint16
+	ProxyBypass *uint16
+}
 
 type shellExecuteInfoW struct {
 	CbSize       uint32
@@ -42,15 +56,37 @@ type shellExecuteInfoW struct {
 	HProcess     windows.Handle
 }
 
-// IsWinHTTPProxyActive 读取当前系统 WinHTTP 代理状态（无需管理员权限），判断是否正指向目标地址。
+// IsWinHTTPProxyActive 读取当前系统 WinHTTP 代理状态（无需管理员权限，优先走原生 winhttp.dll API 避免轮询拉起 netsh）。
 func IsWinHTTPProxyActive(proxyAddr string) bool {
-	cmd := exec.Command("netsh", "winhttp", "show", "proxy")
+	target := strings.ToLower(strings.TrimSpace(proxyAddr))
+	if target == "" {
+		return false
+	}
+	if procWinHttpGetDefaultProxyConfiguration.Find() == nil {
+		var info winHTTPProxyInfo
+		ret, _, _ := procWinHttpGetDefaultProxyConfiguration.Call(uintptr(unsafe.Pointer(&info)))
+		if ret != 0 {
+			if info.Proxy != nil {
+				defer func(p *uint16) { _, _, _ = procGlobalFree.Call(uintptr(unsafe.Pointer(p))) }(info.Proxy)
+			}
+			if info.ProxyBypass != nil {
+				defer func(p *uint16) { _, _, _ = procGlobalFree.Call(uintptr(unsafe.Pointer(p))) }(info.ProxyBypass)
+			}
+			if info.AccessType != winhttpAccessTypeNamedProxy || info.Proxy == nil {
+				return false
+			}
+			return strings.Contains(strings.ToLower(windows.UTF16PtrToString(info.Proxy)), target)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "netsh", "winhttp", "show", "proxy")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(string(out)), strings.ToLower(strings.TrimSpace(proxyAddr)))
+	return strings.Contains(strings.ToLower(string(out)), target)
 }
 
 // EnableWinHTTPProxy 申请一次 UAC 管理员权限：

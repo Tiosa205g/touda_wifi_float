@@ -1592,8 +1592,8 @@ class FloatBall(QWidget):
                 self._sync_traffic_capsule_geometry()
         pop = getattr(self, "_traffic_popover", None)
         if pop is not None and pop.isVisible():
-            pop.update_snapshot(snapshot)
-            self._position_traffic_popover()
+            if pop.update_snapshot(snapshot):
+                self._position_traffic_popover()
         tray = getattr(self, "tray", None)
         if tray is not None and hasattr(tray, "on_traffic_update"):
             tray.on_traffic_update(snapshot)
@@ -1656,9 +1656,31 @@ class FloatBall(QWidget):
         mapping = {
             "local": ("set_proxy_enabled", "切换中…", 20000),
             "system_proxy": ("set_system_proxy", "切换中…", 20000),
-            "tun": ("set_tun_enabled", "提权中…" if enabled else "关闭中…", 45000 if enabled else 20000),
             "direct_passthrough": ("set_direct_passthrough", "切换中…", 20000),
         }
+        if str(kind or "") == "tun":
+            if enabled:
+                daemon_admin = False
+                pm = getattr(self, "pm", None)
+                get_obj = getattr(pm, "get_plugin_object", None) if pm is not None else None
+                if callable(get_obj):
+                    try:
+                        plg_obj = get_obj("WebVPN代理")
+                        chk = getattr(plg_obj, "is_daemon_admin", None)
+                        if callable(chk):
+                            daemon_admin = bool(chk())
+                    except Exception:
+                        daemon_admin = False
+                busy_text = "开启中…" if daemon_admin else "提权中…"
+                timeout_ms = 20000 if daemon_admin else 35000
+                self._dispatch_popover_proxy_action(
+                    "set_tun_enabled", True, busy_text, timeout_ms=timeout_ms
+                )
+            else:
+                self._dispatch_popover_proxy_action(
+                    "set_tun_enabled", False, "关闭中…", timeout_ms=20000
+                )
+            return
         entry = mapping.get(str(kind or ""))
         if entry is None:
             return
@@ -1829,9 +1851,9 @@ class FloatBall(QWidget):
             pop.set_skin_id(wb.get_skin_id())
         pop.hoveredChanged.connect(self._on_traffic_widget_hover)
         pop.resetRequested.connect(self._on_traffic_reset_requested)
-        pop.proxyModeRequested.connect(self._on_popover_proxy_mode_requested)
-        pop.proxySwitchRequested.connect(self._on_popover_proxy_switch_requested)
-        pop.proxyDaemonRequested.connect(self._on_popover_proxy_daemon_requested)
+        pop.proxyModeRequested.connect(self._on_popover_proxy_mode_requested, Qt.QueuedConnection)
+        pop.proxySwitchRequested.connect(self._on_popover_proxy_switch_requested, Qt.QueuedConnection)
+        pop.proxyDaemonRequested.connect(self._on_popover_proxy_daemon_requested, Qt.QueuedConnection)
         pop.shortcutTriggered.connect(self._on_popover_shortcut_triggered)
         self._traffic_popover = pop
         self._sync_popover_proxy_controls()
@@ -2108,7 +2130,10 @@ class FloatBall(QWidget):
                     return True
             except RuntimeError:
                 pass
-        return QApplication.activePopupWidget() is not None
+        return (
+            QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+        )
 
     def _on_menu_closed(self):
         self._sync_dock_watch()

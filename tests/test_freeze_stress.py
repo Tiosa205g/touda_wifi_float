@@ -1409,3 +1409,202 @@ def test_service_page_dedup_prevents_duplicate_refresh_threads(qapp, monkeypatch
     assert len(callbacks) == 2
 
 
+# =========================================================================
+# TUN / 代理模式切换防卡死与防假死回归测试
+# =========================================================================
+
+def test_webvpn_control_proxy_not_blocked_by_slow_status_poll():
+    """后台线程长时间持有 _http_lock（慢 /status 轮询）时，set_mode 与 update_settings 必须走独立 _ctrl_http_lock 立即完成。"""
+    plg = _make_fake_proxy_plugin()
+    plg._ctrl_http = MagicMock()
+    plg._ctrl_http_lock = threading.RLock()
+    plg._ctrl_http_close_pending = False
+    plg._ctrl_http.post.return_value = MagicMock(status_code=200, json=lambda: {"ok": True})
+    plg.fetch_status = lambda **kw: None
+
+    locked = threading.Event()
+    release = threading.Event()
+
+    def _hold_poll_lock():
+        with plg._http_lock:
+            locked.set()
+            release.wait(timeout=2.0)
+
+    t = threading.Thread(target=_hold_poll_lock, daemon=True)
+    t.start()
+    assert locked.wait(timeout=1.0)
+    try:
+        t0 = time.perf_counter()
+        ok_m, _ = plg.set_mode("all")
+        ok_s, _ = plg.update_settings({"proxy_enabled": True})
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert ok_m is True
+        assert ok_s is True
+        assert dt_ms < 200.0, f"control request blocked by _http_lock: {dt_ms:.1f}ms"
+    finally:
+        release.set()
+        t.join(timeout=1.0)
+
+
+def test_webvpn_tun_elevation_cancel_and_busy_recovery(monkeypatch):
+    """验证 UAC 取消回滚不误报成功、管理员上线正常返回，且 _quick_action_busy 到期自愈并忽略过期回调。"""
+    plg = _make_fake_proxy_plugin()
+    plg._ctrl_http = MagicMock()
+    plg._ctrl_http_lock = threading.RLock()
+    plg._ctrl_http_close_pending = False
+    plg._quick_action_busy = False
+    plg._quick_action_gen = 0
+    plg._quick_action_deadline = 0.0
+    plg._ctrl_http.post.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {"ok": True, "elevating": True},
+    )
+
+    monkeypatch.setattr(proxy_mod.time, "sleep", lambda _s: None)
+
+    # 1. UAC 取消：先短暂离线，再以 is_admin=False 恢复 -> 必须返回 (False, ...)
+    seq_cancel = iter([
+        None,
+        {"is_admin": False, "config": {"tun_enabled": False}, "tun_status": {"running": False}},
+    ])
+    plg.fetch_status = lambda **kw: next(seq_cancel, None)
+    ok_c, msg_c = plg.update_settings({"tun_enabled": True})
+    assert ok_c is False
+    assert "取消" in msg_c or "授权" in msg_c
+    assert plg._elevating_tun is False
+
+    # 2. 提权成功：is_admin=True 且 tun_status.running=True -> 返回 (True, ...)
+    seq_ok = iter([
+        None,
+        {"is_admin": True, "config": {"tun_enabled": True}, "tun_status": {"running": False}},
+        {"is_admin": True, "config": {"tun_enabled": True}, "tun_status": {"running": True}},
+    ])
+    plg.fetch_status = lambda **kw: next(seq_ok, None)
+    ok_u, msg_u = plg.update_settings({"tun_enabled": True})
+    assert ok_u is True
+    assert "上线" in msg_u
+    assert plg._elevating_tun is False
+
+    # 3. _quick_action_busy 超过 deadline 后应自动放行新操作，且旧回调不得清除新操作 busy
+    callbacks = []
+    monkeypatch.setattr(proxy_mod, "_run_bg", lambda fn, label, cb, **kw: callbacks.append(cb))
+    plg.set_mode = MagicMock(return_value=(True, "ok"))
+
+    plg._quick_action_busy = True
+    plg._quick_action_gen = 1
+    plg._quick_action_deadline = time.monotonic() - 1.0
+
+    assert plg.control_proxy("set_mode", "campus") is True
+    assert plg._quick_action_busy is True
+    assert plg._quick_action_gen == 2
+    assert len(callbacks) == 1
+
+    # 模拟一个过期回调不介入新状态（新回调完成时正确释放 busy）
+    callbacks[0]((True, "ok"))
+    assert plg._quick_action_busy is False
+    assert plg._quick_action_deadline == 0.0
+
+
+def test_webvpn_tun_confirm_skips_when_daemon_admin_and_hides_popover(qapp, monkeypatch):
+    """内核已提权时跳过 show_confirm；未提权时先隐藏 TrafficPopover；模态框打开时 FloatBall._is_menu_open 为 True。"""
+    from src.win_float_ball import FloatBall
+
+    plg = _make_fake_proxy_plugin()
+    plg._quick_action_busy = False
+    plg._quick_action_gen = 0
+    plg._quick_action_deadline = 0.0
+    plg.is_admin = MagicMock(return_value=False)
+    plg.update_settings = MagicMock(return_value=(True, "ok"))
+    monkeypatch.setattr(proxy_mod, "_run_bg", lambda fn, label, cb, **kw: None)
+
+    events = []
+    plg.api.parent = SimpleNamespace(_hide_traffic_popover=lambda: events.append("hide"))
+    monkeypatch.setattr(
+        proxy_mod.FramelessDialog,
+        "show_confirm",
+        staticmethod(lambda *a, **k: (events.append("confirm") or False)),
+    )
+
+    # 内核已提权：不应隐藏浮卡也不应弹确认框
+    plg._cached_status = {"is_admin": True}
+    assert plg.is_daemon_admin() is True
+    assert plg.control_proxy("set_tun_enabled", True) is True
+    assert events == []
+
+    # 内核未提权：必须先 hide_traffic_popover 再 show_confirm
+    plg._quick_action_busy = False
+    plg._cached_status = {"is_admin": False}
+    assert plg.is_daemon_admin() is False
+    assert plg.control_proxy("set_tun_enabled", True) is False
+    assert events == ["hide", "confirm"]
+
+    # 模态弹窗活动期间 FloatBall._is_menu_open() 必须返回 True
+    fb = FloatBall.__new__(FloatBall)
+    fb._cached_menu = None
+    assert fb._is_menu_open() is False
+    modal = FramelessDialog(parent=None)
+    results = []
+    QTimer.singleShot(30, lambda: (results.append(fb._is_menu_open()), modal.accept()))
+    modal.exec()
+    assert results == [True]
+
+
+def test_sso_cas_client_main_thread_never_blocks_during_slow_login(monkeypatch):
+    """SSOCasClient.login() 慢请求在途时，主线程读取状态/clear/set_host/close 均须毫秒级返回且过期登录不得覆盖已清空状态。"""
+    sso_mod = _load_plugin_mod("stress_webvpn_sso_sync_mod", "WebVPN代理/sso_sync/main.py")
+    cli = sso_mod.SSOCasClient("sso.stu.edu.cn")
+    entered = threading.Event()
+    unblock = threading.Event()
+
+    def _slow_get(url, **kw):
+        entered.set()
+        unblock.wait(timeout=2.0)
+        return MagicMock(
+            status_code=200,
+            url=url,
+            content=b'<html><body><form id="fm1" action="/login"><input name="lt" value="1"/></form></body></html>',
+            text='<html><body><form id="fm1" action="/login"><input name="lt" value="1"/></form></body></html>',
+        )
+
+    def _slow_post(url, **kw):
+        resp = MagicMock(
+            status_code=200,
+            url=url,
+            content=b"<html><body>ok</body></html>",
+            text="<html><body>ok</body></html>",
+            history=[],
+        )
+        cli.session.cookies.set("TGC", "TGT-stale-token", domain="sso.stu.edu.cn", path="/")
+        return resp
+
+    monkeypatch.setattr(cli.session, "get", _slow_get)
+    monkeypatch.setattr(cli.session, "post", _slow_post)
+    login_out = {}
+
+    def _do_login():
+        login_out["res"] = cli.login("user", "pwd", on_campus=True)
+
+    t = threading.Thread(target=_do_login, daemon=True)
+    t.start()
+    assert entered.wait(timeout=1.5)
+
+    t0 = time.perf_counter()
+    assert cli.has_session() is False
+    assert cli.get_username() == ""
+    assert cli.get_masked_tgc() == ""
+    assert cli.get_last_error() == ""
+    cli.clear()
+    cli.set_host("sso2.stu.edu.cn")
+    cli.close()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 100.0, f"SSOCasClient main-thread call blocked: {dt_ms:.1f}ms"
+
+    unblock.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert login_out["res"][0] is False
+    assert cli.has_session() is False
+    assert cli.get_cookies_copy() == {}
+
+
+
